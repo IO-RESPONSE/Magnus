@@ -1906,6 +1906,17 @@ static char magnus_access_log_buffer[MAGNUS_ACCESS_LOG_BUFFER];
 static size_t magnus_access_log_length;
 static uint64_t magnus_access_log_dropped_bytes;
 static int magnus_access_log_fd = -1;
+/* Honeycomb phase 1 (log cell): when magnusd supervises this process
+ * it passes --log-socket <path>, the Unix SOCK_SEQPACKET socket the
+ * log cell listens on. Access-log flushes then go to the cell (which
+ * owns the actual stderr/file write) instead of this process writing
+ * stderr itself -- a stalled log consumer can then only ever stall
+ * the cell, and a dead cell only costs dropped, counted log bytes
+ * (magnus_access_log_dropped_bytes) while magnusd respawns it and
+ * this process reconnects. Empty = no cell, the stderr path below. */
+static char magnus_log_socket_path[MAGNUS_CONFIG_PATH_MAX];
+static int magnus_log_cell_fd = -1;
+static time_t magnus_log_cell_last_connect;
 
 /* Request latency histogram (milliseconds, from "headers fully parsed" to
  * "response prepared" -- for a proxied request that means through to the
@@ -2339,6 +2350,51 @@ static void
 magnus_access_log_flush(void)
 {
     if (magnus_access_log_length == 0) return;
+    if (magnus_log_socket_path[0] != '\0') {
+        if (magnus_log_cell_fd < 0) {
+            time_t now = time(NULL);
+            if (now != magnus_log_cell_last_connect) {
+                magnus_log_cell_last_connect = now;
+                int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK
+                                | SOCK_CLOEXEC, 0);
+                if (fd >= 0) {
+                    struct sockaddr_un address = { .sun_family = AF_UNIX };
+                    size_t path_length = strlen(magnus_log_socket_path);
+                    if (path_length < sizeof(address.sun_path)) {
+                        memcpy(address.sun_path, magnus_log_socket_path,
+                               path_length + 1);
+                        if (connect(fd, (struct sockaddr *) &address,
+                                    sizeof(address)) == 0) {
+                            magnus_log_cell_fd = fd;
+                        } else {
+                            close(fd);
+                        }
+                    } else {
+                        close(fd);
+                    }
+                }
+            }
+        }
+        if (magnus_log_cell_fd < 0) {
+            magnus_access_log_dropped_bytes += magnus_access_log_length;
+            magnus_access_log_length = 0;
+            return;
+        }
+        ssize_t sent = send(magnus_log_cell_fd, magnus_access_log_buffer,
+                            magnus_access_log_length,
+                            MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent < 0 || (size_t) sent < magnus_access_log_length) {
+            magnus_access_log_dropped_bytes += sent < 0
+                ? magnus_access_log_length
+                : magnus_access_log_length - (size_t) sent;
+            if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                close(magnus_log_cell_fd);
+                magnus_log_cell_fd = -1;
+            }
+        }
+        magnus_access_log_length = 0;
+        return;
+    }
     /* Best-effort on a dedicated non-blocking dup of stderr: a plain
      * write() to STDERR_FILENO blocks when the log consumer stalls
      * (full pipe, hung journal), stalling every connection with it --
@@ -15363,6 +15419,13 @@ magnus_parse_options(int argc, char **argv)
                     exit(2);
                 }
                 magnus_ready_fd = (int) value;
+            } else if (strcmp(argv[index], "--log-socket") == 0) {
+                if (strlen(argv[index + 1])
+                    >= sizeof(magnus_log_socket_path)) {
+                    fprintf(stderr, "magnus: --log-socket: path too long\n");
+                    exit(2);
+                }
+                strcpy(magnus_log_socket_path, argv[index + 1]);
             } else if (strcmp(argv[index], "--reuseport") == 0) {
                 if (strcmp(argv[index + 1], "on") == 0) {
                     magnus_reuseport = true;
@@ -15376,7 +15439,8 @@ magnus_parse_options(int argc, char **argv)
             } else {
                 fprintf(stderr, "magnus: --config accepts only "
                                 "--upgrade-socket/--inherit-fd/--ready-fd/"
-                                "--reuseport as extra flags, got '%s'\n",
+                                "--log-socket/--reuseport as extra flags, "
+                                "got '%s'\n",
                                 argv[index]);
                 exit(2);
             }
@@ -15897,6 +15961,10 @@ magnus_parse_options(int argc, char **argv)
             long value = strtol(argv[index + 1], &end, 10);
             if (*end != '\0' || value < 0 || value >= MAGNUS_MAX_FDS) break;
             magnus_ready_fd = (int) value;
+        } else if (strcmp(argv[index], "--log-socket") == 0) {
+            if (strlen(argv[index + 1]) >= sizeof(magnus_log_socket_path))
+                break;
+            strcpy(magnus_log_socket_path, argv[index + 1]);
         } else if (strcmp(argv[index], "--reuseport") == 0) {
             if (strcmp(argv[index + 1], "on") == 0) {
                 magnus_reuseport = true;

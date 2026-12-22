@@ -287,6 +287,44 @@ status7=$(ctl status)
 test "$(printf '%s' "$status7" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')" = "$upgraded_pid"
 test "$(curl --fail --silent "http://127.0.0.1:$port/hello.txt")" = 'root-v2'
 
+
+# Log cell (honeycomb phase 1): magnusd supervises a separate log-cell
+# process that owns the access-log sink. Killing it with SIGKILL must
+# cost zero 5xx (magnus drops and counts log bytes, reconnects after
+# magnusd respawns the cell), and access lines must resume in the log.
+status_log=$(ctl status)
+log_cell_pid=$(printf '%s' "$status_log" | sed -n 's/.*log_cell=\([0-9]*\).*/\1/p')
+test -n "$log_cell_pid"
+test "$log_cell_pid" -gt 0
+kill -9 "$log_cell_pid"
+python3 - "$port" <<'PYEOF'
+import http.client, sys
+codes = {}
+for _ in range(200):
+    c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+    c.request("GET", "/hello.txt")
+    r = c.getresponse(); r.read(); c.close()
+    codes[r.status] = codes.get(r.status, 0) + 1
+assert codes == {200: 200}, codes
+print("log-cell: 200/200 ok across kill -9")
+PYEOF
+new_log_cell_pid=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  candidate=$(ctl status | sed -n 's/.*log_cell=\([0-9]*\).*/\1/p')
+  if [ -n "$candidate" ] && [ "$candidate" != "$log_cell_pid" ] \
+     && [ "$candidate" -gt 0 ]; then
+    new_log_cell_pid=$candidate
+    break
+  fi
+  sleep 1
+done
+test -n "$new_log_cell_pid"
+test "$(curl --fail --silent "http://127.0.0.1:$port/hello.txt")" = 'root-v2'
+sleep 2
+grep -q 'access request_id' "$log"
+curl --fail --silent "http://127.0.0.1:$port/metrics" \
+  | grep -Eq '^magnus_access_log_dropped_bytes_total [0-9]+'
+
 ctl shutdown | grep -q '^OK'
 for attempt in 1 2 3 4 5; do
   kill -0 "$magnusd_pid" 2>/dev/null || break

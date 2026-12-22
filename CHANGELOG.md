@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.10.0
+
+### Added
+
+- **Log cell: access logging moves to a supervised side process
+  (honeycomb phase 1).** Under magnusd, access-log batches no longer
+  go to magnus's own stderr: magnusd spawns a log cell (the magnusd
+  binary re-executed with `--log-cell <socket>.log`, fixed buffers,
+  ~1.5 MiB RSS) listening on a Unix SOCK_SEQPACKET socket, passes
+  `--log-socket` to every magnus child (config and CLI modes), and
+  magnus sends each flush non-blocking to the cell, which owns the
+  stderr write. A stalled log consumer now stalls only the cell; a
+  dead cell costs dropped, counted bytes
+  (`magnus_access_log_dropped_bytes_total`) while magnusd respawns it
+  and magnus reconnects (1 s retry throttle). magnusd enforces the
+  cell's memory budget from /proc RSS: audit+warn at 12 MiB, harder
+  warn at 14, kill+respawn at 16 (RLIMIT_AS 64 MiB backstop).
+  `magnusctl status` gains `log_cell=<pid>`. Without magnusd (no
+  --log-socket) behavior is unchanged. Acceptance test, now permanent
+  in tests/test-control-plane.sh: SIGKILL the cell mid-traffic --
+  200/200 requests still 200, cell respawned, access lines resume.
+  Verified live at 300/300 with 8,001 dropped bytes counted;
+  unit/fuzz/control-plane clean, test-core clean on rerun (its
+  timing-sensitive blocks flake intermittently in this environment,
+  before and after this change).
+
+  Version: 2.9.0 -> 2.10.0 (MINOR: new supervised process).
+
 ## 2.9.0
 
 ### Changed
