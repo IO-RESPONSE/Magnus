@@ -428,6 +428,11 @@ typedef struct {
      * framed -- isn't known until magnus_proxy_receive_headers() parses
      * it). */
     bool proxy_client_wants_close;
+    /* Client spoke HTTP/1.1 (vs 1.0): gates chunked streaming-
+     * compression responses, which an HTTP/1.0 client cannot parse
+     * (RFC 9112 7.1) -- such a client gets the plain relay with the
+     * upstream's own Content-Length instead. */
+    bool proxy_client_http11;
     /* Response-body framing/pool-eligibility, filled in by
      * magnus_proxy_receive_headers() from magnus_proxy_response_info_t.
      * has_response_length false means "relay until the upstream closes,
@@ -3005,6 +3010,7 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
      * only: HEAD carries a declared Content-Length with no body bytes
      * ever following it, which "buffer exactly content_length body
      * bytes, then compress" has no sensible answer for. */
+    connection->proxy_client_http11 = parsed->http_11;
     connection->proxy_accept_encoding = strcmp(request->method, "GET") == 0
         ? magnus_negotiate_encoding(
               magnus_http_header_find(parsed, "accept-encoding"))
@@ -3956,7 +3962,8 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
      * a response too large to buffer whole before compressing once.
      * MAGNUS_COMPRESSION_MIN_SIZE is not checked: anything past
      * MAX_SIZE is already far past MIN_SIZE. */
-    bool try_stream_compress = connection->proxy_accept_encoding != MAGNUS_ENCODING_NONE
+    bool try_stream_compress = connection->proxy_client_http11
+        && connection->proxy_accept_encoding != MAGNUS_ENCODING_NONE
         && info.status == 200
         && !info.has_content_encoding && info.has_content_length
         && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE
@@ -4831,7 +4838,11 @@ magnus_prepare_streaming_compressed_file_response(
     int written;
     const char *content_type = magnus_content_type(request->path);
     magnus_encoding_t encoding;
-    if (head_only || metadata->st_size <= MAGNUS_COMPRESSION_MAX_SIZE
+    /* Chunked framing is HTTP/1.1-only (RFC 9112 7.1): an HTTP/1.0
+     * client gets the uncompressed sendfile path with a real
+     * Content-Length instead of a Transfer-Encoding it cannot parse. */
+    if (head_only || !parsed->http_11
+        || metadata->st_size <= MAGNUS_COMPRESSION_MAX_SIZE
         || !magnus_content_type_compressible(content_type))
         return false;
     encoding = magnus_negotiate_encoding(
@@ -12754,7 +12765,26 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
      * unchanged: it neither knows nor cares that what it is writing is
      * chunk-framed rather than raw bytes, the same way it already
      * never needed to know this was compressed output at all. */
+    /* Yield budget: at most this many 64 KiB compress steps per
+     * event-loop turn. Without it, a fast client (loopback, big socket
+     * buffers) never triggers the EAGAIN return below, so this loop
+     * compresses the whole file in one turn -- measured 78-112 ms of
+     * added latency on a concurrent small request for a 5 MiB brotli/
+     * gzip body, the same stall the 256 KiB one-shot ceiling exists
+     * to prevent, just moved into the streaming path. Returning with
+     * EPOLLOUT armed re-queues this connection behind whatever else
+     * is ready (level-triggered epoll), bounding other-request delay
+     * to roughly one budget's worth of compression (2 steps measured:
+     * worst concurrent small-request latency 78-112 ms -> 7-9 ms). */
+    unsigned stream_compress_steps = 0;
     while (connection->stream_compress != NULL) {
+        if (stream_compress_steps >= 2
+            && !connection->stream_compress_done
+            && connection->stream_compress_outbuf_sent
+                   >= connection->stream_compress_outbuf_length) {
+            return magnus_update_interest(epoll_fd, connection,
+                                          EPOLLOUT | EPOLLRDHUP);
+        }
         if (connection->stream_compress_outbuf_sent
             < connection->stream_compress_outbuf_length) {
             sent = magnus_socket_write(connection,
@@ -12840,6 +12870,7 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
                 connection->stream_compress_outbuf_length += 5;
             }
         }
+        stream_compress_steps++;
     }
     if (connection->file_fd >= 0) {
         close(connection->file_fd);

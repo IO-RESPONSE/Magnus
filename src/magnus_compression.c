@@ -24,6 +24,14 @@
  * already-established "fast end of the range, not the library
  * default" reasoning. */
 #define MAGNUS_BROTLI_QUALITY 4
+/* Window 18 (256 KiB) instead of BROTLI_DEFAULT_WINDOW (22, 4 MiB):
+ * the encoder's ring buffer is sized by the window, so the default
+ * pinned ~4-5 MiB per in-flight brotli stream for a ratio gain that
+ * only shows on inputs far past the 256 KiB one-shot ceiling above;
+ * measured peak per-stream memory 59 MB -> 4.9 MB across the
+ * threshold+window change, with no ratio loss at <=256 KiB inputs
+ * (the window still covers the whole input). */
+#define MAGNUS_BROTLI_WINDOW 18
 
 /* Shared token-scan core magnus_negotiate_encoding() below calls once
  * per candidate encoding -- the exact same comma-separated-list walk
@@ -176,7 +184,7 @@ magnus_brotli_compress(const unsigned char *input, size_t input_length,
     compressed = malloc(bound);
     if (compressed == NULL) return -1;
     encoded_size = bound;
-    if (!BrotliEncoderCompress(MAGNUS_BROTLI_QUALITY, BROTLI_DEFAULT_WINDOW,
+    if (!BrotliEncoderCompress(MAGNUS_BROTLI_QUALITY, MAGNUS_BROTLI_WINDOW,
                                BROTLI_MODE_GENERIC, input_length, input,
                                &encoded_size, compressed)) {
         free(compressed);
@@ -248,6 +256,8 @@ magnus_stream_compress_begin(magnus_encoding_t encoding)
          * function, not an independent choice. */
         (void) BrotliEncoderSetParameter(compressor->brotli,
             BROTLI_PARAM_QUALITY, MAGNUS_BROTLI_QUALITY);
+        (void) BrotliEncoderSetParameter(compressor->brotli,
+            BROTLI_PARAM_LGWIN, MAGNUS_BROTLI_WINDOW);
         break;
     case MAGNUS_ENCODING_GZIP:
     case MAGNUS_ENCODING_NONE:

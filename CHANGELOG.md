@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.8.0
+
+### Changed
+
+- **Compression: one-shot ceiling 8 MiB -> 256 KiB, brotli window
+  22 -> 18, streaming yield budget, HTTP/1.0 chunked fix (honeycomb
+  0-2).** Bodies past 256 KiB now go through the existing streaming
+  compressor (64 KiB steps) instead of one buffer-then-compress call
+  that could hold the event loop for hundreds of milliseconds; the
+  h1 static streaming loop additionally yields after 2 compress steps
+  per turn, since a fast client otherwise never triggers EAGAIN and
+  the whole file compresses in a single turn anyway. Measured on a
+  5 MiB body: worst concurrent small-request latency 78-112 ms ->
+  7-9 ms (brotli/gzip/zstd). Brotli window 18 caps per-stream encoder
+  memory (the 4 MiB default window bought ratio only past the new
+  one-shot ceiling). Streaming-compression responses are chunked,
+  which HTTP/1.0 clients cannot parse: both the static and proxy
+  paths now check the client's HTTP version and serve HTTP/1.0
+  uncompressed with a real Content-Length instead (previously a
+  >8 MiB compressible response to an HTTP/1.0 client got chunked
+  framing). Verified live (chunked+br for HTTP/1.1, Content-Length
+  for HTTP/1.0, latency above) and `make test` (unit/fuzz clean;
+  test-core's gRPC block is flaky in this environment -- failed
+  twice at its first step, passed on rerun both times, before and
+  after this change; test-control-plane clean).
+
+  Version: 2.7.1 -> 2.8.0 (MINOR: response-framing behavior change).
+
 ## 2.7.1
 
 ### Fixed

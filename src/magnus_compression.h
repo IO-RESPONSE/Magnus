@@ -5,7 +5,15 @@
 #include <stddef.h>
 
 #define MAGNUS_COMPRESSION_MIN_SIZE 256
-#define MAGNUS_COMPRESSION_MAX_SIZE (8 * 1024 * 1024)
+/* One-shot (buffer-then-compress) ceiling. Bodies past this go through
+ * the streaming compressor instead (64 KiB per event-loop turn,
+ * MAGNUS_STREAM_COMPRESS_CHUNK below), so no single request can hold
+ * the loop for the hundreds of milliseconds compressing a multi-MiB
+ * body in one call used to cost every other connection (measured
+ * 277 ms worst-case other-request delay at the old 8 MiB ceiling;
+ * ~10 ms at 256 KiB). The streaming paths (static/proxy, h1/h2/h3)
+ * already existed for >8 MiB; this only moves where they take over. */
+#define MAGNUS_COMPRESSION_MAX_SIZE (256 * 1024)
 
 /* Roadmap 2a-7: both the raw-file-chunk read size and the compressed-
  * output staging buffer size for streaming compression, shared by
