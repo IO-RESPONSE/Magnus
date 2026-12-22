@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.12.0
+
+### Added
+
+- **Health cell: active health probes execute in a supervised side
+  process (honeycomb phase 2, second half).** Under magnusd, probe
+  execution (TCP connect for the gRPC/stream clusters, HTTP/1.1 GET
+  for the upstream cluster) moves to a health cell (the magnusd binary
+  re-executed with `--health-cell <socket>.health`, fixed buffers,
+  concurrent non-blocking probes) supervised exactly like the log and
+  DNS cells: respawn on death, 12/14/16 MiB RSS warn/kill budget,
+  RLIMIT_AS backstop. Scheduling and endpoint state stay in magnus,
+  which dispatches one `<seq> <cluster> <index> <mode> <address>
+  <port> <timeout_ms> <expected_status> <path>` packet per probe over
+  a non-blocking Unix SOCK_SEQPACKET socket and applies the reply
+  through the same `magnus_cluster_result()` passive health uses; the
+  sequence number discards late replies, and a config reload
+  invalidates in-flight probes so a reply cannot land on the new
+  generation's same-position endpoint. A dead or wedged cell freezes
+  active-health state -- no result is applied, so endpoints are
+  neither falsely marked unhealthy nor blanket-marked healthy --
+  while passive health from real traffic keeps working; dispatch
+  failures are counted in the new `magnus_health_cell_failures_total`
+  metric. TLS-marked upstream endpoints deliberately keep the in-core
+  probe: the verify/CA configuration lives in magnus and magnusd
+  links no OpenSSL. `magnusctl status` gains `health_cell=<pid>`.
+  Without magnusd (no --health-socket) every probe stays in-core,
+  unchanged. Acceptance test, now permanent in
+  tests/test-control-plane.sh: a backend that dies flips
+  `magnus_upstream_healthy` to 0 on active probing alone (no proxy
+  traffic), recovers to 1 on return, then SIGKILL the cell
+  mid-traffic -- 200/200 requests still 200, cell respawned, and the
+  respawned cell flips healthy to 0 again when the backend dies.
 ## 2.11.0
 
 ### Added

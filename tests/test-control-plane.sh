@@ -385,6 +385,86 @@ curl --fail --silent "http://127.0.0.1:$port/metrics" \
 kill -TERM "$dns_backend_pid" 2>/dev/null || true
 wait "$dns_backend_pid" 2>/dev/null || true
 
+# Health cell (honeycomb phase 2, second half): under magnusd, active
+# health probes execute in a supervised health-cell process; magnus
+# keeps scheduling and endpoint state. A backend that dies must flip
+# magnus_upstream_healthy to 0 with no proxy traffic at all (pure
+# active probe), recover to 1 when it returns, and killing the cell
+# with SIGKILL must cost zero 5xx, respawn, and resume probing.
+health_backend_port=$((port + 6))
+python3 -m http.server "$health_backend_port" --bind 127.0.0.1 \
+  --directory "$work/root-v2" >/dev/null 2>&1 &
+health_backend_pid=$!
+health_staged="$work/health-staged.conf"
+printf 'port = %s\nroot = %s\nupstream = 127.0.0.1:%s:1\nhealth_check_interval_seconds = 1\nhealth_check_timeout_seconds = 1\nhealth_check_failure_threshold = 1\n' \
+  "$port" "$work/root-v2" "$health_backend_port" > "$health_staged"
+ctl reload --config "$config" "$health_staged" | grep -q '^OK '
+health_healthy() {
+  curl --fail --silent "http://127.0.0.1:$port/metrics" \
+    | sed -n 's/^magnus_upstream_healthy{endpoint="127\.0\.0\.1:'"$health_backend_port"'"} //p'
+}
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$(health_healthy)" = 1 ] && break
+  sleep 1
+done
+test "$(health_healthy)" = 1
+status_health=$(ctl status)
+health_cell_pid=$(printf '%s' "$status_health" | sed -n 's/.*health_cell=\([0-9]*\).*/\1/p')
+test -n "$health_cell_pid"
+test "$health_cell_pid" -gt 0
+# Backend dies: active probe alone (no proxy traffic) must mark it 0.
+kill -TERM "$health_backend_pid" 2>/dev/null || true
+wait "$health_backend_pid" 2>/dev/null || true
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$(health_healthy)" = 0 ] && break
+  sleep 1
+done
+test "$(health_healthy)" = 0
+# Backend returns: probe recovers it to 1.
+python3 -m http.server "$health_backend_port" --bind 127.0.0.1 \
+  --directory "$work/root-v2" >/dev/null 2>&1 &
+health_backend_pid=$!
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$(health_healthy)" = 1 ] && break
+  sleep 1
+done
+test "$(health_healthy)" = 1
+# Kill the cell mid-traffic: zero 5xx, respawn, probing resumes.
+kill -9 "$health_cell_pid"
+python3 - "$port" <<'PYEOF'
+import http.client, sys
+codes = {}
+for i in range(200):
+    path = "/proxy/hello.txt" if i % 2 else "/hello.txt"
+    c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+    c.request("GET", path)
+    r = c.getresponse(); r.read(); c.close()
+    codes[r.status] = codes.get(r.status, 0) + 1
+assert codes == {200: 200}, codes
+print("health-cell: 200/200 ok across kill -9")
+PYEOF
+new_health_cell_pid=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  candidate=$(ctl status | sed -n 's/.*health_cell=\([0-9]*\).*/\1/p')
+  if [ -n "$candidate" ] && [ "$candidate" != "$health_cell_pid" ] \
+     && [ "$candidate" -gt 0 ]; then
+    new_health_cell_pid=$candidate
+    break
+  fi
+  sleep 1
+done
+test -n "$new_health_cell_pid"
+curl --fail --silent "http://127.0.0.1:$port/metrics" \
+  | grep -Eq '^magnus_health_cell_failures_total [0-9]+'
+# Respawned cell actually probes: backend death flips healthy to 0.
+kill -TERM "$health_backend_pid" 2>/dev/null || true
+wait "$health_backend_pid" 2>/dev/null || true
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$(health_healthy)" = 0 ] && break
+  sleep 1
+done
+test "$(health_healthy)" = 0
+
 ctl shutdown | grep -q '^OK'
 for attempt in 1 2 3 4 5; do
   kill -0 "$magnusd_pid" 2>/dev/null || break

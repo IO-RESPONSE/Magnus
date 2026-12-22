@@ -92,6 +92,12 @@ typedef struct {
 } magnusd_cell_t;
 static magnusd_cell_t magnusd_log_cell = { "log-cell", "--log-cell", "", -1, 0 };
 static magnusd_cell_t magnusd_dns_cell = { "dns-cell", "--dns-cell", "", -1, 0 };
+/* Honeycomb phase 2 (second half): the health cell executes active
+ * health probes (connect / HTTP GET) on magnus's behalf; scheduling
+ * and endpoint state stay in magnus, which dispatches one packet per
+ * probe and applies the reply. A dead cell freezes active-health
+ * state -- no false unhealthy, no blanket healthy. */
+static magnusd_cell_t magnusd_health_cell = { "health-cell", "--health-cell", "", -1, 0 };
 static char magnusd_self_path[MAGNUS_CONFIG_PATH_MAX];
 #define MAGNUSD_CELL_RSS_WARN_KB (12 * 1024)
 #define MAGNUSD_CELL_RSS_HARD_KB (14 * 1024)
@@ -516,6 +522,364 @@ magnusd_dns_cell_main(const char *path)
     }
 }
 
+
+/* The health cell itself (magnusd --health-cell <path>): executes
+ * active-health probes on magnus's behalf so probe sockets, timers and
+ * a misbehaving backend's slow-drip responses live outside the data
+ * plane. magnus keeps scheduling and all endpoint state; one text
+ * packet each way over SOCK_SEQPACKET:
+ *   request "<seq> <cluster> <index> <mode> <address> <port>
+ *            <timeout_ms> <expected_status> <path>"
+ *     mode 0 = TCP-connect only (gRPC/stream clusters), 1 = HTTP/1.1
+ *     GET <path>, success iff status == expected_status.
+ *   reply   "<seq> <cluster> <index> <ok> <status>"
+ * The seq lets magnus discard a late reply to a probe it already gave
+ * up on. Probes run concurrently (non-blocking, one poll loop) up to a
+ * fixed table; a full table drops the request silently (the
+ * caller freezes state) rather than answering a false ok=0. Fixed buffers, no
+ * allocation in the loop, same 12/14/16 MiB budget as the other cells.
+ * TLS-marked endpoints are never sent here (magnus probes those
+ * in-core; this binary links no OpenSSL). */
+#define MAGNUSD_HEALTH_CELL_MAX_CLIENTS 8
+#define MAGNUSD_HEALTH_CELL_MAX_PROBES 64
+
+typedef struct {
+    int fd;            /* probe socket, -1 = free slot */
+    int client_fd;     /* magnus connection to reply on */
+    unsigned long long seq;
+    int cluster;
+    size_t index;
+    int mode;          /* 0 tcp, 1 http */
+    int stage;         /* 0 connecting, 1 sending, 2 reading */
+    unsigned expected_status;
+    long long deadline_ms;
+    char address[64];
+    char request[384];
+    size_t request_length;
+    size_t request_sent;
+    char response[512];
+    size_t response_length;
+} magnusd_health_probe_t;
+
+static long long
+magnusd_health_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void
+magnusd_health_reply(magnusd_health_probe_t *probe, int ok, unsigned status)
+{
+    char reply[96];
+    int length = snprintf(reply, sizeof(reply), "%llu %d %zu %d %u",
+                          probe->seq, probe->cluster, probe->index, ok,
+                          status);
+    if (length > 0)
+        (void) send(probe->client_fd, reply, (size_t) length, MSG_NOSIGNAL);
+    /* A failed reply send (magnus gone, buffer full) is dropped: the
+     * caller's own deadline expires and it freezes state instead of
+     * applying a result it never saw. */
+}
+
+static void
+magnusd_health_finish(magnusd_health_probe_t *probe, int ok, unsigned status)
+{
+    magnusd_health_reply(probe, ok, status);
+    close(probe->fd);
+    probe->fd = -1;
+}
+
+/* Same status-line rule as magnus.c's magnus_health_parse_status():
+ * success is knowable once one byte past a well-formed 3-digit code
+ * has arrived. Returns 1 parsed, 0 need more, -1 malformed. */
+static int
+magnusd_health_parse_status(const char *response, size_t length,
+                            unsigned *out_status)
+{
+    const char *limit = response + length;
+    const char *space;
+    const char *digits;
+    const char *cursor;
+    if (length < 12) return 0;
+    if (strncmp(response, "HTTP/1.", 7) != 0) return -1;
+    space = memchr(response, ' ', length);
+    if (space == NULL) return -1;
+    digits = space + 1;
+    cursor = digits;
+    while (cursor < limit && isdigit((unsigned char) *cursor)) cursor++;
+    if (cursor >= limit) return 0;
+    if ((size_t) (cursor - digits) != 3) return -1;
+    *out_status = (unsigned) strtoul(digits, NULL, 10);
+    return 1;
+}
+
+static void
+magnusd_health_probe_advance(magnusd_health_probe_t *probe)
+{
+    if (probe->stage == 0) {
+        int error = 0;
+        socklen_t length = sizeof(error);
+        if (getsockopt(probe->fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0
+            || error != 0) {
+            magnusd_health_finish(probe, 0, 0);
+            return;
+        }
+        if (probe->mode == 0) {
+            magnusd_health_finish(probe, 1, 0);
+            return;
+        }
+        probe->stage = 1;
+    }
+    if (probe->stage == 1) {
+        while (probe->request_sent < probe->request_length) {
+            ssize_t written = write(probe->fd,
+                                    probe->request + probe->request_sent,
+                                    probe->request_length
+                                    - probe->request_sent);
+            if (written < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+                magnusd_health_finish(probe, 0, 0);
+                return;
+            }
+            probe->request_sent += (size_t) written;
+        }
+        probe->stage = 2;
+    }
+    if (probe->stage == 2) {
+        for (;;) {
+            ssize_t received;
+            unsigned status = 0;
+            int parsed;
+            if (probe->response_length >= sizeof(probe->response)) {
+                magnusd_health_finish(probe, 0, 0);
+                return;
+            }
+            received = read(probe->fd,
+                            probe->response + probe->response_length,
+                            sizeof(probe->response)
+                            - probe->response_length);
+            if (received < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+                magnusd_health_finish(probe, 0, 0);
+                return;
+            }
+            if (received == 0) {
+                magnusd_health_finish(probe, 0, 0);
+                return;
+            }
+            probe->response_length += (size_t) received;
+            parsed = magnusd_health_parse_status(probe->response,
+                                                 probe->response_length,
+                                                 &status);
+            if (parsed > 0) {
+                magnusd_health_finish(probe,
+                                      status == probe->expected_status,
+                                      status);
+                return;
+            }
+            if (parsed < 0) {
+                magnusd_health_finish(probe, 0, 0);
+                return;
+            }
+        }
+    }
+}
+
+static int
+magnusd_health_cell_main(const char *path)
+{
+    struct sockaddr_un address = {0};
+    int listener;
+    int clients[MAGNUSD_HEALTH_CELL_MAX_CLIENTS];
+    static magnusd_health_probe_t probes[MAGNUSD_HEALTH_CELL_MAX_PROBES];
+    char buffer[768];
+
+    magnusd_ensure_standard_fds();
+    signal(SIGPIPE, SIG_IGN);
+    if (strlen(path) >= sizeof(address.sun_path)) return 2;
+    unlink(path);
+    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (listener < 0) return 1;
+    address.sun_family = AF_UNIX;
+    strcpy(address.sun_path, path);
+    if (bind(listener, (struct sockaddr *) &address, sizeof(address)) < 0
+        || listen(listener, 16) < 0) {
+        close(listener);
+        return 1;
+    }
+    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) clients[i] = -1;
+    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) probes[i].fd = -1;
+    fprintf(stderr, "magnusd: health cell listening on %s\n", path);
+    for (;;) {
+        struct pollfd poll_fds[1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
+                               + MAGNUSD_HEALTH_CELL_MAX_PROBES];
+        int probe_slot[MAGNUSD_HEALTH_CELL_MAX_PROBES];
+        int poll_count = 0;
+        int ready;
+        long long now = magnusd_health_now_ms();
+        int timeout_ms = 1000;
+
+        poll_fds[poll_count++] = (struct pollfd) {
+            .fd = listener, .events = POLLIN };
+        for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++)
+            poll_fds[poll_count++] = (struct pollfd) {
+                .fd = clients[i], .events = POLLIN };
+        for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
+            long long remaining;
+            probe_slot[i] = -1;
+            if (probes[i].fd < 0) continue;
+            remaining = probes[i].deadline_ms - now;
+            if (remaining < timeout_ms)
+                timeout_ms = remaining > 0 ? (int) remaining : 0;
+            probe_slot[i] = poll_count;
+            poll_fds[poll_count++] = (struct pollfd) {
+                .fd = probes[i].fd,
+                .events = (short) (probes[i].stage == 2 ? POLLIN : POLLOUT) };
+        }
+        ready = poll(poll_fds, (nfds_t) poll_count, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        now = magnusd_health_now_ms();
+        if ((poll_fds[0].revents & POLLIN) != 0) {
+            int client = accept(listener, NULL, NULL);
+            if (client >= 0) {
+                bool placed = false;
+                int flags = fcntl(client, F_GETFL, 0);
+                if (flags >= 0) fcntl(client, F_SETFL, flags | O_NONBLOCK);
+                for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
+                    if (clients[i] < 0) {
+                        clients[i] = client;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) close(client);
+            }
+        }
+        for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
+            ssize_t received;
+            unsigned long long seq;
+            int cluster, mode;
+            size_t index;
+            char target[64];
+            char probe_path[256];
+            unsigned port, timeout, expected;
+            magnusd_health_probe_t *probe = NULL;
+            struct sockaddr_in target_address;
+            int fd, result, request_length;
+            if (clients[i] < 0
+                || poll_fds[1 + i].revents == 0) continue;
+            received = recv(clients[i], buffer, sizeof(buffer) - 1, 0);
+            if (received <= 0) {
+                if (received < 0
+                    && (errno == EAGAIN || errno == EWOULDBLOCK))
+                    continue;
+                /* magnus generation gone: cancel its probes so a
+                 * reply can never land on a recycled client fd. */
+                for (int p = 0; p < MAGNUSD_HEALTH_CELL_MAX_PROBES; p++) {
+                    if (probes[p].fd >= 0
+                        && probes[p].client_fd == clients[i]) {
+                        close(probes[p].fd);
+                        probes[p].fd = -1;
+                    }
+                }
+                close(clients[i]);
+                clients[i] = -1;
+                continue;
+            }
+            buffer[received] = '\0';
+            if (sscanf(buffer, "%llu %d %zu %d %63s %u %u %u %255s",
+                       &seq, &cluster, &index, &mode, target, &port,
+                       &timeout, &expected, probe_path) != 9)
+                continue;
+            /* Only ever probe a plain IPv4 literal with a plain path:
+             * the sole legitimate sender is magnus itself, but a
+             * socket file is reachable by anything with filesystem
+             * access to it, and this cell must not become a generic
+             * connect/GET oracle. */
+            memset(&target_address, 0, sizeof(target_address));
+            target_address.sin_family = AF_INET;
+            if ((mode != 0 && mode != 1) || port == 0 || port > 65535
+                || inet_pton(AF_INET, target,
+                             &target_address.sin_addr) != 1
+                || probe_path[0] != '/'
+                || strchr(probe_path, ' ') != NULL) {
+                char reply[96];
+                int length = snprintf(reply, sizeof(reply),
+                                      "%llu %d %zu 0 0", seq, cluster,
+                                      index);
+                if (length > 0)
+                    (void) send(clients[i], reply, (size_t) length,
+                                MSG_NOSIGNAL);
+                continue;
+            }
+            if (timeout < 100) timeout = 100;
+            if (timeout > 30000) timeout = 30000;
+            for (int p = 0; p < MAGNUSD_HEALTH_CELL_MAX_PROBES; p++) {
+                if (probes[p].fd < 0) { probe = &probes[p]; break; }
+            }
+            if (probe == NULL) {
+                /* Table full (two magnus generations overlapping an
+                 * upgrade can exceed it): drop silently. The caller
+                 * freezes state on its deadline; an ok=0 here would
+                 * falsely mark a healthy endpoint down. */
+                continue;
+            }
+            fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                        0);
+            if (fd < 0) continue; /* transient: freeze, as above */
+            target_address.sin_port = htons((uint16_t) port);
+            memset(probe, 0, sizeof(*probe));
+            probe->fd = fd;
+            probe->client_fd = clients[i];
+            probe->seq = seq;
+            probe->cluster = cluster;
+            probe->index = index;
+            probe->mode = mode;
+            probe->stage = 0;
+            probe->expected_status = expected;
+            probe->deadline_ms = now + timeout;
+            strcpy(probe->address, target);
+            if (mode == 1) {
+                request_length = snprintf(probe->request,
+                    sizeof(probe->request),
+                    "GET %s HTTP/1.1\r\nHost: %s\r\n"
+                    "User-Agent: magnus-health-check/1\r\n"
+                    "Connection: close\r\n\r\n", probe_path, target);
+                if (request_length > 0
+                    && (size_t) request_length < sizeof(probe->request))
+                    probe->request_length = (size_t) request_length;
+            }
+            result = connect(fd, (struct sockaddr *) &target_address,
+                             sizeof(target_address));
+            if (result < 0 && errno != EINPROGRESS) {
+                magnusd_health_finish(probe, 0, 0);
+            } else if (result == 0) {
+                magnusd_health_probe_advance(probe);
+            }
+        }
+        for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
+            if (probes[i].fd < 0) continue;
+            if (now >= probes[i].deadline_ms) {
+                magnusd_health_finish(&probes[i], 0, 0);
+                continue;
+            }
+            /* fd equality guards a slot recycled during client
+             * handling above: its poll entry describes the previous
+             * probe, and advancing a still-connecting socket would
+             * read SO_ERROR==0 as success. */
+            if (probe_slot[i] >= 0
+                && poll_fds[probe_slot[i]].fd == probes[i].fd
+                && poll_fds[probe_slot[i]].revents != 0)
+                magnusd_health_probe_advance(&probes[i]);
+        }
+    }
+}
+
 static bool
 magnusd_spawn_cell(magnusd_cell_t *cell)
 {
@@ -661,6 +1025,10 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
         if (magnusd_dns_cell.socket_path[0] != '\0') {
             args[argi++] = "--dns-socket";
             args[argi++] = magnusd_dns_cell.socket_path;
+        }
+        if (magnusd_health_cell.socket_path[0] != '\0') {
+            args[argi++] = "--health-socket";
+            args[argi++] = magnusd_health_cell.socket_path;
         }
         if (inherit_from != NULL) {
             args[argi++] = "--inherit-fd";
@@ -1029,11 +1397,12 @@ magnusd_handle_client(int client)
         snprintf(response, sizeof(response),
                 "OK pid=%d config_hash=%016llx applied_at=%lld "
                 "last_action=%s last_result=%s port=%u log_cell=%d "
-                "dns_cell=%d",
+                "dns_cell=%d health_cell=%d",
                 (int) magnusd_child_pid, (unsigned long long) magnusd_current_hash,
                 (long long) magnusd_applied_at, magnusd_last_action,
                 magnusd_last_result, magnusd_port,
-                (int) magnusd_log_cell.pid, (int) magnusd_dns_cell.pid);
+                (int) magnusd_log_cell.pid, (int) magnusd_dns_cell.pid,
+                (int) magnusd_health_cell.pid);
     } else if (strcmp(command, MAGNUSD_CMD_RELOAD) == 0) {
         magnusd_reload(response, sizeof(response));
     } else if (strcmp(command, MAGNUSD_CMD_DRAIN) == 0) {
@@ -1295,6 +1664,8 @@ main(int argc, char **argv)
         return magnusd_log_cell_main(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--dns-cell") == 0)
         return magnusd_dns_cell_main(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--health-cell") == 0)
+        return magnusd_health_cell_main(argv[2]);
     if (strlen(argv[0]) < sizeof(magnusd_self_path))
         strcpy(magnusd_self_path, argv[0]);
 
@@ -1376,7 +1747,11 @@ main(int argc, char **argv)
         || snprintf(magnusd_dns_cell.socket_path,
                     sizeof(magnusd_dns_cell.socket_path), "%s.dns",
                     magnusd_socket_path)
-            >= (int) sizeof(magnusd_dns_cell.socket_path)) {
+            >= (int) sizeof(magnusd_dns_cell.socket_path)
+        || snprintf(magnusd_health_cell.socket_path,
+                    sizeof(magnusd_health_cell.socket_path), "%s.health",
+                    magnusd_socket_path)
+            >= (int) sizeof(magnusd_health_cell.socket_path)) {
         fprintf(stderr, "magnusd: socket path too long\n");
         return 2;
     }
@@ -1430,10 +1805,17 @@ main(int argc, char **argv)
         fprintf(stderr, "magnusd: dns-cell spawn failed: %s\n",
                 strerror(errno));
     }
+    if (!magnusd_spawn_cell(&magnusd_health_cell)) {
+        /* Not fatal: active-health state freezes (passive health
+         * still applies) until the supervision tick spawns the cell. */
+        fprintf(stderr, "magnusd: health-cell spawn failed: %s\n",
+                strerror(errno));
+    }
     if (!magnusd_spawn_child()) {
         fprintf(stderr, "magnusd: failed to spawn magnus\n");
         magnusd_stop_cell(&magnusd_log_cell);
         magnusd_stop_cell(&magnusd_dns_cell);
+        magnusd_stop_cell(&magnusd_health_cell);
         return 1;
     }
     if (!magnusd_wait_healthy(MAGNUSD_STARTUP_HEALTH_TIMEOUT_MS)) {
@@ -1473,6 +1855,7 @@ main(int argc, char **argv)
         }
         magnusd_supervise_cell(&magnusd_log_cell);
         magnusd_supervise_cell(&magnusd_dns_cell);
+        magnusd_supervise_cell(&magnusd_health_cell);
         if (magnusd_child_reaped) {
             magnusd_child_reaped = 0;
             /* Roadmap 5e-1: SIGCHLD fires for *any* of our children
@@ -1515,6 +1898,7 @@ main(int argc, char **argv)
     magnusd_stop_child();
     magnusd_stop_cell(&magnusd_log_cell);
     magnusd_stop_cell(&magnusd_dns_cell);
+    magnusd_stop_cell(&magnusd_health_cell);
     close(listener);
     unlink(magnusd_socket_path);
     fprintf(stderr, "magnusd: stopped\n");

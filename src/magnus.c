@@ -1730,6 +1730,22 @@ static uint64_t magnus_dns_cell_seq;
 static uint64_t magnus_dns_expected_seq[MAGNUS_MAX_UPSTREAMS];
 static time_t magnus_dns_pending_since[MAGNUS_MAX_UPSTREAMS];
 static uint64_t magnus_dns_cell_failures;
+/* Health-cell state (honeycomb phase 2, second half) -- declared
+ * here, beside the DNS cell's, because magnus_build_metrics() reads
+ * the failure counter well above the probe machinery that owns the
+ * rest; see the block comment above magnus_health_cell_close(). */
+#define MAGNUS_HEALTH_CELL_CLUSTERS 3
+static char magnus_health_socket_path[MAGNUS_CONFIG_PATH_MAX];
+static int magnus_health_cell_fd = -1;
+static time_t magnus_health_cell_last_connect;
+static uint64_t magnus_health_cell_seq;
+static uint64_t magnus_health_cell_failures;
+static bool magnus_health_cell_pending[MAGNUS_HEALTH_CELL_CLUSTERS]
+                                      [MAGNUS_MAX_UPSTREAMS];
+static uint64_t magnus_health_cell_expected_seq[MAGNUS_HEALTH_CELL_CLUSTERS]
+                                                [MAGNUS_MAX_UPSTREAMS];
+static time_t magnus_health_cell_pending_since[MAGNUS_HEALTH_CELL_CLUSTERS]
+                                               [MAGNUS_MAX_UPSTREAMS];
 extern int magnus_global_epoll_fd;
 
 static void
@@ -9898,6 +9914,8 @@ magnus_build_metrics(char *out, size_t out_capacity)
         "magnus_access_log_dropped_bytes_total %llu\n"
         "# TYPE magnus_dns_cell_failures_total counter\n"
         "magnus_dns_cell_failures_total %llu\n"
+        "# TYPE magnus_health_cell_failures_total counter\n"
+        "magnus_health_cell_failures_total %llu\n"
         "# TYPE magnus_upstream_endpoints gauge\n"
         "magnus_upstream_endpoints_total %zu\n"
         "magnus_upstream_endpoints_healthy %zu\n"
@@ -9915,6 +9933,7 @@ magnus_build_metrics(char *out, size_t out_capacity)
         (unsigned long long) magnus_rate_limited_total,
         (unsigned long long) magnus_access_log_dropped_bytes,
         (unsigned long long) magnus_dns_cell_failures,
+        (unsigned long long) magnus_health_cell_failures,
         magnus_cluster.count, healthy,
         magnus_quic_retry_total(), magnus_quic_migration_total());
     for (size_t index = 0; index < magnus_cluster.count
@@ -13976,8 +13995,167 @@ magnus_health_handle_probe(int epoll_fd, magnus_cluster_t *cluster,
     magnus_health_advance(epoll_fd, cluster, probes, owner, index, http_mode);
 }
 
+
+/* Honeycomb phase 2 (second half): when magnusd supervises this
+ * process it passes --health-socket <path>, and active-health probe
+ * *execution* moves to the health cell while scheduling and endpoint
+ * state stay here. One packet per probe:
+ *   "<seq> <cluster> <index> <mode> <address> <port> <timeout_ms>
+ *    <expected_status> <path>"  ->  "<seq> <cluster> <index> <ok> <status>"
+ * Cluster ids: 0 upstream (HTTP), 1 grpc, 2 stream (both TCP-only).
+ * The seq discards late replies to probes already given up on. A dead
+ * or wedged cell freezes active-health state: no result is applied,
+ * so endpoints are neither falsely marked unhealthy nor blanket-marked
+ * healthy, and passive health from real traffic keeps working --
+ * the same keep-last-known policy the DNS cell applies to addresses.
+ * TLS-marked upstream endpoints keep the in-core probe above: the
+ * verify/CA configuration lives in this process and magnusd links no
+ * OpenSSL. Empty path = standalone: every probe in-core, as before. */
+
 static void
-magnus_health_tick_cluster(int epoll_fd, magnus_cluster_t *cluster,
+magnus_health_cell_close(void)
+{
+    if (magnus_health_cell_fd < 0) return;
+    if (magnus_global_epoll_fd >= 0)
+        epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_DEL,
+                  magnus_health_cell_fd, NULL);
+    close(magnus_health_cell_fd);
+    magnus_health_cell_fd = -1;
+    /* In-flight probes on the dead connection will never be answered:
+     * clear pending without applying any result (state freezes) and
+     * let the next tick re-dispatch to the respawned cell. */
+    memset(magnus_health_cell_pending, 0,
+           sizeof(magnus_health_cell_pending));
+    /* Re-dispatch promptly once the respawned cell is listening
+     * instead of waiting out the remainder of the probe interval. */
+    for (size_t i = 0; i < MAGNUS_MAX_UPSTREAMS; i++) {
+        time_t retry = time(NULL)
+            - (time_t) magnus_health_check_interval_seconds + 1;
+        magnus_health_last_probe[i] = retry;
+        magnus_grpc_health_last_probe[i] = retry;
+        magnus_stream_health_last_probe[i] = retry;
+    }
+}
+
+static bool
+magnus_health_cell_connect(void)
+{
+    struct sockaddr_un address = {0};
+    time_t now = time(NULL);
+    int fd;
+    if (magnus_health_cell_fd >= 0) return true;
+    if (now == magnus_health_cell_last_connect) return false;
+    magnus_health_cell_last_connect = now;
+    if (strlen(magnus_health_socket_path) >= sizeof(address.sun_path))
+        return false;
+    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    address.sun_family = AF_UNIX;
+    strcpy(address.sun_path, magnus_health_socket_path);
+    if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
+        close(fd);
+        return false;
+    }
+    magnus_health_cell_fd = fd;
+    if (magnus_global_epoll_fd >= 0) {
+        struct epoll_event event = { .events = EPOLLIN, .data.fd = fd };
+        if (epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
+            magnus_health_cell_close();
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Dispatches one probe to the cell. Returns false when the cell could
+ * not take it (caller retries next tick, state frozen); the endpoint
+ * address must already be an IPv4 literal -- a hostname endpoint whose
+ * DNS result has not landed yet is skipped exactly like the in-core
+ * probe's sockaddr failure skips it, never counted as a failure. */
+static bool
+magnus_health_cell_dispatch(int cluster_id, magnus_cluster_t *cluster,
+                            size_t index, bool http_mode, time_t now)
+{
+    char packet[640];
+    struct in_addr parsed;
+    int length;
+    if (inet_pton(AF_INET, cluster->endpoints[index].address, &parsed) != 1)
+        return true; /* nothing to probe yet; not a cell failure */
+    if (!magnus_health_cell_connect()) {
+        magnus_health_cell_failures++;
+        return false;
+    }
+    magnus_health_cell_expected_seq[cluster_id][index] =
+        ++magnus_health_cell_seq;
+    length = snprintf(packet, sizeof(packet),
+                      "%llu %d %zu %d %s %u %u %u %s",
+                      (unsigned long long) magnus_health_cell_seq,
+                      cluster_id, index, http_mode ? 1 : 0,
+                      cluster->endpoints[index].address,
+                      cluster->endpoints[index].port,
+                      magnus_health_check_timeout_seconds * 1000,
+                      http_mode ? magnus_health_check_expected_status : 0,
+                      http_mode ? magnus_health_check_path : "-");
+    if (length < 0 || (size_t) length >= sizeof(packet)
+        || send(magnus_health_cell_fd, packet, (size_t) length,
+                MSG_NOSIGNAL) != length) {
+        magnus_health_cell_failures++;
+        magnus_health_cell_close();
+        return false;
+    }
+    magnus_health_cell_pending[cluster_id][index] = true;
+    magnus_health_cell_pending_since[cluster_id][index] = now;
+    return true;
+}
+
+/* Health-cell reply drain, called from the epoll loop when the cell
+ * socket is readable. Replies whose seq is not the endpoint's current
+ * expected seq (given up on, or from before a reload) are discarded. */
+static void
+magnus_health_cell_readable(void)
+{
+    char buffer[256];
+    for (;;) {
+        ssize_t received = recv(magnus_health_cell_fd, buffer,
+                                sizeof(buffer) - 1, 0);
+        unsigned long long seq;
+        int cluster_id, ok;
+        size_t index;
+        unsigned status;
+        magnus_cluster_t *cluster;
+        if (received < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            magnus_health_cell_failures++;
+            magnus_health_cell_close();
+            return;
+        }
+        if (received == 0) {
+            magnus_health_cell_failures++;
+            magnus_health_cell_close();
+            return;
+        }
+        buffer[received] = '\0';
+        if (sscanf(buffer, "%llu %d %zu %d %u", &seq, &cluster_id, &index,
+                   &ok, &status) != 5)
+            continue;
+        if (cluster_id < 0 || cluster_id >= MAGNUS_HEALTH_CELL_CLUSTERS
+            || index >= MAGNUS_MAX_UPSTREAMS
+            || !magnus_health_cell_pending[cluster_id][index]
+            || magnus_health_cell_expected_seq[cluster_id][index]
+               != (uint64_t) seq)
+            continue;
+        magnus_health_cell_pending[cluster_id][index] = false;
+        cluster = cluster_id == 0 ? &magnus_cluster
+                : cluster_id == 1 ? &magnus_grpc_cluster
+                                  : &magnus_stream_cluster;
+        if (index < cluster->count)
+            magnus_cluster_result(cluster, index, ok != 0, magnus_now_ms());
+    }
+}
+
+static void
+magnus_health_tick_cluster(int epoll_fd, int cluster_id,
+                           magnus_cluster_t *cluster,
                            magnus_health_probe_t *probes, time_t *last_probe,
                            int *owner,
                            bool (*sockaddr_fn)(size_t, struct sockaddr_in *),
@@ -13985,6 +14163,23 @@ magnus_health_tick_cluster(int epoll_fd, magnus_cluster_t *cluster,
 {
     size_t index;
     for (index = 0; index < cluster->count; index++) {
+        if (magnus_health_cell_pending[cluster_id][index]) {
+            /* The cell enforces the probe timeout itself; the core
+             * gives it a grace window for the reply, then abandons
+             * the probe WITHOUT applying a result (state freezes --
+             * a wedged cell must not mark every endpoint unhealthy)
+             * and retries on the next tick. */
+            if ((unsigned) (now
+                            - magnus_health_cell_pending_since[cluster_id]
+                                                             [index])
+                >= magnus_health_check_timeout_seconds + 2) {
+                magnus_health_cell_pending[cluster_id][index] = false;
+                magnus_health_cell_failures++;
+                last_probe[index] = now
+                    - (time_t) magnus_health_check_interval_seconds + 1;
+            }
+            continue;
+        }
         if (probes[index].fd >= 0) {
             if ((unsigned) (now - probes[index].started)
                 >= magnus_health_check_timeout_seconds) {
@@ -13995,8 +14190,17 @@ magnus_health_tick_cluster(int epoll_fd, magnus_cluster_t *cluster,
         if ((unsigned) (now - last_probe[index])
             >= magnus_health_check_interval_seconds) {
             last_probe[index] = now;
-            magnus_health_start_probe(epoll_fd, cluster, probes, owner,
-                                      sockaddr_fn, index, now, http_mode);
+            if (magnus_health_socket_path[0] != '\0'
+                && !(http_mode && cluster->endpoints[index].tls)) {
+                if (!magnus_health_cell_dispatch(cluster_id, cluster,
+                                                 index, http_mode, now))
+                    last_probe[index] = now
+                        - (time_t) magnus_health_check_interval_seconds + 1;
+            } else {
+                magnus_health_start_probe(epoll_fd, cluster, probes, owner,
+                                          sockaddr_fn, index, now,
+                                          http_mode);
+            }
         }
     }
 }
@@ -14010,11 +14214,12 @@ magnus_health_tick_cluster(int epoll_fd, magnus_cluster_t *cluster,
 static void
 magnus_health_tick(int epoll_fd, time_t now)
 {
-    magnus_health_tick_cluster(epoll_fd, &magnus_cluster, magnus_health_probes,
+    magnus_health_tick_cluster(epoll_fd, 0, &magnus_cluster,
+                               magnus_health_probes,
                                magnus_health_last_probe,
                                magnus_health_probe_owner,
                                magnus_endpoint_sockaddr, now, true);
-    magnus_health_tick_cluster(epoll_fd, &magnus_grpc_cluster,
+    magnus_health_tick_cluster(epoll_fd, 1, &magnus_grpc_cluster,
                                magnus_grpc_health_probes,
                                magnus_grpc_health_last_probe,
                                magnus_grpc_health_probe_owner,
@@ -14023,7 +14228,7 @@ magnus_health_tick(int epoll_fd, time_t now)
      * what is actually flowing over a stream connection is unknown at
      * this layer by design, so an HTTP-level probe would be meaningless
      * (and could easily misfire against a non-HTTP protocol). */
-    magnus_health_tick_cluster(epoll_fd, &magnus_stream_cluster,
+    magnus_health_tick_cluster(epoll_fd, 2, &magnus_stream_cluster,
                                magnus_stream_health_probes,
                                magnus_stream_health_last_probe,
                                magnus_stream_health_probe_owner,
@@ -15438,6 +15643,12 @@ magnus_apply_config(const magnus_config_t *config)
         magnus_grpc_health_last_probe[probe_index] = 0;
         magnus_stream_health_last_probe[probe_index] = 0;
     }
+    /* Same stale-by-position hazard for cell-dispatched probes: an
+     * in-flight reply for old position N must not land on the new
+     * generation's position N. Clearing pending makes the seq check
+     * in magnus_health_cell_readable() discard it. */
+    memset(magnus_health_cell_pending, 0,
+           sizeof(magnus_health_cell_pending));
     magnus_health_check_interval_seconds = config->health_check_interval_seconds;
     magnus_health_check_timeout_seconds = config->health_check_timeout_seconds;
     strcpy(magnus_health_check_path, config->health_check_path);
@@ -15647,6 +15858,14 @@ magnus_parse_options(int argc, char **argv)
                     exit(2);
                 }
                 strcpy(magnus_dns_socket_path, argv[index + 1]);
+            } else if (strcmp(argv[index], "--health-socket") == 0) {
+                if (strlen(argv[index + 1])
+                    >= sizeof(magnus_health_socket_path)) {
+                    fprintf(stderr,
+                            "magnus: --health-socket: path too long\n");
+                    exit(2);
+                }
+                strcpy(magnus_health_socket_path, argv[index + 1]);
             } else if (strcmp(argv[index], "--reuseport") == 0) {
                 if (strcmp(argv[index + 1], "on") == 0) {
                     magnus_reuseport = true;
@@ -15660,7 +15879,8 @@ magnus_parse_options(int argc, char **argv)
             } else {
                 fprintf(stderr, "magnus: --config accepts only "
                                 "--upgrade-socket/--inherit-fd/--ready-fd/"
-                                "--log-socket/--dns-socket/--reuseport "
+                                "--log-socket/--dns-socket/"
+                                "--health-socket/--reuseport "
                                 "as extra flags, "
                                 "got '%s'\n",
                                 argv[index]);
@@ -16191,6 +16411,10 @@ magnus_parse_options(int argc, char **argv)
             if (strlen(argv[index + 1]) >= sizeof(magnus_dns_socket_path))
                 break;
             strcpy(magnus_dns_socket_path, argv[index + 1]);
+        } else if (strcmp(argv[index], "--health-socket") == 0) {
+            if (strlen(argv[index + 1]) >= sizeof(magnus_health_socket_path))
+                break;
+            strcpy(magnus_health_socket_path, argv[index + 1]);
         } else if (strcmp(argv[index], "--reuseport") == 0) {
             if (strcmp(argv[index + 1], "on") == 0) {
                 magnus_reuseport = true;
@@ -16842,6 +17066,10 @@ main(int argc, char **argv)
             }
             if (magnus_dns_cell_fd >= 0 && fd == magnus_dns_cell_fd) {
                 magnus_dns_cell_readable();
+                continue;
+            }
+            if (magnus_health_cell_fd >= 0 && fd == magnus_health_cell_fd) {
+                magnus_health_cell_readable();
                 continue;
             }
             if (fd >= 0 && fd < MAGNUS_MAX_FDS
