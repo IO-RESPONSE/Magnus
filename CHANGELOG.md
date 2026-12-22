@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.7.1
+
+### Fixed
+
+- **Access log no longer blocks the event loop when the log consumer
+  stalls.** `magnus_access_log_flush()` wrote to plain `STDERR_FILENO`;
+  with a stopped reader (full pipe, hung journal) the write blocked
+  once the pipe filled -- measured: service froze after 567 requests.
+  The flush now writes to a dedicated non-blocking `dup()` of stderr
+  (FD_CLOEXEC) and drops what the consumer cannot take, counting the
+  dropped bytes in the new `magnus_access_log_dropped_bytes_total`
+  /metrics counter instead of losing them silently. Verified live:
+  5,000 requests against an unread stderr pipe, 5,000/5,000 served in
+  1.10 s, 569,087 dropped bytes counted after the 64 KiB pipe filled.
+  `make test` clean (one flaky test-core run in the gRPC block passed
+  on rerun; unit/fuzz suites clean throughout).
+
+  Version: 2.7.0 -> 2.7.1 (PATCH: bug fix).
+
 ## 2.7.0
 
 ### Changed
