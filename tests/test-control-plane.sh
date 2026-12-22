@@ -325,6 +325,66 @@ grep -q 'access request_id' "$log"
 curl --fail --silent "http://127.0.0.1:$port/metrics" \
   | grep -Eq '^magnus_access_log_dropped_bytes_total [0-9]+'
 
+# DNS cell (honeycomb phase 2, first half): under magnusd, hostname
+# resolution runs in a supervised dns-cell process, not a thread in
+# magnus. A hostname upstream must resolve through the cell and proxy;
+# killing the cell with SIGKILL must cost zero 5xx (last known address
+# keeps serving) and magnusd must respawn it.
+dns_backend_port=$((port + 5))
+python3 -m http.server "$dns_backend_port" --bind 127.0.0.1 \
+  --directory "$work/root-v2" >/dev/null 2>&1 &
+dns_backend_pid=$!
+dns_staged="$work/dns-staged.conf"
+printf 'port = %s\nroot = %s\nupstream = localhost:%s:1\n' \
+  "$port" "$work/root-v2" "$dns_backend_port" > "$dns_staged"
+ctl reload --config "$config" "$dns_staged" | grep -q '^OK '
+resolved=0
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if [ "$(curl --silent "http://127.0.0.1:$port/proxy/hello.txt")" \
+       = 'root-v2' ]; then
+    resolved=1
+    break
+  fi
+  sleep 1
+done
+test "$resolved" = 1
+curl --fail --silent "http://127.0.0.1:$port/metrics" \
+  | grep -Eq '^magnus_upstream_healthy\{endpoint="127\.0\.0\.1:'"$dns_backend_port"'"\} 1$'
+status_dns=$(ctl status)
+dns_cell_pid=$(printf '%s' "$status_dns" | sed -n 's/.*dns_cell=\([0-9]*\).*/\1/p')
+test -n "$dns_cell_pid"
+test "$dns_cell_pid" -gt 0
+kill -9 "$dns_cell_pid"
+python3 - "$port" <<'PYEOF'
+import http.client, sys
+codes = {}
+for i in range(200):
+    path = "/proxy/hello.txt" if i % 2 else "/hello.txt"
+    c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+    c.request("GET", path)
+    r = c.getresponse(); r.read(); c.close()
+    codes[r.status] = codes.get(r.status, 0) + 1
+assert codes == {200: 200}, codes
+print("dns-cell: 200/200 ok across kill -9")
+PYEOF
+new_dns_cell_pid=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  candidate=$(ctl status | sed -n 's/.*dns_cell=\([0-9]*\).*/\1/p')
+  if [ -n "$candidate" ] && [ "$candidate" != "$dns_cell_pid" ] \
+     && [ "$candidate" -gt 0 ]; then
+    new_dns_cell_pid=$candidate
+    break
+  fi
+  sleep 1
+done
+test -n "$new_dns_cell_pid"
+test "$(curl --fail --silent "http://127.0.0.1:$port/proxy/hello.txt")" \
+  = 'root-v2'
+curl --fail --silent "http://127.0.0.1:$port/metrics" \
+  | grep -Eq '^magnus_dns_cell_failures_total [0-9]+'
+kill -TERM "$dns_backend_pid" 2>/dev/null || true
+wait "$dns_backend_pid" 2>/dev/null || true
+
 ctl shutdown | grep -q '^OK'
 for attempt in 1 2 3 4 5; do
   kill -0 "$magnusd_pid" 2>/dev/null || break

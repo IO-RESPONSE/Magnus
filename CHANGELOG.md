@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.11.0
+
+### Added
+
+- **DNS cell: hostname resolution moves to a supervised side process
+  (honeycomb phase 2, first half).** Under magnusd, the blocking
+  `getaddrinfo()` that used to run on a dedicated thread inside magnus
+  now runs in a DNS cell (the magnusd binary re-executed with
+  `--dns-cell <socket>.dns`, fixed buffers) supervised exactly like
+  the log cell: respawn on death, 12/14/16 MiB RSS warn/kill budget,
+  RLIMIT_AS backstop. magnusd passes `--dns-socket` to every magnus
+  child; magnus then never starts the resolver thread, sends
+  `<seq> <token> <hostname>` packets over a non-blocking Unix
+  SOCK_SEQPACKET socket, and applies replies from its epoll loop.
+  The sequence number discards late replies to requests that timed
+  out (10 s) and were retried; a dead or wedged cell costs only
+  1-second-throttled reconnect retries (counted in the new
+  `magnus_dns_cell_failures_total` metric) while endpoints keep their
+  last known address. A hung NSS lookup now stalls only the cell.
+  Cell supervision in magnusd is now shared machinery (one struct +
+  spawn/supervise/stop for both cells) instead of log-cell-specific
+  code. `magnusctl status` gains `dns_cell=<pid>`. Without magnusd
+  (no --dns-socket) the in-process resolver thread is unchanged.
+  Acceptance test, now permanent in tests/test-control-plane.sh: a
+  `localhost` upstream resolves through the cell and proxies, then
+  SIGKILL the cell mid-traffic -- 200/200 requests (static + proxied)
+  still 200, cell respawned, proxying continues. The health-check
+  cell (phase 2's second half) is deliberately deferred: its probe
+  state machines are coupled to core cluster state and get their own
+  increment.
+
+  Version: 2.10.1 -> 2.11.0 (MINOR: new supervised cell + status field
+  + metric).
+
 ## 2.10.1
 
 ### Fixed

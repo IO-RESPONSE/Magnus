@@ -20,7 +20,9 @@
 #include "magnusd_protocol.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
+#include <netdb.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
@@ -71,13 +73,29 @@ static pid_t magnusd_child_pid = -1;
  * takes magnus down: sends fail non-blocking, drops are counted in
  * magnus's own magnus_access_log_dropped_bytes_total, and magnus
  * reconnects once the respawned cell is listening again. */
-static char magnusd_log_socket_path[MAGNUS_CONFIG_PATH_MAX];
+/* Honeycomb phase 2 (first half): the DNS cell is the second supervised
+ * cell, so the supervision machinery is now shared: one struct per cell
+ * (name/flag for re-exec, socket path, pid, highest RSS threshold
+ * already logged), one spawn/supervise/stop implementation. The DNS
+ * cell owns the blocking getaddrinfo() that used to run on a thread
+ * inside magnus; magnus sends "<seq> <token> <hostname>" packets over
+ * its SOCK_SEQPACKET socket and applies "<seq> <token> <ok> <address>"
+ * replies, keeping the last known address whenever the cell is dead,
+ * wedged, or slow (pending requests time out in magnus and retry).
+ * A hung NSS lookup now stalls only this cell. */
+typedef struct {
+    const char *name; /* "log-cell" / "dns-cell": audit + log prefix */
+    const char *flag; /* re-exec flag: --log-cell / --dns-cell */
+    char socket_path[MAGNUS_CONFIG_PATH_MAX];
+    pid_t pid;
+    int rss_warned;
+} magnusd_cell_t;
+static magnusd_cell_t magnusd_log_cell = { "log-cell", "--log-cell", "", -1, 0 };
+static magnusd_cell_t magnusd_dns_cell = { "dns-cell", "--dns-cell", "", -1, 0 };
 static char magnusd_self_path[MAGNUS_CONFIG_PATH_MAX];
-static pid_t magnusd_log_cell_pid = -1;
-static int magnusd_log_cell_rss_warned; /* highest threshold logged */
-#define MAGNUSD_LOG_CELL_RSS_WARN_KB (12 * 1024)
-#define MAGNUSD_LOG_CELL_RSS_HARD_KB (14 * 1024)
-#define MAGNUSD_LOG_CELL_RSS_KILL_KB (16 * 1024)
+#define MAGNUSD_CELL_RSS_WARN_KB (12 * 1024)
+#define MAGNUSD_CELL_RSS_HARD_KB (14 * 1024)
+#define MAGNUSD_CELL_RSS_KILL_KB (16 * 1024)
 static unsigned magnusd_port;
 /* `--reuseport on|off` (default off): forwarded verbatim to every magnus
  * child this instance spawns, as that child's own `--reuseport` flag --
@@ -378,8 +396,128 @@ magnusd_log_cell_main(const char *path)
     }
 }
 
+/* The DNS cell itself (magnusd --dns-cell <path>): binds the Unix
+ * SOCK_SEQPACKET socket magnus connects to and answers resolution
+ * requests one at a time with the system's blocking getaddrinfo() --
+ * deliberately the same resolver (search domains, /etc/hosts, NSS) the
+ * old in-process thread used, now isolated so a hung lookup stalls
+ * only this cell while magnus keeps the last known address and times
+ * its pending request out. Wire format is one text packet each way:
+ * request "<seq> <token> <hostname>", reply "<seq> <token> <ok>
+ * <address|->". The seq lets magnus discard a late reply to a request
+ * it already timed out and retried. Fixed buffers, no allocation in
+ * the loop, same 12/14/16 MiB budget as the log cell. */
+#define MAGNUSD_DNS_CELL_MAX_CLIENTS 8
+
+static int
+magnusd_dns_cell_main(const char *path)
+{
+    struct sockaddr_un address = {0};
+    int listener;
+    int clients[MAGNUSD_DNS_CELL_MAX_CLIENTS];
+    char buffer[512];
+
+    magnusd_ensure_standard_fds();
+    signal(SIGPIPE, SIG_IGN);
+    if (strlen(path) >= sizeof(address.sun_path)) return 2;
+    unlink(path);
+    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (listener < 0) return 1;
+    address.sun_family = AF_UNIX;
+    strcpy(address.sun_path, path);
+    if (bind(listener, (struct sockaddr *) &address, sizeof(address)) < 0
+        || listen(listener, 16) < 0) {
+        close(listener);
+        return 1;
+    }
+    for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) clients[i] = -1;
+    fprintf(stderr, "magnusd: dns cell listening on %s\n", path);
+    for (;;) {
+        struct pollfd poll_fds[MAGNUSD_DNS_CELL_MAX_CLIENTS + 1];
+        int ready;
+        poll_fds[0] = (struct pollfd) { .fd = listener, .events = POLLIN };
+        for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++)
+            poll_fds[i + 1] = (struct pollfd) {
+                .fd = clients[i], .events = POLLIN };
+        ready = poll(poll_fds, MAGNUSD_DNS_CELL_MAX_CLIENTS + 1, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        if ((poll_fds[0].revents & POLLIN) != 0) {
+            int client = accept(listener, NULL, NULL);
+            if (client >= 0) {
+                bool placed = false;
+                int flags = fcntl(client, F_GETFL, 0);
+                if (flags >= 0) fcntl(client, F_SETFL, flags | O_NONBLOCK);
+                for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) {
+                    if (clients[i] < 0) {
+                        clients[i] = client;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) close(client);
+            }
+        }
+        for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) {
+            ssize_t received;
+            unsigned long long seq;
+            size_t token;
+            char hostname[256];
+            char reply[128];
+            char resolved[16] = "-";
+            int ok = 0;
+            int reply_length;
+            if (clients[i] < 0 || poll_fds[i + 1].revents == 0) continue;
+            received = recv(clients[i], buffer, sizeof(buffer) - 1, 0);
+            if (received <= 0) {
+                if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                    continue;
+                close(clients[i]);
+                clients[i] = -1;
+                continue;
+            }
+            buffer[received] = '\0';
+            if (sscanf(buffer, "%llu %zu %255s", &seq, &token, hostname) != 3)
+                continue;
+            /* Only ever hand getaddrinfo() a plain hostname: the sole
+             * legitimate sender is magnus itself, but a socket file is
+             * reachable by anything with filesystem access to it. */
+            bool valid = hostname[0] != '\0';
+            for (const char *c = hostname; *c != '\0'; c++) {
+                if (!isalnum((unsigned char) *c) && *c != '-' && *c != '.'
+                    && *c != '_')
+                    valid = false;
+            }
+            if (valid) {
+                struct addrinfo hints;
+                struct addrinfo *result = NULL;
+                memset(&hints, 0, sizeof(hints));
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_STREAM;
+                if (getaddrinfo(hostname, NULL, &hints, &result) == 0
+                    && result != NULL) {
+                    const struct sockaddr_in *sin =
+                        (const struct sockaddr_in *)
+                        (const void *) result->ai_addr;
+                    if (inet_ntop(AF_INET, &sin->sin_addr, resolved,
+                                  sizeof(resolved)) != NULL)
+                        ok = 1;
+                    freeaddrinfo(result);
+                }
+            }
+            reply_length = snprintf(reply, sizeof(reply), "%llu %zu %d %s",
+                                    seq, token, ok, ok ? resolved : "-");
+            if (reply_length > 0)
+                (void) send(clients[i], reply, (size_t) reply_length,
+                            MSG_NOSIGNAL);
+        }
+    }
+}
+
 static bool
-magnusd_spawn_log_cell(void)
+magnusd_spawn_cell(magnusd_cell_t *cell)
 {
     pid_t pid = fork();
     if (pid < 0) return false;
@@ -391,12 +529,12 @@ magnusd_spawn_log_cell(void)
          * itself enforces -- it exists to stop a runaway allocation
          * loop from taking the host down between RSS polls. */
         setrlimit(RLIMIT_AS, &limit);
-        execlp(magnusd_self_path, magnusd_self_path, "--log-cell",
-               magnusd_log_socket_path, (char *) NULL);
+        execlp(magnusd_self_path, magnusd_self_path, cell->flag,
+               cell->socket_path, (char *) NULL);
         _exit(127);
     }
-    magnusd_log_cell_pid = pid;
-    magnusd_log_cell_rss_warned = 0;
+    cell->pid = pid;
+    cell->rss_warned = 0;
     return true;
 }
 
@@ -420,78 +558,79 @@ magnusd_process_rss_kb(pid_t pid)
     return rss;
 }
 
-/* One supervision tick for the log cell, called from the main loop:
- * respawn if dead, enforce the 12/14/16 MiB RSS budget if alive. */
+/* One supervision tick for a cell, called from the main loop: respawn
+ * if dead, enforce the 12/14/16 MiB RSS budget if alive. */
 static void
-magnusd_supervise_log_cell(void)
+magnusd_supervise_cell(magnusd_cell_t *cell)
 {
     long rss;
-    if (magnusd_log_cell_pid > 0) {
+    if (cell->pid > 0) {
         int status;
-        pid_t result = waitpid(magnusd_log_cell_pid, &status, WNOHANG);
-        if (result == magnusd_log_cell_pid || result < 0)
-            magnusd_log_cell_pid = -1;
+        pid_t result = waitpid(cell->pid, &status, WNOHANG);
+        if (result == cell->pid || result < 0)
+            cell->pid = -1;
     }
-    if (magnusd_log_cell_pid <= 0) {
-        if (magnusd_spawn_log_cell()) {
-            fprintf(stderr, "magnusd: log cell (re)spawned pid=%d\n",
-                    (int) magnusd_log_cell_pid);
-            magnusd_audit("log-cell", magnusd_current_hash, "ok",
+    if (cell->pid <= 0) {
+        if (magnusd_spawn_cell(cell)) {
+            fprintf(stderr, "magnusd: %s (re)spawned pid=%d\n",
+                    cell->name, (int) cell->pid);
+            magnusd_audit(cell->name, magnusd_current_hash, "ok",
                           "respawned");
         } else {
-            fprintf(stderr, "magnusd: log cell spawn failed: %s\n",
-                    strerror(errno));
+            fprintf(stderr, "magnusd: %s spawn failed: %s\n",
+                    cell->name, strerror(errno));
         }
         return;
     }
-    rss = magnusd_process_rss_kb(magnusd_log_cell_pid);
+    rss = magnusd_process_rss_kb(cell->pid);
     if (rss < 0) return;
-    if (rss >= MAGNUSD_LOG_CELL_RSS_KILL_KB) {
-        fprintf(stderr, "magnusd: log cell rss=%ldkB over %dkB budget; "
+    if (rss >= MAGNUSD_CELL_RSS_KILL_KB) {
+        fprintf(stderr, "magnusd: %s rss=%ldkB over %dkB budget; "
                         "killing for respawn\n",
-                rss, MAGNUSD_LOG_CELL_RSS_KILL_KB);
-        magnusd_audit("log-cell", magnusd_current_hash, "killed",
+                cell->name, rss, MAGNUSD_CELL_RSS_KILL_KB);
+        magnusd_audit(cell->name, magnusd_current_hash, "killed",
                       "rss over 16MiB budget");
-        kill(magnusd_log_cell_pid, SIGKILL);
-        waitpid(magnusd_log_cell_pid, NULL, 0);
-        magnusd_log_cell_pid = -1;
-        magnusd_supervise_log_cell();
-    } else if (rss >= MAGNUSD_LOG_CELL_RSS_HARD_KB
-               && magnusd_log_cell_rss_warned < 14) {
-        magnusd_log_cell_rss_warned = 14;
-        fprintf(stderr, "magnusd: log cell rss=%ldkB over %dkB hard "
-                        "threshold\n", rss, MAGNUSD_LOG_CELL_RSS_HARD_KB);
-        magnusd_audit("log-cell", magnusd_current_hash, "warn",
+        kill(cell->pid, SIGKILL);
+        waitpid(cell->pid, NULL, 0);
+        cell->pid = -1;
+        magnusd_supervise_cell(cell);
+    } else if (rss >= MAGNUSD_CELL_RSS_HARD_KB
+               && cell->rss_warned < 14) {
+        cell->rss_warned = 14;
+        fprintf(stderr, "magnusd: %s rss=%ldkB over %dkB hard "
+                        "threshold\n", cell->name, rss,
+                MAGNUSD_CELL_RSS_HARD_KB);
+        magnusd_audit(cell->name, magnusd_current_hash, "warn",
                       "rss over 14MiB");
-    } else if (rss >= MAGNUSD_LOG_CELL_RSS_WARN_KB
-               && magnusd_log_cell_rss_warned < 12) {
-        magnusd_log_cell_rss_warned = 12;
-        fprintf(stderr, "magnusd: log cell rss=%ldkB over %dkB warn "
-                        "threshold\n", rss, MAGNUSD_LOG_CELL_RSS_WARN_KB);
-        magnusd_audit("log-cell", magnusd_current_hash, "warn",
+    } else if (rss >= MAGNUSD_CELL_RSS_WARN_KB
+               && cell->rss_warned < 12) {
+        cell->rss_warned = 12;
+        fprintf(stderr, "magnusd: %s rss=%ldkB over %dkB warn "
+                        "threshold\n", cell->name, rss,
+                MAGNUSD_CELL_RSS_WARN_KB);
+        magnusd_audit(cell->name, magnusd_current_hash, "warn",
                       "rss over 12MiB");
     }
 }
 
 static void
-magnusd_stop_log_cell(void)
+magnusd_stop_cell(magnusd_cell_t *cell)
 {
-    if (magnusd_log_cell_pid <= 0) return;
-    kill(magnusd_log_cell_pid, SIGTERM);
+    if (cell->pid <= 0) return;
+    kill(cell->pid, SIGTERM);
     for (int attempt = 0; attempt < 25; attempt++) {
         int status;
-        if (waitpid(magnusd_log_cell_pid, &status, WNOHANG)
-            == magnusd_log_cell_pid) {
-            magnusd_log_cell_pid = -1;
-            unlink(magnusd_log_socket_path);
+        if (waitpid(cell->pid, &status, WNOHANG) == cell->pid) {
+            cell->pid = -1;
+            unlink(cell->socket_path);
             return;
         }
         usleep(100000);
     }
-    kill(magnusd_log_cell_pid, SIGKILL);
-    waitpid(magnusd_log_cell_pid, NULL, 0);
-    magnusd_log_cell_pid = -1;
-    unlink(magnusd_log_socket_path);
+    kill(cell->pid, SIGKILL);
+    waitpid(cell->pid, NULL, 0);
+    cell->pid = -1;
+    unlink(cell->socket_path);
 }
 
 static bool
@@ -507,7 +646,7 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
          * sites -- adding --reuseport here as a fourth independent
          * on/off axis would otherwise have doubled the three existing
          * execl() variants into six. */
-        const char *args[16];
+        const char *args[20];
         int argi = 0;
         char ready_fd_text[16];
         args[argi++] = binary;
@@ -515,9 +654,13 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
         args[argi++] = magnusd_config_path;
         args[argi++] = "--upgrade-socket";
         args[argi++] = magnusd_upgrade_socket_path;
-        if (magnusd_log_socket_path[0] != '\0') {
+        if (magnusd_log_cell.socket_path[0] != '\0') {
             args[argi++] = "--log-socket";
-            args[argi++] = magnusd_log_socket_path;
+            args[argi++] = magnusd_log_cell.socket_path;
+        }
+        if (magnusd_dns_cell.socket_path[0] != '\0') {
+            args[argi++] = "--dns-socket";
+            args[argi++] = magnusd_dns_cell.socket_path;
         }
         if (inherit_from != NULL) {
             args[argi++] = "--inherit-fd";
@@ -885,11 +1028,12 @@ magnusd_handle_client(int client)
     if (strcmp(command, MAGNUSD_CMD_STATUS) == 0) {
         snprintf(response, sizeof(response),
                 "OK pid=%d config_hash=%016llx applied_at=%lld "
-                "last_action=%s last_result=%s port=%u log_cell=%d",
+                "last_action=%s last_result=%s port=%u log_cell=%d "
+                "dns_cell=%d",
                 (int) magnusd_child_pid, (unsigned long long) magnusd_current_hash,
                 (long long) magnusd_applied_at, magnusd_last_action,
                 magnusd_last_result, magnusd_port,
-                (int) magnusd_log_cell_pid);
+                (int) magnusd_log_cell.pid, (int) magnusd_dns_cell.pid);
     } else if (strcmp(command, MAGNUSD_CMD_RELOAD) == 0) {
         magnusd_reload(response, sizeof(response));
     } else if (strcmp(command, MAGNUSD_CMD_DRAIN) == 0) {
@@ -1149,6 +1293,8 @@ main(int argc, char **argv)
 
     if (argc == 3 && strcmp(argv[1], "--log-cell") == 0)
         return magnusd_log_cell_main(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--dns-cell") == 0)
+        return magnusd_dns_cell_main(argv[2]);
     if (strlen(argv[0]) < sizeof(magnusd_self_path))
         strcpy(magnusd_self_path, argv[0]);
 
@@ -1223,9 +1369,14 @@ main(int argc, char **argv)
         fprintf(stderr, "magnusd: socket path too long\n");
         return 2;
     }
-    if (snprintf(magnusd_log_socket_path, sizeof(magnusd_log_socket_path),
-                "%s.log", magnusd_socket_path)
-        >= (int) sizeof(magnusd_log_socket_path)) {
+    if (snprintf(magnusd_log_cell.socket_path,
+                sizeof(magnusd_log_cell.socket_path), "%s.log",
+                magnusd_socket_path)
+        >= (int) sizeof(magnusd_log_cell.socket_path)
+        || snprintf(magnusd_dns_cell.socket_path,
+                    sizeof(magnusd_dns_cell.socket_path), "%s.dns",
+                    magnusd_socket_path)
+            >= (int) sizeof(magnusd_dns_cell.socket_path)) {
         fprintf(stderr, "magnusd: socket path too long\n");
         return 2;
     }
@@ -1267,15 +1418,22 @@ main(int argc, char **argv)
         }
     }
 
-    if (!magnusd_spawn_log_cell()) {
+    if (!magnusd_spawn_cell(&magnusd_log_cell)) {
         /* Not fatal: magnus still gets --log-socket and drops (counted)
          * until the supervision tick manages to spawn the cell. */
-        fprintf(stderr, "magnusd: log cell spawn failed: %s\n",
+        fprintf(stderr, "magnusd: log-cell spawn failed: %s\n",
+                strerror(errno));
+    }
+    if (!magnusd_spawn_cell(&magnusd_dns_cell)) {
+        /* Not fatal either: magnus keeps last known addresses and
+         * retries until the supervision tick spawns the cell. */
+        fprintf(stderr, "magnusd: dns-cell spawn failed: %s\n",
                 strerror(errno));
     }
     if (!magnusd_spawn_child()) {
         fprintf(stderr, "magnusd: failed to spawn magnus\n");
-        magnusd_stop_log_cell();
+        magnusd_stop_cell(&magnusd_log_cell);
+        magnusd_stop_cell(&magnusd_dns_cell);
         return 1;
     }
     if (!magnusd_wait_healthy(MAGNUSD_STARTUP_HEALTH_TIMEOUT_MS)) {
@@ -1313,7 +1471,8 @@ main(int argc, char **argv)
             int client = accept(listener, NULL, NULL);
             if (client >= 0 && magnusd_handle_client(client)) break;
         }
-        magnusd_supervise_log_cell();
+        magnusd_supervise_cell(&magnusd_log_cell);
+        magnusd_supervise_cell(&magnusd_dns_cell);
         if (magnusd_child_reaped) {
             magnusd_child_reaped = 0;
             /* Roadmap 5e-1: SIGCHLD fires for *any* of our children
@@ -1354,7 +1513,8 @@ main(int argc, char **argv)
     }
 
     magnusd_stop_child();
-    magnusd_stop_log_cell();
+    magnusd_stop_cell(&magnusd_log_cell);
+    magnusd_stop_cell(&magnusd_dns_cell);
     close(listener);
     unlink(magnusd_socket_path);
     fprintf(stderr, "magnusd: stopped\n");
