@@ -418,7 +418,7 @@ typedef struct {
      * plus fixed overhead) -- 512 was enough for the plain-request format
      * alone but is not always enough once those headers are forwarded
      * verbatim. */
-    char proxy_request[1280];
+    char proxy_request[8192];
     size_t proxy_request_length;
     size_t proxy_request_sent;
     /* How much of `body` has been relayed to the upstream so far, once
@@ -2136,6 +2136,8 @@ static void magnus_h2_submit_text(magnus_connection_t *connection,
                                   struct magnus_h2_stream *stream,
                                   const char *status, const char *content_type,
                                   const char *body, bool head_only);
+static void magnus_h2_proxy_stream_compress_response(
+    struct magnus_h2_stream *stream);
 static nghttp2_ssize magnus_h2_read_io_buffer(nghttp2_session *session,
                                               int32_t stream_id, uint8_t *buf,
                                               size_t length,
@@ -2959,21 +2961,29 @@ magnus_serve_cached_response(magnus_connection_t *connection,
 static int
 magnus_proxy_build_request(magnus_connection_t *connection,
                            const magnus_request_t *request,
+                           const magnus_http_request_t *parsed,
                            const char *forward_path,
                            const char *conditional_headers,
                            const char *connection_directive)
 {
+    const magnus_http_request_t *p = parsed;
+    if (p->proxy_invalid) return -1;
+    const char *host = p->host[0] ? p->host : "magnus-upstream";
     int written = connection->body_length > 0
         ? snprintf(connection->proxy_request, sizeof(connection->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: magnus-upstream\r\n"
+                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\nContent-Length: %zu\r\n"
                    "X-Magnus-Request-Id: %s\r\n\r\n",
-                   request->method, forward_path, connection_directive,
+                   request->method, forward_path, host, p->proxy_fields,
+                   p->has_cookie ? "Cookie: " : "", p->proxy_cookie,
+                   p->has_cookie ? "\r\n" : "", connection_directive,
                    connection->body_length, request->request_id)
         : snprintf(connection->proxy_request, sizeof(connection->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: magnus-upstream\r\n"
+                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\n%sX-Magnus-Request-Id: %s\r\n\r\n",
-                   request->method, forward_path, connection_directive,
+                   request->method, forward_path, host, p->proxy_fields,
+                   p->has_cookie ? "Cookie: " : "", p->proxy_cookie,
+                   p->has_cookie ? "\r\n" : "", connection_directive,
                    conditional_headers, request->request_id);
     if (written < 0 || (size_t) written >= sizeof(connection->proxy_request))
         return -1;
@@ -3075,6 +3085,9 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
      * body; anything else (no entry, or stale with no validator) is an
      * ordinary miss and falls straight through to the plain fetch this
      * function has always done. */
+    if (parsed->has_auth || parsed->has_cookie || parsed->has_type
+        || parsed->proxy_invalid)
+        cache_route_enabled = false;
     connection->cache_enabled = cache_route_enabled;
     connection->cache_revalidating = false;
     connection->cache_this_response_cacheable = false;
@@ -3168,7 +3181,7 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
             if (w > 0 && (size_t) w < sizeof(conditional_headers) - off) off += (size_t) w;
         }
     }
-    if (magnus_proxy_build_request(connection, request, forward_path,
+    if (magnus_proxy_build_request(connection, request, parsed, forward_path,
                                    conditional_headers, "keep-alive") != 0)
         return -1;
     connection->proxy_client_wants_close = client_wants_close;
@@ -3211,7 +3224,7 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
              * extra. */
             if (connection->proxy_upstream_requests_served + 1
                 >= MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION
-                && magnus_proxy_build_request(connection, request, forward_path,
+                && magnus_proxy_build_request(connection, request, parsed, forward_path,
                                               conditional_headers, "close") != 0) {
                 magnus_proxy_teardown_upstream(epoll_fd, connection);
                 return -1;
@@ -5291,7 +5304,7 @@ struct magnus_h2_stream {
     bool stream_compress_input_eof;
     /* Built once at proxy start: "METHOD target HTTP/1.0\r\nHost: ...
      * \r\n...\r\n\r\n", sent to the upstream ahead of any request body. */
-    char proxy_request[512];
+    char proxy_request[8192];
     size_t proxy_request_length;
     size_t proxy_request_sent;
     /* Client's request body, accumulated from DATA frames (see
@@ -6246,6 +6259,13 @@ magnus_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
      * oversized/over-count header, so route matching behaves
      * identically regardless of which protocol a request arrived
      * over. */
+    if (namelen == 4 && !memcmp(name, "host", 4)
+        && !stream->parsed.host[0] && valuelen < sizeof(stream->parsed.host)) {
+        memcpy(stream->parsed.host, value, valuelen);
+        stream->parsed.host[valuelen] = 0;
+    }
+    magnus_proxy_field(&stream->parsed, (const char *) name, namelen,
+                       (const char *) value, valuelen);
     if (stream->parsed.header_count < MAGNUS_HTTP_MAX_HEADERS) {
         magnus_http_header_t *stored
             = &stream->parsed.headers[stream->parsed.header_count];
@@ -6899,17 +6919,24 @@ magnus_h2_proxy_build_request(struct magnus_h2_stream *stream,
                               const char *conditional_headers,
                               const char *connection_directive)
 {
+    const magnus_http_request_t *p = (&stream->parsed);
+    if (p->proxy_invalid) return -1;
+    const char *host = p->host[0] ? p->host : "magnus-upstream";
     int written = stream->body_length > 0
         ? snprintf(stream->proxy_request, sizeof(stream->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: magnus-upstream\r\n"
+                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\nContent-Length: %zu\r\n"
                    "X-Magnus-Request-Id: %s\r\n\r\n",
-                   stream->parsed.method, forward_path, connection_directive,
+                   stream->parsed.method, forward_path, host, p->proxy_fields,
+                   p->has_cookie ? "Cookie: " : "", p->proxy_cookie,
+                   p->has_cookie ? "\r\n" : "", connection_directive,
                    stream->body_length, stream->request_id)
         : snprintf(stream->proxy_request, sizeof(stream->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: magnus-upstream\r\n"
+                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\n%sX-Magnus-Request-Id: %s\r\n\r\n",
-                   stream->parsed.method, forward_path, connection_directive,
+                   stream->parsed.method, forward_path, host, p->proxy_fields,
+                   p->has_cookie ? "Cookie: " : "", p->proxy_cookie,
+                   p->has_cookie ? "\r\n" : "", connection_directive,
                    conditional_headers, stream->request_id);
     if (written < 0 || (size_t) written >= sizeof(stream->proxy_request))
         return -1;
@@ -6952,6 +6979,9 @@ magnus_h2_proxy_start(magnus_connection_t *connection,
      * own identical logic for the full rationale; a fresh HIT here submits
      * the response directly and returns, never touching the upstream at
      * all. */
+    if ((&stream->parsed)->has_auth || (&stream->parsed)->has_cookie || (&stream->parsed)->has_type
+        || (&stream->parsed)->proxy_invalid)
+        cache_route_enabled = false;
     stream->cache_enabled = cache_route_enabled;
     stream->cache_revalidating = false;
     stream->cache_this_response_cacheable = false;
@@ -7105,6 +7135,12 @@ magnus_h2_read_io_buffer(nghttp2_session *session, int32_t stream_id,
     (void) session;
     (void) stream_id;
     (void) user_data;
+    if (available == 0 && stream->proxy_stream_compress != NULL) {
+        /* Pull-side re-drive: once upstream is complete no epoll event
+         * will wake the compressor again, so refill from here. */
+        magnus_h2_proxy_stream_compress_response(stream);
+        available = stream->io_length - stream->io_sent;
+    }
     if (available == 0) {
         if (stream->response_complete) {
             *data_flags |= NGHTTP2_DATA_FLAG_EOF;
@@ -7921,9 +7957,15 @@ magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
         if (stream->proxy_stream_compress_inbuf_sent
             == stream->proxy_stream_compress_inbuf_length
             && !complete_by_length && !stream->upstream_eof) {
+            size_t want = MAGNUS_PROXY_BUFFER;
+            if (stream->has_response_length) {
+                size_t remaining = stream->response_length
+                    - stream->response_received;
+                if (remaining < want) want = remaining;
+            }
             ssize_t received = magnus_upstream_socket_read(stream->upstream_fd,
                 stream->upstream_tls,
-                stream->proxy_stream_compress_inbuf, MAGNUS_PROXY_BUFFER);
+                stream->proxy_stream_compress_inbuf, want);
             if (received > 0) {
                 stream->proxy_stream_compress_inbuf_length = (size_t) received;
                 stream->proxy_stream_compress_inbuf_sent = 0;
@@ -7945,6 +7987,11 @@ magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
             }
         }
 
+        /* Recompute after recv: the final chunk must enter step() with
+         * finish=true in this same call, otherwise no upstream event
+         * remains to flush the compressor trailer. */
+        complete_by_length = stream->has_response_length
+            && stream->response_received >= stream->response_length;
         {
             size_t consumed = 0, produced = 0;
             bool done = false;
@@ -7968,6 +8015,7 @@ magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
             }
             stream->io_length = produced;
             stream->io_sent = 0;
+            if (produced > 0 || done) stream->last_activity = time(NULL);
             if (done) {
                 magnus_stream_compress_end(stream->proxy_stream_compress);
                 stream->proxy_stream_compress = NULL;

@@ -42,7 +42,12 @@ typedef struct {
      * MAGNUS_HTTP_MAX_HEADERS -- see magnus_http_header_find(). */
     magnus_http_header_t headers[MAGNUS_HTTP_MAX_HEADERS];
     size_t header_count;
+    char proxy_fields[4096], proxy_cookie[2048];
+    bool proxy_invalid, has_auth, has_type, has_cookie;
 } magnus_http_request_t;
+
+void magnus_proxy_field(magnus_http_request_t *, const char *, size_t,
+                        const char *, size_t);
 
 /* Case-insensitive lookup of a header's value among the (up to
  * MAGNUS_HTTP_MAX_HEADERS) ones magnus_http_parse() retained. Returns NULL

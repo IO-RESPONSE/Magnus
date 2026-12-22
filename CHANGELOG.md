@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.10.1
+
+### Fixed
+
+- **Proxy header forwarding and HTTP/2 compressed-response truncation.**
+  The general reverse proxy now forwards Host (with port), Cookie,
+  Authorization, and Content-Type to the upstream on both HTTP/1 and
+  HTTP/2 paths, and bypasses the shared cache for such requests.
+  HTTP/2 streaming compression now recomputes completion after the
+  final upstream read and re-drives the compressor from the nghttp2
+  pull callback, so responses over the 256 KiB one-shot ceiling no
+  longer stall and truncate.
+
+  Version: 2.10.0 -> 2.10.1 (PATCH: bug fixes).
+
 ## 2.10.0
 
 ### Added

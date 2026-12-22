@@ -1,6 +1,7 @@
 #include "magnus_http.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
@@ -16,6 +17,45 @@ magnus_equal_ci(const char *left, size_t left_length, const char *right)
     return left_length == strlen(right)
         && strncasecmp(left, right, left_length) == 0;
 }
+
+void
+magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
+                   const char *v, size_t len)
+{
+    if (r->proxy_invalid) return;
+    char *dst = r->proxy_fields;
+    size_t cap = sizeof(r->proxy_fields);
+    const char *prefix, *suffix = "\r\n";
+    if (magnus_equal_ci(name, n, "cookie")) {
+        dst = r->proxy_cookie;
+        cap = sizeof(r->proxy_cookie);
+        prefix = r->has_cookie ? "; " : "";
+        suffix = "";
+        r->has_cookie = true;
+    } else if (magnus_equal_ci(name, n, "authorization")) {
+        if (r->has_auth) r->proxy_invalid = true;
+        r->has_auth = true;
+        prefix = "Authorization: ";
+    } else if (magnus_equal_ci(name, n, "content-type")) {
+        if (r->has_type) r->proxy_invalid = true;
+        r->has_type = true;
+        prefix = "Content-Type: ";
+    } else {
+        if (magnus_equal_ci(name, n, "host") && len >= sizeof(r->host))
+            r->proxy_invalid = true;
+        return;
+    }
+    size_t used = strlen(dst);
+    if (len >= cap || memchr(v, 0, len) || memchr(v, '\r', len)
+        || memchr(v, '\n', len)) {
+        r->proxy_invalid = true;
+        return;
+    }
+    int k = snprintf(dst + used, cap - used, "%s%.*s%s",
+                     prefix, (int) len, v, suffix);
+    if (k < 0 || (size_t) k >= cap - used) r->proxy_invalid = true;
+}
+
 
 bool
 magnus_http_extract_cookie(const char *value, size_t value_length,
@@ -105,6 +145,8 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         for (const char *scan = value; scan < line_end; scan++)
             if (((unsigned char) *scan < 0x20 && *scan != '\t') || *scan == 0x7f)
                 return MAGNUS_HTTP_BAD_REQUEST;
+        magnus_proxy_field(request, cursor, name_length, value,
+                           (size_t) (line_end - value));
         if (request->header_count < MAGNUS_HTTP_MAX_HEADERS) {
             magnus_http_header_t *stored
                 = &request->headers[request->header_count];
