@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.9.0
+
+### Changed
+
+- **Idle connection footprint: lazy connection buffers +
+  SSL_MODE_RELEASE_BUFFERS (honeycomb 0-3).** `magnus_connection_t`
+  carried three large inline arrays every connection paid for whether
+  it used them or not -- `output` (17 KiB), `proxy_compress_raw_
+  headers` (16 KiB), `cache_pending_headers` (4 KiB) -- plus an inline
+  `pending_parsed` (8.8 KiB of header slots). All four are now heap
+  allocations made on first use; `output` is freed again once drained,
+  `pending_parsed` after dispatch, the proxy/cache header buffers
+  after their single use. Server and upstream TLS contexts (both the
+  CLI-flag and config-file construction paths) now set
+  SSL_MODE_RELEASE_BUFFERS so idle TLS connections do not pin
+  OpenSSL's read/write buffers between requests. Measured with 200
+  idle TLS+HTTP/1.1 keep-alive connections (RSS delta): 104.1 ->
+  38.4 KiB per connection (plain HTTP/1.1: 9.1 KiB; the remaining
+  ~29 KiB is OpenSSL's own per-connection state on OpenSSL 3.5 --
+  session-cache-off/no-ticket variants measured no better, so
+  resumption stays enabled). Full `make test` clean.
+
+  Version: 2.8.0 -> 2.9.0 (MINOR: resource-behavior change).
+
 ## 2.8.0
 
 ### Changed

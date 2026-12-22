@@ -353,7 +353,10 @@ typedef struct {
     char *input;
     size_t input_capacity;
     size_t input_length;
-    char output[MAGNUS_OUTPUT_LIMIT];
+    /* Lazily allocated (magnus_connection_ensure_output()), freed
+     * once drained: an idle keep-alive connection must not pin
+     * MAGNUS_OUTPUT_LIMIT bytes it is not using. */
+    char *output;
     size_t output_length;
     size_t output_sent;
     bool close_after_write;
@@ -608,7 +611,7 @@ typedef struct {
      * ever reached. Same shape as the h2 path's own
      * cache_pending_headers, for the identical reason (there, nothing
      * ever persists the raw text at all). */
-    char cache_pending_headers[MAGNUS_PROXY_SANITIZED_LIMIT];
+    char *cache_pending_headers; /* lazy, cache routes only */
     size_t cache_pending_headers_length;
     /* This response's own ETag/Last-Modified (if any), captured at header
      * time for magnus_cache_store() to use once the body completes --
@@ -694,7 +697,7 @@ typedef struct {
     char *proxy_compress_capture;
     size_t proxy_compress_capture_length;
     size_t proxy_compress_capture_capacity;
-    char proxy_compress_raw_headers[MAGNUS_PROXY_HEADER_LIMIT + 1];
+    char *proxy_compress_raw_headers; /* lazy, compress-pending only */
     size_t proxy_compress_raw_headers_length;
     unsigned char *proxy_compressed_body;
     size_t proxy_compressed_body_length;
@@ -986,7 +989,7 @@ typedef struct {
     time_t body_deadline;
     /* The already-parsed request a body-bearing connection is waiting on
      * more bytes for; only meaningful while reading_body is true. */
-    magnus_http_request_t pending_parsed;
+    magnus_http_request_t *pending_parsed; /* lazy, body/h2c only */
 } magnus_connection_t;
 
 static volatile sig_atomic_t magnus_running = 1;
@@ -2240,6 +2243,10 @@ magnus_close_connection(int epoll_fd, magnus_connection_t *connection)
     free(connection->stream_compress_outbuf);
     if (connection->tls != NULL) SSL_free(connection->tls);
     free(connection->input);
+    free(connection->output);
+    free(connection->cache_pending_headers);
+    free(connection->proxy_compress_raw_headers);
+    free(connection->pending_parsed);
     free(connection->file_buffer);
     free(connection->compressed_body);
     free(connection->proxy_buffer);
@@ -2374,6 +2381,20 @@ magnus_access_log_flush(void)
  * overwhelming majority, even on a deployment that does use gRPC) stays
  * exactly as it always has -- no reader has to special-case a field that
  * is only ever present for one kind of request. */
+/* Allocates connection->output on first use. The buffer is freed
+ * again once fully drained (magnus_handle_write()'s tail), so the
+ * 17 KiB it used to cost every connection struct inline is now paid
+ * only while a synchronous response is actually in flight -- an idle
+ * TLS+H1 connection's footprint is the struct plus OpenSSL's own
+ * (RELEASE_BUFFERS-trimmed) state, not struct+17 KiB. */
+static bool
+magnus_connection_ensure_output(magnus_connection_t *connection)
+{
+    if (connection->output == NULL)
+        connection->output = malloc(MAGNUS_OUTPUT_LIMIT);
+    return connection->output != NULL;
+}
+
 static void
 magnus_access_log(const char *request_id, struct in_addr client_address,
                   const char *method, const char *target, unsigned status,
@@ -3346,6 +3367,9 @@ magnus_proxy_finish_compression(magnus_connection_t *connection)
 
     memcpy(sanitize_scratch, connection->proxy_compress_raw_headers,
           connection->proxy_compress_raw_headers_length + 1);
+    free(connection->proxy_compress_raw_headers);
+    connection->proxy_compress_raw_headers = NULL;
+    connection->proxy_compress_raw_headers_length = 0;
     sanitized_length = magnus_proxy_sanitize_response_headers(sanitize_scratch,
         connection->proxy_compress_raw_headers_length, sanitized,
         sizeof(sanitized),
@@ -3981,6 +4005,12 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
          * sanitize it a second time, with the real compressed
          * Content-Length, once compression completes. */
         connection->proxy_compress_encoding = connection->proxy_accept_encoding;
+        if (connection->proxy_compress_raw_headers == NULL)
+            connection->proxy_compress_raw_headers
+                = malloc(MAGNUS_PROXY_HEADER_LIMIT + 1);
+        if (connection->proxy_compress_raw_headers == NULL)
+            return magnus_proxy_connect_failed(epoll_fd, connection, 502,
+                                               "Bad Gateway");
         memcpy(connection->proxy_compress_raw_headers, header_copy,
               header_length + 1);
         connection->proxy_compress_raw_headers_length = header_length;
@@ -4113,6 +4143,13 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
             magnus_cache_now_ms(), &connection->cache_freshness);
         connection->cache_this_response_cacheable
             = connection->cache_freshness.cacheable;
+    }
+    if (connection->cache_this_response_cacheable) {
+        if (connection->cache_pending_headers == NULL)
+            connection->cache_pending_headers
+                = malloc(MAGNUS_PROXY_SANITIZED_LIMIT);
+        if (connection->cache_pending_headers == NULL)
+            connection->cache_this_response_cacheable = false;
     }
     if (connection->cache_this_response_cacheable) {
         memcpy(connection->cache_pending_headers, sanitized,
@@ -4848,6 +4885,7 @@ magnus_prepare_streaming_compressed_file_response(
     encoding = magnus_negotiate_encoding(
         magnus_http_header_find(parsed, "accept-encoding"));
     if (encoding == MAGNUS_ENCODING_NONE) return false;
+    if (!magnus_connection_ensure_output(connection)) return false;
     connection->stream_compress = magnus_stream_compress_begin(encoding);
     if (connection->stream_compress == NULL) return false;
     connection->stream_compress_inbuf = malloc(MAGNUS_STREAM_COMPRESS_CHUNK);
@@ -4866,14 +4904,14 @@ magnus_prepare_streaming_compressed_file_response(
     request->status = 200;
     magnus_requests_total++;
     (void) magnus_phase_run(&magnus_phases, MAGNUS_PHASE_RESPONSE, request);
-    written = snprintf(connection->output, sizeof(connection->output),
+    written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
         "HTTP/1.1 200 OK\r\nServer: Magnus/%s\r\nContent-Type: %s\r\n"
         "Content-Encoding: %s\r\nVary: Accept-Encoding\r\n"
         "Transfer-Encoding: chunked\r\nConnection: %s\r\n"
         "X-Magnus-Engine: native-c17/0.1\r\nX-Magnus-Request-Id: %s\r\n\r\n",
         MAGNUS_VERSION, content_type, magnus_encoding_name(encoding),
         close_connection ? "close" : "keep-alive", request->request_id);
-    if (written < 0 || (size_t) written >= sizeof(connection->output)) {
+    if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
         magnus_stream_compress_end(connection->stream_compress);
         connection->stream_compress = NULL;
         free(connection->stream_compress_inbuf);
@@ -4927,7 +4965,14 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
         snprintf(content_encoding_header, sizeof(content_encoding_header),
                  "Content-Encoding: %s\r\n", magnus_encoding_name(encoding));
     }
-    written = snprintf(connection->output, sizeof(connection->output),
+    if (!magnus_connection_ensure_output(connection)) {
+        close(file_fd);
+        free(compressed);
+        connection->output_length = 0;
+        connection->close_after_write = true;
+        return;
+    }
+    written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
         "HTTP/1.1 200 OK\r\nServer: Magnus/%s\r\nContent-Type: %s\r\n"
         "Content-Length: %lld\r\n%s%sConnection: %s\r\nAccept-Ranges: bytes\r\n"
         "X-Magnus-Engine: native-c17/0.1\r\nX-Magnus-Request-Id: %s\r\n\r\n",
@@ -4936,7 +4981,7 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
         use_gzip ? "Vary: Accept-Encoding\r\n" : "",
         close_connection ? "close" : "keep-alive",
         request->request_id);
-    if (written < 0 || (size_t) written >= sizeof(connection->output)) {
+    if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
         close(file_fd);
         free(compressed);
         connection->output_length = 0;
@@ -9527,7 +9572,12 @@ magnus_prepare_response(magnus_connection_t *connection, unsigned status,
     if (status >= 500) magnus_responses_5xx++;
     else if (status >= 400) magnus_responses_4xx++;
     (void) magnus_phase_run(&magnus_phases, MAGNUS_PHASE_RESPONSE, request);
-    written = snprintf(connection->output, sizeof(connection->output),
+    if (!magnus_connection_ensure_output(connection)) {
+        connection->output_length = 0;
+        connection->close_after_write = true;
+        return;
+    }
+    written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
         "HTTP/1.1 %u %s\r\n"
         "Server: Magnus/%s\r\n"
         "Content-Type: %s\r\n"
@@ -9540,7 +9590,7 @@ magnus_prepare_response(magnus_connection_t *connection, unsigned status,
         status, reason, MAGNUS_VERSION, content_type, body_length,
         close_connection ? "close" : "keep-alive", request->request_id,
         head_only ? "" : body);
-    if (written < 0 || (size_t) written >= sizeof(connection->output)) {
+    if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
         connection->output_length = 0;
         connection->close_after_write = true;
         return;
@@ -12018,11 +12068,24 @@ magnus_h2c_begin_upgrade(magnus_connection_t *connection,
     static const char response[] =
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
         "Upgrade: h2c\r\n\r\n";
+    if (!magnus_connection_ensure_output(connection)) {
+        connection->output_length = 0;
+        connection->output_sent = 0;
+        connection->close_after_write = true;
+        return;
+    }
     memcpy(connection->output, response, sizeof(response) - 1);
     connection->output_length = sizeof(response) - 1;
     connection->output_sent = 0;
     connection->close_after_write = false;
-    connection->pending_parsed = *parsed;
+    if (connection->pending_parsed == NULL)
+        connection->pending_parsed = malloc(sizeof(*connection->pending_parsed));
+    if (connection->pending_parsed == NULL) {
+        connection->output_length = 0;
+        connection->close_after_write = true;
+        return;
+    }
+    *connection->pending_parsed = *parsed;
     memcpy(connection->h2c_settings, settings_payload, settings_length);
     connection->h2c_settings_length = settings_length;
     connection->h2c_pending = true;
@@ -12053,7 +12116,7 @@ magnus_h2c_activate(int epoll_fd, magnus_connection_t *connection)
 
     connection->h2c_pending = false;
     if (magnus_h2_session_create(connection) != 0) return -1;
-    head_request = strcmp(connection->pending_parsed.method, "HEAD") == 0;
+    head_request = strcmp(connection->pending_parsed->method, "HEAD") == 0;
     if (nghttp2_session_upgrade2(connection->h2_session, connection->h2c_settings,
                                  connection->h2c_settings_length,
                                  head_request ? 1 : 0, NULL) != 0)
@@ -12065,7 +12128,9 @@ magnus_h2c_activate(int epoll_fd, magnus_connection_t *connection)
         magnus_h2_stream_free(stream);
         return -1;
     }
-    stream->parsed = connection->pending_parsed;
+    stream->parsed = *connection->pending_parsed;
+    free(connection->pending_parsed);
+    connection->pending_parsed = NULL;
     /* This synthetic stream never goes through magnus_h2_on_frame_recv()'s
      * real HEADERS-frame handling at all (see this function's own
      * comment: it is dispatched immediately, exactly as if END_STREAM
@@ -12313,7 +12378,14 @@ magnus_begin_body(int epoll_fd, magnus_connection_t *connection,
     if (connection->body == NULL) return -1;
     connection->body_capacity = parsed->content_length;
     connection->body_needed = parsed->content_length;
-    connection->pending_parsed = *parsed;
+    if (connection->pending_parsed == NULL)
+        connection->pending_parsed = malloc(sizeof(*connection->pending_parsed));
+    if (connection->pending_parsed == NULL) {
+        free(connection->body);
+        connection->body = NULL;
+        return -1;
+    }
+    *connection->pending_parsed = *parsed;
 
     available_after_headers = connection->input_length - request_length;
     take = available_after_headers < connection->body_needed
@@ -12346,8 +12418,10 @@ magnus_begin_body(int epoll_fd, magnus_connection_t *connection,
 
     {
         int process_result = magnus_dispatch_request(epoll_fd, connection,
-                                                      &connection->pending_parsed);
+                                                      connection->pending_parsed);
         magnus_free_body_if_unowned(connection, process_result);
+        free(connection->pending_parsed);
+        connection->pending_parsed = NULL;
         if (process_result == 1) return 0;
         return magnus_update_interest(epoll_fd, connection, EPOLLOUT);
     }
@@ -12380,8 +12454,10 @@ magnus_continue_body(int epoll_fd, magnus_connection_t *connection)
     connection->reading_body = false;
     {
         int process_result = magnus_dispatch_request(epoll_fd, connection,
-                                                      &connection->pending_parsed);
+                                                      connection->pending_parsed);
         magnus_free_body_if_unowned(connection, process_result);
+        free(connection->pending_parsed);
+        connection->pending_parsed = NULL;
         if (process_result == 1) return 0;
         return magnus_update_interest(epoll_fd, connection, EPOLLOUT);
     }
@@ -12923,6 +12999,11 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
     }
     connection->output_length = 0;
     connection->output_sent = 0;
+    /* Idle again: hand the output buffer back (see
+     * magnus_connection_ensure_output()). A pipelined next request
+     * below simply reallocates it. */
+    free(connection->output);
+    connection->output = NULL;
     /* h2c (1e-5): the 101 Switching Protocols response
      * magnus_h2c_begin_upgrade() queued has now fully reached the
      * client -- switch this connection into h2 mode before falling
@@ -14739,6 +14820,7 @@ magnus_apply_config(const magnus_config_t *config)
             return -1;
         }
         SSL_CTX_set_options(new_tls_context, SSL_OP_NO_COMPRESSION);
+        SSL_CTX_set_mode(new_tls_context, SSL_MODE_RELEASE_BUFFERS);
         magnus_h2_configure_alpn(new_tls_context);
     }
     /* TLS-upstream connection support (roadmap 1a-2): built whenever at
@@ -14761,6 +14843,8 @@ magnus_apply_config(const magnus_config_t *config)
         }
     }
     if (new_upstream_tls_context != NULL) {
+        SSL_CTX_set_mode(new_upstream_tls_context,
+                         SSL_MODE_RELEASE_BUFFERS);
         if (SSL_CTX_set_min_proto_version(new_upstream_tls_context,
                                           TLS1_2_VERSION) != 1) {
             SSL_CTX_free(new_upstream_tls_context);
@@ -16039,6 +16123,9 @@ magnus_parse_options(int argc, char **argv)
                 exit(2);
             }
             SSL_CTX_set_options(magnus_tls_context, SSL_OP_NO_COMPRESSION);
+            /* Idle TLS connections must not pin OpenSSL's ~16 KiB
+             * read/write buffers between requests. */
+            SSL_CTX_set_mode(magnus_tls_context, SSL_MODE_RELEASE_BUFFERS);
             magnus_h2_configure_alpn(magnus_tls_context);
             if (strlen(certificate) >= sizeof(magnus_tls_cert_path)
                 || strlen(private_key) >= sizeof(magnus_tls_key_path)) {
@@ -16072,6 +16159,8 @@ magnus_parse_options(int argc, char **argv)
             }
             SSL_CTX_set_verify(magnus_upstream_tls_context, SSL_VERIFY_PEER,
                                NULL);
+            SSL_CTX_set_mode(magnus_upstream_tls_context,
+                             SSL_MODE_RELEASE_BUFFERS);
             break;
         }
         return port;
