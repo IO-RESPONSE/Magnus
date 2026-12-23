@@ -489,6 +489,23 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 test "$(health_healthy)" = 0
+# Wedge watchdog: a SIGSTOPped (alive but silent) health cell must be
+# killed and respawned by magnusd within the 15s heartbeat window,
+# with traffic unaffected.
+kill -STOP "$new_health_cell_pid"
+wedge_cell_pid=
+for attempt in $(seq 1 30); do
+  candidate=$(ctl status | sed -n 's/.*health_cell=\([0-9]*\).*/\1/p')
+  if [ -n "$candidate" ] && [ "$candidate" != "$new_health_cell_pid" ] \
+     && [ "$candidate" -gt 0 ]; then
+    wedge_cell_pid=$candidate
+    break
+  fi
+  sleep 1
+done
+test -n "$wedge_cell_pid"
+curl --fail --silent "http://127.0.0.1:$port/hello.txt" >/dev/null
+echo "health-cell: wedge watchdog respawned SIGSTOPped cell"
 
 ctl shutdown | grep -q '^OK'
 for attempt in 1 2 3 4 5; do

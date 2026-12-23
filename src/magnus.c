@@ -1322,6 +1322,18 @@ static struct magnus_h2_stream *magnus_h2_upstream_owner[MAGNUS_MAX_FDS];
  * the *main* epoll loop despite belonging to a QUIC stream, which (with
  * no fd of its own -- see src/magnus_quic.h) has no other way onto it. */
 int magnus_global_epoll_fd = -1;
+/* Global streaming-compression yield budget per epoll_wait() turn
+ * (shared by HTTP/1.1 static/proxy and HTTP/2 static/proxy): matches
+ * the 2-step per-turn ceiling established for HTTP/1.1 static streaming
+ * (honeycomb 0-2), but accounted globally across all connections in one
+ * epoll_wait() batch so C concurrent streams cannot multiply one turn's
+ * compression CPU work by C. Reset to 0 at the top of every epoll_wait()
+ * iteration; magnus_event_cursor rotates the starting slot across
+ * events[0..ready-1] so level-triggered epoll ordering cannot starve
+ * later connections once the global turn budget is reached. */
+#define MAGNUS_STREAM_COMPRESS_STEPS_PER_TURN 2
+static unsigned magnus_turn_compress_steps = 0;
+static unsigned magnus_event_cursor = 0;
 
 /* gRPC upstream connection pool + multiplexing (roadmap 2c-5): a pooled,
  * shared upstream h2 connection, kept alive across many RPCs rather than
@@ -2287,7 +2299,7 @@ static void magnus_h2_submit_text(magnus_connection_t *connection,
                                   struct magnus_h2_stream *stream,
                                   const char *status, const char *content_type,
                                   const char *body, bool head_only);
-static void magnus_h2_proxy_stream_compress_response(
+static bool magnus_h2_proxy_stream_compress_response(
     struct magnus_h2_stream *stream);
 static nghttp2_ssize magnus_h2_read_io_buffer(nghttp2_session *session,
                                               int32_t stream_id, uint8_t *buf,
@@ -3714,6 +3726,12 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
                 return magnus_update_interest(epoll_fd, connection, EPOLLRDHUP);
             }
 
+            if (magnus_turn_compress_steps
+                >= MAGNUS_STREAM_COMPRESS_STEPS_PER_TURN) {
+                return magnus_update_interest(epoll_fd, connection,
+                                              EPOLLOUT | EPOLLRDHUP);
+            }
+
             {
                 size_t consumed = 0, produced = 0;
                 bool done = false;
@@ -3728,6 +3746,7 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
                     outbuf + MAGNUS_CHUNK_HEADER_SIZE,
                     MAGNUS_STREAM_COMPRESS_CHUNK, &produced, &done);
                 if (!ok) return magnus_proxy_abort(epoll_fd, connection);
+                magnus_turn_compress_steps++;
                 connection->proxy_buffer_sent += consumed;
                 if (connection->proxy_buffer_sent
                     == connection->proxy_buffer_length) {
@@ -5854,6 +5873,15 @@ magnus_h2_read_stream_compressed(nghttp2_session *session, int32_t stream_id,
     (void) stream_id;
     (void) user_data;
     for (;;) {
+        /* Yield budget: stop before doing more compression work once
+         * this epoll turn's budget is spent. Returning NGHTTP2_ERR_PAUSE
+         * (with produced == 0, so no bytes in buf are lost) makes
+         * nghttp2_session_mem_send2() return 0 while keeping
+         * nghttp2_session_want_write() true, so magnus_h2_update_interest()
+         * keeps EPOLLOUT armed and resumes on the next epoll_wait() turn. */
+        if (magnus_turn_compress_steps
+            >= MAGNUS_STREAM_COMPRESS_STEPS_PER_TURN)
+            return NGHTTP2_ERR_PAUSE;
         if (stream->stream_compress_inbuf_sent
                 == stream->stream_compress_inbuf_length
             && !stream->stream_compress_input_eof) {
@@ -5876,6 +5904,7 @@ magnus_h2_read_stream_compressed(nghttp2_session *session, int32_t stream_id,
             stream->stream_compress_input_eof, &consumed, buf, length,
             &produced, &done);
         if (!ok) return NGHTTP2_ERR_CALLBACK_FAILURE;
+        magnus_turn_compress_steps++;
         stream->stream_compress_inbuf_sent += consumed;
         if (produced > 0 || done) break;
     }
@@ -7262,13 +7291,14 @@ magnus_h2_read_io_buffer(nghttp2_session *session, int32_t stream_id,
 {
     struct magnus_h2_stream *stream = source->ptr;
     size_t available = stream->io_length - stream->io_sent;
+    bool compress_yielded = false;
     (void) session;
     (void) stream_id;
     (void) user_data;
     if (available == 0 && stream->proxy_stream_compress != NULL) {
         /* Pull-side re-drive: once upstream is complete no epoll event
          * will wake the compressor again, so refill from here. */
-        magnus_h2_proxy_stream_compress_response(stream);
+        compress_yielded = magnus_h2_proxy_stream_compress_response(stream);
         available = stream->io_length - stream->io_sent;
     }
     if (available == 0) {
@@ -7276,6 +7306,12 @@ magnus_h2_read_io_buffer(nghttp2_session *session, int32_t stream_id,
             *data_flags |= NGHTTP2_DATA_FLAG_EOF;
             return 0;
         }
+        /* Must return PAUSE (not DEFERRED) when stopped by the turn
+         * compression budget: upstream may already be at EOF/complete_
+         * by_length, so no future upstream epoll event is guaranteed to
+         * call nghttp2_session_resume_data(). PAUSE keeps want_write
+         * true so EPOLLOUT re-drives this stream on the next turn. */
+        if (compress_yielded) return NGHTTP2_ERR_PAUSE;
         stream->deferred = true;
         return NGHTTP2_ERR_DEFERRED;
     }
@@ -8076,12 +8112,16 @@ magnus_h2_proxy_stream_response(struct magnus_h2_stream *stream)
  * is empty and more is expected, or immediately if it is not -- until
  * real progress (output produced, or done) happens or there is
  * genuinely nothing left to do right now. */
-static void
+static bool
 magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
 {
-    if (stream->io_length > stream->io_sent) return; /* backpressure */
+    if (stream->io_length > stream->io_sent) return false; /* backpressure */
     for (;;) {
-        bool complete_by_length = stream->has_response_length
+        bool complete_by_length;
+        if (magnus_turn_compress_steps
+            >= MAGNUS_STREAM_COMPRESS_STEPS_PER_TURN)
+            return true;
+        complete_by_length = stream->has_response_length
             && stream->response_received >= stream->response_length;
 
         if (stream->proxy_stream_compress_inbuf_sent
@@ -8110,10 +8150,10 @@ magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
             } else if (errno == EINTR) {
                 continue;
             } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return;
+                return false;
             } else {
                 magnus_h2_proxy_abort(stream);
-                return;
+                return false;
             }
         }
 
@@ -8135,8 +8175,9 @@ magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
                 &produced, &done);
             if (!ok) {
                 magnus_h2_proxy_abort(stream);
-                return;
+                return false;
             }
+            magnus_turn_compress_steps++;
             stream->proxy_stream_compress_inbuf_sent += consumed;
             if (stream->proxy_stream_compress_inbuf_sent
                 == stream->proxy_stream_compress_inbuf_length) {
@@ -8150,9 +8191,9 @@ magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
                 magnus_stream_compress_end(stream->proxy_stream_compress);
                 stream->proxy_stream_compress = NULL;
                 magnus_h2_proxy_maybe_complete(stream);
-                return;
+                return false;
             }
-            if (produced > 0) return; /* let nghttp2 pull this chunk first */
+            if (produced > 0) return false; /* let nghttp2 pull this chunk first */
             /* produced == 0, !done: zero-progress guard -- loop back
              * around, either to fetch more input (if the staging buffer
              * is now empty and more is expected) or to retry step()
@@ -8175,6 +8216,7 @@ magnus_h2_handle_upstream(struct magnus_h2_stream *stream, uint32_t flags)
 {
     magnus_connection_t *connection = stream->connection;
     int epoll_fd = magnus_global_epoll_fd;
+    bool compress_yielded = false;
 
     /* gRPC (2c-1, pooled since 2c-5) streams never reach here at all any
      * more: their upstream fd belongs to a shared magnus_grpc_conn_t, not
@@ -8270,18 +8312,20 @@ magnus_h2_handle_upstream(struct magnus_h2_stream *stream, uint32_t flags)
         }
     } else if ((flags & (EPOLLIN | EPOLLRDHUP)) != 0) {
         if (stream->proxy_stream_compress != NULL)
-            magnus_h2_proxy_stream_compress_response(stream);
+            compress_yielded = magnus_h2_proxy_stream_compress_response(stream);
         else
             magnus_h2_proxy_stream_response(stream);
     }
 
-    /* Whatever just happened above may have added bytes to io_buffer (or
-     * torn the stream down entirely): wake nghttp2 up for this stream if
-     * it had gone DEFERRED, then push anything now ready onto the client
-     * fd -- nothing else will trigger that push, since this event fired
-     * on the *upstream* fd, not the client's. */
+    /* Whatever just happened above may have added bytes to io_buffer,
+     * yielded on the turn compression budget (possibly after reading the
+     * final upstream bytes into the compressor with produced == 0), or
+     * torn the stream down: wake nghttp2 up if deferred so magnus_h2_push()
+     * either drains bytes now or hits NGHTTP2_ERR_PAUSE and arms EPOLLOUT
+     * on the client fd for the next turn. */
     if (stream->deferred
-        && (stream->io_length > stream->io_sent || stream->response_complete)) {
+        && (stream->io_length > stream->io_sent || stream->response_complete
+            || compress_yielded)) {
         stream->deferred = false;
         (void) nghttp2_session_resume_data(connection->h2_session,
                                            stream->stream_id);
@@ -13092,9 +13136,8 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
      * is ready (level-triggered epoll), bounding other-request delay
      * to roughly one budget's worth of compression (2 steps measured:
      * worst concurrent small-request latency 78-112 ms -> 7-9 ms). */
-    unsigned stream_compress_steps = 0;
     while (connection->stream_compress != NULL) {
-        if (stream_compress_steps >= 2
+        if (magnus_turn_compress_steps >= MAGNUS_STREAM_COMPRESS_STEPS_PER_TURN
             && !connection->stream_compress_done
             && connection->stream_compress_outbuf_sent
                    >= connection->stream_compress_outbuf_length) {
@@ -13186,7 +13229,7 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
                 connection->stream_compress_outbuf_length += 5;
             }
         }
-        stream_compress_steps++;
+        magnus_turn_compress_steps++;
     }
     if (connection->file_fd >= 0) {
         close(connection->file_fd);
@@ -16959,9 +17002,13 @@ main(int argc, char **argv)
             perror("magnus: epoll_wait");
             break;
         }
+        magnus_turn_compress_steps = 0;
+        if (ready > 0) magnus_event_cursor++;
         for (index = 0; index < ready; index++) {
-            int fd = events[index].data.fd;
-            uint32_t flags = events[index].events;
+            int slot = (int) (((unsigned) index + magnus_event_cursor)
+                              % (unsigned) ready);
+            int fd = events[slot].data.fd;
+            uint32_t flags = events[slot].events;
             magnus_connection_t *connection;
             int result = 0;
             if (fd == listener) {

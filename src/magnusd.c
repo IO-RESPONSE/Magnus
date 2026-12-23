@@ -90,16 +90,19 @@ typedef struct {
     char socket_path[MAGNUS_CONFIG_PATH_MAX];
     pid_t pid;
     int rss_warned;
-    time_t last_spawn; /* respawn backoff: see magnusd_supervise_cell() */
+    long long last_spawn_ms; /* respawn backoff (monotonic ms) */
+    int beat_fd;
+    long long progress_ms, checked_ms;
+    long long killing_since_ms; /* 0 = not killing; else SIGKILL time */
 } magnusd_cell_t;
-static magnusd_cell_t magnusd_log_cell = { "log-cell", "--log-cell", "", -1, 0, 0 };
-static magnusd_cell_t magnusd_dns_cell = { "dns-cell", "--dns-cell", "", -1, 0, 0 };
+static magnusd_cell_t magnusd_log_cell = { "log-cell", "--log-cell", "", -1, 0, 0, -1, 0, 0, 0 };
+static magnusd_cell_t magnusd_dns_cell = { "dns-cell", "--dns-cell", "", -1, 0, 0, -1, 0, 0, 0 };
 /* Honeycomb phase 2 (second half): the health cell executes active
  * health probes (connect / HTTP GET) on magnus's behalf; scheduling
  * and endpoint state stay in magnus, which dispatches one packet per
  * probe and applies the reply. A dead cell freezes active-health
  * state -- no false unhealthy, no blanket healthy. */
-static magnusd_cell_t magnusd_health_cell = { "health-cell", "--health-cell", "", -1, 0, 0 };
+static magnusd_cell_t magnusd_health_cell = { "health-cell", "--health-cell", "", -1, 0, 0, -1, 0, 0, 0 };
 static char magnusd_self_path[MAGNUS_CONFIG_PATH_MAX];
 #define MAGNUSD_CELL_RSS_WARN_KB (12 * 1024)
 #define MAGNUSD_CELL_RSS_HARD_KB (14 * 1024)
@@ -328,6 +331,31 @@ magnusd_wait_healthy(int total_timeout_ms)
 
 static void magnusd_ensure_standard_fds(void);
 
+static int magnusd_beat_fd = -1;
+
+static long long
+magnusd_watch_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void
+magnusd_beat(void)
+{
+    static long long next;
+    if (magnusd_beat_fd < 0) return;
+    long long now = magnusd_watch_ms();
+    if (now < 0) { /* clock broken: beat anyway, never look wedged */
+        (void) send(magnusd_beat_fd, ".", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+        return;
+    }
+    if (now >= next
+        && send(magnusd_beat_fd, ".", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1)
+        next = now + 1000;
+}
+
 static int
 magnusd_log_cell_main(const char *path)
 {
@@ -348,7 +376,8 @@ magnusd_log_cell_main(const char *path)
         for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++)
             poll_fds[i + 1] = (struct pollfd) {
                 .fd = clients[i], .events = POLLIN };
-        ready = poll(poll_fds, MAGNUSD_LOG_CELL_MAX_CLIENTS + 1, -1);
+        magnusd_beat();
+        ready = poll(poll_fds, MAGNUSD_LOG_CELL_MAX_CLIENTS + 1, 1000);
         if (ready < 0) {
             if (errno == EINTR) continue;
             return 1;
@@ -359,6 +388,7 @@ magnusd_log_cell_main(const char *path)
         for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++) {
             ssize_t received;
             if (clients[i] < 0 || poll_fds[i + 1].revents == 0) continue;
+            magnusd_beat();
             received = recv(clients[i], buffer, sizeof(buffer), 0);
             if (received <= 0) {
                 close(clients[i]);
@@ -368,8 +398,19 @@ magnusd_log_cell_main(const char *path)
             {
                 size_t offset = 0;
                 while (offset < (size_t) received) {
-                    ssize_t written = write(STDERR_FILENO, buffer + offset,
-                                            (size_t) received - offset);
+                    /* A stalled stderr sink is this cell's designed
+                     * isolation state, not a wedge: wait for POLLOUT
+                     * in 1s slices and keep beating, so the watchdog
+                     * only fires on a loop that truly stopped. The
+                     * buffered batch survives until the sink drains
+                     * instead of being discarded by a kill cycle. */
+                    struct pollfd sink = { .fd = STDERR_FILENO,
+                                           .events = POLLOUT };
+                    ssize_t written;
+                    magnusd_beat();
+                    if (poll(&sink, 1, 1000) == 0) continue;
+                    written = write(STDERR_FILENO, buffer + offset,
+                                    (size_t) received - offset);
                     if (written > 0) {
                         offset += (size_t) written;
                     } else if (written < 0 && errno == EINTR) {
@@ -416,7 +457,8 @@ magnusd_dns_cell_main(const char *path)
         for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++)
             poll_fds[i + 1] = (struct pollfd) {
                 .fd = clients[i], .events = POLLIN };
-        ready = poll(poll_fds, MAGNUSD_DNS_CELL_MAX_CLIENTS + 1, -1);
+        magnusd_beat();
+        ready = poll(poll_fds, MAGNUSD_DNS_CELL_MAX_CLIENTS + 1, 1000);
         if (ready < 0) {
             if (errno == EINTR) continue;
             return 1;
@@ -434,6 +476,7 @@ magnusd_dns_cell_main(const char *path)
             int ok = 0;
             int reply_length;
             if (clients[i] < 0 || poll_fds[i + 1].revents == 0) continue;
+            magnusd_beat();
             received = recv(clients[i], buffer, sizeof(buffer) - 1, 0);
             if (received <= 0) {
                 if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -701,6 +744,7 @@ magnusd_health_cell_main(const char *path)
                 .fd = probes[i].fd,
                 .events = (short) (probes[i].stage == 2 ? POLLIN : POLLOUT) };
         }
+        magnusd_beat();
         ready = poll(poll_fds, (nfds_t) poll_count, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
@@ -723,6 +767,7 @@ magnusd_health_cell_main(const char *path)
             int fd, result, request_length;
             if (clients[i] < 0
                 || poll_fds[1 + i].revents == 0) continue;
+            magnusd_beat();
             received = recv(clients[i], buffer, sizeof(buffer) - 1, 0);
             if (received <= 0) {
                 if (received < 0
@@ -853,9 +898,21 @@ magnusd_health_cell_main(const char *path)
 static bool
 magnusd_spawn_cell(magnusd_cell_t *cell)
 {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0)
+        return false;
     pid_t pid = fork();
-    if (pid < 0) return false;
+    if (pid < 0) {
+        int saved = errno;
+        close(pair[0]);
+        close(pair[1]);
+        errno = saved;
+        return false;
+    }
     if (pid == 0) {
+        char fd_arg[32];
+        if (fcntl(pair[1], F_SETFD, 0) < 0) _exit(127);
+        snprintf(fd_arg, sizeof(fd_arg), "%d", pair[1]);
         struct rlimit limit = { .rlim_cur = 64 * 1024 * 1024,
                                 .rlim_max = 64 * 1024 * 1024 };
         /* Backstop only: RLIMIT_AS counts mappings, not RSS, so it
@@ -864,12 +921,16 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
          * loop from taking the host down between RSS polls. */
         setrlimit(RLIMIT_AS, &limit);
         execlp(magnusd_self_path, magnusd_self_path, cell->flag,
-               cell->socket_path, (char *) NULL);
+               cell->socket_path, fd_arg, (char *) NULL);
         _exit(127);
     }
+    close(pair[1]);
+    cell->beat_fd = pair[0];
+    cell->progress_ms = cell->checked_ms = magnusd_watch_ms();
+    cell->killing_since_ms = 0;
     cell->pid = pid;
     cell->rss_warned = 0;
-    cell->last_spawn = time(NULL);
+    cell->last_spawn_ms = magnusd_watch_ms();
     return true;
 }
 
@@ -893,6 +954,81 @@ magnusd_process_rss_kb(pid_t pid)
     return rss;
 }
 
+static void
+magnusd_close_beat(magnusd_cell_t *cell)
+{
+    if (cell->beat_fd >= 0) close(cell->beat_fd);
+    cell->beat_fd = -1;
+}
+
+/* Returns NULL if the cell is progressing, else the audit reason it
+ * should be killed for. EOF / recv error on the heartbeat channel is
+ * a broken channel (kill now, distinct reason), never "progress":
+ * treating it as progress would silently disable the watchdog for
+ * the rest of the cell's life. */
+static const char *
+magnusd_stalled(magnusd_cell_t *cell)
+{
+    char beats[256];
+    long long now = magnusd_watch_ms();
+    long long limit = cell == &magnusd_dns_cell ? 60000 : 15000;
+    ssize_t n = recv(cell->beat_fd, beats, sizeof(beats), MSG_DONTWAIT);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
+                   && errno != EINTR))
+        return "watchdog: heartbeat channel broken";
+    if (now < 0 || cell->checked_ms < 0 || now < cell->checked_ms) {
+        cell->progress_ms = now; /* clock trouble: fail safe, no kill */
+    } else if (now - cell->checked_ms > 5000) {
+        /* The supervisor itself was stopped (crash-restart wait,
+         * reload, descheduling): that gap was unobserved, so shift
+         * the window by it -- but keep silence accumulated before
+         * the gap, or a magnus crash loop (tick > 5s every time)
+         * would reset the window forever and disable the watchdog
+         * exactly when supervision matters most. */
+        cell->progress_ms += now - cell->checked_ms;
+    }
+    if (n > 0) cell->progress_ms = now;
+    cell->checked_ms = now;
+    if (now >= 0 && cell->progress_ms >= 0
+        && now - cell->progress_ms >= limit)
+        return "watchdog: no loop heartbeat";
+    return NULL;
+}
+
+static void
+magnusd_kill_cell(magnusd_cell_t *cell, const char *reason)
+{
+    if (kill(cell->pid, SIGKILL) == 0) {
+        fprintf(stderr, "magnusd: %s pid=%d killed: %s\n",
+                cell->name, (int) cell->pid, reason);
+        magnusd_audit(cell->name, magnusd_current_hash, "killed", reason);
+        if (cell->killing_since_ms == 0)
+            cell->killing_since_ms = magnusd_watch_ms();
+    } else {
+        fprintf(stderr, "magnusd: %s pid=%d kill failed: %s (%s)\n",
+                cell->name, (int) cell->pid, strerror(errno), reason);
+        magnusd_audit(cell->name, magnusd_current_hash, "failed", reason);
+    }
+}
+
+/* The generic waitpid(-1) reap in the main loop can reap a cell
+ * behind the supervisor's back; clear its state immediately so a
+ * stale pid is never signalled or RSS-polled (pid reuse could make
+ * that a different, healthy cell). */
+static void
+magnusd_note_reaped(pid_t pid)
+{
+    magnusd_cell_t *cells[] = { &magnusd_log_cell, &magnusd_dns_cell,
+                                &magnusd_health_cell };
+    for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
+        if (cells[i]->pid == pid) {
+            magnusd_close_beat(cells[i]);
+            cells[i]->pid = -1;
+            cells[i]->killing_since_ms = 0;
+        }
+    }
+}
+
 /* One supervision tick for a cell, called from the main loop: respawn
  * if dead, enforce the 12/14/16 MiB RSS budget if alive. */
 static void
@@ -902,8 +1038,11 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
     if (cell->pid > 0) {
         int status;
         pid_t result = waitpid(cell->pid, &status, WNOHANG);
-        if (result == cell->pid || result < 0)
+        if (result < 0 && errno != ECHILD) return;
+        if (result == cell->pid || result < 0) {
+            magnusd_close_beat(cell);
             cell->pid = -1;
+        }
     }
     if (cell->pid <= 0) {
         /* Backoff: a cell that exits instantly (bad socket path,
@@ -912,7 +1051,7 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
          * is unbounded and the audit log floods with it. One
          * respawn attempt per second per cell is plenty: magnus
          * reconnects on the same 1-second throttle. */
-        if (time(NULL) - cell->last_spawn < 1) return;
+        if (magnusd_watch_ms() - cell->last_spawn_ms < 1000) return;
         if (magnusd_spawn_cell(cell)) {
             fprintf(stderr, "magnusd: %s (re)spawned pid=%d\n",
                     cell->name, (int) cell->pid);
@@ -924,18 +1063,32 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
         }
         return;
     }
+    if (cell->killing_since_ms != 0) {
+        /* SIGKILL sent but not yet reaped (e.g. D state): do not
+         * latch forever -- re-kill and re-report every 10s so the
+         * cell is never silently abandoned. */
+        long long now = magnusd_watch_ms();
+        if (now - cell->killing_since_ms >= 10000) {
+            cell->killing_since_ms = now;
+            magnusd_kill_cell(cell, "watchdog: kill not reaped, retrying");
+            cell->killing_since_ms = now;
+        }
+        return;
+    }
+    {
+        const char *stall = magnusd_stalled(cell);
+        if (stall != NULL) {
+            magnusd_kill_cell(cell, stall);
+            return;
+        }
+    }
     rss = magnusd_process_rss_kb(cell->pid);
     if (rss < 0) return;
     if (rss >= MAGNUSD_CELL_RSS_KILL_KB) {
         fprintf(stderr, "magnusd: %s rss=%ldkB over %dkB budget; "
                         "killing for respawn\n",
                 cell->name, rss, MAGNUSD_CELL_RSS_KILL_KB);
-        magnusd_audit(cell->name, magnusd_current_hash, "killed",
-                      "rss over 16MiB budget");
-        kill(cell->pid, SIGKILL);
-        waitpid(cell->pid, NULL, 0);
-        cell->pid = -1;
-        magnusd_supervise_cell(cell);
+        magnusd_kill_cell(cell, "rss over 16MiB budget");
     } else if (rss >= MAGNUSD_CELL_RSS_HARD_KB
                && cell->rss_warned < 14) {
         cell->rss_warned = 14;
@@ -958,6 +1111,7 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
 static void
 magnusd_stop_cell(magnusd_cell_t *cell)
 {
+    magnusd_close_beat(cell);
     if (cell->pid <= 0) return;
     kill(cell->pid, SIGTERM);
     for (int attempt = 0; attempt < 25; attempt++) {
@@ -1638,6 +1792,16 @@ main(int argc, char **argv)
 
     magnusd_ensure_standard_fds();
 
+    if (argc == 4 && (strcmp(argv[1], "--log-cell") == 0
+                      || strcmp(argv[1], "--dns-cell") == 0
+                      || strcmp(argv[1], "--health-cell") == 0)) {
+        char *end;
+        long fd = strtol(argv[3], &end, 10);
+        if (*end || fd < 3 || fd > 2147483647
+            || fcntl((int) fd, F_SETFD, FD_CLOEXEC) < 0) return 2;
+        magnusd_beat_fd = (int) fd;
+        argc = 3;
+    }
     if (argc == 3 && strcmp(argv[1], "--log-cell") == 0)
         return magnusd_log_cell_main(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--dns-cell") == 0)
@@ -1846,8 +2010,15 @@ main(int argc, char **argv)
         struct pollfd poll_fd = { .fd = listener, .events = POLLIN, .revents = 0 };
         int ready = poll(&poll_fd, 1, MAGNUSD_POLL_TIMEOUT_MS);
         if (ready > 0 && (poll_fd.revents & POLLIN) != 0) {
-            int client = accept(listener, NULL, NULL);
-            if (client >= 0 && magnusd_handle_client(client)) break;
+            int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+            if (client >= 0) {
+                /* A control client that connects and never sends a
+                 * newline must not freeze supervision forever. */
+                struct timeval timeout = { .tv_sec = 2, .tv_usec = 0 };
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                           sizeof(timeout));
+                if (magnusd_handle_client(client)) break;
+            }
         }
         magnusd_supervise_cell(&magnusd_log_cell);
         magnusd_supervise_cell(&magnusd_dns_cell);
@@ -1870,7 +2041,11 @@ main(int argc, char **argv)
              * a single SIGCHLD delivery (POSIX signals do not queue),
              * and this must never block waiting for one that is not
              * actually done yet. */
-            while (waitpid(-1, NULL, WNOHANG) > 0) { }
+            {
+                pid_t reaped;
+                while ((reaped = waitpid(-1, NULL, WNOHANG)) > 0)
+                    magnusd_note_reaped(reaped);
+            }
             if (!magnusd_child_alive()) {
                 char *last_good = magnusd_read_file(magnusd_rollback_path);
                 magnusd_audit("supervise", magnusd_current_hash, "crashed",

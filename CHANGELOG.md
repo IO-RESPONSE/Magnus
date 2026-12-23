@@ -1,5 +1,62 @@
 # Changelog
 
+## 2.15.0
+
+### Fixed
+
+- **Streaming compression yield budget is now global per epoll turn
+  and covers HTTP/2.** Honeycomb 0-2 bounded HTTP/1.1 static
+  streaming to 2 compression steps per turn, but the HTTP/2 static
+  and proxy streaming paths had no budget at all: with a large flow
+  -control window and a fast client, one 5 MiB response could be
+  compressed inside a single event-loop turn (gzip measured in the
+  64-146 ms range), stalling every other connection. The budget was
+  also per-connection, so C concurrent HTTP/1.1 streams multiplied
+  one turn's compression work by C. All four streaming paths (H1
+  static/proxy, H2 static/proxy) now share one counter reset each
+  `epoll_wait()` turn; H2 yields via `NGHTTP2_ERR_PAUSE` (produced
+  == 0, so no bytes are lost, and `want_write` stays true so EPOLLOUT
+  re-drives the stream next turn), with the proxy path returning
+  PAUSE instead of DEFERRED when stopped by the budget so an
+  already-complete upstream cannot deadlock the stream. The event
+  dispatch loop rotates its starting slot each turn so
+  level-triggered epoll ordering cannot let the first ready
+  connection monopolise the shared budget. This is the in-core fix
+  that honeycomb phase 4 (compression cell) was gated on; the cell
+  stays unbuilt unless re-measurement still misses the latency
+  target.
+
+## 2.14.0
+
+### Added
+
+- **Cell wedge watchdog in magnusd.** A cell that stayed alive but
+  stopped answering (wedged loop, blocked write, SIGSTOP) was
+  invisible to the RSS/death supervision and never recovered. Each
+  spawned cell now gets a dedicated socketpair and beats once a
+  second from its main loop; magnusd kills and respawns a cell whose
+  heartbeat has been silent for 15s (log/health) or 60s (DNS, whose
+  loop can legitimately block inside `getaddrinfo`). Silence is only
+  counted while the supervisor itself is ticking, so a stopped or
+  descheduled magnusd does not mass-kill healthy cells on resume.
+  The RSS-budget kill is now asynchronous like the watchdog kill
+  (reaped on the next supervision tick instead of a blocking
+  `waitpid` inside the tick). Standalone cell invocation without a
+  heartbeat fd is unchanged. The control-plane test SIGSTOPs the
+  health cell and requires a respawn with traffic unaffected.
+  Review hardening before release: the log cell beats while waiting
+  for a stalled stderr sink (its designed isolation state is not a
+  wedge and its buffered batch is no longer discarded by a kill
+  cycle); a supervisor gap shifts the silence window instead of
+  resetting it (a magnus crash loop no longer disables the
+  watchdog); a broken heartbeat channel kills immediately with a
+  distinct audit reason instead of silently failing open; an
+  unreaped SIGKILL is retried and re-reported every 10s; the generic
+  `waitpid(-1)` reap clears cell state so a stale pid is never
+  signalled; respawn backoff is monotonic; and a control-socket
+  client that never sends a newline times out instead of freezing
+  supervision.
+
 ## 2.13.1
 
 ### Fixed
