@@ -1,6 +1,7 @@
 #include "magnus_phase.h"
 #include "magnus_base64.h"
 #include "magnus_cache.h"
+#include "magnus_cell.h"
 #include "magnus_config.h"
 #include "magnus_compression.h"
 #include "magnus_http.h"
@@ -1723,23 +1724,15 @@ static bool magnus_dns_resolution_pending[MAGNUS_MAX_UPSTREAMS];
  * parsing, because --config parsing itself kicks off the first
  * resolution and must already know which resolver owns it. */
 #define MAGNUS_DNS_CELL_TIMEOUT_SECONDS 10
-static char magnus_dns_socket_path[MAGNUS_CONFIG_PATH_MAX];
-static int magnus_dns_cell_fd = -1;
-static time_t magnus_dns_cell_last_connect;
-static uint64_t magnus_dns_cell_seq;
+static magnus_cell_client_t magnus_dns_cell = MAGNUS_CELL_CLIENT_INIT;
 static uint64_t magnus_dns_expected_seq[MAGNUS_MAX_UPSTREAMS];
 static time_t magnus_dns_pending_since[MAGNUS_MAX_UPSTREAMS];
-static uint64_t magnus_dns_cell_failures;
 /* Health-cell state (honeycomb phase 2, second half) -- declared
  * here, beside the DNS cell's, because magnus_build_metrics() reads
  * the failure counter well above the probe machinery that owns the
  * rest; see the block comment above magnus_health_cell_close(). */
 #define MAGNUS_HEALTH_CELL_CLUSTERS 3
-static char magnus_health_socket_path[MAGNUS_CONFIG_PATH_MAX];
-static int magnus_health_cell_fd = -1;
-static time_t magnus_health_cell_last_connect;
-static uint64_t magnus_health_cell_seq;
-static uint64_t magnus_health_cell_failures;
+static magnus_cell_client_t magnus_health_cell = MAGNUS_CELL_CLIENT_INIT;
 static bool magnus_health_cell_pending[MAGNUS_HEALTH_CELL_CLUSTERS]
                                       [MAGNUS_MAX_UPSTREAMS];
 static uint64_t magnus_health_cell_expected_seq[MAGNUS_HEALTH_CELL_CLUSTERS]
@@ -1751,12 +1744,8 @@ extern int magnus_global_epoll_fd;
 static void
 magnus_dns_cell_close(void)
 {
-    if (magnus_dns_cell_fd < 0) return;
-    if (magnus_global_epoll_fd >= 0)
-        epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_DEL,
-                  magnus_dns_cell_fd, NULL);
-    close(magnus_dns_cell_fd);
-    magnus_dns_cell_fd = -1;
+    if (magnus_dns_cell.fd < 0) return;
+    magnus_cell_client_close(&magnus_dns_cell, magnus_global_epoll_fd);
     /* Anything in flight on the dead connection will never be
      * answered: clear pending and retry on the next sweep instead of
      * waiting out the refresh interval with a stale address. */
@@ -1771,31 +1760,8 @@ magnus_dns_cell_close(void)
 static bool
 magnus_dns_cell_connect(void)
 {
-    struct sockaddr_un address = {0};
-    time_t now = time(NULL);
-    int fd;
-    if (magnus_dns_cell_fd >= 0) return true;
-    if (now == magnus_dns_cell_last_connect) return false;
-    magnus_dns_cell_last_connect = now;
-    if (strlen(magnus_dns_socket_path) >= sizeof(address.sun_path))
-        return false;
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-    address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, magnus_dns_socket_path);
-    if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
-        close(fd);
-        return false;
-    }
-    magnus_dns_cell_fd = fd;
-    if (magnus_global_epoll_fd >= 0) {
-        struct epoll_event event = { .events = EPOLLIN, .data.fd = fd };
-        if (epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
-            magnus_dns_cell_close();
-            return false;
-        }
-    }
-    return true;
+    return magnus_cell_client_connect(&magnus_dns_cell,
+                                      magnus_global_epoll_fd);
 }
 
 /* Issues one resolution for endpoint `index`, via the cell when
@@ -1808,24 +1774,29 @@ magnus_dns_request(size_t index, const char *hostname)
     char packet[128];
     int length;
     magnus_dns_pending_since[index] = time(NULL);
-    if (magnus_dns_socket_path[0] == '\0') {
+    if (!magnus_cell_client_enabled(&magnus_dns_cell)) {
         magnus_dns_resolve(hostname, index);
         return;
     }
     if (!magnus_dns_cell_connect()) {
         magnus_dns_resolution_pending[index] = false;
         magnus_dns_next_resolution[index] = time(NULL) + 1;
-        magnus_dns_cell_failures++;
+        magnus_dns_cell.failures++;
         return;
     }
-    magnus_dns_expected_seq[index] = ++magnus_dns_cell_seq;
+    magnus_dns_expected_seq[index] = ++magnus_dns_cell.seq;
     length = snprintf(packet, sizeof(packet), "%llu %zu %s",
                       (unsigned long long) magnus_dns_expected_seq[index],
                       index, hostname);
-    if (length < 0 || (size_t) length >= sizeof(packet)
-        || send(magnus_dns_cell_fd, packet, (size_t) length,
-                MSG_NOSIGNAL) != length) {
-        magnus_dns_cell_failures++;
+    if (length < 0 || (size_t) length >= sizeof(packet)) {
+        magnus_dns_cell.failures++;
+        magnus_dns_cell_close();
+        magnus_dns_resolution_pending[index] = false;
+        magnus_dns_next_resolution[index] = time(NULL) + 1;
+    } else if (!magnus_cell_client_send(&magnus_dns_cell, packet,
+                                         (size_t) length)) {
+        /* send already counted the failure; the close wrapper
+         * clears every pending request on the dead connection. */
         magnus_dns_cell_close();
         magnus_dns_resolution_pending[index] = false;
         magnus_dns_next_resolution[index] = time(NULL) + 1;
@@ -1848,7 +1819,8 @@ magnus_dns_track(size_t index, const char *hostname)
     magnus_dns_hostname_endpoint[index] = true;
     strcpy(magnus_dns_endpoint_hostname[index], hostname);
     magnus_dns_next_resolution[index] = time(NULL) + MAGNUS_DNS_REFRESH_SECONDS;
-    if (magnus_dns_eventfd < 0 && magnus_dns_socket_path[0] == '\0') return;
+    if (magnus_dns_eventfd < 0
+        && !magnus_cell_client_enabled(&magnus_dns_cell)) return;
     magnus_dns_resolution_pending[index] = true;
     magnus_dns_request(index, hostname);
 }
@@ -1888,12 +1860,12 @@ magnus_dns_tick(time_t now)
          * address meanwhile. The thread resolver has no such timeout:
          * its queue always eventually answers. */
         if (magnus_dns_resolution_pending[i]
-            && magnus_dns_socket_path[0] != '\0'
+            && magnus_cell_client_enabled(&magnus_dns_cell)
             && now - magnus_dns_pending_since[i]
                 >= MAGNUS_DNS_CELL_TIMEOUT_SECONDS) {
             magnus_dns_resolution_pending[i] = false;
             magnus_dns_next_resolution[i] = now;
-            magnus_dns_cell_failures++;
+            magnus_dns_cell.failures++;
         }
         if (magnus_dns_resolution_pending[i]
             || now < magnus_dns_next_resolution[i])
@@ -1948,7 +1920,7 @@ magnus_dns_cell_readable(void)
 {
     char buffer[256];
     for (;;) {
-        ssize_t received = recv(magnus_dns_cell_fd, buffer,
+        ssize_t received = recv(magnus_dns_cell.fd, buffer,
                                 sizeof(buffer) - 1, 0);
         unsigned long long seq;
         size_t token;
@@ -1957,10 +1929,12 @@ magnus_dns_cell_readable(void)
         magnus_dns_result_t result;
         if (received < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            magnus_dns_cell.failures++;
             magnus_dns_cell_close();
             return;
         }
         if (received == 0) {
+            magnus_dns_cell.failures++;
             magnus_dns_cell_close();
             return;
         }
@@ -2093,9 +2067,7 @@ static int magnus_access_log_fd = -1;
  * the cell, and a dead cell only costs dropped, counted log bytes
  * (magnus_access_log_dropped_bytes) while magnusd respawns it and
  * this process reconnects. Empty = no cell, the stderr path below. */
-static char magnus_log_socket_path[MAGNUS_CONFIG_PATH_MAX];
-static int magnus_log_cell_fd = -1;
-static time_t magnus_log_cell_last_connect;
+static magnus_cell_client_t magnus_log_cell = MAGNUS_CELL_CLIENT_INIT;
 
 /* Request latency histogram (milliseconds, from "headers fully parsed" to
  * "response prepared" -- for a proxied request that means through to the
@@ -2531,47 +2503,26 @@ static void
 magnus_access_log_flush(void)
 {
     if (magnus_access_log_length == 0) return;
-    if (magnus_log_socket_path[0] != '\0') {
-        if (magnus_log_cell_fd < 0) {
-            time_t now = time(NULL);
-            if (now != magnus_log_cell_last_connect) {
-                magnus_log_cell_last_connect = now;
-                int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK
-                                | SOCK_CLOEXEC, 0);
-                if (fd >= 0) {
-                    struct sockaddr_un address = { .sun_family = AF_UNIX };
-                    size_t path_length = strlen(magnus_log_socket_path);
-                    if (path_length < sizeof(address.sun_path)) {
-                        memcpy(address.sun_path, magnus_log_socket_path,
-                               path_length + 1);
-                        if (connect(fd, (struct sockaddr *) &address,
-                                    sizeof(address)) == 0) {
-                            magnus_log_cell_fd = fd;
-                        } else {
-                            close(fd);
-                        }
-                    } else {
-                        close(fd);
-                    }
-                }
-            }
-        }
-        if (magnus_log_cell_fd < 0) {
+    if (magnus_cell_client_enabled(&magnus_log_cell)) {
+        /* Send-only cell: no epoll registration, replies never read.
+         * Partial sends keep the existing drop-and-count policy, so
+         * this path uses the raw fd instead of
+         * magnus_cell_client_send()'s all-or-failure rule. */
+        (void) magnus_cell_client_connect(&magnus_log_cell, -1);
+        if (magnus_log_cell.fd < 0) {
             magnus_access_log_dropped_bytes += magnus_access_log_length;
             magnus_access_log_length = 0;
             return;
         }
-        ssize_t sent = send(magnus_log_cell_fd, magnus_access_log_buffer,
+        ssize_t sent = send(magnus_log_cell.fd, magnus_access_log_buffer,
                             magnus_access_log_length,
                             MSG_DONTWAIT | MSG_NOSIGNAL);
         if (sent < 0 || (size_t) sent < magnus_access_log_length) {
             magnus_access_log_dropped_bytes += sent < 0
                 ? magnus_access_log_length
                 : magnus_access_log_length - (size_t) sent;
-            if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                close(magnus_log_cell_fd);
-                magnus_log_cell_fd = -1;
-            }
+            if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+                magnus_cell_client_close(&magnus_log_cell, -1);
         }
         magnus_access_log_length = 0;
         return;
@@ -9932,8 +9883,8 @@ magnus_build_metrics(char *out, size_t out_capacity)
         (unsigned long long) magnus_bytes_sent,
         (unsigned long long) magnus_rate_limited_total,
         (unsigned long long) magnus_access_log_dropped_bytes,
-        (unsigned long long) magnus_dns_cell_failures,
-        (unsigned long long) magnus_health_cell_failures,
+        (unsigned long long) magnus_dns_cell.failures,
+        (unsigned long long) magnus_health_cell.failures,
         magnus_cluster.count, healthy,
         magnus_quic_retry_total(), magnus_quic_migration_total());
     for (size_t index = 0; index < magnus_cluster.count
@@ -14015,12 +13966,8 @@ magnus_health_handle_probe(int epoll_fd, magnus_cluster_t *cluster,
 static void
 magnus_health_cell_close(void)
 {
-    if (magnus_health_cell_fd < 0) return;
-    if (magnus_global_epoll_fd >= 0)
-        epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_DEL,
-                  magnus_health_cell_fd, NULL);
-    close(magnus_health_cell_fd);
-    magnus_health_cell_fd = -1;
+    if (magnus_health_cell.fd < 0) return;
+    magnus_cell_client_close(&magnus_health_cell, magnus_global_epoll_fd);
     /* In-flight probes on the dead connection will never be answered:
      * clear pending without applying any result (state freezes) and
      * let the next tick re-dispatch to the respawned cell. */
@@ -14040,31 +13987,8 @@ magnus_health_cell_close(void)
 static bool
 magnus_health_cell_connect(void)
 {
-    struct sockaddr_un address = {0};
-    time_t now = time(NULL);
-    int fd;
-    if (magnus_health_cell_fd >= 0) return true;
-    if (now == magnus_health_cell_last_connect) return false;
-    magnus_health_cell_last_connect = now;
-    if (strlen(magnus_health_socket_path) >= sizeof(address.sun_path))
-        return false;
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-    address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, magnus_health_socket_path);
-    if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
-        close(fd);
-        return false;
-    }
-    magnus_health_cell_fd = fd;
-    if (magnus_global_epoll_fd >= 0) {
-        struct epoll_event event = { .events = EPOLLIN, .data.fd = fd };
-        if (epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
-            magnus_health_cell_close();
-            return false;
-        }
-    }
-    return true;
+    return magnus_cell_client_connect(&magnus_health_cell,
+                                      magnus_global_epoll_fd);
 }
 
 /* Dispatches one probe to the cell. Returns false when the cell could
@@ -14082,24 +14006,27 @@ magnus_health_cell_dispatch(int cluster_id, magnus_cluster_t *cluster,
     if (inet_pton(AF_INET, cluster->endpoints[index].address, &parsed) != 1)
         return true; /* nothing to probe yet; not a cell failure */
     if (!magnus_health_cell_connect()) {
-        magnus_health_cell_failures++;
+        magnus_health_cell.failures++;
         return false;
     }
     magnus_health_cell_expected_seq[cluster_id][index] =
-        ++magnus_health_cell_seq;
+        ++magnus_health_cell.seq;
     length = snprintf(packet, sizeof(packet),
                       "%llu %d %zu %d %s %u %u %u %s",
-                      (unsigned long long) magnus_health_cell_seq,
+                      (unsigned long long) magnus_health_cell.seq,
                       cluster_id, index, http_mode ? 1 : 0,
                       cluster->endpoints[index].address,
                       cluster->endpoints[index].port,
                       magnus_health_check_timeout_seconds * 1000,
                       http_mode ? magnus_health_check_expected_status : 0,
                       http_mode ? magnus_health_check_path : "-");
-    if (length < 0 || (size_t) length >= sizeof(packet)
-        || send(magnus_health_cell_fd, packet, (size_t) length,
-                MSG_NOSIGNAL) != length) {
-        magnus_health_cell_failures++;
+    if (length < 0 || (size_t) length >= sizeof(packet)) {
+        magnus_health_cell.failures++;
+        magnus_health_cell_close();
+        return false;
+    }
+    if (!magnus_cell_client_send(&magnus_health_cell, packet,
+                                  (size_t) length)) {
         magnus_health_cell_close();
         return false;
     }
@@ -14116,7 +14043,7 @@ magnus_health_cell_readable(void)
 {
     char buffer[256];
     for (;;) {
-        ssize_t received = recv(magnus_health_cell_fd, buffer,
+        ssize_t received = recv(magnus_health_cell.fd, buffer,
                                 sizeof(buffer) - 1, 0);
         unsigned long long seq;
         int cluster_id, ok;
@@ -14125,12 +14052,12 @@ magnus_health_cell_readable(void)
         magnus_cluster_t *cluster;
         if (received < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-            magnus_health_cell_failures++;
+            magnus_health_cell.failures++;
             magnus_health_cell_close();
             return;
         }
         if (received == 0) {
-            magnus_health_cell_failures++;
+            magnus_health_cell.failures++;
             magnus_health_cell_close();
             return;
         }
@@ -14174,7 +14101,7 @@ magnus_health_tick_cluster(int epoll_fd, int cluster_id,
                                                              [index])
                 >= magnus_health_check_timeout_seconds + 2) {
                 magnus_health_cell_pending[cluster_id][index] = false;
-                magnus_health_cell_failures++;
+                magnus_health_cell.failures++;
                 last_probe[index] = now
                     - (time_t) magnus_health_check_interval_seconds + 1;
             }
@@ -14190,7 +14117,7 @@ magnus_health_tick_cluster(int epoll_fd, int cluster_id,
         if ((unsigned) (now - last_probe[index])
             >= magnus_health_check_interval_seconds) {
             last_probe[index] = now;
-            if (magnus_health_socket_path[0] != '\0'
+            if (magnus_cell_client_enabled(&magnus_health_cell)
                 && !(http_mode && cluster->endpoints[index].tls)) {
                 if (!magnus_health_cell_dispatch(cluster_id, cluster,
                                                  index, http_mode, now))
@@ -15845,27 +15772,24 @@ magnus_parse_options(int argc, char **argv)
                 }
                 magnus_ready_fd = (int) value;
             } else if (strcmp(argv[index], "--log-socket") == 0) {
-                if (strlen(argv[index + 1])
-                    >= sizeof(magnus_log_socket_path)) {
+                if (!magnus_cell_client_set_path(&magnus_log_cell,
+                                                 argv[index + 1])) {
                     fprintf(stderr, "magnus: --log-socket: path too long\n");
                     exit(2);
                 }
-                strcpy(magnus_log_socket_path, argv[index + 1]);
             } else if (strcmp(argv[index], "--dns-socket") == 0) {
-                if (strlen(argv[index + 1])
-                    >= sizeof(magnus_dns_socket_path)) {
+                if (!magnus_cell_client_set_path(&magnus_dns_cell,
+                                                 argv[index + 1])) {
                     fprintf(stderr, "magnus: --dns-socket: path too long\n");
                     exit(2);
                 }
-                strcpy(magnus_dns_socket_path, argv[index + 1]);
             } else if (strcmp(argv[index], "--health-socket") == 0) {
-                if (strlen(argv[index + 1])
-                    >= sizeof(magnus_health_socket_path)) {
+                if (!magnus_cell_client_set_path(&magnus_health_cell,
+                                                 argv[index + 1])) {
                     fprintf(stderr,
                             "magnus: --health-socket: path too long\n");
                     exit(2);
                 }
-                strcpy(magnus_health_socket_path, argv[index + 1]);
             } else if (strcmp(argv[index], "--reuseport") == 0) {
                 if (strcmp(argv[index + 1], "on") == 0) {
                     magnus_reuseport = true;
@@ -16404,17 +16328,17 @@ magnus_parse_options(int argc, char **argv)
             if (*end != '\0' || value < 0 || value >= MAGNUS_MAX_FDS) break;
             magnus_ready_fd = (int) value;
         } else if (strcmp(argv[index], "--log-socket") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnus_log_socket_path))
+            if (!magnus_cell_client_set_path(&magnus_log_cell,
+                                             argv[index + 1]))
                 break;
-            strcpy(magnus_log_socket_path, argv[index + 1]);
         } else if (strcmp(argv[index], "--dns-socket") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnus_dns_socket_path))
+            if (!magnus_cell_client_set_path(&magnus_dns_cell,
+                                             argv[index + 1]))
                 break;
-            strcpy(magnus_dns_socket_path, argv[index + 1]);
         } else if (strcmp(argv[index], "--health-socket") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnus_health_socket_path))
+            if (!magnus_cell_client_set_path(&magnus_health_cell,
+                                             argv[index + 1]))
                 break;
-            strcpy(magnus_health_socket_path, argv[index + 1]);
         } else if (strcmp(argv[index], "--reuseport") == 0) {
             if (strcmp(argv[index + 1], "on") == 0) {
                 magnus_reuseport = true;
@@ -16759,13 +16683,14 @@ main(int argc, char **argv)
      * before option parsing, whose --config handling kicks off the
      * first resolution immediately. */
     for (int index = 1; index + 1 < argc; index++) {
-        if (strcmp(argv[index], "--dns-socket") == 0
-            && strlen(argv[index + 1]) < sizeof(magnus_dns_socket_path))
-            strcpy(magnus_dns_socket_path, argv[index + 1]);
+        if (strcmp(argv[index], "--dns-socket") == 0)
+            (void) magnus_cell_client_set_path(&magnus_dns_cell,
+                                               argv[index + 1]);
     }
-    magnus_dns_eventfd = magnus_dns_socket_path[0] != '\0'
+    magnus_dns_eventfd = magnus_cell_client_enabled(&magnus_dns_cell)
         ? -1 : magnus_dns_start();
-    if (magnus_dns_socket_path[0] == '\0' && magnus_dns_eventfd < 0) {
+    if (!magnus_cell_client_enabled(&magnus_dns_cell)
+        && magnus_dns_eventfd < 0) {
         fprintf(stderr, "magnus: dns: resolver unavailable (%s); hostname "
                         "upstreams will not resolve\n", strerror(errno));
     }
@@ -16827,10 +16752,10 @@ main(int argc, char **argv)
         close(listener);
         return 1;
     }
-    if (magnus_dns_cell_fd >= 0) {
+    if (magnus_dns_cell.fd >= 0) {
         struct epoll_event dns_event = { .events = EPOLLIN,
-                                         .data.fd = magnus_dns_cell_fd };
-        if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_dns_cell_fd,
+                                         .data.fd = magnus_dns_cell.fd };
+        if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_dns_cell.fd,
                       &dns_event) < 0) {
             perror("magnus: dns cell: epoll_ctl");
             magnus_dns_cell_close();
@@ -16842,7 +16767,6 @@ main(int argc, char **argv)
         if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_dns_eventfd,
                       &dns_event) < 0) {
             perror("magnus: dns: epoll_ctl");
-            magnus_dns_cell_close();
     magnus_dns_stop();
             magnus_dns_eventfd = -1;
         }
@@ -17064,11 +16988,11 @@ main(int argc, char **argv)
                 magnus_dns_drain_results(magnus_dns_apply_result, NULL);
                 continue;
             }
-            if (magnus_dns_cell_fd >= 0 && fd == magnus_dns_cell_fd) {
+            if (magnus_dns_cell.fd >= 0 && fd == magnus_dns_cell.fd) {
                 magnus_dns_cell_readable();
                 continue;
             }
-            if (magnus_health_cell_fd >= 0 && fd == magnus_health_cell_fd) {
+            if (magnus_health_cell.fd >= 0 && fd == magnus_health_cell.fd) {
                 magnus_health_cell_readable();
                 continue;
             }

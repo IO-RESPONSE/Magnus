@@ -396,18 +396,38 @@ python3 -m http.server "$health_backend_port" --bind 127.0.0.1 \
   --directory "$work/root-v2" >/dev/null 2>&1 &
 health_backend_pid=$!
 health_staged="$work/health-staged.conf"
-printf 'port = %s\nroot = %s\nupstream = 127.0.0.1:%s:1\nhealth_check_interval_seconds = 1\nhealth_check_timeout_seconds = 1\nhealth_check_failure_threshold = 1\n' \
-  "$port" "$work/root-v2" "$health_backend_port" > "$health_staged"
+# grpc_upstream on the same backend exercises the mode-0 (TCP-connect)
+# probe through the cell: it sends "-" as the path field, which the
+# cell once rejected outright, answering ok=0 and marking every
+# gRPC/stream endpoint permanently false-unhealthy under magnusd.
+printf 'port = %s\nroot = %s\nupstream = 127.0.0.1:%s:1\ngrpc_upstream = 127.0.0.1:%s\nhealth_check_interval_seconds = 1\nhealth_check_timeout_seconds = 1\nhealth_check_failure_threshold = 1\n' \
+  "$port" "$work/root-v2" "$health_backend_port" "$health_backend_port" > "$health_staged"
 ctl reload --config "$config" "$health_staged" | grep -q '^OK '
 health_healthy() {
   curl --fail --silent "http://127.0.0.1:$port/metrics" \
     | sed -n 's/^magnus_upstream_healthy{endpoint="127\.0\.0\.1:'"$health_backend_port"'"} //p'
+}
+grpc_health_healthy() {
+  curl --fail --silent "http://127.0.0.1:$port/metrics" \
+    | sed -n 's/^magnus_grpc_upstream_healthy{endpoint="127\.0\.0\.1:'"$health_backend_port"'"} //p'
 }
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
   [ "$(health_healthy)" = 1 ] && break
   sleep 1
 done
 test "$(health_healthy)" = 1
+# Mode-0 probe through the cell must also see the live backend as
+# healthy (regression: it once answered ok=0 for every such probe).
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$(grpc_health_healthy)" = 1 ] && break
+  sleep 1
+done
+test "$(grpc_health_healthy)" = 1
+# Cell sockets are capabilities (health connects/GETs on request):
+# same-uid only, never umask-default.
+for cell_suffix in log dns health; do
+  test "$(stat -c %a "$socket.$cell_suffix")" = 700
+done
 status_health=$(ctl status)
 health_cell_pid=$(printf '%s' "$status_health" | sed -n 's/.*health_cell=\([0-9]*\).*/\1/p')
 test -n "$health_cell_pid"
@@ -420,6 +440,11 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 test "$(health_healthy)" = 0
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$(grpc_health_healthy)" = 0 ] && break
+  sleep 1
+done
+test "$(grpc_health_healthy)" = 0
 # Backend returns: probe recovers it to 1.
 python3 -m http.server "$health_backend_port" --bind 127.0.0.1 \
   --directory "$work/root-v2" >/dev/null 2>&1 &

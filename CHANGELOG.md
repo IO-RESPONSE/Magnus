@@ -1,5 +1,87 @@
 # Changelog
 
+## 2.13.1
+
+### Fixed
+
+- **Health cell rejected every mode-0 (TCP-connect) probe.** magnus
+  sends `-` as the path field for the gRPC/stream clusters, but the
+  cell validated `path[0] == '/'` regardless of mode and answered a
+  well-formed `ok=0`, which magnus applied as a real probe failure:
+  under magnusd every gRPC/stream endpoint was permanently
+  false-unhealthy (cooldowns, rotation churn, gauge stuck at 0) while
+  standalone probing was correct. The path rule now applies to
+  mode 1 only, and a validation failure drops silently (endpoint
+  state freezes) like the full-table and `socket()` paths already
+  did -- it can only mean a magnus/cell expectation mismatch, never
+  that the endpoint is down. The control-plane test now runs a
+  `grpc_upstream` endpoint through the cell (healthy 1 -> backend
+  death 0 -> recovery) so this path cannot regress untested again.
+- **Cell sockets are now `chmod 0700` before listen.** They were
+  created `0777 & ~umask`, so any local user could connect: the
+  health cell would TCP-connect/HTTP-GET a caller-named IPv4
+  endpoint with magnusd's privileges (port-scan/SSRF oracle, probe
+  table exhaustion), and the log/DNS cells took caller input the
+  same way. magnus and its cells are spawned by one magnusd under
+  one uid, so same-uid-only costs nothing.
+- **Health-cell probe slot recycling could report a false healthy.**
+  The stale-`revents` guard compared fd numbers, but a slot freed
+  and reallocated during client handling commonly reuses the exact
+  fd number just freed, so a still-connecting mode-0 probe could be
+  advanced on the previous probe's readiness and read `SO_ERROR==0`
+  as success. Slots now carry a generation bumped on allocation and
+  the poll snapshot must match it.
+- **Health-cell timeout clamp matched the config range.** The cell
+  clamped probe timeouts to 30 s while config allows 1..3600 s, so a
+  slower-but-healthy backend configured above 30 s got an `ok=0`
+  inside magnus's own grace window. The clamp is now 3600 s. The
+  probe table also grew 64 -> 128 (two overlapping magnus
+  generations during an upgrade routinely hold 96 probes), and a
+  truncated probe request now drops silently instead of sending
+  nothing and reporting the silence as failure.
+
+## 2.13.0
+
+### Changed
+
+- **Common cell API extracted (honeycomb phase 3).** The log, DNS and
+  health cells shared one wire shape -- a text packet per message over
+  a Unix SOCK_SEQPACKET socket, a non-blocking client reconnecting on
+  a 1-second throttle, a sequence number discarding late replies, a
+  failure counter -- but each had hand-rolled its own copy of that
+  transport in magnus.c, and each cell main in magnusd.c had its own
+  bind/listen/accept table. That shared transport now lives in
+  src/magnus_cell.{h,c} (`magnus_cell_client_t` plus
+  connect/close/send on the magnus side, listen/accept on the cell
+  side), linked by both binaries. Per-cell policy deliberately stayed
+  put: what pending state a dead cell clears, whether failure drops
+  bytes (log), keeps the last address (DNS) or freezes endpoint state
+  (health), and the log cell's partial-send accounting are unchanged,
+  as are every wire format, metric name and status field. New
+  tests/test-cell.c covers path bounds, the reconnect throttle,
+  epoll registration, one packet each way and the accept table-full
+  rule; the existing control-plane acceptance tests (kill -9 each
+  cell mid-traffic) cover the policies end to end.
+- **Cell supervision hardening from the same review.** magnusd now
+  refuses a `--socket` path whose derived cell paths would exceed
+  `sockaddr_un.sun_path` (108 bytes) instead of respawning a cell
+  that can never bind, and cell respawns back off to one attempt per
+  second so an instantly-exiting cell cannot fork-storm via SIGCHLD
+  wakeups. Startup failure paths stop already-spawned cells instead
+  of orphaning them. The client reconnect throttle is monotonic
+  milliseconds (was whole wall-clock seconds), cell `accept` uses
+  `accept4(SOCK_CLOEXEC)`, a stale socket file is unlinked only when
+  it really is a socket, and DNS-cell recv failures now increment
+  `magnus_dns_cell_failures_total` like the health cell already did.
+- **test-core gRPC flake root-caused and fixed (test-only).** The
+  intermittent `grpc-status` trailer failure was curl 7.76.1 dropping
+  trailers from `--dump-header` output when the final HEADERS frame
+  arrived in a separate recv from the DATA payload -- an LD_PRELOAD
+  recv trace showed the correct `grpc-status: 0` frame on the wire in
+  30/30 runs, in the dump only when coalesced. That check now speaks
+  raw HTTP/2 frames and HPACK-decodes them via the system libnghttp2,
+  asserting what magnus actually sent.
+
 ## 2.12.0
 
 ### Added

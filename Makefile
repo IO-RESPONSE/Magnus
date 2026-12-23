@@ -28,6 +28,7 @@ LDLIBS ?= -lssl -lcrypto -lpthread -lnghttp2 -lz -lzstd -lbrotlienc \
           -lbrotlicommon -lngtcp2 -lngtcp2_crypto_ossl -lnghttp3
 
 SOURCES := src/magnus.c src/magnus_base64.c src/magnus_cache.c \
+           src/magnus_cell.c \
            src/magnus_compression.c \
            src/magnus_config.c src/magnus_dns.c src/magnus_fastcgi.c \
            src/magnus_h2.c \
@@ -92,10 +93,12 @@ build/%.o: src/%.c
 # built once to generate a first .d.
 -include $(OBJECTS:.o=.d)
 
-build/magnusd: src/magnusd.c src/magnus_config.c src/magnus_config.h \
+build/magnusd: src/magnusd.c src/magnus_cell.c src/magnus_cell.h \
+		src/magnus_config.c src/magnus_config.h \
 		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusd.c src/magnus_config.c \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusd.c src/magnus_cell.c \
+		src/magnus_config.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
@@ -104,7 +107,7 @@ build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusctl.c src/magnus_config.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
-test: all build/test-http build/test-policy build/test-proxy build/test-config \
+test: all build/test-cell build/test-http build/test-policy build/test-proxy build/test-config \
 		build/test-route build/test-dns build/test-ws build/test-h2 \
 		build/test-base64 build/test-compression build/test-realip \
 		build/test-cache build/test-sni build/test-fastcgi build/test-scgi \
@@ -113,6 +116,7 @@ test: all build/test-http build/test-policy build/test-proxy build/test-config \
 		build/fuzz-http build/fuzz-route build/fuzz-ws build/fuzz-h2 \
 		build/fuzz-base64 build/fuzz-compression build/fuzz-realip \
 		build/fuzz-sni build/fuzz-fastcgi build/fuzz-scgi build/fuzz-uwsgi
+	./build/test-cell
 	./build/test-http
 	./build/test-policy
 	./build/test-proxy
@@ -142,6 +146,10 @@ test: all build/test-http build/test-policy build/test-proxy build/test-config \
 	./build/fuzz-uwsgi
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
+
+build/test-cell: tests/test-cell.c src/magnus_cell.c src/magnus_cell.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-cell.c src/magnus_cell.c -o $@
 
 build/test-http: tests/test-http.c src/magnus_http.c src/magnus_http.h
 	mkdir -p build

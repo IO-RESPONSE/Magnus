@@ -2653,14 +2653,123 @@ for attempt in 1 2 3 4 5; do
   sleep 1
 done
 
-grpc_headers="$web_root/grpc.headers"
-grpc_body="$web_root/grpc.body"
-curl --http2-prior-knowledge --silent -X POST --dump-header "$grpc_headers" \
-  --output "$grpc_body" "http://127.0.0.1:$port_grpc/echo.Echo/SayHello"
-grep -qi '^HTTP/2 200' "$grpc_headers"
-grep -qi '^content-type: application/grpc' "$grpc_headers"
-grep -qi '^grpc-status: 0' "$grpc_headers"
-printf '\000\000\000\000\025fake-upstream-payload' | cmp - "$grpc_body"
+# Raw H2 frame check instead of curl --dump-header: curl 7.76.1 drops
+# trailers from its header dump when the final HEADERS frame arrives
+# in a separate recv from the DATA payload (verified with an
+# LD_PRELOAD recv trace: the grpc-status: 0 HEADERS frame was on the
+# wire in 30/30 runs, present in the dump only when coalesced), which
+# made this section flaky under full-suite scheduling. Decoding the
+# frames directly (HPACK via the system libnghttp2 Magnus already
+# links) asserts what magnus actually sent.
+python3 - "$port_grpc" <<'PYEOF'
+import socket
+import sys
+import ctypes as c
+from ctypes.util import find_library
+
+port = int(sys.argv[1])
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+
+def hpack_string(s):
+    b = s.encode() if isinstance(s, str) else s
+    assert len(b) < 127
+    return bytes([len(b)]) + b
+
+
+def hpack_literal_new_name(name, value):
+    return b"\x00" + hpack_string(name) + hpack_string(value)
+
+
+def build_headers_block(pairs):
+    return b"".join(hpack_literal_new_name(k, v) for k, v in pairs)
+
+
+def frame(frame_type, flags, stream_id, payload=b""):
+    length = len(payload)
+    header = bytes([(length >> 16) & 0xff, (length >> 8) & 0xff, length & 0xff,
+                     frame_type, flags]) + stream_id.to_bytes(4, "big")
+    return header + payload
+
+
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(PREFACE)
+s.sendall(frame(0x4, 0x0, 0))  # client SETTINGS (empty)
+req_headers = build_headers_block([
+    (":method", "POST"), (":scheme", "http"), (":authority", "x"),
+    (":path", "/echo.Echo/SayHello"),
+])
+s.sendall(frame(0x1, 0x4 | 0x1, 1, req_headers))  # END_HEADERS|END_STREAM, no body
+
+
+class NV(c.Structure):
+    _fields_ = [("name", c.c_void_p), ("value", c.c_void_p),
+                ("namelen", c.c_size_t), ("valuelen", c.c_size_t),
+                ("flags", c.c_uint8)]
+
+
+def exact(n):
+    data = bytearray()
+    while len(data) < n:
+        part = s.recv(n - len(data))
+        if not part:
+            raise EOFError("missing END_STREAM")
+        data.extend(part)
+    return bytes(data)
+
+
+def decode(block):
+    fields = []
+    while True:
+        nv, flags = NV(), c.c_int()
+        n = lib.nghttp2_hd_inflate_hd2(ctx, c.byref(nv), c.byref(flags),
+                                       block, c.c_size_t(len(block)), 1)
+        assert n >= 0, n
+        block = block[n:]
+        if flags.value & 2:  # EMIT
+            fields.append((c.string_at(nv.name, nv.namelen),
+                           c.string_at(nv.value, nv.valuelen)))
+        if flags.value & 1:  # FINAL
+            assert not block
+            lib.nghttp2_hd_inflate_end_headers(ctx)
+            return fields
+        assert n or flags.value
+
+
+lib = c.CDLL(find_library("nghttp2") or "libnghttp2.so.14")
+lib.nghttp2_hd_inflate_hd2.restype = c.c_ssize_t
+ctx = c.c_void_p()
+if lib.nghttp2_hd_inflate_new(c.byref(ctx)) != 0:
+    raise RuntimeError("HPACK initialization failed")
+headers, body = [], bytearray()
+try:
+    while True:
+        h = exact(9)
+        payload = exact(int.from_bytes(h[:3], "big"))
+        kind, flags = h[3:5]
+        sid = int.from_bytes(h[5:], "big") & 0x7fffffff
+        if kind == 4 and not flags & 1:
+            s.sendall(frame(4, 1, 0))
+        assert kind not in (3, 7), (kind, payload)
+        if sid != 1 or kind == 8:
+            continue
+        if kind == 1:
+            assert flags in (4, 5), flags
+            headers.append(decode(payload))
+        else:
+            assert kind == 0 and flags == 0 and len(headers) == 1
+            body.extend(payload)
+        if flags & 1:
+            break
+    initial, trailers = headers
+    assert (b":status", b"200") in initial, initial
+    assert (b"content-type", b"application/grpc") in initial, initial
+    assert [v for k, v in trailers if k == b"grpc-status"] == [b"0"], trailers
+    assert body == bytes([0, 0, 0, 0, 21]) + b"fake-upstream-payload", body
+finally:
+    lib.nghttp2_hd_inflate_del(ctx)
+    s.close()
+PYEOF
 
 # HTTP/1.1 against the same action=grpc route: an explicit error, never
 # silently mis-served as static/proxy.
