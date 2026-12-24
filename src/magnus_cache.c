@@ -1,4 +1,5 @@
 #include "magnus_cache.h"
+#include "magnus_http.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -211,11 +212,89 @@ magnus_cache_claim_slot(void)
     return NULL;
 }
 
-magnus_cache_entry_t *
-magnus_cache_lookup(const char *host, const char *target)
+bool
+magnus_cache_normalize_key(const char *host, const char *target,
+                           char *out_host, size_t out_host_capacity,
+                           char *out_target, size_t out_target_capacity)
 {
-    uint64_t hash = magnus_cache_hash(host, target);
-    magnus_cache_entry_t *entry = magnus_cache_find(host, target, hash);
+    char raw_path[MAGNUS_HTTP_NORMALIZED_MAX];
+    char norm_path[MAGNUS_HTTP_NORMALIZED_MAX];
+    size_t host_len;
+    size_t raw_path_len;
+    const char *raw_query;
+    size_t raw_query_len;
+    size_t norm_path_len;
+    bool path_has_qmark;
+    size_t total_len;
+    size_t pos;
+
+    if (host == NULL || target == NULL || out_host == NULL
+        || out_target == NULL || out_host_capacity == 0
+        || out_target_capacity < 2)
+        return false;
+
+    /* Host normalization: ASCII case-folding to lowercase only; any
+     * explicit port suffix is kept verbatim to stay consistent with
+     * MAGNUS_ROUTE_MATCH_HOST (strcasecmp) and preserve port-specific
+     * upstream semantics. */
+    host_len = strlen(host);
+    if (host_len >= out_host_capacity) return false;
+    for (size_t i = 0; i < host_len; i++) {
+        unsigned char c = (unsigned char) host[i];
+        if (c < 0x20 || c == 0x7f) return false;
+        out_host[i] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : (char) c;
+    }
+    out_host[host_len] = '\0';
+
+    /* Split at the raw '?' boundary so only the path portion enters
+     * magnus_http_normalize_target() (single-pass percent-decode,
+     * duplicate '/' merge, "."/".." resolution, trailing '/' preserved)
+     * while the query string rides along verbatim and undecoded.
+     * Double-encoded sequences like "%252e%252e" are decoded strictly
+     * once to "%2e%2e" and stay literal in the key rather than
+     * collapsing into a parent path. */
+    raw_path_len = strcspn(target, "?");
+    if (raw_path_len == 0 || raw_path_len >= sizeof(raw_path)) return false;
+    raw_query = target + raw_path_len;
+    raw_query_len = strlen(raw_query);
+    for (size_t i = 0; i < raw_query_len; i++) {
+        unsigned char c = (unsigned char) raw_query[i];
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+
+    memcpy(raw_path, target, raw_path_len);
+    raw_path[raw_path_len] = '\0';
+    if (!magnus_http_normalize_target(raw_path, norm_path, sizeof(norm_path)))
+        return false;
+
+    /* If the normalized path itself contains '?' (from a decoded %3F),
+     * append 0x1F (unit separator, forbidden in both valid paths and
+     * queries) right after the path so "/a%3Fb" ("/a?b\x1f") cannot
+     * collide with "/a?b" ("/a?b"), nor "/a%3Fb?c=1" with "/a?b?c=1". */
+    norm_path_len = strlen(norm_path);
+    path_has_qmark = memchr(norm_path, '?', norm_path_len) != NULL;
+    total_len = norm_path_len + (path_has_qmark ? 1 : 0) + raw_query_len;
+    if (total_len >= out_target_capacity) return false;
+
+    memcpy(out_target, norm_path, norm_path_len);
+    pos = norm_path_len;
+    if (path_has_qmark) out_target[pos++] = '\x1f';
+    if (raw_query_len > 0) {
+        memcpy(out_target + pos, raw_query, raw_query_len);
+        pos += raw_query_len;
+    }
+    out_target[pos] = '\0';
+    return true;
+}
+
+magnus_cache_entry_t *
+magnus_cache_lookup_normalized(const char *host, const char *target)
+{
+    uint64_t hash;
+    magnus_cache_entry_t *entry;
+    if (host == NULL || target == NULL) return NULL;
+    hash = magnus_cache_hash(host, target);
+    entry = magnus_cache_find(host, target, hash);
     if (entry == NULL) {
         magnus_cache_misses++;
         return NULL;
@@ -224,6 +303,17 @@ magnus_cache_lookup(const char *host, const char *target)
     magnus_cache_lru_unlink(entry);
     magnus_cache_lru_push_front(entry);
     return entry;
+}
+
+magnus_cache_entry_t *
+magnus_cache_lookup(const char *host, const char *target)
+{
+    char norm_host[256];
+    char norm_target[256];
+    if (!magnus_cache_normalize_key(host, target, norm_host, sizeof(norm_host),
+                                    norm_target, sizeof(norm_target)))
+        return NULL;
+    return magnus_cache_lookup_normalized(norm_host, norm_target);
 }
 
 bool
@@ -306,11 +396,12 @@ magnus_cache_strip_content_length(const char *in, size_t in_length,
 }
 
 void
-magnus_cache_store(const char *host, const char *target, unsigned status,
-                   const char *headers_block, size_t headers_block_length,
-                   const char *body, size_t body_length, const char *etag,
-                   const char *last_modified,
-                   const magnus_cache_freshness_t *freshness)
+magnus_cache_store_normalized(const char *host, const char *target,
+                              unsigned status, const char *headers_block,
+                              size_t headers_block_length, const char *body,
+                              size_t body_length, const char *etag,
+                              const char *last_modified,
+                              const magnus_cache_freshness_t *freshness)
 {
     uint64_t hash;
     magnus_cache_entry_t *entry;
@@ -319,7 +410,9 @@ magnus_cache_store(const char *host, const char *target, unsigned status,
     char *body_copy = NULL;
     size_t total_bytes;
 
-    if (!freshness->cacheable) return;
+    if (host == NULL || target == NULL || freshness == NULL
+        || !freshness->cacheable)
+        return;
     if (strlen(host) >= sizeof(entry->host)
         || strlen(target) >= sizeof(entry->target))
         return;
@@ -391,6 +484,24 @@ magnus_cache_store(const char *host, const char *target, unsigned status,
     entry->expires_at_ms = freshness->expires_at_ms;
     magnus_cache_used_bytes += headers_copy_length + body_length;
     magnus_cache_lru_push_front(entry);
+}
+
+void
+magnus_cache_store(const char *host, const char *target, unsigned status,
+                   const char *headers_block, size_t headers_block_length,
+                   const char *body, size_t body_length, const char *etag,
+                   const char *last_modified,
+                   const magnus_cache_freshness_t *freshness)
+{
+    char norm_host[256];
+    char norm_target[256];
+    if (freshness == NULL || !freshness->cacheable) return;
+    if (!magnus_cache_normalize_key(host, target, norm_host, sizeof(norm_host),
+                                    norm_target, sizeof(norm_target)))
+        return;
+    magnus_cache_store_normalized(norm_host, norm_target, status, headers_block,
+                                  headers_block_length, body, body_length, etag,
+                                  last_modified, freshness);
 }
 
 void
@@ -492,8 +603,9 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
             char *end;
             long parsed = strtol(cursor + 8, &end, 10);
             if (end != cursor + 8) {
+                if (!*has_max_age || parsed < *max_age_seconds)
+                    *max_age_seconds = parsed;
                 *has_max_age = true;
-                *max_age_seconds = parsed;
             }
         }
         cursor += remaining;
@@ -545,15 +657,26 @@ magnus_cache_parse_http_date(const char *value, time_t *out)
 static bool
 magnus_cache_vary_ok(const char *vary)
 {
-    const char *start;
-    const char *end;
+    const char *cursor;
     if (vary == NULL || vary[0] == '\0') return true;
-    start = vary;
-    while (*start == ' ' || *start == '\t') start++;
-    end = start + strlen(start);
-    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
-    return (size_t) (end - start) == strlen("accept-encoding")
-        && strncasecmp(start, "accept-encoding", (size_t) (end - start)) == 0;
+    cursor = vary;
+    while (*cursor != '\0') {
+        const char *start;
+        const char *end;
+        const char *comma;
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == ',') cursor++;
+        if (*cursor == '\0') break;
+        comma = strchr(cursor, ',');
+        start = cursor;
+        end = comma != NULL ? comma : cursor + strlen(cursor);
+        cursor = end;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t) (end - start) != strlen("accept-encoding")
+            || strncasecmp(start, "accept-encoding",
+                           (size_t) (end - start)) != 0)
+            return false;
+    }
+    return true;
 }
 
 void

@@ -24,7 +24,11 @@
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
 
 /* Document root fd (O_DIRECTORY), or -1 if no root is configured. */
 extern int magnus_root_fd;
@@ -57,6 +61,11 @@ const char *magnus_content_type(const char *path);
  * regardless, since that is what a load balancer on the public port
  * needs to reach. */
 extern bool magnus_admin_enabled;
+
+/* Shared buffer size for rendering /metrics across HTTP/1.1, HTTP/2,
+ * and HTTP/3 (cycle2031 F-13): kept in magnus_static.h so magnus.c and
+ * magnus_quic.c cannot drift out of sync if the budget changes. */
+#define MAGNUS_METRICS_BUFFER 16384
 
 /* Renders the current Prometheus text-format /metrics body into `out`
  * (NUL-terminated, truncated rather than overflowed if it doesn't
@@ -165,5 +174,39 @@ int magnus_pool_checkout(size_t endpoint_index, unsigned *out_requests_served,
                          SSL **out_tls);
 void magnus_pool_checkin(size_t endpoint_index, int fd,
                          unsigned requests_served, SSL *tls);
+
+/* Shared operational state & helpers exposed for HTTP/3 parity
+ * (magnus_quic.c): drain flag, shared per-client-IP rate-limit bucket,
+ * request ID + access-log/metrics recording, and TLS-upstream I/O so
+ * HTTP/3 enforces the exact same admission, observability, and TLS-
+ * upstream rules as HTTP/1.1 and HTTP/2 without duplicating state. */
+bool magnus_is_draining(void);
+bool magnus_rate_allow_client(struct in_addr address, time_t now);
+void magnus_generate_request_id(char out[33]);
+void magnus_record_request_result(const char *request_id,
+                                  struct in_addr client_address,
+                                  const char *method, const char *target,
+                                  unsigned status, double latency_ms);
+
+SSL *magnus_upstream_tls_new(size_t endpoint_index, const char *address,
+                             int fd);
+int magnus_upstream_tls_handshake(int epoll_fd, int fd, SSL *tls);
+ssize_t magnus_upstream_socket_read(int fd, SSL *tls, void *buffer,
+                                    size_t length);
+ssize_t magnus_upstream_socket_write(int fd, SSL *tls, const void *buffer,
+                                     size_t length);
+
+/* Upstream epoll event fatality predicate shared across every upstream
+ * path (H1 proxy, WebSocket relay, H2 proxy, gRPC, FastCGI, SCGI,
+ * uwsgi, and H3 proxy): EPOLLERR is always fatal, while EPOLLHUP is
+ * fatal only once EPOLLIN is absent so buffered response bytes (e.g.
+ * clean close-delimited SCGI/uwsgi/HTTP responses where the peer wrote
+ * and immediately closed) are drained before treating hangup as error. */
+static inline bool
+magnus_upstream_event_fatal(uint32_t flags)
+{
+    return (flags & EPOLLERR) != 0
+        || ((flags & EPOLLHUP) != 0 && (flags & EPOLLIN) == 0);
+}
 
 #endif

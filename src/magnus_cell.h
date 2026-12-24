@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 /* Same bound as MAGNUS_CONFIG_PATH_MAX: cell socket paths derive
  * from the control socket path, so they must fit wherever that
@@ -46,13 +47,41 @@ bool magnus_cell_client_set_path(magnus_cell_client_t *client,
 
 bool magnus_cell_client_enabled(const magnus_cell_client_t *client);
 
+/* True when `fd` is a connected AF_UNIX socket whose kernel-reported
+ * SO_PEERCRED belongs to a live peer process (pid > 0) with effective
+ * UID `expected_uid`. Shared by both halves of the cell transport
+ * (magnus_cell_accept() on the cell side and
+ * magnus_cell_client_connect() on the worker side) for mutual same-UID
+ * authentication (cycle2031 F-14). */
+bool magnus_cell_peer_matches_uid(int fd, uid_t expected_uid);
+
 /* Connects if not already connected, at most one attempt per
- * second. When `epoll_fd` >= 0 the connected socket is registered
- * for EPOLLIN with data.fd == the socket fd (the dispatch the
- * magnus event loop already keys on); pass -1 for a send-only cell
- * (log) that never reads replies. Returns true when connected. */
+ * second, verifying the listening cell's SO_PEERCRED UID matches
+ * geteuid() (mutual authentication). When `epoll_fd` >= 0 the connected
+ * socket is registered for EPOLLIN with a tag decoded by
+ * magnus_ep_live_fd(); pass -1 for a
+ * send-only cell (log) that never reads replies. Returns true when
+ * connected.
+ *
+ * When the client is already connected the peer UID is re-verified; a
+ * re-verification failure returns false AND closes the connection, so
+ * the next call (once the throttle second passes) reconnects. The
+ * alternative -- reporting false while keeping the unverifiable fd --
+ * made every later call take the same branch forever, i.e. a permanent
+ * wedge (cycle0431 M-2). Unlike magnus_cell_client_send() below, a
+ * connect that reports failure hands out no connection, so closing
+ * here cannot skip a caller's pending policy; callers that keep
+ * pending state still clear it on their own `false` branch. */
 bool magnus_cell_client_connect(magnus_cell_client_t *client,
                                 int epoll_fd);
+
+/* Same as magnus_cell_client_connect(), verifying the peer's
+ * SO_PEERCRED UID against `expected_uid` instead of geteuid(). Exposed
+ * so unit tests running under a single unprivileged UID can exercise
+ * the server-UID mismatch rejection path directly against a real Unix
+ * listener. */
+bool magnus_cell_client_connect_uid(magnus_cell_client_t *client,
+                                    int epoll_fd, uid_t expected_uid);
 
 /* Deregisters (when epoll_fd >= 0) and closes the connection.
  * Deliberately does not touch seq/failures/path, and does not
@@ -66,19 +95,86 @@ void magnus_cell_client_close(magnus_cell_client_t *client,
 bool magnus_cell_client_send(magnus_cell_client_t *client,
                              const void *packet, size_t length);
 
-/* Cell side: binds and listens on `path` (unlinking any stale
- * socket file first, as a respawned cell must). Returns the
- * listener fd, or -1 with errno set (ENAMETOOLONG when the path
- * cannot fit a sockaddr_un). */
+/* Cell side: binds and listens (non-blocking, CLOEXEC) on `path`
+ * (unlinking any stale socket file first, as a respawned cell must).
+ * Returns the listener fd, or -1 with errno set (ENAMETOOLONG when
+ * the path cannot fit a sockaddr_un). */
 int magnus_cell_listen(const char *path);
+
+/* magnus_cell_accept() outcomes (cycle0831 L-7). A non-negative
+ * return is the fd actually placed in clients[]; the three ways
+ * nothing was placed used to all be a bare -1, which made them
+ * indistinguishable to the caller and so forced every caller to treat
+ * a single rejected or surplus peer as "the listener is drained" --
+ * ending that accept round early and leaving legitimate connections
+ * sitting in the backlog until the next poll(). They are now distinct
+ * negative codes so a caller can keep draining past one bad peer and
+ * can report *why* a peer was turned away. MAGNUS_CELL_ACCEPT_NONE
+ * stays -1 deliberately: it is the only outcome that leaves errno
+ * meaningful (EAGAIN/EWOULDBLOCK on an empty backlog, or whatever
+ * accept4() failed with), matching the errno-style contract every
+ * other function in this header already has. */
+typedef enum {
+    /* accept4() produced no socket at all: an empty backlog
+     * (EAGAIN/EWOULDBLOCK -- the normal end of an accept round) or a
+     * genuine accept4() failure. errno describes which. */
+    MAGNUS_CELL_ACCEPT_NONE = -1,
+    /* A socket was accepted and immediately closed: its SO_PEERCRED
+     * did not report a live process of this effective UID. Nothing
+     * about the client table changed, so the next accept can proceed. */
+    MAGNUS_CELL_ACCEPT_REJECTED = -2,
+    /* A socket was accepted, authenticated, and then closed because
+     * clients[0..max_clients) had no free slot. Also leaves the table
+     * untouched; draining further pending peers is still correct (and
+     * is what stops a full table from re-triggering a level-triggered
+     * poll() in a tight loop). */
+    MAGNUS_CELL_ACCEPT_FULL = -3
+} magnus_cell_accept_t;
 
 /* Cell side: accepts one pending connection and places it in the
  * first free slot of clients[0..max_clients), optionally setting
  * O_NONBLOCK (request/reply cells) or leaving it blocking (the log
  * cell, whose recv may block on a stalled sink by design). When
  * the table is full the accepted socket is closed. Returns the
- * placed fd, or -1 when nothing was placed. */
+ * placed fd (>= 0), or one of the magnus_cell_accept_t codes above. */
 int magnus_cell_accept(int listener, int *clients, size_t max_clients,
                        bool nonblocking);
+
+/* Same as magnus_cell_accept(), authenticating the peer against
+ * `expected_uid` instead of geteuid(). Exposed for the same reason
+ * magnus_cell_client_connect_uid() is: unit tests run under a single
+ * unprivileged UID and would otherwise have no way to reach the
+ * MAGNUS_CELL_ACCEPT_REJECTED path against a real Unix listener. */
+int magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
+                           bool nonblocking, uid_t expected_uid);
+
+/* Upper bound on accept4() calls one magnus_cell_accept_round() makes.
+ * The round must drain past rejected/surplus peers (that is the whole
+ * point) without ever becoming unbounded work: a peer that reconnects
+ * as fast as it is rejected would otherwise keep a cell inside this
+ * function indefinitely, starving its heartbeat and its already-
+ * connected clients. 32 is comfortably above every cell's client-table
+ * size, so a legitimate burst is always drained in one round. */
+#define MAGNUS_CELL_ACCEPT_ROUND_MAX 32
+
+/* Cell side: drains one accept round off `listener`, placing every
+ * acceptable peer into clients[] and continuing past the ones that are
+ * rejected (bad credentials) or surplus (table full) instead of
+ * stopping at the first of them (cycle0831 L-7). Returns the number of
+ * connections actually placed. `cell_name` prefixes the throttled
+ * stderr diagnostic this emits whenever peers were turned away -- at
+ * most one line per wall-clock second, carrying both this round's
+ * counts and the process-cumulative totals, so a rejection burst is
+ * visible without a hostile peer being able to turn the log into its
+ * own amplifier. */
+int magnus_cell_accept_round(const char *cell_name, int listener,
+                             int *clients, size_t max_clients,
+                             bool nonblocking);
+
+/* magnus_cell_accept_round() against `expected_uid`; same test-seam
+ * rationale as magnus_cell_accept_uid(). */
+int magnus_cell_accept_round_uid(const char *cell_name, int listener,
+                                 int *clients, size_t max_clients,
+                                 bool nonblocking, uid_t expected_uid);
 
 #endif

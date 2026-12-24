@@ -3,24 +3,71 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Name of the cookie magnus_http_parse() looks for to carry a client's
  * cluster session-affinity key, and that the gateway issues via Set-Cookie
  * the first time a client arrives without one. */
 #define MAGNUS_AFFINITY_COOKIE_NAME "MAGNUS_AFFINITY"
 
-/* Bounds how many header fields magnus_http_parse() remembers individually
- * (for magnus_http_header_find(), used by route matching -- see
- * magnus_route.h). A header beyond this count is still fully validated as
- * part of parsing but is not retained; MAGNUS_INPUT_LIMIT's 8KiB request
- * cap already bounds how many headers a request can realistically carry,
- * so this is a defensive limit, not an expected-to-bite one. */
-#define MAGNUS_HTTP_MAX_HEADERS 32
+/* Bounds how many header fields a request may carry at all (cycle1031
+ * H-2). This used to bound only how many were *remembered*: a request
+ * with more fields than this was still served, with everything past the
+ * cutoff silently invisible to magnus_http_header_find() -- and so to
+ * route `header:`/`header_prefix:`/`cookie:` matching and to Real-IP
+ * resolution. A configured `action=deny` on a header a client could
+ * simply push past slot 32 was therefore not a deny at all, which is a
+ * fail-*open* limit. Every protocol now rejects the request outright
+ * instead (431 Request Header Fields Too Large on H1/H2/H3 -- see
+ * MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE below), so nothing a client sends
+ * is ever both accepted and unexamined.
+ *
+ * Raised from 32 to 48 at the same time, precisely because the limit
+ * became load-bearing: at 32 it was a number nothing depended on, while
+ * a fail-closed limit is one real traffic now runs into. A current
+ * browser sends roughly 12-20 request fields, and a CDN/load-balancer in
+ * front adds its own handful (`cf-*`, `x-forwarded-*`, `via`, tracing
+ * headers), which lands ordinary traffic in the high twenties; 48 keeps
+ * that comfortably inside the limit while still bounding the per-request
+ * footprint (48 * sizeof(magnus_http_header_t), see the field in
+ * magnus_http_request_t). MAGNUS_INPUT_LIMIT's 8KiB request cap still
+ * bounds HTTP/1.1 independently; HPACK/QPACK on h2/h3 does not, which is
+ * the other half of why this one has to reject rather than drop. */
+#define MAGNUS_HTTP_MAX_HEADERS 48
 
 typedef struct {
     char name[64];
     char value[192];
+    /* True when the field's value was longer than sizeof(value) - 1 and
+     * only that prefix is retained here. Route matching consults it so a
+     * truncated value is never treated as a whole one: an *exact*
+     * (MAGNUS_ROUTE_MATCH_HEADER) comparison against a truncated value
+     * can never be proven, and since a route condition's own value is
+     * itself at most 191 bytes (magnus_route_condition_t::value), a
+     * 191-byte condition would otherwise match the first 191 bytes of a
+     * 300-byte field and let a longer value satisfy a rule written for a
+     * shorter one. A *prefix* (MAGNUS_ROUTE_MATCH_HEADER_PREFIX) match
+     * stays sound on the retained bytes and is still honored.
+     *
+     * The three fields whose whole value this gateway genuinely needs --
+     * Cookie, X-Forwarded-For and Forwarded -- do not rely on this slot
+     * at all; they get their own full-fidelity combined buffers below. */
+    bool value_truncated;
 } magnus_http_header_t;
+
+/* Capacity of the combined X-Forwarded-For / Forwarded buffers below.
+ * An IPv4 hop costs at most 17 bytes in X-Forwarded-For ("255.255.255.255, ")
+ * and around 40 in a Forwarded `for=` element, so this holds roughly 30
+ * XFF hops or 12 Forwarded elements -- far past the 1-5 hops any real
+ * deployment has, and a request that exceeds it is rejected rather than
+ * silently truncated (see MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE). */
+#define MAGNUS_HTTP_FORWARDED_MAX 512
+
+/* Capacity of the combined Cookie buffer below -- deliberately the same
+ * ceiling magnus_http_request_t::proxy_cookie already imposes on the
+ * cookie value this gateway will relay upstream, so route `cookie:`
+ * matching and proxying accept exactly the same requests. */
+#define MAGNUS_HTTP_COOKIE_MAX 2048
 
 typedef struct {
     char method[8];
@@ -35,13 +82,47 @@ typedef struct {
      * header without honoring it would be a framing hazard. */
     bool has_content_length;
     unsigned long content_length;
-    /* Host header's value verbatim (already required/validated non-empty
-     * for HTTP/1.1 -- see host_seen in magnus_http_parse()). */
+    /* The request's effective authority: HTTP/1.1's `Host`, or h2/h3's
+     * `:authority` with their regular `host` field as the fallback. Only
+     * ever written through magnus_http_set_authority(), which is the one
+     * place all three protocols' rules live. */
     char host[256];
+    /* Which of the two spellings magnus_http_set_authority() has already
+     * accepted for this request (cycle1031 H-3). Tracked rather than
+     * inferred from host[] being non-empty, because an *empty* value is
+     * still an occurrence: a second `host` field after an empty first one
+     * is a duplicate, and a request carrying both an empty `:authority`
+     * and a `host` is not a conflict. A repeat of either spelling, or a
+     * `:authority` and a `host` that disagree, is answered 400 on every
+     * protocol -- see magnus_http_set_authority(). */
+    bool host_seen;
+    bool authority_seen;
     /* Every header field, name and value verbatim, up to
-     * MAGNUS_HTTP_MAX_HEADERS -- see magnus_http_header_find(). */
+     * MAGNUS_HTTP_MAX_HEADERS (a request with more is rejected outright,
+     * never truncated to this many) -- see magnus_http_header_find() and
+     * magnus_http_header_next(). */
     magnus_http_header_t headers[MAGNUS_HTTP_MAX_HEADERS];
     size_t header_count;
+    /* Full-fidelity combined values (cycle1031 H-2) for the three fields
+     * whose *whole* value this gateway has to see, independent of both
+     * the 191-byte headers[].value slot and of which occurrence came
+     * first: every same-name occurrence is joined here in wire order,
+     * exactly as RFC 9110 5.3 defines combining a repeated field into one
+     * value -- ", " for the comma-list fields, "; " for Cookie (RFC 6265
+     * 5.4's own separator, and what h2/h3 clients that split their cookie
+     * across several fields expect to be re-joined with).
+     *
+     * Real-IP resolution (magnus_realip_resolve_headers()) walks
+     * `forwarded`/`x_forwarded_for` right-to-left across the whole
+     * combined chain, so neither a hop list spread over several fields
+     * nor one past byte 191 of the first field can hide the real
+     * client -- or, worse, leave a spoofed left-most hop as the only
+     * visible one. Route `cookie:` matching reads `cookie` for the same
+     * reason. All three are populated by magnus_http_collect_field(),
+     * called once per header field by each protocol's own parser. */
+    char forwarded[MAGNUS_HTTP_FORWARDED_MAX];
+    char x_forwarded_for[MAGNUS_HTTP_FORWARDED_MAX];
+    char cookie[MAGNUS_HTTP_COOKIE_MAX];
     char proxy_fields[4096], proxy_cookie[2048];
     bool proxy_invalid, has_auth, has_type, has_cookie;
 } magnus_http_request_t;
@@ -49,12 +130,55 @@ typedef struct {
 void magnus_proxy_field(magnus_http_request_t *, const char *, size_t,
                         const char *, size_t);
 
-/* Case-insensitive lookup of a header's value among the (up to
- * MAGNUS_HTTP_MAX_HEADERS) ones magnus_http_parse() retained. Returns NULL
- * if not present (including if the request had more headers than were
- * retained and this one happened to be past the cutoff). */
+/* Case-insensitive lookup of the *first* occurrence of a header field's
+ * value. Appropriate only where a repeated field is either impossible or
+ * meaningless (`accept-encoding`, `content-type`, `upgrade`, the
+ * WebSocket handshake fields): anything that must see every occurrence
+ * uses magnus_http_header_next() below, or -- for Cookie/X-Forwarded-For/
+ * Forwarded -- the request's own combined buffers. Returns NULL when the
+ * field is absent. */
 const char *magnus_http_header_find(const magnus_http_request_t *request,
                                     const char *name);
+
+/* Iterates every retained field named `name`, in wire order (cycle1031
+ * H-2). `*cursor` must start at 0 and is advanced past the slot returned;
+ * NULL means there are no further occurrences. The whole slot is handed
+ * back rather than just its value so callers can see
+ * magnus_http_header_t::value_truncated:
+ *
+ *   size_t cursor = 0;
+ *   const magnus_http_header_t *field;
+ *   while ((field = magnus_http_header_next(request, "x-debug", &cursor)))
+ *       ...
+ *
+ * Exists because magnus_http_header_find() answering only with the first
+ * occurrence made every route condition built on it bypassable by simply
+ * sending the field twice -- the matcher compared occurrence #1 while
+ * every upstream and application framework downstream of it combines (or
+ * picks the last of) all of them. */
+const magnus_http_header_t *
+magnus_http_header_next(const magnus_http_request_t *request,
+                        const char *name, size_t *cursor);
+
+/* Accumulates one occurrence of a header field into the request's
+ * combined Cookie/X-Forwarded-For/Forwarded buffers (cycle1031 H-2),
+ * joining it to whatever earlier occurrences already landed there. Called
+ * once per field, for every field, by each protocol's own header parser
+ * (magnus_http_parse() for HTTP/1.1, magnus_h2_on_header() for HTTP/2,
+ * magnus_quic_http_recv_header() for HTTP/3) -- a name this function does
+ * not collect is simply a no-op, so callers never have to know the list.
+ *
+ * Returns false -- and latches nothing further -- when the combined value
+ * no longer fits its buffer, or when the value carries a NUL. The caller
+ * must then fail the request closed (431 Request Header Fields Too
+ * Large): silently keeping the prefix that fit is exactly the
+ * truncate-and-serve behavior this mechanism exists to remove, and for
+ * X-Forwarded-For specifically it would drop the right-hand (trustworthy,
+ * proxy-appended) end of the hop chain and leave the left-hand
+ * (client-controlled) end as all Real-IP resolution can see. */
+bool magnus_http_collect_field(magnus_http_request_t *request,
+                               const char *name, size_t name_length,
+                               const char *value, size_t value_length);
 
 /* Finds `name=value` within a `Cookie:` header's value (";"-separated
  * pairs, optional leading space after each ";") and copies `value` into
@@ -69,11 +193,200 @@ bool magnus_http_extract_cookie(const char *value, size_t value_length,
                                 const char *name, char *out,
                                 size_t out_capacity);
 
+/* Upper bound on what magnus_http_normalize_target() writes (including
+ * the NUL): a request target is itself capped at sizeof(((
+ * magnus_http_request_t *) 0)->target) == 256 bytes on every protocol
+ * (HTTP/1.1 rejects longer with 414; h2/h3 set their own path_overflow
+ * flags), and normalization only ever *shrinks* the path portion
+ * (percent-escapes collapse 3 bytes to 1, duplicate separators and
+ * "."/".." segments disappear) while copying the query string through
+ * verbatim -- so 512 is comfortable headroom rather than a tight fit,
+ * and callers can size one stack buffer with it and never check again. */
+#define MAGNUS_HTTP_NORMALIZED_MAX 512
+
+/* True if `target`'s *path* portion (everything before the first '?')
+ * is free of every construct this codebase treats as a path-traversal
+ * hazard when a request path is turned into a filesystem path or handed
+ * to an upstream that will itself resolve it against a document root:
+ * a percent-escape of any kind (`%`), an empty segment (`//`), and a
+ * "." or ".." segment anywhere, including a trailing "/." or "/..".
+ * The query string is deliberately exempt -- it never becomes part of
+ * a filesystem path, and `//` inside a query value (`?next=http://x`)
+ * is ordinary, legitimate traffic.
+ *
+ * This is the single definition of those rules for the whole codebase:
+ * magnus_open_static() (static file serving) and the FastCGI/SCGI/uwsgi
+ * dispatch paths (which synthesize SCRIPT_FILENAME, or hand
+ * DOCUMENT_ROOT + SCRIPT_NAME/PATH_INFO to an application server that
+ * joins them itself) all gate on exactly this function, so no dispatch
+ * path can drift into a weaker rule than the others -- the asymmetry
+ * that made SCRIPT_FILENAME a traversal primitive in the first place.
+ *
+ * Note this is a *stricter* check than magnus_http_normalize_target()
+ * below, not a different one: normalization answers "what does this
+ * path mean", this answers "is this path unambiguous enough to turn
+ * into a filesystem path at all". A request that needs normalizing to
+ * be understood is exactly a request no filesystem-path synthesis
+ * should accept. */
+bool magnus_http_path_traversal_safe(const char *target);
+
+/* Writes `target`'s canonical form into `out`: the path portion
+ * percent-decoded, duplicate '/' separators merged, "." segments
+ * dropped and ".." segments resolved, followed by the query string (if
+ * any) copied through verbatim and undecoded. A trailing '/' on the
+ * path is preserved (it is meaningful to upstreams). Returns false --
+ * writing nothing useful into `out` -- when `target` has no single
+ * canonical meaning at all: it does not start with '/', it carries a
+ * malformed percent-escape ("%zz", or a truncated one at the end), an
+ * escape decodes to NUL/a control character/DEL, a ".." segment would
+ * escape above the root, or the result does not fit in `out_capacity`.
+ *
+ * Every protocol's dispatch (HTTP/1.1, HTTP/2, HTTP/3) calls this once
+ * per request purely as an *admission* check and answers 400 when it
+ * returns false -- there is no safe way to pick between Magnus's
+ * reading of such a target and the upstream's. Route `path_prefix`
+ * matching (src/magnus_route.c) then compares the normalized target
+ * against the normalized prefix, so a configured `action=deny` cannot
+ * be slipped past with `/%61dmin`, `/./admin`, `//admin`,
+ * `/x/../admin`, or `/admin%2fusers` -- all of which an upstream or
+ * application framework would resolve to the protected path while a
+ * raw byte-prefix comparison would not. */
+bool magnus_http_normalize_target(const char *target, char *out,
+                                  size_t out_capacity);
+
+/* For literal /proxy or /proxy/... only, after explicit route selection. */
+bool magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity);
+
+/* True when every byte of an HTTP/2 or HTTP/3 pseudo-header value
+ * (:method, :path, :authority, :scheme, ...) is free of forbidden
+ * whitespace and control characters: rejects NUL (0x00), HTAB (0x09),
+ * LF (0x0A), CR (0x0D), SP (0x20), all other C0 controls (< 0x20), and
+ * DEL (0x7F). Shared by HTTP/2 (magnus_h2_on_header) and HTTP/3
+ * (magnus_quic_http_recv_header) so all three protocols (including
+ * HTTP/1.1's magnus_http_parse) enforce the same rejection set. */
+bool magnus_http_pseudo_value_valid(const uint8_t *value, size_t length);
+
+/* The single place every rule about a request's authority lives, for all
+ * three protocols: HTTP/1.1's `Host`, HTTP/2's and HTTP/3's `:authority`
+ * plus their regular `host` fallback. Returns false -- writing nothing --
+ * for anything the caller must answer 400 Bad Request to; otherwise
+ * request->host holds the effective authority.
+ *
+ * Rejected, identically on H1/H2/H3 (cycle1031 H-3):
+ *
+ *   - a value of sizeof(request->host) (256) bytes or more, rather than
+ *     silently dropping or truncating it;
+ *   - any byte that magnus_http_pseudo_value_valid() forbids -- SP,
+ *     HTAB, CR, LF, NUL, every other C0 control and DEL. This used to be
+ *     checked for `:authority` only, which left HTTP/1.1's `Host` and
+ *     h2/h3's regular `host` free to carry an embedded space or tab into
+ *     route `host=` matching, an upstream's own `Host:` line, and the
+ *     access log. HTTP/1.1 strips the field's leading and trailing OWS
+ *     before calling (RFC 9110 5.5 requires that of the parser, and it
+ *     is not part of the value), so only *interior* whitespace reaches
+ *     this check;
+ *   - a second occurrence of either spelling -- a repeated `Host`, or a
+ *     repeated `:authority`. Which one the gateway and its upstream each
+ *     picked would otherwise be a request-smuggling / cache-poisoning
+ *     difference rather than a question of taste, the same reasoning
+ *     magnus_http_parse() already rejects a duplicate Content-Length on;
+ *   - an `:authority` and a `host` that disagree (case-insensitively, in
+ *     either arrival order). There is no safe way to choose: anything
+ *     routing on one while the upstream reads the other is a
+ *     host-confusion primitive. A value that is *present but empty* on
+ *     either side carries no authority at all and so never conflicts --
+ *     an empty `:authority` still permits `host` to fill it in.
+ *
+ * `:authority` otherwise takes precedence over `host`, which (duplicates
+ * and conflicts now being rejected) only matters for a difference of
+ * letter case. HTTP/1.1 additionally requires the field to be present and
+ * non-empty on HTTP/1.1 requests -- see request->host_seen's use in
+ * magnus_http_parse(). */
+bool magnus_http_set_authority(magnus_http_request_t *request,
+                               const uint8_t *value, size_t length,
+                               bool is_pseudo);
+
+/* Strict, in-place iterator over an upstream/gateway response header
+ * block (cycle 2040, vulnerability 1-3). Exists because the three
+ * response translators in this codebase -- magnus_proxy_sanitize_
+ * response_headers(), magnus_fastcgi_translate_headers() and
+ * magnus_uwsgi_translate_headers() -- all used to split their header
+ * block with strtok_r(block, "\r\n", ...), which treats CR and LF as
+ * two *independent* single-byte delimiters and collapses runs of them.
+ * That promoted a bare LF (or a bare CR) sitting inside a header
+ * *value* to a real field boundary, and the translator then re-emitted
+ * each resulting line terminated by a proper CRLF -- laundering an
+ * upstream's non-compliant byte into a complete, well-formed extra
+ * header field as far as the client is concerned (response header
+ * injection: Set-Cookie fixation, X-Frame-Options/CSP neutralization,
+ * Content-Type overwrite). Magnus's own *request* parser already
+ * rejects CR/LF inside a header value, so the asymmetry was the whole
+ * bug.
+ *
+ * This iterator instead splits on a line terminator as a *sequence*,
+ * never on either byte alone:
+ *
+ *   allow_bare_lf == false (HTTP, magnus_proxy.c): only "\r\n" ends a
+ *     line. A CR or LF anywhere else makes the whole block malformed --
+ *     next() stops and malformed() reports true, and the caller fails
+ *     the response closed (502) rather than relaying a value with a
+ *     control byte still inside it. This is what RFC 9110 5.5 requires
+ *     and what nginx does.
+ *
+ *   allow_bare_lf == true (CGI-family gateways, magnus_fastcgi.c and
+ *     magnus_uwsgi.c): "\r\n" *or* a bare "\n" ends a line -- RFC 3875
+ *     4.1 defines CGI response headers in terms of NL, and real
+ *     applications do emit LF-only header blocks (this file's own
+ *     magnus_fastcgi_find_body() already accepts an "\n\n" block
+ *     terminator for exactly that reason). A bare CR -- one not
+ *     followed by LF -- is still malformed. Either way, no line this
+ *     iterator hands back can contain a CR or an LF, so nothing a
+ *     translator re-emits can carry an embedded field boundary.
+ *
+ * `block` is split in place (the terminator's first byte is overwritten
+ * with NUL), so the caller needs its own scratch copy if it still needs
+ * the original bytes -- exactly what every caller already did for
+ * strtok_r. `block[length]` must already be '\0': a final line with no
+ * terminator at all (how magnus_fastcgi_find_body() hands back its
+ * header text, whose last field stops right at the blank-line
+ * separator) is returned as that last line, relying on the caller's own
+ * NUL, and is not by itself malformed. */
+typedef struct {
+    char *cursor;
+    char *end;
+    bool allow_bare_lf;
+    bool malformed;
+} magnus_http_header_lines_t;
+
+void magnus_http_header_lines_init(magnus_http_header_lines_t *lines,
+                                   char *block, size_t length,
+                                   bool allow_bare_lf);
+
+/* Next line, NUL-terminated in place, or NULL at the end of the block
+ * (or at the first malformed byte -- check magnus_http_header_lines_
+ * malformed() to tell those two apart). An empty line ("" -- the blank
+ * line that ends a header block) is returned as such, never skipped,
+ * and never merges with the line before it. */
+char *magnus_http_header_lines_next(magnus_http_header_lines_t *lines);
+
+bool magnus_http_header_lines_malformed(const magnus_http_header_lines_t *lines);
+
 typedef enum {
     MAGNUS_HTTP_OK = 0,
     MAGNUS_HTTP_BAD_REQUEST,
     MAGNUS_HTTP_URI_TOO_LONG,
-    MAGNUS_HTTP_VERSION_UNSUPPORTED
+    MAGNUS_HTTP_VERSION_UNSUPPORTED,
+    /* 431 Request Header Fields Too Large (RFC 6585 5), cycle1031 H-2:
+     * more than MAGNUS_HTTP_MAX_HEADERS fields, or a combined Cookie/
+     * X-Forwarded-For/Forwarded value that outgrew its buffer. Both used
+     * to be absorbed silently (extra fields dropped, long values cut at
+     * 191 bytes) and the request served anyway. HTTP/2 and HTTP/3 answer
+     * the same 431 from magnus_h2_dispatch()/magnus_quic_http_dispatch()
+     * via their streams' own headers_overflow flag -- 431 is a plain
+     * response status with no HTTP/1.1-specific framing, so all three
+     * protocols report this identically rather than one of them having to
+     * fall back to a connection error. */
+    MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE
 } magnus_http_result_t;
 
 magnus_http_result_t magnus_http_parse(const char *data, size_t length,

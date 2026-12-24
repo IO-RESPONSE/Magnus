@@ -18,8 +18,36 @@ bool magnus_realip_is_trusted(const magnus_cidr_t *trusted, size_t count,
  * header, walking the hop chain from right to left and returning the right-most
  * untrusted hop.
  *
- * Precedence: Forwarded is checked first; if absent or contains no parseable
- * IPv4 address, X-Forwarded-For is checked.
+ * Reads the request's *combined* `forwarded` / `x_forwarded_for` buffers
+ * (cycle1031 H-2): every same-name occurrence joined in wire order, with
+ * no 191-byte truncation anywhere in the chain. A request whose combined
+ * chain outgrew MAGNUS_HTTP_FORWARDED_MAX never reaches this function at
+ * all -- its protocol rejected it with 431 -- so a chain this walks is
+ * always the complete one the client and every proxy ahead of it actually
+ * produced. Trust is evaluated hop by hop against `trusted`, so a
+ * client-injected left-hand hop can only ever be *returned*, never
+ * believed to be a proxy.
+ *
+ * Precedence when a request carries BOTH headers (cycle1031 H-2, the
+ * explicit coexistence policy): `Forwarded` wins, unconditionally and in
+ * full. X-Forwarded-For is consulted only when `Forwarded` is absent or
+ * yields no parseable IPv4 `for=` hop at all -- never to corroborate,
+ * override or cross-check a `Forwarded` result, and a disagreement
+ * between the two is NOT by itself an error. `Forwarded` is the
+ * standards-track header (RFC 7239) and the one a correctly-configured
+ * trusted proxy emits, so it is the authority whenever present.
+ *
+ * Rejecting the request (or refusing to resolve at all) on a
+ * Forwarded/XFF disagreement was considered and deliberately not done:
+ * the disagreement is trivially client-inducible -- a client behind a
+ * Forwarded-emitting proxy need only add its own `X-Forwarded-For:` to
+ * manufacture one -- so making it fatal would hand any single client a
+ * way to collapse every request through that proxy onto the proxy's own
+ * rate-limit bucket (or to 400 them outright). Strict precedence simply
+ * ignores the client's addition instead, which is both the safe outcome
+ * and the one nginx/Envoy reach. The combined-buffer change above is what
+ * actually closes the spoofing hole here; the precedence rule only
+ * decides which complete chain is read.
  *
  * Returns true if an address was resolved and writes it into `out_real_ip`.
  * Returns false if neither header is present or no valid address was found. */

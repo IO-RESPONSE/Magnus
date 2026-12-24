@@ -35,6 +35,17 @@ typedef struct {
      * the upstream ever closes its end. */
     bool has_content_length;
     unsigned long content_length;
+    /* True if any Transfer-Encoding header appeared in the upstream
+     * response block (cycle1031 M-1: lets protocol layers that cannot
+     * decode chunked framing -- HTTP/3 in particular -- fail closed
+     * with 502 if a non-compliant upstream sends Transfer-Encoding
+     * despite an HTTP/1.0 outbound request). */
+    bool has_transfer_encoding;
+    /* True if one or more Cache-Control or Vary headers exceeded the
+     * fixed capture buffers below (cycle1031 M-4): callers must treat
+     * the response as uncacheable (fail-closed), because truncated
+     * bytes could have carried no-store, private, or Vary: *. */
+    bool cache_header_overflow;
     /* Reverse-proxy cache support (roadmap 2d-1) -- captured while the
      * same header pass already walks every upstream response header for
      * framing purposes, so magnus_cache_compute_freshness()'s caller

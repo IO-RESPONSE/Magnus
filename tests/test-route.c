@@ -3,14 +3,29 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 
+/* Adds one header field the way every protocol's own parser does
+ * (cycle1031 H-2): retained in headers[] *and* joined into the request's
+ * combined Cookie/X-Forwarded-For/Forwarded buffers, which is what
+ * `cookie:` matching now reads. */
 static void
 set_header(magnus_http_request_t *request, const char *name, const char *value)
 {
     magnus_http_header_t *h = &request->headers[request->header_count++];
+    assert(request->header_count <= MAGNUS_HTTP_MAX_HEADERS);
+    assert(strlen(name) < sizeof(h->name));
     strcpy(h->name, name);
-    strcpy(h->value, value);
+    if (strlen(value) < sizeof(h->value)) {
+        strcpy(h->value, value);
+    } else {
+        memcpy(h->value, value, sizeof(h->value) - 1);
+        h->value[sizeof(h->value) - 1] = '\0';
+        h->value_truncated = true;
+    }
+    assert(magnus_http_collect_field(request, name, strlen(name), value,
+                                     strlen(value)));
 }
 
 int
@@ -152,6 +167,54 @@ main(void)
     strcpy(request.target, "/other/v1/widgets");
     assert(!magnus_route_matches(&route, &request, ip));
 
+    /* cycle1906 finding 1-2: path_prefix matches the *normalized*
+     * target, so none of the equivalent spellings an upstream or
+     * application framework resolves back to the protected path can slip
+     * past an action=deny any more. Every one of these used to miss the
+     * prefix outright. */
+    assert(magnus_route_parse("path_prefix=/admin; action=deny", &route,
+                              error, sizeof(error)));
+    strcpy(request.target, "/admin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/%61dmin/users");          /* 'a' encoded */
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/./admin/users");          /* "." segment */
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "//admin/users");           /* empty segment */
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/x/../admin/users");       /* ".." segment */
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/%2E/admin/users");        /* encoded "." */
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/x/%2e%2e/admin/users");   /* encoded ".." */
+    assert(magnus_route_matches(&route, &request, ip));
+    /* An encoded separator counts as a separator, so a prefix written
+     * with a trailing '/' still matches "/admin%2fusers". */
+    assert(magnus_route_parse("path_prefix=/admin/; action=deny", &route,
+                              error, sizeof(error)));
+    strcpy(request.target, "/admin%2fusers");
+    assert(magnus_route_matches(&route, &request, ip));
+    /* ...and normalization never *invents* a match: a path that merely
+     * shares a textual stem is still outside the prefix. */
+    strcpy(request.target, "/administrator/users");
+    assert(!magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/public/admin");
+    assert(!magnus_route_matches(&route, &request, ip));
+
+    /* The configured prefix is normalized too, so a prefix carrying its
+     * own percent-escape matches the requests it names -- the two sides
+     * are compared in one canonical form rather than one being rewritten
+     * out from under the other. */
+    assert(magnus_route_parse("path_prefix=/a%20b; action=deny", &route,
+                              error, sizeof(error)));
+    strcpy(request.target, "/a%20b/c");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/a b/c");
+    assert(magnus_route_matches(&route, &request, ip));
+
+    strcpy(request.target, "/v1/widgets?debug=1");
+    strcpy(request.method, "POST");
+
     /* Case-insensitivity: host/method/header match case-insensitively
      * (HTTP convention); query does not (query values are opaque data,
      * not a protocol token). */
@@ -235,6 +298,114 @@ main(void)
     assert(!magnus_route_parse(
         "path_prefix=/; action=static; root=/srv/alt; cache=on", &route,
         error, sizeof(error)));
+
+
+    /* --- cycle1031 H-2: route conditions evaluate EVERY occurrence of
+     * the named field, and the combined cookie value --- */
+    {
+        char long_value[400];
+        char pad_cookie[2048];
+        size_t at;
+        int i;
+
+        /* A second copy of the field used to walk straight past a
+         * condition built on the first: `header:x-admin=1; action=deny`
+         * matched occurrence #1 only, while every upstream combines or
+         * last-wins all of them. Any occurrence now satisfies it. */
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        set_header(&request, "X-Admin", "0");
+        set_header(&request, "X-Admin", "1");
+        assert(magnus_route_parse("header:X-Admin=1; action=deny", &route,
+                                  error, sizeof(error)));
+        assert(magnus_route_matches(&route, &request, ip));
+
+        /* ... in either order, and case-insensitively on the name. */
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        set_header(&request, "x-admin", "1");
+        set_header(&request, "X-Admin", "0");
+        assert(magnus_route_matches(&route, &request, ip));
+
+        /* A value that still disagrees in every occurrence does not
+         * match -- "any occurrence" is not "any field". */
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        set_header(&request, "X-Admin", "0");
+        set_header(&request, "X-Admin", "2");
+        assert(!magnus_route_matches(&route, &request, ip));
+
+        /* header_prefix likewise sees every occurrence (the gRPC
+         * content-type shape this condition exists for). */
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "POST");
+        strcpy(request.target, "/");
+        set_header(&request, "Content-Type", "text/plain");
+        set_header(&request, "Content-Type", "application/grpc+proto");
+        assert(magnus_route_parse(
+            "header_prefix:content-type=application/grpc; action=grpc",
+            &route, error, sizeof(error)));
+        assert(magnus_route_matches(&route, &request, ip));
+
+        /* An exact condition is never satisfied by a value that had to be
+         * truncated into its 191-byte slot: a 191-byte condition would
+         * otherwise match the first 191 bytes of a 400-byte field. A
+         * prefix condition on the retained bytes still matches, which
+         * stays sound. */
+        memset(long_value, 'v', sizeof(long_value) - 1);
+        long_value[sizeof(long_value) - 1] = '\0';
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        set_header(&request, "X-Long", long_value);
+        assert(request.headers[0].value_truncated);
+        {
+            char condition[256];
+            snprintf(condition, sizeof(condition),
+                     "header:X-Long=%.*s; action=deny",
+                     (int) (sizeof(request.headers[0].value) - 1), long_value);
+            assert(magnus_route_parse(condition, &route, error,
+                                      sizeof(error)));
+            assert(!magnus_route_matches(&route, &request, ip));
+        }
+        assert(magnus_route_parse("header_prefix:X-Long=vvvvvvvv; action=deny",
+                                  &route, error, sizeof(error)));
+        assert(magnus_route_matches(&route, &request, ip));
+
+        /* `cookie:` reads the combined value, so a pair in a second
+         * `Cookie:` field -- routine on h2/h3, which split cookies --
+         * is found, and so is one sitting past byte 191 of a long
+         * field. */
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        set_header(&request, "Cookie", "a=1; b=2");
+        set_header(&request, "Cookie", "role=admin");
+        assert(magnus_route_parse("cookie:role=admin; action=deny", &route,
+                                  error, sizeof(error)));
+        assert(magnus_route_matches(&route, &request, ip));
+
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        at = (size_t) snprintf(pad_cookie, sizeof(pad_cookie), "p0=x");
+        for (i = 1; i < 30; i++)
+            at += (size_t) snprintf(pad_cookie + at, sizeof(pad_cookie) - at,
+                                    "; p%d=xxxxxx", i);
+        snprintf(pad_cookie + at, sizeof(pad_cookie) - at, "; role=admin");
+        assert(strlen(pad_cookie) > sizeof(request.headers[0].value));
+        set_header(&request, "Cookie", pad_cookie);
+        assert(magnus_route_matches(&route, &request, ip));
+
+        /* A request with no cookie at all still does not match. */
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        assert(!magnus_route_matches(&route, &request, ip));
+    }
 
     return 0;
 }

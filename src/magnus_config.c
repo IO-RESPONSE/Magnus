@@ -75,6 +75,41 @@ magnus_config_file_exists(const char *path)
     return stat(path, &metadata) == 0 && S_ISREG(metadata.st_mode);
 }
 
+/* cycle2031 F-3/F-7: the one authority on whether a fastcgi/scgi/uwsgi
+ * document root is a *usable* root, shared by magnus_config_load()'s
+ * three `*_root` keys (and therefore by `magnusctl check`, which loads a
+ * config file through the very same function) and by magnus.c's
+ * --fastcgi-root/--scgi-root/--uwsgi-root CLI gate, so the two modes can
+ * never disagree about what they accept.
+ *
+ * Two requirements, both load-bearing:
+ *
+ *   - absolute: magnus_path_within_root() anchors containment of the
+ *     SCRIPT_FILENAME this codebase synthesizes against this prefix, and
+ *     a relative prefix cannot be anchored at all (it would resolve
+ *     against whatever CWD the upstream happens to have, not ours).
+ *
+ *   - at least one non-'/' segment: "/" (and "//", "///", ...) is an
+ *     absolute path, so the older "root[0] == '/'" gate let it through,
+ *     and with it every containment check downstream becomes vacuously
+ *     true -- SCRIPT_FILENAME degenerates to "/" + the request path, i.e.
+ *     exactly the arbitrary-file-execution configuration the root-less
+ *     case was refused for. "GET /etc/passwd" would be handed to the
+ *     upstream as SCRIPT_FILENAME=/etc/passwd. There is no legitimate
+ *     deployment whose CGI document root is the filesystem root, so this
+ *     is refused outright rather than warned about.
+ *
+ * Note this is a *syntactic* judgement only; the callers still apply
+ * their own "must be an existing directory" check on top. */
+bool
+magnus_config_cgi_root_acceptable(const char *path)
+{
+    if (path == NULL || path[0] != '/') return false;
+    /* strspn() skips the leading run of slashes: anything left over is a
+     * real segment, nothing left over means the path was all slashes. */
+    return path[strspn(path, "/")] != '\0';
+}
+
 /* Lenient on purpose: rejects what is clearly not hostname syntax at all
  * (empty, too long, an empty label, a stray character outside
  * alphanumeric/hyphen/dot, a leading/trailing hyphen or dot) but does not
@@ -176,6 +211,7 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
     config->health_check_cooldown_seconds = 5;
     config->udp_session_idle_seconds = 30;
     config->udp_max_sessions = 1024;
+    config->drain_timeout_seconds = 30;
     config->cache_max_entries = 512;
     config->cache_max_bytes = 64u * 1024 * 1024;
     config->cache_max_entry_bytes = 8u * 1024 * 1024;
@@ -389,6 +425,14 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
             }
+            if (!magnus_config_cgi_root_acceptable(value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'fastcgi_root' must be an absolute path "
+                                        "naming at least one segment ('/' "
+                                        "itself is refused): '%s'", value);
+                fclose(file);
+                return MAGNUS_CONFIG_ERROR;
+            }
             if (stat(value, &metadata) != 0 || !S_ISDIR(metadata.st_mode)) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'fastcgi_root' is not a directory: "
@@ -435,6 +479,14 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
             }
+            if (!magnus_config_cgi_root_acceptable(value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'scgi_root' must be an absolute path "
+                                        "naming at least one segment ('/' "
+                                        "itself is refused): '%s'", value);
+                fclose(file);
+                return MAGNUS_CONFIG_ERROR;
+            }
             if (stat(value, &metadata) != 0 || !S_ISDIR(metadata.st_mode)) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'scgi_root' is not a directory: "
@@ -478,6 +530,14 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
             if (*value == '\0' || strlen(value) >= sizeof(config->uwsgi_root)) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'uwsgi_root' path too long or empty");
+                fclose(file);
+                return MAGNUS_CONFIG_ERROR;
+            }
+            if (!magnus_config_cgi_root_acceptable(value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'uwsgi_root' must be an absolute path "
+                                        "naming at least one segment ('/' "
+                                        "itself is refused): '%s'", value);
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
             }
@@ -715,6 +775,16 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
             config->udp_session_idle_seconds = (unsigned) seconds;
+        } else if (strcmp(key, "drain_timeout_seconds") == 0) {
+            unsigned long seconds;
+            if (!magnus_config_parse_uint(value, 1, 3600, &seconds)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'drain_timeout_seconds' must be "
+                                        "1-3600, got '%s'", value);
+                fclose(file);
+                return MAGNUS_CONFIG_ERROR;
+            }
+            config->drain_timeout_seconds = (unsigned) seconds;
         } else if (strcmp(key, "udp_max_sessions") == 0) {
             unsigned long sessions;
             /* 65536 duplicates MAGNUS_UDP_MAX_SESSIONS_CEILING (magnus.c) --

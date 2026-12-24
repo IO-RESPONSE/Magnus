@@ -144,6 +144,26 @@ magnus_fastcgi_find_body(const char *data, size_t length,
     return NULL;
 }
 
+/* Cycle 1031 M-5: hop-by-hop headers a CGI/FastCGI/SCGI application
+ * must never inject onto the gateway's HTTP/1.1 response (RFC 9110
+ * 7.6.1). Transfer-Encoding is handled even more strictly below
+ * (fail-closed -1 -> 502) because this translator always emits a
+ * computed Content-Length over the raw buffered body and cannot
+ * safely tell whether a Transfer-Encoding-bearing stdout was chunked. */
+static bool
+magnus_fastcgi_is_hop_by_hop(const char *name)
+{
+    static const char *const headers[] = {
+        "connection", "keep-alive", "proxy-authenticate",
+        "proxy-authorization", "proxy-connection", "te", "trailer",
+        "trailers", "upgrade", NULL
+    };
+    for (size_t i = 0; headers[i] != NULL; i++) {
+        if (strcasecmp(name, headers[i]) == 0) return true;
+    }
+    return false;
+}
+
 int
 magnus_fastcgi_translate_headers(const char *header_text,
                                  size_t header_text_length,
@@ -154,7 +174,7 @@ magnus_fastcgi_translate_headers(const char *header_text,
                                  unsigned *out_status)
 {
     char scratch[8192];
-    char *saveptr = NULL;
+    magnus_http_header_lines_t lines;
     char *line;
     unsigned status = 200;
     char reason[64] = "OK";
@@ -173,12 +193,14 @@ magnus_fastcgi_translate_headers(const char *header_text,
      * headers). */
     {
         char probe[8192];
-        char *probe_saveptr = NULL;
+        magnus_http_header_lines_t probe_lines;
         char *probe_line;
         memcpy(probe, scratch, header_text_length + 1);
-        for (probe_line = strtok_r(probe, "\r\n", &probe_saveptr);
+        magnus_http_header_lines_init(&probe_lines, probe, header_text_length,
+                                      true);
+        for (probe_line = magnus_http_header_lines_next(&probe_lines);
              probe_line != NULL;
-             probe_line = strtok_r(NULL, "\r\n", &probe_saveptr)) {
+             probe_line = magnus_http_header_lines_next(&probe_lines)) {
             if (strncasecmp(probe_line, "status:", 7) == 0) {
                 char *value = probe_line + 7;
                 char *end;
@@ -206,8 +228,20 @@ magnus_fastcgi_translate_headers(const char *header_text,
     if (written < 0 || (size_t) written >= out_capacity) return -1;
     total = (size_t) written;
 
-    for (line = strtok_r(scratch, "\r\n", &saveptr); line != NULL;
-         line = strtok_r(NULL, "\r\n", &saveptr)) {
+    /* Cycle 2040, vulnerability 1-3: strtok_r(scratch, "\r\n", ...)
+     * treated CR and LF as independent delimiters, so a bare CR inside
+     * a value -- or a run of them -- became a field boundary and was
+     * re-emitted below as a proper CRLF-terminated header of its own.
+     * A bare LF stays a legitimate line terminator here (RFC 3875 4.1
+     * defines CGI response headers in terms of NL, and
+     * magnus_fastcgi_find_body() above already honors an "\n\n" block
+     * terminator for the same reason), but it is now consumed *as* the
+     * terminator exactly once, so no line handed back below can still
+     * contain a CR or an LF to relay. A bare CR fails the response
+     * closed. See magnus_http_header_lines_t's own doc comment. */
+    magnus_http_header_lines_init(&lines, scratch, header_text_length, true);
+    for (line = magnus_http_header_lines_next(&lines); line != NULL;
+         line = magnus_http_header_lines_next(&lines)) {
         char *colon = strchr(line, ':');
         size_t name_length;
         char name[64];
@@ -216,14 +250,21 @@ magnus_fastcgi_translate_headers(const char *header_text,
         if (name_length == 0 || name_length >= sizeof(name)) continue;
         memcpy(name, line, name_length);
         name[name_length] = '\0';
+        /* Reject whitespace inside/after field name (RFC 9112 5.1) so
+         * "Transfer-Encoding : chunked" cannot bypass the check below. */
+        for (size_t i = 0; i < name_length; i++) {
+            if (name[i] == ' ' || name[i] == '\t') return -1;
+        }
+        if (strcasecmp(name, "transfer-encoding") == 0) return -1;
         if (strcasecmp(name, "status") == 0
             || strcasecmp(name, "content-length") == 0
-            || strcasecmp(name, "connection") == 0)
+            || magnus_fastcgi_is_hop_by_hop(name))
             continue;
         written = snprintf(out + total, out_capacity - total, "%s\r\n", line);
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
+    if (magnus_http_header_lines_malformed(&lines)) return -1;
 
     written = snprintf(out + total, out_capacity - total,
                        "Content-Length: %zu\r\nConnection: %s\r\n"

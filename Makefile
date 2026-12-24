@@ -28,7 +28,7 @@ LDLIBS ?= -lssl -lcrypto -lpthread -lnghttp2 -lz -lzstd -lbrotlienc \
           -lbrotlicommon -lngtcp2 -lngtcp2_crypto_ossl -lnghttp3
 
 SOURCES := src/magnus.c src/magnus_base64.c src/magnus_cache.c \
-           src/magnus_cell.c \
+           src/magnus_cell.c src/magnus_epoll.c \
            src/magnus_compression.c \
            src/magnus_config.c src/magnus_dns.c src/magnus_fastcgi.c \
            src/magnus_h2.c \
@@ -42,17 +42,20 @@ OBJECTS := $(SOURCES:src/%.c=build/%.o)
 all: build/magnus build/magnusd build/magnusctl
 
 # Full test suite built with ASan+UBSan instead of the normal optimized
-# build. Uses its own build/ tree (build-asan) so it never mixes object
-# files with a plain `make test` run. Reproduce directly:
-#   make clean && make test \
-#     CC=cc CFLAGS="-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c17 -Wall -Wextra -Wpedantic" \
-#     LDFLAGS="-fsanitize=address,undefined"
+# build. Enforce -O1 -g and -fno-sanitize-recover=all with halt_on_error
+# so any ASan/LSan/UBSan finding immediately aborts the run (non-zero rc)
+# while avoiding -O0 timing distortion and keeping _FORTIFY_SOURCE active.
+SANITIZE_ASAN_OPTIONS ?= detect_leaks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1:abort_on_error=1:halt_on_error=1
+SANITIZE_UBSAN_OPTIONS ?= print_stacktrace=1:halt_on_error=1:report_error_type=1
+TSAN_OPTIONS ?= halt_on_error=1:second_deadlock_stack=1:history_size=7
+
 sanitize:
 	$(MAKE) clean
+	ASAN_OPTIONS="$(SANITIZE_ASAN_OPTIONS)" \
+	UBSAN_OPTIONS="$(SANITIZE_UBSAN_OPTIONS)" \
 	$(MAKE) test \
-		CFLAGS="-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c17 -Wall -Wextra -Wpedantic" \
-		LDFLAGS="-fsanitize=address,undefined" \
-		ASAN_OPTIONS=detect_leaks=1
+		CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c17 -Wall -Wextra -Wpedantic" \
+		LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined"
 
 # ThreadSanitizer, scoped to magnus_dns.c: the only module in this
 # codebase with more than one thread ever touching shared state (its own
@@ -64,10 +67,10 @@ sanitize:
 # separate target rather than folding this into `sanitize`.
 tsan:
 	mkdir -p build
-	$(CC) $(CPPFLAGS) -O0 -g -fsanitize=thread -std=c17 -Wall -Wextra -Wpedantic \
-		-Isrc tests/test-dns.c src/magnus_dns.c -fsanitize=thread -lpthread \
+	$(CC) $(CPPFLAGS) -O1 -g -fsanitize=thread -fno-omit-frame-pointer -std=c17 -Wall -Wextra -Wpedantic \
+		-Isrc tests/test-dns.c src/magnus_dns.c $(LDFLAGS) -fsanitize=thread -lpthread \
 		-o build/test-dns-tsan
-	./build/test-dns-tsan
+	TSAN_OPTIONS="$(TSAN_OPTIONS)" ./build/test-dns-tsan
 
 build/magnus: $(OBJECTS)
 	$(CC) $(OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@
@@ -93,13 +96,13 @@ build/%.o: src/%.c
 # built once to generate a first .d.
 -include $(OBJECTS:.o=.d)
 
-build/magnusd: src/magnusd.c src/magnus_cell.c src/magnus_cell.h \
+build/magnusd: src/magnusd.c src/magnus_cell.c src/magnus_epoll.c src/magnus_cell.h src/magnus_epoll.h \
 		src/magnus_config.c src/magnus_config.h \
 		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusd.c src/magnus_cell.c \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusd.c src/magnus_cell.c src/magnus_epoll.c \
 		src/magnus_config.c \
-		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
+		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -lssl -lcrypto -o $@
 
 build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
@@ -107,7 +110,7 @@ build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusctl.c src/magnus_config.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
-test: all build/test-cell build/test-http build/test-policy build/test-proxy build/test-config \
+test: all build/test-epoll build/test-dispatch build/test-cell build/test-http build/test-policy build/test-proxy build/test-config \
 		build/test-route build/test-dns build/test-ws build/test-h2 \
 		build/test-base64 build/test-compression build/test-realip \
 		build/test-cache build/test-sni build/test-fastcgi build/test-scgi \
@@ -116,6 +119,9 @@ test: all build/test-cell build/test-http build/test-policy build/test-proxy bui
 		build/fuzz-http build/fuzz-route build/fuzz-ws build/fuzz-h2 \
 		build/fuzz-base64 build/fuzz-compression build/fuzz-realip \
 		build/fuzz-sni build/fuzz-fastcgi build/fuzz-scgi build/fuzz-uwsgi
+	! grep -En 'epoll_ctl[[:space:]]*[(]|data[.](fd|ptr)' $(filter-out src/magnus_epoll.c,$(wildcard src/*.[ch]))
+	./build/test-epoll
+	./build/test-dispatch
 	./build/test-cell
 	./build/test-http
 	./build/test-policy
@@ -147,135 +153,151 @@ test: all build/test-cell build/test-http build/test-policy build/test-proxy bui
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
 
-build/test-cell: tests/test-cell.c src/magnus_cell.c src/magnus_cell.h
+build/test-epoll build/test-dispatch: build/test-%: tests/test-%.c src/magnus_epoll.c src/magnus_epoll.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-cell.c src/magnus_cell.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DMAGNUS_EP_TEST -Isrc $< src/magnus_epoll.c $(LDFLAGS) -o $@
+
+build/test-cell: tests/test-cell.c src/magnus_cell.c src/magnus_epoll.c src/magnus_cell.h src/magnus_epoll.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-cell.c src/magnus_cell.c src/magnus_epoll.c $(LDFLAGS) -o $@
 
 build/test-http: tests/test-http.c src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-http.c src/magnus_http.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-http.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-policy: tests/test-policy.c src/magnus_policy.c src/magnus_policy.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-policy.c src/magnus_policy.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-policy.c src/magnus_policy.c $(LDFLAGS) -o $@
 
-build/test-proxy: tests/test-proxy.c src/magnus_proxy.c src/magnus_proxy.h
+build/test-proxy: tests/test-proxy.c src/magnus_proxy.c src/magnus_proxy.h \
+		src/magnus_http.c src/magnus_http.h src/magnus_static.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-proxy.c src/magnus_proxy.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-proxy.c src/magnus_proxy.c \
+		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-config: tests/test-config.c src/magnus_config.c src/magnus_config.h \
 		src/magnus_route.c src/magnus_http.c
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-config.c src/magnus_config.c \
-		src/magnus_route.c src/magnus_http.c -o $@
+		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-route: tests/test-route.c src/magnus_route.c src/magnus_route.h \
 		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-route.c src/magnus_route.c \
-		src/magnus_http.c -o $@
+		src/magnus_http.c $(LDFLAGS) -o $@
 
-build/test-cache: tests/test-cache.c src/magnus_cache.c src/magnus_cache.h
+build/test-cache: tests/test-cache.c src/magnus_cache.c src/magnus_cache.h \
+		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-cache.c src/magnus_cache.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-cache.c src/magnus_cache.c \
+		src/magnus_http.c $(LDFLAGS) -o $@
 
-build/test-fastcgi: tests/test-fastcgi.c src/magnus_fastcgi.c src/magnus_fastcgi.h
+build/test-fastcgi: tests/test-fastcgi.c src/magnus_fastcgi.c src/magnus_fastcgi.h \
+		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-fastcgi.c src/magnus_fastcgi.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-fastcgi.c src/magnus_fastcgi.c \
+		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-scgi: tests/test-scgi.c src/magnus_scgi.c src/magnus_scgi.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-scgi.c src/magnus_scgi.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-scgi.c src/magnus_scgi.c $(LDFLAGS) -o $@
 
-build/test-uwsgi: tests/test-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h
+build/test-uwsgi: tests/test-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h \
+		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-uwsgi.c src/magnus_uwsgi.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-uwsgi.c src/magnus_uwsgi.c \
+		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-dns: tests/test-dns.c src/magnus_dns.c src/magnus_dns.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-dns.c src/magnus_dns.c \
-		-lpthread -o $@
+		-lpthread $(LDFLAGS) -o $@
 
 build/fuzz-http: tests/fuzz-http.c src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-http.c src/magnus_http.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-http.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/fuzz-route: tests/fuzz-route.c src/magnus_route.c src/magnus_route.h \
 		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-route.c src/magnus_route.c \
-		src/magnus_http.c -o $@
+		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-ws: tests/test-ws.c src/magnus_ws.c src/magnus_ws.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-ws.c src/magnus_ws.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-ws.c src/magnus_ws.c $(LDFLAGS) -o $@
 
 build/fuzz-ws: tests/fuzz-ws.c src/magnus_ws.c src/magnus_ws.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-ws.c src/magnus_ws.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-ws.c src/magnus_ws.c $(LDFLAGS) -o $@
 
 build/test-h2: tests/test-h2.c src/magnus_h2.c src/magnus_h2.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-h2.c src/magnus_h2.c \
-		-lssl -lcrypto -o $@
+		-lssl -lcrypto $(LDFLAGS) -o $@
 
 build/fuzz-h2: tests/fuzz-h2.c src/magnus_h2.c src/magnus_h2.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-h2.c src/magnus_h2.c \
-		-lssl -lcrypto -o $@
+		-lssl -lcrypto $(LDFLAGS) -o $@
 
 build/test-base64: tests/test-base64.c src/magnus_base64.c src/magnus_base64.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-base64.c src/magnus_base64.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-base64.c src/magnus_base64.c $(LDFLAGS) -o $@
 
 build/fuzz-base64: tests/fuzz-base64.c src/magnus_base64.c src/magnus_base64.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-base64.c src/magnus_base64.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-base64.c src/magnus_base64.c $(LDFLAGS) -o $@
 
 build/test-compression: tests/test-compression.c src/magnus_compression.c \
 		src/magnus_compression.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-compression.c \
 		src/magnus_compression.c -lz -lzstd -lbrotlienc -lbrotlicommon \
-		-lbrotlidec -o $@
+		-lbrotlidec $(LDFLAGS) -o $@
 
 build/fuzz-compression: tests/fuzz-compression.c src/magnus_compression.c \
 		src/magnus_compression.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-compression.c \
-		src/magnus_compression.c -lz -lzstd -lbrotlienc -lbrotlicommon -o $@
+		src/magnus_compression.c -lz -lzstd -lbrotlienc -lbrotlicommon $(LDFLAGS) -o $@
 
 build/test-realip: tests/test-realip.c src/magnus_realip.c src/magnus_realip.h \
 		src/magnus_route.c src/magnus_http.c src/magnus_config.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-realip.c src/magnus_realip.c \
-		src/magnus_route.c src/magnus_http.c -o $@
+		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/fuzz-realip: tests/fuzz-realip.c src/magnus_realip.c src/magnus_realip.h \
 		src/magnus_route.c src/magnus_http.c src/magnus_config.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-realip.c src/magnus_realip.c \
-		src/magnus_route.c src/magnus_http.c -o $@
+		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-sni: tests/test-sni.c src/magnus_sni.c src/magnus_sni.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-sni.c src/magnus_sni.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-sni.c src/magnus_sni.c $(LDFLAGS) -o $@
 
 build/fuzz-sni: tests/fuzz-sni.c src/magnus_sni.c src/magnus_sni.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-sni.c src/magnus_sni.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-sni.c src/magnus_sni.c $(LDFLAGS) -o $@
 
-build/fuzz-fastcgi: tests/fuzz-fastcgi.c src/magnus_fastcgi.c src/magnus_fastcgi.h
+build/fuzz-fastcgi: tests/fuzz-fastcgi.c src/magnus_fastcgi.c src/magnus_fastcgi.h \
+		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-fastcgi.c src/magnus_fastcgi.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-fastcgi.c src/magnus_fastcgi.c \
+		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/fuzz-scgi: tests/fuzz-scgi.c src/magnus_scgi.c src/magnus_scgi.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-scgi.c src/magnus_scgi.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-scgi.c src/magnus_scgi.c $(LDFLAGS) -o $@
 
-build/fuzz-uwsgi: tests/fuzz-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h
+build/fuzz-uwsgi: tests/fuzz-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h \
+		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-uwsgi.c src/magnus_uwsgi.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-uwsgi.c src/magnus_uwsgi.c \
+		src/magnus_http.c $(LDFLAGS) -o $@
 
 # Standalone QUIC/HTTP-3 client (Phase 4 regression coverage,
 # tests/test-core.sh drives it against a running magnus) -- not a unit
@@ -285,7 +307,7 @@ build/fuzz-uwsgi: tests/fuzz-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h
 build/quic-handshake-check: tests/quic-handshake-check.c
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/quic-handshake-check.c $(LDFLAGS) \
-		-lssl -lcrypto -lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 -o $@
+		-lssl -lcrypto -lngtcp2 -lngtcp2_crypto_ossl -lnghttp3 $(LDFLAGS) -o $@
 
 clean:
 	rm -rf build

@@ -1,3 +1,4 @@
+#include "magnus_epoll.h"
 #include "magnus_quic.h"
 #include "magnus_static.h"
 #include "magnus_cache.h"
@@ -26,6 +27,7 @@
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/queue.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -76,9 +78,7 @@
 #define MAGNUS_QUIC_RETRY_TOKEN_TIMEOUT_NS (10ULL * NGTCP2_SECONDS)
 /* Concurrent client-initiated bidirectional (HTTP/3 request) streams
  * per QUIC connection -- advertised to the peer via
- * initial_max_streams_bidi (magnus_quic_accept_new()) and, separately,
- * the bound magnus_quic_slot_free()'s own error-path stream-struct
- * sweep walks against (see that function's comment). 100 matches this
+ * initial_max_streams_bidi (magnus_quic_accept_new()). 100 matches this
  * codebase's existing h2 concurrent-stream expectations (no explicit
  * cap is set on the nghttp2 side either -- both protocols size their
  * concurrency the same informal way for now). */
@@ -117,16 +117,13 @@
  * magnus_static.h) to ever be serviced at all -- a QUIC connection has
  * no fd of its own for that epoll registration to piggyback on (see
  * magnus_quic.h's own top comment). Sized to match magnus.c's own
- * MAGNUS_MAX_FDS so every fd this process could ever open has a slot --
- * raised to 262144 in lockstep with that macro (roadmap 5 FD/pool-
- * ceiling relaxation); the two are independently duplicated by
- * convention (see magnus_now_ms_local()'s own comment on why this
- * codebase doesn't thread every such small constant across a shared
- * header) rather than by a shared symbol, so this one must be kept in
- * sync by hand whenever magnus.c's own MAGNUS_MAX_FDS changes. */
-#define MAGNUS_QUIC_MAX_FDS 262144
+ * MAGNUS_MAX_FDS so every fd this process could ever open has a slot. */
 
-typedef struct {
+TAILQ_HEAD(stream_list, quic_stream);
+typedef struct quic_connection {
+    struct stream_list streams, ready;
+    TAILQ_ENTRY(quic_connection) link;
+    unsigned files, captures;
     bool in_use;
     ngtcp2_conn *conn;
     ngtcp2_crypto_conn_ref conn_ref;
@@ -154,7 +151,13 @@ typedef struct {
  * independent bound here would only duplicate that enforcement --
  * malloc/free per stream matches struct magnus_h2_stream's own approach
  * in magnus.c for the exact same reason. */
-typedef struct {
+enum compress_job { IDLE, STATIC_ONE, STATIC_STEP, PROXY_ONE, PROXY_STEP };
+typedef struct quic_stream {
+    TAILQ_ENTRY(quic_stream) active, pending;
+    magnus_quic_connection_t *owner;
+    enum compress_job job;
+    struct stat metadata;
+    bool paused, capture_slot, stopped;
     int64_t stream_id;
     /* :method/:path/:authority captured into .method/.target/.host,
      * every ordinary header into .headers[] -- exactly the shape
@@ -191,6 +194,19 @@ typedef struct {
      * mechanism at all, only wiring the existing one in. */
     struct in_addr effective_client_address;
     bool head_only;
+    bool method_overflow;
+    bool path_overflow;
+    bool bad_request;
+    /* Cycle1031 H-2: more than MAGNUS_HTTP_MAX_HEADERS fields on this
+     * stream, or a combined Cookie/X-Forwarded-For/Forwarded value that
+     * outgrew its buffer -- answered 431 by magnus_quic_http_dispatch(),
+     * exactly as HTTP/1.1 and HTTP/2 do. QPACK, like HPACK, gives HTTP/3
+     * no equivalent of HTTP/1.1's MAGNUS_INPUT_LIMIT to bound field count
+     * for it. */
+    bool headers_overflow;
+    bool logged;
+    uint64_t started_ms;
+    char request_id[33];
     /* The whole file, mmap()ed once at dispatch and handed to nghttp3
      * as a single vec (magnus_quic_http_read_file()) rather than
      * pread() in chunks -- found the hard way, not by review: a
@@ -224,6 +240,8 @@ typedef struct {
      * all layered on afterward). */
     bool is_proxy;
     int upstream_fd;
+    SSL *upstream_tls;
+    bool upstream_tls_handshaking;
     bool upstream_connected;
     size_t endpoint_index;
     bool cluster_endpoint_counted;
@@ -254,9 +272,11 @@ typedef struct {
      * own comments for the full rationale behind each one. `cache_enabled`
      * is this stream's own copy of the matched route's `cache_enabled`
      * (roadmap 4f) -- action=proxy without cache=on never touches any of
-     * the rest of this. `cache_host`/`cache_target` key the lookup
-     * (stream->parsed.host / the forward path, exact case-sensitive
-     * match on both). `cache_revalidating` plus the two validator fields
+     * the rest of this. `cache_host`/`cache_target` hold the canonical
+     * lookup/store key produced once by magnus_cache_normalize_key()
+     * (ASCII-lowercased host with port preserved; path normalized via
+     * magnus_http_normalize_target() with single-pass percent-decoding
+     * and verbatim query string). `cache_revalidating` plus the two validator fields
      * are set only when a stale-but-still-useful entry was found, driving
      * the conditional GET (If-None-Match/If-Modified-Since) built into
      * the outbound proxy_request. `cache_this_response_cacheable` is
@@ -478,13 +498,13 @@ magnus_quic_configure(size_t max_connections)
 static SSL_CTX *magnus_quic_ssl_ctx;
 static uint8_t magnus_quic_static_secret[32];
 static bool magnus_quic_initialized;
-/* Indexed by fd -- see MAGNUS_QUIC_MAX_FDS's own comment. Each entry's
+/* Indexed by fd -- see MAGNUS_MAX_FDS's own comment. Each entry's
  * magnus_quic_connection_t* lets an upstream fd event find its way back
  * to the QUIC connection whose flush()/writev_stream() calls actually
  * push the response onward, without needing a reverse map from stream
  * back to connection (magnus_quic_stream_t itself carries none). */
-static magnus_quic_stream_t *magnus_quic_upstream_owner[MAGNUS_QUIC_MAX_FDS];
-static magnus_quic_connection_t *magnus_quic_upstream_connection[MAGNUS_QUIC_MAX_FDS];
+static magnus_quic_stream_t *magnus_quic_upstream_owner[MAGNUS_MAX_FDS];
+static magnus_quic_connection_t *magnus_quic_upstream_connection[MAGNUS_MAX_FDS];
 /* See magnus_quic_create_listener()'s own comment on why this is
  * cached rather than threaded through as a parameter everywhere. */
 static int magnus_quic_listener_fd = -1;
@@ -628,7 +648,7 @@ magnus_quic_slot_alloc(void)
  * below all need one ahead of that point in file order. */
 static void magnus_quic_proxy_teardown_upstream(magnus_quic_stream_t *stream);
 static void magnus_quic_proxy_tick(time_t now);
-static void magnus_quic_proxy_stream_compress_response(
+static void magnus_quic_schedule_proxy_step(
     magnus_quic_connection_t *connection, magnus_quic_stream_t *stream);
 static void magnus_quic_flush(int listener_fd, int slot);
 static int magnus_quic_proxy_connect_endpoint(
@@ -637,6 +657,43 @@ static int magnus_quic_proxy_connect_endpoint(
 static void magnus_quic_submit_cached_response(
     magnus_quic_connection_t *connection, magnus_quic_stream_t *stream,
     magnus_cache_entry_t *entry, const char *x_cache_value);
+
+static TAILQ_HEAD(, quic_connection) runnable = TAILQ_HEAD_INITIALIZER(runnable);
+/* Limit retained file descriptors and one-shot captures separately. */
+enum { GLOBAL_LIMIT = 64, CONNECTION_LIMIT = 16 };
+static unsigned open_files, captures, dispatches;
+
+bool magnus_quic_work_pending(void)
+{
+    return !TAILQ_EMPTY(&runnable);
+}
+
+static void enqueue(magnus_quic_stream_t *stream, enum compress_job job)
+{
+    magnus_quic_connection_t *c = stream->owner;
+    if (stream->job != IDLE || stream->stopped) return;
+    if (TAILQ_EMPTY(&c->ready)) TAILQ_INSERT_TAIL(&runnable, c, link);
+    TAILQ_INSERT_TAIL(&c->ready, stream, pending);
+    stream->job = job;
+}
+
+static void dequeue(magnus_quic_stream_t *stream)
+{
+    magnus_quic_connection_t *c = stream->owner;
+    if (stream->job == IDLE) return;
+    TAILQ_REMOVE(&c->ready, stream, pending);
+    if (TAILQ_EMPTY(&c->ready)) TAILQ_REMOVE(&runnable, c, link);
+    stream->job = IDLE;
+}
+
+static void release_capture(magnus_quic_stream_t *stream)
+{
+    if (stream->capture_slot) {
+        stream->capture_slot = false;
+        stream->owner->captures--;
+        captures--;
+    }
+}
 
 /* Unmaps whatever magnus_quic_http_dispatch_static() mapped (if
  * anything -- a HEAD request or a zero-length file never map one) and
@@ -648,6 +705,13 @@ static void magnus_quic_submit_cached_response(
 static void
 magnus_quic_http_stream_free(magnus_quic_stream_t *stream)
 {
+    dequeue(stream);
+    TAILQ_REMOVE(&stream->owner->streams, stream, active);
+    release_capture(stream);
+    if (stream->file_fd >= 0) {
+        open_files--;
+        stream->owner->files--;
+    }
     if (stream->mmap_base) {
         if (stream->body_is_malloc) free(stream->mmap_base);
         else munmap(stream->mmap_base, stream->mmap_length);
@@ -692,29 +756,9 @@ magnus_quic_slot_free(int slot)
 {
     magnus_quic_connection_t *connection = &magnus_quic_connections[slot];
     magnus_quic_cid_remove_slot(slot);
-    /* nghttp3_conn_del() does not free the per-stream magnus_quic_stream_t
-     * structs it holds as stream_user_data (nghttp3 has no idea that's
-     * what they are) -- magnus_quic_stream_close() below normally frees
-     * each one as its own stream closes, but a connection torn down
-     * here mid-flight (an error path, not the ordinary one) can still
-     * be holding some; ngtcp2_conn_get_stream_user_data() (queried, not
-     * nghttp3's own equivalent -- see magnus_quic_http_begin_headers()'s
-     * own comment on why the *ngtcp2*-level association is the portable
-     * one here) has no "for each stream" form either, so this walks
-     * every plausible client-initiated bidi stream id nghttp3's own
-     * initial_max_streams_bidi (magnus_quic_accept_new()) could ever
-     * have opened, freeing whichever ones are still non-NULL.
-     * Client-initiated bidi stream ids are always of the form 4*n (RFC
-     * 9000 2.1). */
+    while (!TAILQ_EMPTY(&connection->streams))
+        magnus_quic_http_stream_free(TAILQ_FIRST(&connection->streams));
     if (connection->http3_conn) {
-        int64_t candidate;
-        for (candidate = 0; candidate < MAGNUS_QUIC_MAX_BIDI_STREAMS * 4;
-             candidate += 4) {
-            void *stream_user_data =
-                ngtcp2_conn_get_stream_user_data(connection->conn, candidate);
-            if (stream_user_data)
-                magnus_quic_http_stream_free(stream_user_data);
-        }
         nghttp3_conn_del(connection->http3_conn);
     }
     if (connection->conn) ngtcp2_conn_del(connection->conn);
@@ -984,15 +1028,36 @@ magnus_quic_nv(const char *name, const char *value)
 }
 
 static void
+magnus_quic_record_response(magnus_quic_stream_t *stream, unsigned status)
+{
+    double latency_ms;
+    const char *method;
+    const char *target;
+    if (stream == NULL || stream->logged) return;
+    stream->logged = true;
+    latency_ms = (double) (magnus_now_ms_local() - stream->started_ms);
+    method = stream->parsed.method[0] != '\0' ? stream->parsed.method : "-";
+    target = stream->parsed.target[0] != '\0' ? stream->parsed.target : "-";
+    magnus_record_request_result(stream->request_id,
+                                 stream->effective_client_address,
+                                 method, target, status, latency_ms);
+}
+
+static void
 magnus_quic_http_submit_status(magnus_quic_connection_t *connection,
                                magnus_quic_stream_t *stream, const char *status)
 {
-    nghttp3_nv headers[2] = {
-        magnus_quic_nv(":status", status),
-        magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION),
-    };
+    nghttp3_nv headers[3];
+    size_t count = 2;
+    headers[0] = magnus_quic_nv(":status", status);
+    headers[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+    if (stream != NULL && stream->request_id[0] != '\0') {
+        headers[count++] = magnus_quic_nv("x-magnus-request-id",
+                                          stream->request_id);
+    }
     (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                        stream->stream_id, headers, 2, NULL);
+                                        stream->stream_id, headers, count, NULL);
+    magnus_quic_record_response(stream, (unsigned) strtoul(status, NULL, 10));
 }
 
 static nghttp3_ssize
@@ -1018,50 +1083,9 @@ magnus_quic_http_read_file(nghttp3_conn *conn, int64_t stream_id,
     return 1;
 }
 
-/* Roadmap 2a-9: the h3 analogue of magnus_h2_read_stream_compressed()
- * (magnus.c's own 2a-8 function) -- see struct magnus_quic_stream_t's
- * own comment on why this reuses body_chunk et al. directly rather
- * than a second field set, and why (unlike HTTP/2, where nghttp2 hands
- * the callback a reusable buffer to fill) each offered chunk here must
- * be its own fresh allocation.
- *
- * Unlike magnus_quic_proxy_read_body() (which only ever *offers* an
- * already-produced chunk, relying on a separate producer -- upstream
- * socket reads -- to fill body_chunk asynchronously), this callback
- * produces a chunk itself, synchronously, the moment nghttp3 actually
- * wants one: a local pread() has no "not ready yet" state the way a
- * socket recv() does, so there is nothing to gain from a separate
- * producer function here, and every failure mode below is genuinely
- * unrecoverable (headers, and possibly earlier chunks, are already on
- * the wire) exactly like the proxy path's own abort-on-failure cases.
- * body_chunk != NULL still means exactly the same thing it does for
- * the proxy path, though -- an offered-but-not-yet-acked chunk that
- * must not be touched again until magnus_quic_http_acked_stream_data()
- * (extended in 2a-9 to also cover this case) frees it -- so this
- * callback still correctly reports WOULDBLOCK and defers to that ack
- * callback's own resume whenever backpressure applies.
- *
- * Loops calling magnus_stream_compress_step() internally, feeding more
- * input as needed, until a call actually produces output (or the
- * stream is genuinely done) -- found necessary, not assumed: unlike
- * zlib's deflate(), zstd's own ZSTD_compressStream2() documents that
- * ZSTD_e_continue "is guaranteed to make some forward progress...
- * but doesn't guarantee maximal forward progress" -- it can legally
- * consume input and produce *zero* output on a given call, buffering
- * internally instead (Brotli's own BROTLI_OPERATION_PROCESS behaves
- * the same way). A single-call version of this function (this
- * increment's first attempt) treated that as WOULDBLOCK and waited for
- * magnus_quic_http_acked_stream_data() to resume it -- but with no
- * chunk ever offered, there is nothing to ack and nothing left to ever
- * call resume, a genuine deadlock reproduced directly with both zstd
- * and Brotli (gzip's own deflate() happened not to trigger it against
- * the fixtures tested, which is exactly the kind of encoder-dependent
- * gap this comment is here so nobody "fixes" it back out narrowly for
- * gzip alone). Every other write loop in this codebase (magnus.c's own
- * HTTP/1.1 and HTTP/2 streaming-compression loops included) already
- * calls magnus_stream_compress_step() in a loop for exactly this
- * reason; this callback simply could not skip that discipline just
- * because nghttp3's own call shape looks like a single request. */
+/* Static and proxy output share the same ACK-owned chunk reader. */
+static nghttp3_ssize magnus_quic_proxy_read_body(nghttp3_conn *, int64_t,
+    nghttp3_vec *, size_t, uint32_t *, void *, void *);
 static nghttp3_ssize
 magnus_quic_http_read_stream_compressed(nghttp3_conn *conn, int64_t stream_id,
                                         nghttp3_vec *vec, size_t veccnt,
@@ -1069,66 +1093,56 @@ magnus_quic_http_read_stream_compressed(nghttp3_conn *conn, int64_t stream_id,
                                         void *stream_user_data)
 {
     magnus_quic_stream_t *stream = stream_user_data;
+    if (!stream->body_chunk && !stream->response_complete)
+        enqueue(stream, STATIC_STEP);
+    return magnus_quic_proxy_read_body(conn, stream_id, vec, veccnt, pflags,
+                                       conn_user_data, stream);
+}
+
+static int
+static_step(magnus_quic_stream_t *stream)
+{
     size_t consumed = 0;
     size_t produced = 0;
     bool done = false;
     bool ok;
     unsigned char outbuf[MAGNUS_STREAM_COMPRESS_CHUNK];
-    (void) conn;
-    (void) stream_id;
-    (void) veccnt;
-    (void) conn_user_data;
-    if (stream->body_chunk != NULL) {
-        stream->nghttp3_wants_resume = true;
-        return NGHTTP3_ERR_WOULDBLOCK;
-    }
-    for (;;) {
-        if (stream->stream_compress_inbuf_sent
-                == stream->stream_compress_inbuf_length
-            && !stream->stream_compress_input_eof) {
-            ssize_t got = pread(stream->file_fd, stream->stream_compress_inbuf,
-                                MAGNUS_STREAM_COMPRESS_CHUNK,
-                                stream->file_offset);
-            if (got < 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
-            if (got == 0) {
-                stream->stream_compress_input_eof = true;
-            } else {
-                stream->stream_compress_inbuf_length = (size_t) got;
-                stream->stream_compress_inbuf_sent = 0;
-                stream->file_offset += got;
-            }
+    if (stream->stream_compress_inbuf_sent
+            == stream->stream_compress_inbuf_length
+        && !stream->stream_compress_input_eof) {
+        ssize_t got = pread(stream->file_fd, stream->stream_compress_inbuf,
+                            MAGNUS_STREAM_COMPRESS_CHUNK,
+                            stream->file_offset);
+        if (got < 0) return NGHTTP3_ERR_CALLBACK_FAILURE;
+        if (got == 0) {
+            stream->stream_compress_input_eof = true;
+        } else {
+            stream->stream_compress_inbuf_length = (size_t) got;
+            stream->stream_compress_inbuf_sent = 0;
+            stream->file_offset += got;
         }
-        ok = magnus_stream_compress_step(stream->stream_compress,
-            stream->stream_compress_inbuf + stream->stream_compress_inbuf_sent,
-            stream->stream_compress_inbuf_length
-                - stream->stream_compress_inbuf_sent,
-            stream->stream_compress_input_eof, &consumed, outbuf,
-            sizeof(outbuf), &produced, &done);
-        if (!ok) return NGHTTP3_ERR_CALLBACK_FAILURE;
-        stream->stream_compress_inbuf_sent += consumed;
-        if (produced > 0 || done) break;
     }
-    if (produced == 0) {
-        /* done, and nothing left to flush -- genuinely finished, not
-         * merely a would-block. */
-        stream->response_complete = true;
-        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+    ok = magnus_stream_compress_step(stream->stream_compress,
+        stream->stream_compress_inbuf + stream->stream_compress_inbuf_sent,
+        stream->stream_compress_inbuf_length
+            - stream->stream_compress_inbuf_sent,
+        stream->stream_compress_input_eof, &consumed, outbuf,
+        sizeof(outbuf), &produced, &done);
+    magnus_turn_compress_charge(ok ? consumed + produced : 2 * sizeof(outbuf));
+    if (!ok) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    stream->stream_compress_inbuf_sent += consumed;
+    if (produced) {
+        stream->body_chunk = malloc(produced);
+        if (!stream->body_chunk) return -1;
+        memcpy(stream->body_chunk, outbuf, produced);
+        stream->body_chunk_length = produced;
+    } else if (!done) {
+        enqueue(stream, STATIC_STEP);
         return 0;
     }
-    stream->body_chunk = malloc(produced);
-    if (stream->body_chunk == NULL) return NGHTTP3_ERR_CALLBACK_FAILURE;
-    memcpy(stream->body_chunk, outbuf, produced);
-    stream->body_chunk_length = produced;
-    stream->body_chunk_offered = true;
-    stream->body_offered_total += produced;
-    stream->body_chunk_end_offset = stream->body_offered_total;
-    vec[0].base = stream->body_chunk;
-    vec[0].len = produced;
-    if (done) {
-        stream->response_complete = true;
-        *pflags |= NGHTTP3_DATA_FLAG_EOF;
-    }
-    return 1;
+    stream->response_complete = done;
+    stream->nghttp3_wants_resume = false;
+    return nghttp3_conn_resume_stream(stream->owner->http3_conn, stream->stream_id);
 }
 
 /* /healthz and /metrics (roadmap 4c): `body` is copied into a malloc()ed
@@ -1143,17 +1157,24 @@ magnus_quic_http_submit_text(magnus_quic_connection_t *connection,
 {
     size_t length = strlen(body);
     char content_length[32];
-    nghttp3_nv headers[4];
+    nghttp3_nv headers[5];
+    size_t count = 4;
 
     snprintf(content_length, sizeof(content_length), "%zu", length);
     headers[0] = magnus_quic_nv(":status", status);
     headers[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
     headers[2] = magnus_quic_nv("content-type", content_type);
     headers[3] = magnus_quic_nv("content-length", content_length);
+    if (stream != NULL && stream->request_id[0] != '\0') {
+        headers[count++] = magnus_quic_nv("x-magnus-request-id",
+                                          stream->request_id);
+    }
     if (stream->head_only) {
         (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers, 4,
+                                            stream->stream_id, headers, count,
                                             NULL);
+        magnus_quic_record_response(stream,
+                                    (unsigned) strtoul(status, NULL, 10));
         return;
     }
     if (length > 0) {
@@ -1169,9 +1190,10 @@ magnus_quic_http_submit_text(magnus_quic_connection_t *connection,
     {
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
         (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers, 4,
+                                            stream->stream_id, headers, count,
                                             &reader);
     }
+    magnus_quic_record_response(stream, (unsigned) strtoul(status, NULL, 10));
 }
 
 /* --- HTTP/3 proxy dispatch (roadmap Phase 4d) --------------------------
@@ -1251,18 +1273,15 @@ magnus_quic_proxy_cache_capture(magnus_quic_stream_t *stream,
  * tolerable -- see either of those functions' own identical comment
  * for the full rationale (this response has no uncompressed client-
  * facing state to fall back to, since compression is exactly why
- * nothing was ever submitted yet). No bound check against a max size
- * either, for the same reason those two also do not need one: a
- * response is only ever marked compress_pending once its own declared
- * Content-Length has already been confirmed <=
- * MAGNUS_COMPRESSION_MAX_SIZE, and every caller of this function
- * already clamps what it passes to at most that many total bytes.
- * Returns false only on allocation failure. */
+ * nothing was ever submitted yet). Check actual bytes independently
+ * of the declared Content-Length. */
 static bool
 magnus_quic_proxy_compress_capture(magnus_quic_stream_t *stream,
                                    const char *data, size_t len)
 {
     if (len == 0) return true;
+    if (len > MAGNUS_COMPRESSION_MAX_SIZE - stream->compress_capture_length)
+        return false;
     if (stream->compress_capture_length + len
         > stream->compress_capture_capacity) {
         size_t new_capacity = stream->compress_capture_capacity == 0
@@ -1284,12 +1303,17 @@ magnus_quic_proxy_compress_capture(magnus_quic_stream_t *stream,
 static void
 magnus_quic_proxy_teardown_upstream(magnus_quic_stream_t *stream)
 {
+    if (stream->upstream_tls != NULL) {
+        SSL_free(stream->upstream_tls);
+        stream->upstream_tls = NULL;
+    }
+    stream->upstream_tls_handshaking = false;
     if (stream->upstream_fd < 0) return;
-    epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_DEL, stream->upstream_fd, NULL);
+    if (!stream->paused)
+        magnus_ep_detach(magnus_global_epoll_fd, stream->upstream_fd);
     magnus_quic_upstream_owner[stream->upstream_fd] = NULL;
     magnus_quic_upstream_connection[stream->upstream_fd] = NULL;
-    close(stream->upstream_fd);
-    stream->upstream_fd = -1;
+    magnus_ep_close_detached(&stream->upstream_fd);
     if (stream->cluster_endpoint_counted) {
         magnus_cluster_endpoint_end(&magnus_cluster, stream->endpoint_index);
         stream->cluster_endpoint_counted = false;
@@ -1333,13 +1357,19 @@ static void
 magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
                        magnus_quic_stream_t *stream, const char *status)
 {
+    dequeue(stream);
+    release_capture(stream);
+    free(stream->compress_capture);
+    stream->compress_capture = NULL;
+    stream->compress_capture_capacity = stream->compress_capture_length = 0;
+    stream->compress_pending = false;
     magnus_cluster_result(&magnus_cluster, stream->endpoint_index, false,
                           magnus_now_ms_local());
     magnus_quic_proxy_teardown_upstream(stream);
     if (stream->attempt < MAGNUS_QUIC_PROXY_MAX_ATTEMPTS) {
         int endpoint = magnus_cluster_select(&magnus_cluster,
                                              magnus_now_ms_local(), NULL,
-                                             magnus_quic_client_ip(connection));
+                                             stream->effective_client_address);
         if (endpoint >= 0) {
             stream->attempt++;
             stream->header_accum = 0;
@@ -1376,6 +1406,8 @@ static void
 magnus_quic_proxy_abort(magnus_quic_connection_t *connection,
                         magnus_quic_stream_t *stream)
 {
+    dequeue(stream);
+    stream->stopped = true;
     magnus_quic_proxy_teardown_upstream(stream);
     (void) ngtcp2_conn_shutdown_stream_write(connection->conn, 0,
                                              stream->stream_id,
@@ -1386,14 +1418,25 @@ static int
 magnus_quic_proxy_attach_upstream(magnus_quic_connection_t *connection,
                                   magnus_quic_stream_t *stream,
                                   size_t endpoint_index, int fd,
-                                  bool connected, unsigned requests_served)
+                                  bool connected, unsigned requests_served,
+                                  SSL *tls, bool tls_handshaking)
 {
     struct epoll_event event;
-    if (fd < 0 || fd >= MAGNUS_QUIC_MAX_FDS) {
+    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
+        if (tls != NULL) SSL_free(tls);
         if (fd >= 0) close(fd);
         return -1;
     }
+    /* Defense-in-depth: never attach a plaintext socket to a TLS-marked
+     * upstream endpoint. */
+    if (endpoint_index < MAGNUS_MAX_UPSTREAMS
+        && magnus_cluster.endpoints[endpoint_index].tls && tls == NULL) {
+        close(fd);
+        return -1;
+    }
     stream->upstream_fd = fd;
+    stream->upstream_tls = tls;
+    stream->upstream_tls_handshaking = tls_handshaking;
     stream->upstream_connected = connected;
     stream->upstream_requests_served = requests_served;
     stream->endpoint_index = endpoint_index;
@@ -1403,26 +1446,26 @@ magnus_quic_proxy_attach_upstream(magnus_quic_connection_t *connection,
     stream->last_activity = stream->connect_started;
     magnus_quic_upstream_owner[fd] = stream;
     magnus_quic_upstream_connection[fd] = connection;
-    event = (struct epoll_event) { .events = EPOLLOUT | EPOLLRDHUP,
-                                   .data.fd = fd };
-    if (epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
+    event = (struct epoll_event) { .events = EPOLLOUT | EPOLLRDHUP };
+    if (magnus_ep_ctl(magnus_global_epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
         magnus_quic_upstream_owner[fd] = NULL;
         magnus_quic_upstream_connection[fd] = NULL;
+        if (stream->upstream_tls != NULL) {
+            SSL_free(stream->upstream_tls);
+            stream->upstream_tls = NULL;
+        }
+        stream->upstream_tls_handshaking = false;
         close(fd);
         stream->upstream_fd = -1;
+        if (stream->cluster_endpoint_counted) {
+            magnus_cluster_endpoint_end(&magnus_cluster, endpoint_index);
+            stream->cluster_endpoint_counted = false;
+        }
         return -1;
     }
     return 0;
 }
 
-/* The h3 analogue of magnus_h2_proxy_connect_endpoint() (roadmap 4j): a
- * pooled idle connection for this endpoint is tried first -- this is
- * the connection-pool reuse the master prompt asked 1e-2 to keep, and
- * it works unmodified here since magnus_upstream_pool
- * (src/magnus_static.h) is keyed by cluster endpoint, not by which
- * client connection or protocol is asking. Falls back to a fresh
- * connect() exactly as every earlier increment already did if the pool
- * has nothing idle for this endpoint. */
 static int
 magnus_quic_proxy_connect_endpoint(magnus_quic_connection_t *connection,
                                    magnus_quic_stream_t *stream,
@@ -1432,23 +1475,20 @@ magnus_quic_proxy_connect_endpoint(magnus_quic_connection_t *connection,
     int fd;
     int result;
     unsigned pooled_requests_served;
-    /* TLS-upstream connection support (roadmap 1a-2): out_tls is always
-     * NULL here -- QUIC/HTTP/3's own proxy dispatch is not TLS-upstream-
-     * aware in this increment (see docs/development-roadmap.md and
-     * magnus_pool_checkout()'s own comment); any pooled TLS session is
-     * simply discarded rather than handed to this caller. */
+    SSL *pooled_tls = NULL;
     int pooled_fd = magnus_pool_checkout(endpoint_index,
-                                         &pooled_requests_served, NULL);
+                                         &pooled_requests_served, &pooled_tls);
 
     if (pooled_fd >= 0) {
         if (magnus_quic_proxy_attach_upstream(connection, stream,
                                               endpoint_index, pooled_fd, true,
-                                              pooled_requests_served) == 0)
+                                              pooled_requests_served,
+                                              pooled_tls, false) == 0)
             return 0;
     }
     if (!magnus_endpoint_sockaddr(endpoint_index, &address)) return -1;
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAGNUS_QUIC_MAX_FDS) {
+    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
         if (fd >= 0) close(fd);
         return -1;
     }
@@ -1457,9 +1497,25 @@ magnus_quic_proxy_connect_endpoint(magnus_quic_connection_t *connection,
         close(fd);
         return -1;
     }
-    return magnus_quic_proxy_attach_upstream(connection, stream,
-                                             endpoint_index, fd,
-                                             result == 0, 0);
+    {
+        /* TLS-upstream support matching HTTP/1.1 and HTTP/2: never fall
+         * back to plaintext for an https:// endpoint. */
+        SSL *tls = NULL;
+        if (endpoint_index < MAGNUS_MAX_UPSTREAMS
+            && magnus_cluster.endpoints[endpoint_index].tls) {
+            tls = magnus_upstream_tls_new(
+                endpoint_index,
+                magnus_cluster.endpoints[endpoint_index].address, fd);
+            if (tls == NULL) {
+                close(fd);
+                return -1;
+            }
+        }
+        return magnus_quic_proxy_attach_upstream(connection, stream,
+                                                 endpoint_index, fd,
+                                                 result == 0, 0, tls,
+                                                 tls != NULL);
+    }
 }
 
 /* nghttp3 read_data callback for a proxy-dispatched stream's response
@@ -1506,7 +1562,7 @@ magnus_quic_proxy_read_body(nghttp3_conn *conn, int64_t stream_id,
  * keep-alive/close choice per response) and lowercasing every other
  * field name (an HTTP/1.x upstream's casing is not guaranteed to
  * already be, and both h2 and h3 field names must be). */
-static void
+static int
 magnus_quic_proxy_submit_response(magnus_quic_connection_t *connection,
                                   magnus_quic_stream_t *stream,
                                   unsigned status, char *sanitized)
@@ -1546,26 +1602,16 @@ magnus_quic_proxy_submit_response(magnus_quic_connection_t *connection,
         count++;
     }
 
+    if (nghttp3_conn_submit_response(connection->http3_conn, stream->stream_id,
+                                     headers, count, &reader) != 0)
+        return -1;
     stream->response_headers_submitted = true;
-    (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                        stream->stream_id, headers, count,
-                                        &reader);
+    magnus_quic_record_response(stream, status);
+    return 0;
 }
 
-/* The h3 analogue of magnus_h2_proxy_finish_compression()/
- * magnus_proxy_finish_compression() -- see either's own comment for the
- * full rationale. Called from magnus_quic_proxy_maybe_complete() the
- * moment a compress-pending stream's body is fully captured (or the
- * upstream closed early), *before* magnus_quic_proxy_submit_response()
- * has ever been called for this stream. Unlike stream->body_chunk's own
- * usual per-network-chunk allocation, the result here becomes exactly
- * one such allocation -- going through that field's own existing
- * ACK-gated free lifecycle completely unchanged once assigned. Returns
- * 0 on success, -1 only if even the *second* sanitize call fails (a
- * genuinely unrecoverable case at this point --
- * response_headers_submitted is still false, so
- * magnus_quic_proxy_fail()'s own precondition still holds; the caller
- * handles it exactly that way). */
+/* Runs after upstream detach. A local failure gets a direct 502,
+ * never an endpoint penalty or retry. */
 static int
 magnus_quic_proxy_finish_compression(magnus_quic_connection_t *connection,
                                      magnus_quic_stream_t *stream)
@@ -1578,6 +1624,7 @@ magnus_quic_proxy_finish_compression(magnus_quic_connection_t *connection,
     magnus_proxy_response_info_t info;
     int sanitized_length;
 
+    magnus_turn_compress_charge(stream->compress_capture_length);
     compressed_ok = magnus_compress(stream->compress_encoding,
         (unsigned char *) stream->compress_capture,
         stream->compress_capture_length, &compressed, &compressed_length)
@@ -1618,57 +1665,13 @@ magnus_quic_proxy_finish_compression(magnus_quic_connection_t *connection,
     stream->compress_capture_length = 0;
     stream->compress_capture_capacity = 0;
 
-    magnus_quic_proxy_submit_response(connection, stream, info.status,
-                                      sanitized);
-    return 0;
+    return magnus_quic_proxy_submit_response(connection, stream, info.status,
+                                              sanitized);
 }
 
-/* Once the response is known fully received (Content-Length reached, or
- * the upstream closed), tears the upstream leg down -- no pool to check
- * into in this increment, see this section's own top comment -- and
- * marks response_complete so magnus_quic_proxy_read_body() knows it is
- * safe to report EOF once stream->body_chunk finishes draining. */
-static void
-magnus_quic_proxy_maybe_complete(magnus_quic_connection_t *connection,
-                                 magnus_quic_stream_t *stream)
+static void detach_input(magnus_quic_stream_t *stream, bool complete_by_length)
 {
-    bool complete_by_length = stream->has_response_length
-        && stream->response_received >= stream->response_length;
-    if (!stream->upstream_eof && !complete_by_length) return;
-
-    /* Roadmap 2a-4: response_headers_submitted is still false here for
-     * a compress-pending stream (magnus_quic_proxy_receive_headers()
-     * only ever buffered so far, exactly like the h1/h2 paths' own
-     * compress_pending gate) -- finalizing calls magnus_quic_proxy_
-     * submit_response() for the first time, right here, whether or not
-     * the body's own declared length was ever fully reached (a
-     * truncated upstream still finalizes with whatever was captured,
-     * same tolerance the pre-existing, non-compressing behavior just
-     * below this block already has for that identical scenario). */
-    if (stream->compress_pending) {
-        stream->compress_pending = false;
-        if (magnus_quic_proxy_finish_compression(connection, stream) != 0) {
-            magnus_quic_proxy_fail(connection, stream, "502");
-            return;
-        }
-    }
-
-    stream->response_complete = true;
-    /* Reverse-proxy cache (roadmap 4i): commits the captured body now
-     * that the whole response is known complete -- before
-     * magnus_quic_proxy_teardown_upstream() below, which does not touch
-     * stream->cache_capture itself but this is still the natural,
-     * single place every completion path (Content-Length reached or
-     * upstream EOF) passes through, matching
-     * magnus_h2_proxy_maybe_complete()'s own identical placement. */
-    if (stream->cache_this_response_cacheable
-        && !stream->cache_capture_overflowed) {
-        magnus_cache_store(stream->cache_host, stream->cache_target, 200,
-            stream->cache_pending_headers, stream->cache_pending_headers_length,
-            stream->cache_capture, stream->cache_capture_length,
-            stream->cache_response_etag, stream->cache_response_last_modified,
-            &stream->cache_freshness);
-    }
+    if (stream->upstream_fd < 0) return;
     /* Upstream connection pooling (roadmap 4j) -- only a completion by
      * Content-Length (never one by upstream EOF, which by definition
      * means the upstream already closed its own end -- nothing left to
@@ -1678,15 +1681,20 @@ magnus_quic_proxy_maybe_complete(magnus_quic_connection_t *connection,
     if (complete_by_length && stream->upstream_poolable
         && stream->upstream_fd >= 0) {
         int fd = stream->upstream_fd;
-        epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+        int detached = stream->paused ? 0 : magnus_ep_detach(magnus_global_epoll_fd, fd);
         magnus_quic_upstream_owner[fd] = NULL;
         magnus_quic_upstream_connection[fd] = NULL;
         stream->upstream_fd = -1;
-        /* QUIC's own proxy dispatch never carries an upstream TLS session
-         * (see this function's own comment on the matching checkout
-         * call). */
-        magnus_pool_checkin(stream->endpoint_index, fd,
-                            stream->upstream_requests_served + 1, NULL);
+        if (detached == 0) {
+            magnus_pool_checkin(stream->endpoint_index, fd,
+                                stream->upstream_requests_served + 1,
+                                stream->upstream_tls);
+        } else {
+            SSL_free(stream->upstream_tls);
+            close(fd);
+        }
+        stream->upstream_tls = NULL;
+        stream->upstream_tls_handshaking = false;
         if (stream->cluster_endpoint_counted) {
             magnus_cluster_endpoint_end(&magnus_cluster, stream->endpoint_index);
             stream->cluster_endpoint_counted = false;
@@ -1694,10 +1702,40 @@ magnus_quic_proxy_maybe_complete(magnus_quic_connection_t *connection,
     } else {
         magnus_quic_proxy_teardown_upstream(stream);
     }
+}
+
+/* Commit the response only after all codec output is available. */
+static void
+magnus_quic_proxy_maybe_complete(magnus_quic_connection_t *connection,
+                                 magnus_quic_stream_t *stream)
+{
+    bool complete_by_length = stream->has_response_length
+        && stream->response_received >= stream->response_length;
+    if (!stream->upstream_eof && !complete_by_length) return;
+
+    if (stream->response_complete || stream->job == PROXY_ONE) return;
+    detach_input(stream, complete_by_length);
+    if (stream->compress_pending) {
+        enqueue(stream, PROXY_ONE);
+        return;
+    }
+    stream->response_complete = true;
+    if (stream->cache_this_response_cacheable
+        && !stream->cache_capture_overflowed) {
+        magnus_cache_store_normalized(stream->cache_host, stream->cache_target,
+            200, stream->cache_pending_headers,
+            stream->cache_pending_headers_length, stream->cache_capture,
+            stream->cache_capture_length, stream->cache_response_etag,
+            stream->cache_response_last_modified, &stream->cache_freshness);
+    }
+
     if (stream->nghttp3_wants_resume) {
         stream->nghttp3_wants_resume = false;
-        (void) nghttp3_conn_resume_stream(connection->http3_conn,
-                                          stream->stream_id);
+        if (nghttp3_conn_resume_stream(connection->http3_conn,
+                                       stream->stream_id) != 0) {
+            magnus_quic_proxy_abort(connection, stream);
+            return;
+        }
     }
 }
 
@@ -1718,14 +1756,16 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
     size_t header_length;
     size_t leftover;
     char header_copy[MAGNUS_QUIC_PROXY_HEADER_LIMIT + 1];
+    char sanitize_scratch[MAGNUS_QUIC_PROXY_HEADER_LIMIT + 1];
     char sanitized[MAGNUS_QUIC_PROXY_SANITIZED_LIMIT];
     magnus_proxy_response_info_t info;
     int sanitized_length;
 
     while (stream->header_accum < MAGNUS_QUIC_PROXY_HEADER_LIMIT) {
-        ssize_t received = recv(stream->upstream_fd,
+        ssize_t received = magnus_upstream_socket_read(stream->upstream_fd,
+            stream->upstream_tls,
             stream->header_buffer + stream->header_accum,
-            MAGNUS_QUIC_PROXY_HEADER_LIMIT - stream->header_accum, 0);
+            MAGNUS_QUIC_PROXY_HEADER_LIMIT - stream->header_accum);
         if (received > 0) {
             stream->header_accum += (size_t) received;
             stream->last_activity = time(NULL);
@@ -1760,9 +1800,13 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
     leftover = stream->header_accum - header_length;
     memcpy(header_copy, stream->header_buffer, header_length);
     header_copy[header_length] = '\0';
+    /* Scratch copy for sanitize, exactly like the h1/h2 siblings:
+     * sanitize tokenizes in place and header_copy must stay pristine
+     * for the compress-pending stash / streaming second call. */
+    memcpy(sanitize_scratch, header_copy, header_length + 1);
     {
         size_t cacheable_prefix_length;
-        sanitized_length = magnus_proxy_sanitize_response_headers(header_copy,
+        sanitized_length = magnus_proxy_sanitize_response_headers(sanitize_scratch,
             header_length, sanitized, sizeof(sanitized),
             stream->issue_affinity_cookie ? stream->affinity_key : NULL
             /* roadmap 4h: emits the MAGNUS_AFFINITY Set-Cookie line
@@ -1786,7 +1830,12 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
                                        * comment in magnus_proxy.h for
                                        * exactly what it excludes and
                                        * why. */);
-        if (sanitized_length < 0) {
+        if (sanitized_length < 0 || info.has_transfer_encoding) {
+            /* cycle1031 M-1: fail closed on Transfer-Encoding in an
+             * upstream response (outbound requests use HTTP/1.0 so
+             * compliant upstreams never emit chunked; a non-compliant
+             * upstream that does anyway cannot be de-chunked here and
+             * must not have raw chunk framing relayed as H3 DATA). */
             magnus_quic_proxy_fail(connection, stream, "502");
             return true;
         }
@@ -1810,12 +1859,20 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
              * framed response the upstream may have marked poolable. */
             if (info.upstream_poolable && stream->upstream_fd >= 0) {
                 int fd = stream->upstream_fd;
-                epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                int detached = stream->paused ? 0 : magnus_ep_detach(magnus_global_epoll_fd, fd);
                 magnus_quic_upstream_owner[fd] = NULL;
                 magnus_quic_upstream_connection[fd] = NULL;
                 stream->upstream_fd = -1;
-                magnus_pool_checkin(stream->endpoint_index, fd,
-                                    stream->upstream_requests_served + 1, NULL);
+                if (detached == 0) {
+                    magnus_pool_checkin(stream->endpoint_index, fd,
+                                        stream->upstream_requests_served + 1,
+                                        stream->upstream_tls);
+                } else {
+                    SSL_free(stream->upstream_tls);
+                    close(fd);
+                }
+                stream->upstream_tls = NULL;
+                stream->upstream_tls_handshaking = false;
                 if (stream->cluster_endpoint_counted) {
                     magnus_cluster_endpoint_end(&magnus_cluster,
                                                 stream->endpoint_index);
@@ -1824,14 +1881,16 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
             } else {
                 magnus_quic_proxy_teardown_upstream(stream);
             }
-            entry = magnus_cache_lookup(stream->cache_host,
-                                        stream->cache_target);
+            entry = magnus_cache_lookup_normalized(stream->cache_host,
+                                                   stream->cache_target);
             if (entry != NULL) {
-                magnus_cache_freshness_t freshness;
-                magnus_cache_compute_freshness(
-                    info.cache_control[0] != '\0' ? info.cache_control : NULL,
-                    info.expires[0] != '\0' ? info.expires : NULL, NULL,
-                    false, magnus_cache_now_ms(), &freshness);
+                magnus_cache_freshness_t freshness = { false, 0 };
+                if (!info.cache_header_overflow) {
+                    magnus_cache_compute_freshness(
+                        info.cache_control[0] != '\0' ? info.cache_control : NULL,
+                        info.expires[0] != '\0' ? info.expires : NULL, NULL,
+                        false, magnus_cache_now_ms(), &freshness);
+                }
                 magnus_cache_revalidated(entry, &freshness);
                 magnus_quic_submit_cached_response(connection, stream, entry,
                                                    "REVALIDATED");
@@ -1845,7 +1904,8 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
          * Cache-Control/Expires/Vary/Set-Cookie/status) are known --
          * see magnus_h2_proxy_receive_headers()'s own identical
          * comment. */
-        if (stream->cache_enabled && info.status == 200) {
+        if (stream->cache_enabled && info.status == 200
+            && !info.cache_header_overflow) {
             magnus_cache_compute_freshness(
                 info.cache_control[0] != '\0' ? info.cache_control : NULL,
                 info.expires[0] != '\0' ? info.expires : NULL,
@@ -1869,13 +1929,7 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
     if (stream->cache_this_response_cacheable)
         magnus_quic_proxy_cache_capture(stream, body_start, leftover);
 
-    /* Set here, ahead of the compression-eligibility block below, so
-     * the roadmap 2a-12 streaming-compress branch can call
-     * magnus_quic_proxy_stream_compress_response() synchronously (to
-     * process this same leftover chunk) with these already correct --
-     * that function reads has_response_length/response_length/
-     * response_received/upstream_eof directly, the same as its own
-     * asynchronous, upstream-event-driven calls later do. */
+    /* Preserve bytes read with headers for the first scheduled step. */
     stream->has_response_length = info.has_content_length;
     stream->response_length = info.content_length;
     stream->response_received = leftover;
@@ -1910,6 +1964,16 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
             && info.has_content_length
             && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE
             && magnus_content_type_compressible(info.content_type);
+        /* Reserve before capture, including partially received bodies.
+         * At most 16 MiB globally and 4 MiB per connection. */
+        if (try_compress && (captures >= GLOBAL_LIMIT ||
+                             connection->captures >= CONNECTION_LIMIT))
+            try_compress = false;
+        if (try_compress) {
+            captures++;
+            connection->captures++;
+            stream->capture_slot = true;
+        }
         stream->compress_pending = try_compress;
         if (try_compress) {
             /* Defer submit_response() until the whole body is captured
@@ -1984,23 +2048,18 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
                 return true;
             }
             stream->proxy_stream_compressing = true;
-            magnus_quic_proxy_submit_response(connection, stream,
-                stream_info.status, stream_sanitized);
-            /* This initial leftover chunk (already known, not yet fed
-             * to the compressor) becomes the pending input for the
-             * exact same producer function every later upstream-
-             * readable event calls -- see that function's own comment
-             * on why calling it synchronously, right here, is safe: it
-             * only ever touches magnus_quic_proxy_abort() (fine, headers
-             * are already submitted above) or recv()s more from an
-             * already-connected upstream_fd (also already valid here). */
+            if (magnus_quic_proxy_submit_response(connection, stream,
+                    stream_info.status, stream_sanitized) != 0) {
+                magnus_quic_proxy_abort(connection, stream);
+                return true;
+            }
             if (leftover > 0) {
                 memcpy(stream->proxy_stream_compress_inbuf, body_start,
                       leftover);
                 stream->proxy_stream_compress_inbuf_length = leftover;
                 stream->proxy_stream_compress_inbuf_sent = 0;
             }
-            magnus_quic_proxy_stream_compress_response(connection, stream);
+            magnus_quic_schedule_proxy_step(connection, stream);
         } else if (!try_compress && leftover > 0) {
             /* stream->body_chunk is necessarily NULL here (this is the
              * very first body data this stream has ever seen) -- see
@@ -2018,9 +2077,12 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
     stream->headers_received = true;
     stream->upstream_poolable = info.upstream_poolable;
 
-    if (!stream->compress_pending && !stream->proxy_stream_compressing)
+    if (!stream->compress_pending && !stream->proxy_stream_compressing &&
         magnus_quic_proxy_submit_response(connection, stream, info.status,
-                                          sanitized);
+                                          sanitized) != 0) {
+        magnus_quic_proxy_abort(connection, stream);
+        return true;
+    }
     if (!stream->proxy_stream_compressing)
         magnus_quic_proxy_maybe_complete(connection, stream);
     return true;
@@ -2053,7 +2115,8 @@ magnus_quic_proxy_stream_response(magnus_quic_connection_t *connection,
         magnus_quic_proxy_maybe_complete(connection, stream);
         return;
     }
-    received = recv(stream->upstream_fd, buffer, want, 0);
+    received = magnus_upstream_socket_read(stream->upstream_fd,
+                                           stream->upstream_tls, buffer, want);
     if (received > 0) {
         stream->response_received += (size_t) received;
         stream->last_activity = time(NULL);
@@ -2090,8 +2153,11 @@ magnus_quic_proxy_stream_response(magnus_quic_connection_t *connection,
         stream->body_chunk_length = (size_t) received;
         if (stream->nghttp3_wants_resume) {
             stream->nghttp3_wants_resume = false;
-            (void) nghttp3_conn_resume_stream(connection->http3_conn,
-                                              stream->stream_id);
+            if (nghttp3_conn_resume_stream(connection->http3_conn,
+                                           stream->stream_id) != 0) {
+                magnus_quic_proxy_abort(connection, stream);
+                return;
+            }
         }
         magnus_quic_proxy_maybe_complete(connection, stream);
         return;
@@ -2105,38 +2171,30 @@ magnus_quic_proxy_stream_response(magnus_quic_connection_t *connection,
     magnus_quic_proxy_abort(connection, stream);
 }
 
-/* The streaming-compress analogue of magnus_quic_proxy_stream_response()
- * (roadmap 2a-12) -- called instead of it, from every site that would
- * otherwise call it, whenever stream->proxy_stream_compressing is true.
- * Backpressure is on body_chunk, exactly the same gate the plain relay
- * uses -- see that field's own comment on why one-fresh-allocation-per-
- * chunk, ACK-gated, rather than a reused buffer. Structurally different
- * from 2a-9's own magnus_quic_http_read_stream_compressed() (a
- * *pull*-based nghttp3 read_data callback that produces a chunk
- * synchronously, on demand, via pread(), since a local file read has no
- * "not ready yet" state): this stream's own input only ever arrives
- * *pushed*, asynchronously, off the upstream socket, exactly like
- * magnus_quic_proxy_stream_response() above -- so, like h1's
- * magnus_proxy_flush() and h2's magnus_h2_proxy_stream_compress_
- * response(), this is a push-driven producer instead, called on every
- * upstream-readable event and every acked-chunk retry. Loops internally
- * exactly like every other streaming-compression call site in this
- * codebase already does (roadmap 2a-9's own "zstd/Brotli don't
- * guarantee output on every call" lesson, applying here for the
- * identical reason 2a-9's own doc comment gives): a step() call that
- * consumes input but produces nothing simply retries -- fetching more
- * raw input first if the staging buffer is empty and more is expected,
- * or immediately if it is not -- until real progress (output produced,
- * or done) happens or there is genuinely nothing left to do right now.
- * Once a chunk is actually produced, this returns immediately (one
- * chunk in flight at a time, same as the plain relay) rather than
- * looping to produce more -- magnus_quic_http_acked_stream_data()
- * retries this function once that chunk is freed. */
+/* Keep ownership for teardown but disarm LT reads throughout CPU and
+ * ACK waits. Only a real would-block transitions back to socket wait. */
 static void
-magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
+magnus_quic_schedule_proxy_step(magnus_quic_connection_t *connection,
                                             magnus_quic_stream_t *stream)
 {
-    if (stream->body_chunk != NULL) return; /* backpressure */
+    if (stream->job != IDLE || stream->body_chunk || stream->stopped ||
+        !stream->proxy_stream_compress)
+        return;
+    if (stream->upstream_fd >= 0 && !stream->paused) {
+        if (magnus_ep_ctl(magnus_global_epoll_fd, EPOLL_CTL_DEL,
+                          stream->upstream_fd, NULL) < 0) {
+            magnus_quic_proxy_abort(connection, stream);
+            return;
+        }
+        stream->paused = true;
+    }
+    enqueue(stream, PROXY_STEP);
+}
+
+static void
+proxy_step(magnus_quic_connection_t *connection,
+                       magnus_quic_stream_t *stream)
+{
     for (;;) {
         bool complete_by_length = stream->has_response_length
             && stream->response_received >= stream->response_length;
@@ -2144,9 +2202,13 @@ magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
         if (stream->proxy_stream_compress_inbuf_sent
             == stream->proxy_stream_compress_inbuf_length
             && !complete_by_length && !stream->upstream_eof) {
-            ssize_t received = recv(stream->upstream_fd,
-                stream->proxy_stream_compress_inbuf, MAGNUS_QUIC_PROXY_BUFFER,
-                0);
+            size_t want = MAGNUS_QUIC_PROXY_BUFFER;
+            if (stream->has_response_length &&
+                stream->response_length - stream->response_received < want)
+                want = stream->response_length - stream->response_received;
+            ssize_t received = magnus_upstream_socket_read(stream->upstream_fd,
+                stream->upstream_tls,
+                stream->proxy_stream_compress_inbuf, want);
             if (received > 0) {
                 stream->proxy_stream_compress_inbuf_length = (size_t) received;
                 stream->proxy_stream_compress_inbuf_sent = 0;
@@ -2161,6 +2223,14 @@ magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
             } else if (errno == EINTR) {
                 continue;
             } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP };
+                if (magnus_ep_ctl(magnus_global_epoll_fd, EPOLL_CTL_ADD,
+                              stream->upstream_fd, &event) < 0)
+                    magnus_quic_proxy_abort(connection, stream);
+                else {
+                    stream->paused = false;
+                    stream->last_activity = time(NULL);
+                }
                 return;
             } else {
                 magnus_quic_proxy_abort(connection, stream);
@@ -2168,6 +2238,10 @@ magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
             }
         }
 
+        complete_by_length = stream->has_response_length
+            && stream->response_received >= stream->response_length;
+        if (complete_by_length || stream->upstream_eof)
+            detach_input(stream, complete_by_length);
         {
             unsigned char outbuf[MAGNUS_STREAM_COMPRESS_CHUNK];
             size_t consumed = 0, produced = 0;
@@ -2179,6 +2253,7 @@ magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
                     - stream->proxy_stream_compress_inbuf_sent,
                 complete_by_length || stream->upstream_eof, &consumed,
                 outbuf, sizeof(outbuf), &produced, &done);
+            magnus_turn_compress_charge(ok ? consumed + produced : 2 * sizeof(outbuf));
             if (!ok) {
                 magnus_quic_proxy_abort(connection, stream);
                 return;
@@ -2199,8 +2274,11 @@ magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
                 stream->body_chunk_length = produced;
                 if (stream->nghttp3_wants_resume) {
                     stream->nghttp3_wants_resume = false;
-                    (void) nghttp3_conn_resume_stream(connection->http3_conn,
-                                                      stream->stream_id);
+                    if (nghttp3_conn_resume_stream(connection->http3_conn,
+                                                   stream->stream_id) != 0) {
+                        magnus_quic_proxy_abort(connection, stream);
+                        return;
+                    }
                 }
                 /* Only call magnus_quic_proxy_maybe_complete() once the
                  * compressor itself is genuinely finished (done), NOT
@@ -2245,10 +2323,8 @@ magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
                 magnus_quic_proxy_maybe_complete(connection, stream);
                 return;
             }
-            /* produced == 0, !done: zero-progress guard -- loop back
-             * around, either to fetch more input (if the staging buffer
-             * is now empty and more is expected) or to retry step()
-             * immediately against whatever is still unconsumed. */
+            enqueue(stream, PROXY_STEP);
+            return;
         }
     }
 }
@@ -2265,16 +2341,16 @@ magnus_quic_proxy_stream_compress_response(magnus_quic_connection_t *connection,
  * increment should not ship without). Walks
  * magnus_quic_upstream_owner[] directly (bounded, only ever as many
  * live entries as there are concurrent proxy attempts) rather than
- * every QUIC connection's own stream set, which magnus_quic.c has no
- * enumerable list of at all (nghttp3 owns that). */
+ * every QUIC connection's active stream list. */
 static void
 magnus_quic_proxy_tick(time_t now)
 {
     int fd;
-    for (fd = 0; fd < MAGNUS_QUIC_MAX_FDS; fd++) {
+    for (fd = 0; fd < MAGNUS_MAX_FDS; fd++) {
         magnus_quic_stream_t *stream = magnus_quic_upstream_owner[fd];
         magnus_quic_connection_t *connection;
         if (stream == NULL) continue;
+        if (stream->paused) continue;
         connection = magnus_quic_upstream_connection[fd];
         if (!stream->upstream_connected
             && now - stream->connect_started
@@ -2303,7 +2379,10 @@ magnus_quic_proxy_handle_upstream(magnus_quic_connection_t *connection,
 {
     int slot = (int) (connection - magnus_quic_connections);
 
-    if ((flags & (EPOLLERR | EPOLLHUP)) != 0) {
+    if (stream->paused || stream->stopped) return;
+    if ((flags & EPOLLERR) != 0
+        || (!stream->proxy_stream_compressing
+            && magnus_upstream_event_fatal(flags))) {
         if (stream->response_headers_submitted)
             magnus_quic_proxy_abort(connection, stream);
         else
@@ -2323,17 +2402,32 @@ magnus_quic_proxy_handle_upstream(magnus_quic_connection_t *connection,
         stream->upstream_connected = true;
         stream->last_activity = time(NULL);
     }
+    if (stream->upstream_tls != NULL && stream->upstream_tls_handshaking) {
+        int handshake_result = magnus_upstream_tls_handshake(
+            magnus_global_epoll_fd, stream->upstream_fd, stream->upstream_tls);
+        if (handshake_result < 0) {
+            magnus_quic_proxy_fail(connection, stream, "502");
+            magnus_quic_flush(magnus_quic_listener_fd, slot);
+            return;
+        }
+        if (handshake_result == 0) return;
+        stream->upstream_tls_handshaking = false;
+        stream->last_activity = time(NULL);
+    }
     while (!stream->upstream_headers_sent) {
-        ssize_t sent = send(stream->upstream_fd,
+        ssize_t sent = magnus_upstream_socket_write(stream->upstream_fd,
+            stream->upstream_tls,
             stream->proxy_request + stream->proxy_request_sent,
-            stream->proxy_request_length - stream->proxy_request_sent,
-            MSG_NOSIGNAL);
+            stream->proxy_request_length - stream->proxy_request_sent);
         if (sent > 0) {
             stream->proxy_request_sent += (size_t) sent;
             stream->last_activity = time(NULL);
         } else if (sent < 0 && errno == EINTR) {
             continue;
         } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct epoll_event event = { .events = EPOLLOUT | EPOLLRDHUP };
+            magnus_ep_ctl(magnus_global_epoll_fd, EPOLL_CTL_MOD,
+                      stream->upstream_fd, &event);
             return;
         } else {
             magnus_quic_proxy_fail(connection, stream, "502");
@@ -2346,24 +2440,23 @@ magnus_quic_proxy_handle_upstream(magnus_quic_connection_t *connection,
     if (!stream->headers_received) {
         if ((flags & (EPOLLIN | EPOLLRDHUP)) != 0) {
             if (!magnus_quic_proxy_receive_headers(connection, stream)) {
-                struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP,
-                                             .data.fd = stream->upstream_fd };
-                epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_MOD,
+                struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP };
+                magnus_ep_ctl(magnus_global_epoll_fd, EPOLL_CTL_MOD,
                          stream->upstream_fd, &event);
                 return;
             }
         } else {
-            struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP,
-                                         .data.fd = stream->upstream_fd };
-            epoll_ctl(magnus_global_epoll_fd, EPOLL_CTL_MOD, stream->upstream_fd,
+            struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP };
+            magnus_ep_ctl(magnus_global_epoll_fd, EPOLL_CTL_MOD, stream->upstream_fd,
                      &event);
             magnus_quic_flush(magnus_quic_listener_fd, slot);
             return;
         }
-    } else if ((flags & (EPOLLIN | EPOLLRDHUP)) != 0) {
-        if (stream->proxy_stream_compressing)
-            magnus_quic_proxy_stream_compress_response(connection, stream);
-        else
+    } else if ((flags & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0) {
+        if (stream->proxy_stream_compressing) {
+            magnus_quic_schedule_proxy_step(connection, stream);
+            if (!stream->stopped) return;
+        } else
             magnus_quic_proxy_stream_response(connection, stream);
     }
     magnus_quic_flush(magnus_quic_listener_fd, slot);
@@ -2379,7 +2472,7 @@ magnus_quic_handle_upstream_event(int fd, uint32_t flags)
 {
     magnus_quic_stream_t *stream;
     magnus_quic_connection_t *connection;
-    if (fd < 0 || fd >= MAGNUS_QUIC_MAX_FDS) return false;
+    if (fd < 0 || fd >= MAGNUS_MAX_FDS) return false;
     stream = magnus_quic_upstream_owner[fd];
     if (stream == NULL) return false;
     connection = magnus_quic_upstream_connection[fd];
@@ -2488,6 +2581,7 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
         (void) nghttp3_conn_submit_response(connection->http3_conn,
                                             stream->stream_id, headers,
                                             count, NULL);
+        magnus_quic_record_response(stream, magnus_cache_entry_status(entry));
         return;
     }
     if (entry_body_length > 0) {
@@ -2507,6 +2601,7 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
                                             stream->stream_id, headers,
                                             count, &reader);
     }
+    magnus_quic_record_response(stream, magnus_cache_entry_status(entry));
     free(copy);
 }
 
@@ -2558,20 +2653,34 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
     bool sticky;
     char conditional_headers[300] = "";
 
-    stream->cache_enabled = cache_route_enabled;
+    const magnus_http_request_t *p = &stream->parsed;
+    size_t request_capacity;
+
+    /* Authorization/Cookie/Content-Type/proxy_invalid bypass cache, matching
+     * HTTP/1.1 (magnus_proxy_pick_and_start) and HTTP/2 (magnus_h2_proxy_start). */
+    if (p->has_auth || p->has_cookie || p->has_type || p->proxy_invalid)
+        cache_route_enabled = false;
+    if (p->proxy_invalid) {
+        magnus_quic_http_submit_status(connection, stream, "400");
+        return;
+    }
+    stream->cache_enabled = false;
     stream->cache_revalidating = false;
     stream->cache_this_response_cacheable = false;
     stream->cache_capture_overflowed = false;
-    if (cache_route_enabled && strcmp(stream->parsed.method, "GET") == 0) {
+    if (cache_route_enabled && strcmp(stream->parsed.method, "GET") == 0
+        && magnus_cache_normalize_key(stream->parsed.host, forward_path,
+                                      stream->cache_host,
+                                      sizeof(stream->cache_host),
+                                      stream->cache_target,
+                                      sizeof(stream->cache_target))) {
+        /* Key normalized once above; un-normalizable targets bypass cache
+         * (cache_enabled stays false). *_normalized() avoids double-decoding. */
         magnus_cache_entry_t *entry;
-        strncpy(stream->cache_host, stream->parsed.host,
-               sizeof(stream->cache_host) - 1);
-        stream->cache_host[sizeof(stream->cache_host) - 1] = '\0';
-        strncpy(stream->cache_target, forward_path,
-               sizeof(stream->cache_target) - 1);
-        stream->cache_target[sizeof(stream->cache_target) - 1] = '\0';
+        stream->cache_enabled = true;
 
-        entry = magnus_cache_lookup(stream->cache_host, stream->cache_target);
+        entry = magnus_cache_lookup_normalized(stream->cache_host,
+                                               stream->cache_target);
         if (entry != NULL
             && magnus_cache_entry_is_fresh(entry, magnus_cache_now_ms())) {
             magnus_quic_submit_cached_response(connection, stream, entry,
@@ -2618,28 +2727,47 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
      * stream->body_buffer, a chunk is allocated fresh per read by
      * magnus_quic_proxy_stream_response() and freed once acked (see
      * magnus_quic_stream_t's own comment), never pre-allocated. */
+    request_capacity = 512 + strlen(forward_path) + strlen(conditional_headers)
+        + strlen(p->proxy_fields)
+        + (p->has_cookie ? strlen(p->proxy_cookie) + 16 : 0);
     stream->header_buffer = malloc(MAGNUS_QUIC_PROXY_HEADER_LIMIT);
-    stream->proxy_request = malloc(512 + strlen(forward_path)
-                                   + strlen(conditional_headers));
+    stream->proxy_request = malloc(request_capacity);
     if (stream->header_buffer == NULL
         || stream->proxy_request == NULL) {
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
     }
-    written = snprintf(stream->proxy_request,
-        512 + strlen(forward_path) + strlen(conditional_headers),
-        "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: keep-alive\r\n\r\n",
+    /* cycle1031 M-1 + M-2: match H1 (magnus_proxy_build_request) and H2
+     * (magnus_h2_proxy_build_request) on both upstream HTTP version
+     * (HTTP/1.0 + Connection: keep-alive so compliant upstreams never
+     * emit Transfer-Encoding: chunked while pooling still works) and
+     * absent-authority fallback ("magnus-upstream", never "localhost"). */
+    written = snprintf(stream->proxy_request, request_capacity,
+        "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s%s"
+        "X-Magnus-Request-Id: %s\r\nConnection: keep-alive\r\n\r\n",
         stream->parsed.method, forward_path,
-        stream->parsed.host[0] != '\0' ? stream->parsed.host : "localhost",
-        conditional_headers);
-    if (written < 0) {
+        stream->parsed.host[0] != '\0' ? stream->parsed.host
+                                       : "magnus-upstream",
+        p->proxy_fields,
+        p->has_cookie ? "Cookie: " : "",
+        p->has_cookie ? p->proxy_cookie : "",
+        p->has_cookie ? "\r\n" : "",
+        conditional_headers, stream->request_id);
+    if (written < 0 || (size_t) written >= request_capacity) {
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
     }
     stream->proxy_request_length = (size_t) written;
 
     client_affinity[0] = '\0';
-    cookie_header = magnus_http_header_find(&stream->parsed, "cookie");
+    /* Combined cookie value (cycle1031 H-2): p->proxy_cookie is already
+     * every `cookie` field joined, but is not populated at all once
+     * magnus_proxy_field() has latched proxy_invalid for an unrelated
+     * reason -- stream->parsed.cookie is unconditional, so prefer it and
+     * keep proxy_cookie only as the (now redundant) equivalent. */
+    cookie_header = stream->parsed.cookie[0] != '\0'
+        ? stream->parsed.cookie
+        : (p->has_cookie ? p->proxy_cookie : NULL);
     if (cookie_header != NULL)
         (void) magnus_http_extract_cookie(cookie_header, strlen(cookie_header),
                                           MAGNUS_AFFINITY_COOKIE_NAME,
@@ -2744,6 +2872,7 @@ magnus_quic_compress_static(int fd, const struct stat *metadata,
         }
         offset += (size_t) got;
     }
+    magnus_turn_compress_charge(length);
     if (magnus_compress(encoding, input, length, output, output_length)
         != 0) {
         free(input);
@@ -2793,6 +2922,8 @@ magnus_quic_http_dispatch_static_streaming(magnus_quic_connection_t *connection,
         stream->stream_compress = NULL;
         return false;
     }
+    open_files++;
+    connection->files++;
     stream->file_fd = fd;
     stream->file_offset = 0;
     stream->stream_compress_inbuf_length = 0;
@@ -2810,6 +2941,7 @@ magnus_quic_http_dispatch_static_streaming(magnus_quic_connection_t *connection,
                                             stream->stream_id, headers, 5,
                                             &reader);
     }
+    magnus_quic_record_response(stream, 200);
     return true;
 }
 
@@ -2838,24 +2970,44 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
     magnus_encoding_t encoding;
     bool use_gzip;
 
-    fd = magnus_open_static(stream->parsed.target, &metadata, root_override);
-    if (fd < 0) {
-        magnus_quic_http_submit_status(connection, stream, "404");
-        return;
+    bool deferred = stream->file_fd >= 0;
+    if (deferred) {
+        fd = stream->file_fd;
+        metadata = stream->metadata;
+        stream->file_fd = -1;
+        open_files--;
+        connection->files--;
+    } else {
+        fd = magnus_open_static(stream->parsed.target, &metadata, root_override);
+        if (fd < 0) {
+            magnus_quic_http_submit_status(connection, stream, "404");
+            return;
+        }
     }
     content_type = magnus_content_type(stream->parsed.target);
-    if (magnus_quic_http_dispatch_static_streaming(connection, stream, fd,
-            &metadata, content_type))
-        return;
-    /* Computed unconditionally, ahead of the head_only check below --
-     * a HEAD response still needs the *compressed* Content-Length to
-     * be accurate (what a subsequent GET would actually transfer),
-     * exactly like magnus_h2_dispatch_static()'s own ordering. */
-    encoding = magnus_quic_compress_static(fd, &metadata, content_type,
-                                           magnus_http_header_find(
-                                               &stream->parsed,
-                                               "accept-encoding"),
-                                           &compressed, &compressed_length);
+    encoding = MAGNUS_ENCODING_NONE;
+    /* Bound even streaming file retention. At capacity use mmap/identity. */
+    if (deferred) {
+        encoding = magnus_quic_compress_static(fd, &metadata, content_type,
+            magnus_http_header_find(&stream->parsed, "accept-encoding"),
+            &compressed, &compressed_length);
+    } else if (open_files < GLOBAL_LIMIT && connection->files < CONNECTION_LIMIT) {
+        if (magnus_quic_http_dispatch_static_streaming(connection, stream, fd,
+                &metadata, content_type))
+            return;
+        if (metadata.st_size >= MAGNUS_COMPRESSION_MIN_SIZE &&
+            metadata.st_size <= MAGNUS_COMPRESSION_MAX_SIZE &&
+            magnus_content_type_compressible(content_type) &&
+            magnus_negotiate_encoding(magnus_http_header_find(&stream->parsed,
+                "accept-encoding")) != MAGNUS_ENCODING_NONE) {
+            stream->file_fd = fd;
+            stream->metadata = metadata;
+            open_files++;
+            connection->files++;
+            enqueue(stream, STATIC_ONE);
+            return;
+        }
+    }
     use_gzip = encoding != MAGNUS_ENCODING_NONE;
     snprintf(content_length, sizeof(content_length), "%lld",
             use_gzip ? (long long) compressed_length
@@ -2875,6 +3027,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
         (void) nghttp3_conn_submit_response(connection->http3_conn,
                                             stream->stream_id, headers,
                                             header_count, NULL);
+        magnus_quic_record_response(stream, 200);
         return;
     }
     if (use_gzip) {
@@ -2891,6 +3044,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
         (void) nghttp3_conn_submit_response(connection->http3_conn,
                                             stream->stream_id, headers,
                                             header_count, &reader);
+        magnus_quic_record_response(stream, 200);
         return;
     }
     if (metadata.st_size > 0) {
@@ -2921,6 +3075,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
                                             stream->stream_id, headers,
                                             header_count, &reader);
     }
+    magnus_quic_record_response(stream, 200);
 }
 
 /* Entry point from the end_stream nghttp3 callback below, once a
@@ -2938,70 +3093,29 @@ static void
 magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
                           magnus_quic_stream_t *stream)
 {
+    dispatches++;
+    char literal_target[MAGNUS_HTTP_NORMALIZED_MAX];
     bool literal_proxy_prefix;
     bool is_proxy_route;
     bool route_denied = false;
     bool is_grpc_route = false;
+    bool is_cgi_family_route = false;
     bool cache_route_enabled = false;
+    bool is_healthz_path;
+    bool is_metrics_path;
     const char *forward_path;
     const char *static_route_root = NULL;
     struct in_addr client_ip;
 
-    stream->head_only = strcmp(stream->parsed.method, "HEAD") == 0;
-    if (stream->parsed.target[0] == '\0'
-        || (strcmp(stream->parsed.method, "GET") != 0 && !stream->head_only)) {
-        magnus_quic_http_submit_status(connection, stream, "400");
-        return;
-    }
-    if (strcmp(stream->parsed.target, "/healthz") == 0) {
-        magnus_quic_http_submit_text(connection, stream, "200", "text/plain",
-                                     "magnus: ok\n");
-        return;
-    }
-    /* Withdrawn once --admin-socket/admin_socket is configured -- same
-     * access-control boundary the main TCP listener already applies
-     * (roadmap 1e-4), extended to the QUIC listener too. Falls through
-     * to the static-file path below when withdrawn, same as a request
-     * for any other path that happens not to exist. */
-    if (strcmp(stream->parsed.target, "/metrics") == 0
-        && !magnus_admin_enabled) {
-        /* Matches magnus.c's own MAGNUS_METRICS_BUFFER -- not shared
-         * via magnus_static.h because that constant's own sizing is
-         * coupled to magnus.c's unrelated MAGNUS_OUTPUT_LIMIT (see its
-         * own comment there); magnus_build_metrics() itself documents
-         * that any buffer at least this large truncates safely rather
-         * than overflows, so the two do not need to be the exact same
-         * named constant to stay correct. */
-        char metrics[16384];
-        magnus_build_metrics(metrics, sizeof(metrics));
-        magnus_quic_http_submit_text(connection, stream, "200",
-                                     "text/plain; version=0.0.4", metrics);
-        return;
-    }
-
-    /* Roadmap 4d: the literal "/proxy" prefix, stripped before
-     * relaying (falls back to "/" for a bare "/proxy" request rather
-     * than forwarding an empty request-target, which HTTP/1.1 does not
-     * allow -- a deliberate small improvement over the exact h1/h2
-     * edge case, not a behavior this path needs to import unchanged). */
-    literal_proxy_prefix = magnus_upstream_enabled
-        && strncmp(stream->parsed.target, "/proxy", 6) == 0
-        && (stream->parsed.target[6] == '/' || stream->parsed.target[6] == '\0');
-    is_proxy_route = literal_proxy_prefix;
-    forward_path = literal_proxy_prefix ? stream->parsed.target + 6
-                                        : stream->parsed.target;
-    if (forward_path[0] == '\0') forward_path = "/";
-
+    if (stream->started_ms == 0) stream->started_ms = magnus_now_ms_local();
+    magnus_generate_request_id(stream->request_id);
     client_ip = magnus_quic_client_ip(connection);
     stream->effective_client_address = client_ip;
+
     /* Real IP (roadmap 2b, extended to HTTP/3 here): resolved once, into
-     * this stream's own effective_client_address -- see that field's
-     * own comment on why per-stream, not connection->remote_addr
-     * itself. Trust is always decided against the connection's raw
-     * QUIC peer address (client_ip, just captured above), never
-     * against an already-resolved value, for the identical anti-
-     * forgery reason magnus_h2_dispatch()'s own identical block
-     * already documents. */
+     * this stream's own effective_client_address before admission rate-
+     * limiting and route matching so both see the trusted-proxy-resolved
+     * client IP. */
     if (magnus_trusted_proxy_count > 0
         && magnus_realip_is_trusted(magnus_trusted_proxies,
                                     magnus_trusted_proxy_count, client_ip)) {
@@ -3014,22 +3128,60 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
         }
     }
 
-    /* Roadmap 4f: host/path-prefix/method/header/header_prefix/cookie/
-     * query/source-CIDR route matching, reusing magnus_route_matches()
-     * (src/magnus_route.h) and the same magnus_routes[]/magnus_route_count
-     * table (src/magnus_static.h) HTTP/1.1 and HTTP/2 already share --
-     * evaluated in file order, first match wins, exactly like
-     * magnus_h2_dispatch()'s own identical loop. A matched action=proxy
-     * route always wins over the literal "/proxy" prefix above (its own
-     * forward_path is the *whole*, unstripped target, matching
-     * magnus_proxy_pick_and_start()'s documented h1/h2 precedent), even
-     * when both apply to the same request -- and, once matched, its own
-     * `cache_enabled` (roadmap 4i) travels along with it into
-     * magnus_quic_proxy_start(). `client_ip` here is already whatever
-     * the Real-IP block just above resolved it to (or the raw QUIC peer
-     * address unchanged, if resolution did not apply) -- source_cidr
-     * below matches against the same effective address the h1/h2 route
-     * tables already would for an equivalent trusted-proxy setup. */
+    if (stream->method_overflow) {
+        magnus_quic_http_submit_status(connection, stream, "405");
+        return;
+    }
+    if (stream->path_overflow) {
+        magnus_quic_http_submit_status(connection, stream, "414");
+        return;
+    }
+    /* Cycle1031 H-2 -- same 431 as HTTP/1.1's magnus_process_request()
+     * and HTTP/2's magnus_h2_dispatch(). */
+    if (stream->headers_overflow) {
+        magnus_quic_http_submit_status(connection, stream, "431");
+        return;
+    }
+    if (stream->bad_request || stream->parsed.target[0] == '\0') {
+        if (!magnus_rate_allow_client(stream->effective_client_address,
+                                      time(NULL))) {
+            magnus_quic_http_submit_status(connection, stream, "429");
+            return;
+        }
+        magnus_quic_http_submit_status(connection, stream, "400");
+        return;
+    }
+    /* Same path-admission check HTTP/1.1's magnus_dispatch_request() and
+     * HTTP/2's magnus_h2_dispatch() both run (cycle1906 finding 1-2,
+     * cycle2031 F-6): enforce rate limiting before returning 400 so
+     * repeated malformed targets cannot bypass the shared per-IP bucket,
+     * while still logging, counting, and stamping x-magnus-request-id
+     * ahead of route matching, /healthz, and /metrics. */
+    {
+        char normalized[MAGNUS_HTTP_NORMALIZED_MAX];
+        if (!magnus_http_normalize_target(stream->parsed.target, normalized,
+                                          sizeof(normalized))) {
+            if (!magnus_rate_allow_client(stream->effective_client_address,
+                                          time(NULL))) {
+                magnus_quic_http_submit_status(connection, stream, "429");
+                return;
+            }
+            magnus_quic_http_submit_status(connection, stream, "400");
+            return;
+        }
+    }
+
+    literal_proxy_prefix = magnus_upstream_enabled
+        && strncmp(stream->parsed.target, "/proxy", 6) == 0
+        && (stream->parsed.target[6] == '/' || stream->parsed.target[6] == '\0'
+            || stream->parsed.target[6] == '?');
+    is_proxy_route = literal_proxy_prefix;
+    forward_path = literal_proxy_prefix ? literal_target : stream->parsed.target;
+
+    /* Evaluate the shared route table BEFORE rate-limiting / /healthz /
+     * /metrics, matching HTTP/1.1 (magnus_dispatch_request) and HTTP/2
+     * (magnus_h2_dispatch) so action=deny always precedes /metrics and
+     * /healthz. */
     for (size_t r = 0; r < magnus_route_count; r++) {
         if (!magnus_route_matches(&magnus_routes[r], &stream->parsed,
                                   client_ip))
@@ -3042,36 +3194,89 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
             route_denied = true;
         } else if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_GRPC) {
             is_grpc_route = true;
+        } else if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_FASTCGI
+                  || magnus_routes[r].action == MAGNUS_ROUTE_ACTION_SCGI
+                  || magnus_routes[r].action == MAGNUS_ROUTE_ACTION_UWSGI) {
+            /* cycle1906 checklist P0 #2 / PT-04: captured here purely so
+             * the branch below can answer 505 -- what must never happen
+             * is this action falling through to
+             * magnus_quic_http_dispatch_static() as if the route were
+             * not there, which returned a matched script's own plaintext
+             * source over HTTP/3 while HTTP/1.1 executed it. */
+            is_cgi_family_route = true;
         } else if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_STATIC
                   && magnus_routes[r].root_set) {
-            /* Roadmap 1b: still not a dispatch branch of its own -- just
-             * captures a document-root override for the static branch
-             * below, exactly like magnus_h2_dispatch()'s own identical
-             * capture. */
             static_route_root = magnus_routes[r].root;
         }
-        /* action=static otherwise needs no branch of its own here:
-         * matching and being neither deny/proxy/grpc already falls
-         * through to the same static-file dispatch a request with no
-         * matching route at all gets, exactly like magnus_h2_dispatch()'s
-         * own comment documents. */
         break;
+    }
+
+    if (forward_path == literal_target
+        && !magnus_http_literal_proxy_target(stream->parsed.target, literal_target,
+                                              sizeof(literal_target))) {
+        /* Literal /proxy mount escape (cycle2124 F-1): same F-6
+         * rate-limit treatment as the admission gate above. */
+        if (!magnus_rate_allow_client(stream->effective_client_address,
+                                      time(NULL))) {
+            magnus_quic_http_submit_status(connection, stream, "429");
+            return;
+        }
+        magnus_quic_http_submit_status(connection, stream, "400");
+        return;
+    }
+
+    is_healthz_path = strcmp(stream->parsed.target, "/healthz") == 0;
+    is_metrics_path = strcmp(stream->parsed.target, "/metrics") == 0;
+    /* Shared per-client-IP rate-limit bucket (same table as H1/H2);
+     * /healthz and /metrics stay exempt, matching H1/H2. */
+    if (!is_healthz_path && !is_metrics_path
+        && !magnus_rate_allow_client(stream->effective_client_address,
+                                     time(NULL))) {
+        magnus_quic_http_submit_status(connection, stream, "429");
+        return;
     }
 
     if (route_denied) {
         magnus_quic_http_submit_status(connection, stream, "403");
         return;
     }
+    stream->head_only = strcmp(stream->parsed.method, "HEAD") == 0;
+    if (strcmp(stream->parsed.method, "GET") != 0 && !stream->head_only
+        && !is_cgi_family_route) {
+        /* CGI-family routes relay any method on HTTP/1.1; here the
+         * exclusion only decides which error a client sees, since the
+         * branch below answers 505 for all three on this protocol
+         * (mirrors magnus_h2_dispatch()). */
+        magnus_quic_http_submit_status(connection, stream, "405");
+        return;
+    }
+    if (is_healthz_path) {
+        if (magnus_is_draining()) {
+            magnus_quic_http_submit_text(connection, stream, "503",
+                                         "text/plain", "magnus: draining\n");
+        } else {
+            magnus_quic_http_submit_text(connection, stream, "200",
+                                         "text/plain", "magnus: ok\n");
+        }
+        return;
+    }
+    if (is_metrics_path && !magnus_admin_enabled) {
+        char metrics[MAGNUS_METRICS_BUFFER];
+        magnus_build_metrics(metrics, sizeof(metrics));
+        magnus_quic_http_submit_text(connection, stream, "200",
+                                     "text/plain; version=0.0.4", metrics);
+        return;
+    }
+    if (is_cgi_family_route) {
+        /* HTTP/1.1-only dispatch paths: explicit 505, never a silent
+         * static-file fallthrough (see the route-matching branch
+         * above). Placed after /healthz and /metrics, matching
+         * magnus_h2_dispatch(). */
+        magnus_quic_http_submit_text(connection, stream, "505", "text/plain",
+            "FastCGI/SCGI/uwsgi routes require HTTP/1.1\n");
+        return;
+    }
     if (is_grpc_route) {
-        /* A real gRPC server requires HTTP/2 end to end (trailers alone
-         * make it impossible over HTTP/1.1 -- and this codebase's own
-         * gRPC dispatch is HTTP/2-native-only in the first place, see
-         * magnus_h2_dispatch()'s own action=grpc branch), so HTTP/3 is
-         * no more able to reach it than HTTP/1.1 is -- same explicit,
-         * immediate 505 magnus_dispatch_request()'s own action=grpc
-         * branch already answers with, rather than silently falling
-         * through to ordinary static dispatch as if action=grpc were
-         * not there at all. */
         magnus_quic_http_submit_text(connection, stream, "505", "text/plain",
             "gRPC requires HTTP/2 (TLS ALPN \"h2\" or h2c)\n");
         return;
@@ -3085,32 +3290,9 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
     magnus_quic_http_dispatch_static(connection, stream, static_route_root);
 }
 
-/* nghttp3's own documented contract for a read_data callback's returned
- * memory (see magnus_quic_stream_t's own comment, and
- * magnus_quic_proxy_read_body()'s): it must stay valid until *this*
- * callback confirms the peer has acknowledged it, not merely until
- * ngtcp2 has copied it into an outgoing packet. For a proxy stream,
- * once the currently in-flight chunk (stream->body_chunk, ending at
- * stream->body_chunk_end_offset) is fully acked, it is freed and
- * magnus_quic_proxy_stream_response() is retried immediately -- epoll
- * will not necessarily refire on its own if the upstream socket's
- * already-available bytes were fully drained while backpressure
- * (stream->body_chunk != NULL) was blocking a further read. Roadmap
- * 2a-9 extends this same gate/free logic to a streaming-compression
- * static-file stream: there is no separate producer function to retry
- * there (magnus_quic_http_read_stream_compressed() produces its own
- * next chunk lazily, synchronously, the moment it is next called), so
- * freeing body_chunk here just needs to wake nghttp3 back up via
- * nghttp3_conn_resume_stream() when that callback last deferred with
- * WOULDBLOCK, exactly like its own NGHTTP3_ERR_WOULDBLOCK contract
- * requires. 2a-12 extends the *proxy* branch instead: a streaming-
- * compress proxy stream (stream->proxy_stream_compressing) does have a
- * separate async producer to retry, exactly like the plain-relay case
- * this branch already handles -- just the compressing one
- * (magnus_quic_proxy_stream_compress_response()) instead of the plain
- * one, since its next chunk has to come from feeding the compressor
- * more upstream bytes, not from a bare recv() straight into a fresh
- * body_chunk. */
+/* Each offered allocation belongs to nghttp3 until fully acknowledged.
+ * Wake the static reader or schedule the next proxy step, including
+ * pending trailer output after the upstream has already detached. */
 static int
 magnus_quic_http_acked_stream_data(nghttp3_conn *conn, int64_t stream_id,
                                    uint64_t datalen, void *conn_user_data,
@@ -3121,6 +3303,7 @@ magnus_quic_http_acked_stream_data(nghttp3_conn *conn, int64_t stream_id,
     if (stream == NULL || (!stream->is_proxy && stream->stream_compress == NULL))
         return 0;
     stream->body_acked_total += datalen;
+    if (!stream->body_chunk_offered) return 0;
     if (stream->body_chunk != NULL
         && stream->body_acked_total >= stream->body_chunk_end_offset) {
         free(stream->body_chunk);
@@ -3128,16 +3311,14 @@ magnus_quic_http_acked_stream_data(nghttp3_conn *conn, int64_t stream_id,
         stream->body_chunk_length = 0;
         stream->body_chunk_offered = false;
         if (stream->is_proxy) {
-            if (stream->upstream_fd >= 0) {
-                if (stream->proxy_stream_compressing)
-                    magnus_quic_proxy_stream_compress_response(connection,
-                                                               stream);
-                else
-                    magnus_quic_proxy_stream_response(connection, stream);
-            }
+            if (stream->proxy_stream_compress)
+                magnus_quic_schedule_proxy_step(connection, stream);
+            else if (stream->upstream_fd >= 0)
+                magnus_quic_proxy_stream_response(connection, stream);
         } else if (stream->nghttp3_wants_resume) {
             stream->nghttp3_wants_resume = false;
-            (void) nghttp3_conn_resume_stream(conn, stream_id);
+            if (nghttp3_conn_resume_stream(conn, stream_id) != 0)
+                magnus_quic_proxy_abort(connection, stream);
         }
     }
     return 0;
@@ -3180,7 +3361,14 @@ magnus_quic_http_begin_headers(nghttp3_conn *conn, int64_t stream_id,
     (void) stream_user_data;
     stream = calloc(1, sizeof(*stream));
     if (stream == NULL) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    stream->owner = connection;
+    if (TAILQ_EMPTY(&connection->streams)) {
+        TAILQ_INIT(&connection->streams);
+        TAILQ_INIT(&connection->ready);
+    }
+    TAILQ_INSERT_TAIL(&connection->streams, stream, active);
     stream->stream_id = stream_id;
+    stream->started_ms = magnus_now_ms_local();
     /* Explicit, not left at calloc's 0 default -- 0 is a valid fd (this
      * exact class of bug, magnus.c's own connection->upstream_fd
      * silently defaulting to 0 instead of -1, was found and fixed once
@@ -3207,14 +3395,23 @@ magnus_quic_http_begin_headers(nghttp3_conn *conn, int64_t stream_id,
 
 /* Captures :method/:path/:authority into stream->parsed's own fixed
  * fields, and (roadmap 4f) every ordinary header into
- * stream->parsed.headers[] up to MAGNUS_HTTP_MAX_HEADERS -- truncated
- * (not rejected) past its fixed-size slot, simply not retained past
- * the count limit, exactly mirroring magnus_h2_on_header()'s own
- * handling (and, further back, magnus_http_parse()'s), so route
- * matching and Accept-Encoding negotiation behave identically
- * regardless of which protocol a request arrived over. Any other
- * pseudo-header (:scheme, :protocol, ...) is silently ignored, same as
- * magnus_h2_on_header()'s own `name[0] == ':'` check. */
+ * stream->parsed.headers[] up to MAGNUS_HTTP_MAX_HEADERS, exactly
+ * mirroring magnus_h2_on_header()'s own handling (and, further back,
+ * magnus_http_parse()'s), so route matching and Accept-Encoding
+ * negotiation behave identically regardless of which protocol a request
+ * arrived over. Any other pseudo-header (:scheme, :protocol, ...) is
+ * silently ignored, same as magnus_h2_on_header()'s own `name[0] == ':'`
+ * check.
+ *
+ * Cycle1031 H-2 changed what happens at the limit on all three
+ * protocols alike: a field past the count limit is no longer simply not
+ * retained (which left it accepted but invisible to every route
+ * condition), it fails the request with 431 via headers_overflow. A
+ * value too long for its 191-byte slot is still stored truncated -- but
+ * flagged (magnus_http_header_t::value_truncated), and the three fields
+ * whose whole value actually matters (Cookie, X-Forwarded-For,
+ * Forwarded) are additionally collected at full length into the
+ * request's own combined buffers by magnus_http_collect_field(). */
 static int
 magnus_quic_http_recv_header(nghttp3_conn *conn, int64_t stream_id,
                              int32_t token, nghttp3_rcbuf *name,
@@ -3231,34 +3428,64 @@ magnus_quic_http_recv_header(nghttp3_conn *conn, int64_t stream_id,
     if (stream == NULL) return 0;
     v = nghttp3_rcbuf_get_buf(value);
     if (token == NGHTTP3_QPACK_TOKEN__METHOD) {
-        size_t length = v.len < sizeof(stream->parsed.method) - 1
-            ? v.len : sizeof(stream->parsed.method) - 1;
-        memcpy(stream->parsed.method, v.base, length);
-        stream->parsed.method[length] = '\0';
+        if (!magnus_http_pseudo_value_valid(v.base, v.len)) {
+            stream->bad_request = true;
+            return 0;
+        }
+        if (v.len >= sizeof(stream->parsed.method)) {
+            stream->method_overflow = true;
+            return 0;
+        }
+        memcpy(stream->parsed.method, v.base, v.len);
+        stream->parsed.method[v.len] = '\0';
         return 0;
     }
     if (token == NGHTTP3_QPACK_TOKEN__PATH) {
-        size_t length = v.len < sizeof(stream->parsed.target) - 1
-            ? v.len : sizeof(stream->parsed.target) - 1;
-        memcpy(stream->parsed.target, v.base, length);
-        stream->parsed.target[length] = '\0';
+        if (!magnus_http_pseudo_value_valid(v.base, v.len)) {
+            stream->bad_request = true;
+            return 0;
+        }
+        if (v.len >= sizeof(stream->parsed.target)) {
+            stream->path_overflow = true;
+            return 0;
+        }
+        memcpy(stream->parsed.target, v.base, v.len);
+        stream->parsed.target[v.len] = '\0';
         return 0;
     }
     if (token == NGHTTP3_QPACK_TOKEN__AUTHORITY) {
-        /* :authority -- becomes the outbound Host header for a
-         * proxy-dispatched request (roadmap 4d) and the value a
-         * MAGNUS_ROUTE_MATCH_HOST condition compares against (roadmap
-         * 4f), matching HTTP/2's own :authority-as-Host precedent
-         * exactly (see magnus_h2_on_header()'s own comment). */
-        size_t length = v.len < sizeof(stream->parsed.host) - 1
-            ? v.len : sizeof(stream->parsed.host) - 1;
-        memcpy(stream->parsed.host, v.base, length);
-        stream->parsed.host[length] = '\0';
+        if (!magnus_http_set_authority(&stream->parsed, v.base, v.len, true))
+            stream->bad_request = true;
         return 0;
     }
     n = nghttp3_rcbuf_get_buf(name);
-    if (n.len > 0 && n.base[0] == ':') return 0; /* any other pseudo-header */
-    if (stream->parsed.header_count < MAGNUS_HTTP_MAX_HEADERS) {
+    if (token == NGHTTP3_QPACK_TOKEN__SCHEME
+        || (n.len > 0 && n.base[0] == ':')) {
+        if (!magnus_http_pseudo_value_valid(v.base, v.len))
+            stream->bad_request = true;
+        return 0; /* any other pseudo-header */
+    }
+    if (token == NGHTTP3_QPACK_TOKEN_HOST
+        || (n.len == 4 && memcmp(n.base, "host", 4) == 0)) {
+        if (!magnus_http_set_authority(&stream->parsed, v.base, v.len, false))
+            stream->bad_request = true;
+    }
+    magnus_proxy_field(&stream->parsed, (const char *) n.base, n.len,
+                       (const char *) v.base, v.len);
+    /* Cycle1031 H-2: identical to HTTP/1.1's and HTTP/2's own handling --
+     * collect the full combined Cookie/X-Forwarded-For/Forwarded value,
+     * and reject (431, via headers_overflow) rather than drop anything
+     * past the retained-field limit. */
+    if (!magnus_http_collect_field(&stream->parsed, (const char *) n.base,
+                                   n.len, (const char *) v.base, v.len)) {
+        stream->headers_overflow = true;
+        return 0;
+    }
+    if (stream->parsed.header_count >= MAGNUS_HTTP_MAX_HEADERS) {
+        stream->headers_overflow = true;
+        return 0;
+    }
+    {
         magnus_http_header_t *stored
             = &stream->parsed.headers[stream->parsed.header_count];
         size_t stored_name_length = n.len < sizeof(stored->name) - 1
@@ -3269,6 +3496,7 @@ magnus_quic_http_recv_header(nghttp3_conn *conn, int64_t stream_id,
         stored->name[stored_name_length] = '\0';
         memcpy(stored->value, v.base, stored_value_length);
         stored->value[stored_value_length] = '\0';
+        stored->value_truncated = stored_value_length < v.len;
         stream->parsed.header_count++;
     }
     return 0;
@@ -3570,7 +3798,10 @@ magnus_quic_flush(int listener_fd, int slot)
     magnus_quic_connection_t *connection = &magnus_quic_connections[slot];
     uint8_t buffer[MAGNUS_QUIC_SEND_BUFFER];
 
-    for (;;) {
+    if (listener_fd < 0) return;
+
+    /* WRITE_MORE must finish the current packet before yielding. */
+    for (unsigned packets = 0; packets < 64;) {
         ngtcp2_path path;
         ngtcp2_pkt_info pi;
         ngtcp2_ssize written;
@@ -3656,11 +3887,12 @@ magnus_quic_flush(int listener_fd, int slot)
         }
 
         if (written == 0) return;
+        packets++;
 
         if (sendto(listener_fd, buffer, (size_t) written, 0,
                   (struct sockaddr *) &connection->remote_addr,
-                  connection->remote_addrlen) < 0
-            && errno != EAGAIN && errno != EWOULDBLOCK) {
+                  connection->remote_addrlen) < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
             /* A send failure here is not fatal to the connection the
              * same way a read/write error inside ngtcp2 itself is --
              * ngtcp2's own PTO retransmission will simply try again on
@@ -3670,6 +3902,52 @@ magnus_quic_flush(int listener_fd, int slot)
         }
     }
 }
+
+/* Round robin across connections and within each connection. Never
+ * retain a stream pointer across flush, which can destroy the slot. */
+void magnus_quic_run_ready(bool single)
+{
+    unsigned idle = 0;
+    while (magnus_quic_work_pending() && magnus_turn_compress_available()) {
+        magnus_quic_connection_t *c = TAILQ_FIRST(&runnable);
+        magnus_quic_stream_t *s = TAILQ_FIRST(&c->ready);
+        enum compress_job job = s->job;
+        int slot = (int) (c - magnus_quic_connections);
+        size_t start = magnus_turn_compress_used();
+        dequeue(s);
+        if (!TAILQ_EMPTY(&c->ready)) {
+            TAILQ_REMOVE(&runnable, c, link);
+            TAILQ_INSERT_TAIL(&runnable, c, link);
+        }
+        switch (job) {
+        case STATIC_ONE:
+            magnus_quic_http_dispatch_static(c, s, NULL);
+            break;
+        case STATIC_STEP:
+            if (static_step(s) != 0) magnus_quic_proxy_abort(c, s);
+            break;
+        case PROXY_ONE:
+            s->compress_pending = false;
+            release_capture(s);
+            if (magnus_quic_proxy_finish_compression(c, s) != 0)
+                magnus_quic_http_submit_status(c, s, "502");
+            else
+                magnus_quic_proxy_maybe_complete(c, s);
+            break;
+        case PROXY_STEP:
+            proxy_step(c, s);
+            break;
+        case IDLE:
+            return;
+        }
+        if (s->job == IDLE &&
+            (!s->proxy_stream_compress || s->body_chunk || s->stopped))
+            magnus_quic_flush(magnus_quic_listener_fd, slot);
+        if (single || (start == magnus_turn_compress_used() && ++idle >= 16))
+            break;
+    }
+}
+
 
 /* Retry-based stateless address validation (roadmap 4k, RFC 9000
  * 8.1.2): sends a Retry packet in reply to an Initial that arrived
@@ -3742,6 +4020,24 @@ unsigned long long
 magnus_quic_migration_total(void)
 {
     return magnus_quic_migration_total_count;
+}
+
+size_t
+magnus_quic_active_connections(void)
+{
+    size_t count = 0;
+    size_t slot;
+    if (!magnus_quic_initialized) return 0;
+    for (slot = 0; slot < magnus_quic_max_connections_effective; slot++) {
+        if (magnus_quic_connections[slot].in_use) count++;
+    }
+    return count;
+}
+
+void
+magnus_quic_set_listener_closed(void)
+{
+    magnus_quic_listener_fd = -1;
 }
 
 static int
@@ -3992,6 +4288,7 @@ magnus_quic_listener_service(int listener_fd)
     struct sockaddr_storage local_addr;
     socklen_t local_addrlen;
 
+    dispatches = 0;
     local_addrlen = sizeof(local_addr);
     if (getsockname(listener_fd, (struct sockaddr *) &local_addr,
                     &local_addrlen) < 0) {
@@ -4003,7 +4300,9 @@ magnus_quic_listener_service(int listener_fd)
         local_addrlen = sizeof(struct sockaddr_in);
     }
 
-    for (processed = 0; processed < MAGNUS_QUIC_MAX_PACKETS_PER_CALL;
+    /* Stop between datagrams. One packet may contain multiple requests. */
+    for (processed = 0; processed < MAGNUS_QUIC_MAX_PACKETS_PER_CALL
+                         && dispatches < 64;
          processed++) {
         uint8_t buffer[MAGNUS_QUIC_RECV_BUFFER];
         struct sockaddr_storage remote_addr;
@@ -4028,6 +4327,12 @@ magnus_quic_listener_service(int listener_fd)
 
         slot = magnus_quic_cid_find(vc.dcid, vc.dcidlen);
         if (slot < 0) {
+            /* Drain mode (cycle2031 F-4): refuse new QUIC connections
+             * (drop unknown-CID Initials without sending Retry or
+             * allocating a slot) while keeping the shared UDP socket
+             * servicing already-established connections until they
+             * finish or expire. */
+            if (magnus_is_draining()) continue;
             magnus_quic_accept_new(listener_fd,
                 (struct sockaddr *) &local_addr, local_addrlen,
                 (struct sockaddr *) &remote_addr, remote_addrlen, buffer,
@@ -4095,6 +4400,7 @@ void
 magnus_quic_tick(int listener_fd, time_t now)
 {
     int slot;
+    if (listener_fd < 0) return;
     for (slot = 0; slot < (int)magnus_quic_max_connections_effective; slot++) {
         magnus_quic_connection_t *connection = &magnus_quic_connections[slot];
         ngtcp2_tstamp expiry;

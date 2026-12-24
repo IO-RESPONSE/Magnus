@@ -300,27 +300,90 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
     case MAGNUS_ROUTE_MATCH_HOST:
         return strcasecmp(request->host, condition->value) == 0;
     case MAGNUS_ROUTE_MATCH_PATH_PREFIX: {
-        size_t prefix_length = strlen(condition->value);
-        return strncmp(request->target, condition->value, prefix_length) == 0;
+        /* Matched against the *normalized* target, not the raw bytes
+         * the client sent (cycle1906 finding 1-2): `/%61dmin`,
+         * `/./admin`, `//admin`, `/x/../admin` and `/admin%2fusers` all
+         * reach an upstream or application framework as `/admin...`,
+         * so a raw byte-prefix comparison let every one of them slip
+         * past a configured `action=deny` while the thing actually
+         * serving the request saw the protected path. The configured
+         * prefix is normalized the same way, so a prefix written with
+         * its own percent-escapes (`path_prefix=/a%20b`) still matches
+         * the requests it always did -- the two sides are compared in
+         * one canonical form rather than one of them being rewritten
+         * out from under the other.
+         *
+         * Normalization failure (a malformed escape, a ".." above the
+         * root) falls back to the raw comparison purely so this matcher
+         * keeps working standalone, exactly as before, for
+         * tests/fuzz-route.c and magnusctl's config validation. In the
+         * server it is unreachable: every protocol's dispatch runs
+         * magnus_http_normalize_target() as an admission check first
+         * and answers 400 on failure, so no un-normalizable target ever
+         * reaches route matching at all. */
+        char normalized_target[MAGNUS_HTTP_NORMALIZED_MAX];
+        char normalized_prefix[MAGNUS_HTTP_NORMALIZED_MAX];
+        const char *subject = request->target;
+        const char *prefix = condition->value;
+        if (magnus_http_normalize_target(request->target, normalized_target,
+                                         sizeof(normalized_target)))
+            subject = normalized_target;
+        if (magnus_http_normalize_target(condition->value, normalized_prefix,
+                                         sizeof(normalized_prefix)))
+            prefix = normalized_prefix;
+        return strncmp(subject, prefix, strlen(prefix)) == 0;
     }
     case MAGNUS_ROUTE_MATCH_METHOD:
         return strcasecmp(request->method, condition->value) == 0;
+    /* Cycle1031 H-2: every occurrence of the named field is evaluated, not
+     * just the first one magnus_http_header_find() used to answer with.
+     * A route condition is frequently a security control (`header:x-admin=1;
+     * action=deny`), and a client can always send the same field twice --
+     * so matching occurrence #1 while the upstream combines or last-wins
+     * all of them meant a single extra copy of the header walked straight
+     * past the rule. A condition holds if ANY occurrence satisfies it,
+     * which is the only reading that cannot be bypassed by adding one. */
     case MAGNUS_ROUTE_MATCH_HEADER: {
-        const char *actual = magnus_http_header_find(request, condition->key);
-        return actual != NULL && strcasecmp(actual, condition->value) == 0;
+        const magnus_http_header_t *field;
+        size_t cursor = 0;
+        while ((field = magnus_http_header_next(request, condition->key,
+                                                &cursor)) != NULL) {
+            /* A truncated value can never be *proven* equal to anything:
+             * a condition value is itself at most 191 bytes, so without
+             * this a 191-byte condition would match the first 191 bytes
+             * of a 300-byte field and let a longer value satisfy a rule
+             * written for a shorter one. */
+            if (field->value_truncated) continue;
+            if (strcasecmp(field->value, condition->value) == 0) return true;
+        }
+        return false;
     }
     case MAGNUS_ROUTE_MATCH_HEADER_PREFIX: {
-        const char *actual = magnus_http_header_find(request, condition->key);
-        return actual != NULL
-            && strncasecmp(actual, condition->value,
-                           strlen(condition->value)) == 0;
+        const magnus_http_header_t *field;
+        size_t cursor = 0;
+        while ((field = magnus_http_header_next(request, condition->key,
+                                                &cursor)) != NULL) {
+            /* Unlike the exact match above, a prefix match stays sound on
+             * a truncated value: the retained bytes really are the
+             * field's leading bytes, and a condition longer than them
+             * simply fails against the NUL. */
+            if (strncasecmp(field->value, condition->value,
+                            strlen(condition->value)) == 0)
+                return true;
+        }
+        return false;
     }
     case MAGNUS_ROUTE_MATCH_COOKIE: {
-        const char *cookie_header = magnus_http_header_find(request, "cookie");
+        /* Read from the request's combined cookie value (every `Cookie:`
+         * field joined with "; ", full length, no 191-byte cut), so
+         * neither splitting cookies across fields -- which h2/h3 clients
+         * do routinely -- nor pushing one past byte 191 of a long field
+         * can hide a pair from a `cookie:` condition. */
         char actual[192];
-        if (cookie_header == NULL) return false;
-        if (!magnus_route_find_pair(cookie_header, strlen(cookie_header), ';',
-                                    condition->key, actual, sizeof(actual)))
+        if (request->cookie[0] == '\0') return false;
+        if (!magnus_route_find_pair(request->cookie, strlen(request->cookie),
+                                    ';', condition->key, actual,
+                                    sizeof(actual)))
             return false;
         return strcmp(actual, condition->value) == 0;
     }

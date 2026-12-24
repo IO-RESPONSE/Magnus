@@ -1,8 +1,10 @@
 /* See magnus_cell.h for what this module owns and, just as
  * importantly, what it deliberately does not. */
+#include "magnus_epoll.h"
 #include "magnus_cell.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -35,38 +37,97 @@ magnus_cell_client_enabled(const magnus_cell_client_t *client)
 }
 
 bool
-magnus_cell_client_connect(magnus_cell_client_t *client, int epoll_fd)
+magnus_cell_peer_matches_uid(int fd, uid_t expected_uid)
+{
+    struct ucred cred = { .pid = 0, .uid = (uid_t) -1, .gid = (gid_t) -1 };
+    socklen_t cred_len = sizeof(cred);
+    if (fd < 0) {
+        errno = EBADF;
+        return false;
+    }
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0)
+        return false;
+    if (cred_len != sizeof(cred) || cred.pid <= 0 || cred.uid != expected_uid) {
+        errno = EACCES;
+        return false;
+    }
+    return true;
+}
+
+bool
+magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
+                               uid_t expected_uid)
 {
     struct sockaddr_un address = {0};
     int64_t now = magnus_cell_now_ms();
     int fd;
-    if (client->fd >= 0) return true;
+    if (client->fd >= 0) {
+        if (magnus_cell_peer_matches_uid(client->fd, expected_uid))
+            return true;
+        /* cycle0431 M-2: recycle the transport instead of keeping a
+         * handle that can never be re-verified. Returning false while
+         * leaving fd >= 0 wedged the client permanently: every later
+         * call took this same branch, so neither the reconnect throttle
+         * nor the reconnect itself was ever reachable again, and the
+         * owning cell (DNS resolution, active health) stayed frozen
+         * until the worker was replaced. Closing here cannot skip a
+         * per-cell pending policy the way magnus_cell_client_send()
+         * would -- send's contract is "the caller's close wrapper runs
+         * exactly once"; a connect that reports failure hands out no
+         * connection at all, which is the same reasoning the epoll
+         * registration failure below already relies on. The 1-second
+         * throttle still applies, so the reconnect happens on a later
+         * call, not inside this one. */
+        {
+            int saved_errno = errno;
+            magnus_cell_client_close(client, epoll_fd);
+            errno = saved_errno;
+        }
+        return false;
+    }
     /* Monotonic, not wall clock: an NTP step must not stretch or
      * collapse the throttle, and the old whole-second comparison
      * made the real interval anywhere from 1ms to 1000ms. */
     if (now - client->last_connect_ms < 1000) return false;
     client->last_connect_ms = now;
-    if (strlen(client->path) >= sizeof(address.sun_path)) return false;
+    if (strlen(client->path) >= sizeof(address.sun_path)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     address.sun_family = AF_UNIX;
     strcpy(address.sun_path, client->path);
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
+        int saved_errno = errno;
         close(fd);
+        errno = saved_errno;
+        return false;
+    }
+    if (!magnus_cell_peer_matches_uid(fd, expected_uid)) {
+        int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
         return false;
     }
     client->fd = fd;
     if (epoll_fd >= 0) {
-        struct epoll_event event = { .events = EPOLLIN, .data.fd = fd };
-        if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
+        struct epoll_event event = { .events = EPOLLIN };
+        if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
             /* No caller pending state can exist for a connection
              * that was never handed out, so closing the transport
              * directly here cannot skip a per-cell policy. */
-            magnus_cell_client_close(client, epoll_fd);
+            magnus_cell_client_close(client, -1);
             return false;
         }
     }
     return true;
+}
+
+bool
+magnus_cell_client_connect(magnus_cell_client_t *client, int epoll_fd)
+{
+    return magnus_cell_client_connect_uid(client, epoll_fd, geteuid());
 }
 
 void
@@ -74,9 +135,8 @@ magnus_cell_client_close(magnus_cell_client_t *client, int epoll_fd)
 {
     if (client->fd < 0) return;
     if (epoll_fd >= 0)
-        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client->fd, NULL);
-    close(client->fd);
-    client->fd = -1;
+        magnus_ep_detach(epoll_fd, client->fd);
+    magnus_ep_close_detached(&client->fd);
 }
 
 bool
@@ -101,26 +161,69 @@ magnus_cell_listen(const char *path)
         errno = ENAMETOOLONG;
         return -1;
     }
-    /* Remove only a stale socket file: unlinking whatever happens
-     * to sit at a misconfigured path could delete a regular file. */
+    /* Remove only a stale socket file owned by this UID: unlinking
+     * whatever happens to sit at a misconfigured path could delete a
+     * regular file or another user's socket. */
     {
         struct stat existing;
-        if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode))
+        if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode)
+            && existing.st_uid == geteuid())
             unlink(path);
     }
-    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0) return -1;
     address.sun_family = AF_UNIX;
     strcpy(address.sun_path, path);
-    /* 0700 before listen: a cell socket is a capability (the health
-     * cell will connect/GET to a caller-named IPv4 endpoint, the DNS
-     * cell resolves caller-named hosts, the log cell writes caller
-     * bytes to the access log), so filesystem access to it must mean
+    /* Tighten umask around bind() so the socket inode is created 0700
+     * from birth (closing the bind->chmod exposure window), and still
+     * run chmod(0700) before listen() as defense in depth. A cell
+     * socket is a capability (the health cell connects/GETs caller-
+     * named endpoints, DNS resolves caller-named hosts, log writes
+     * caller bytes to the access log), so filesystem access must mean
      * same-uid only, never 0777 & ~umask. magnus and its cells are
-     * spawned by the same magnusd under one uid. */
-    if (bind(listener, (struct sockaddr *) &address, sizeof(address)) < 0
-        || chmod(path, 0700) < 0
-        || listen(listener, 16) < 0) {
+     * spawned by the same magnusd under one uid.
+     *
+     * cycle0831 L-4: umask() is a *process-wide* attribute, not a
+     * per-call or per-thread one, so it is shared with every thread
+     * the calling process happens to have. This is library code: the
+     * cell processes that call it today (magnusd --log-cell/--dns-cell/
+     * --health-cell) are single-threaded, but the same object is
+     * linked into magnus, which runs the in-process DNS resolver
+     * thread (src/magnus_dns.c) whenever no --dns-socket cell is
+     * supervising resolution, and OpenSSL/NSS may start threads of
+     * their own anywhere. So for the handful of microseconds bind()
+     * takes, every other thread in the process creates files/
+     * directories under 0077 too. That is deliberately accepted here
+     * rather than worked around, on one explicit contract: **no code may create a
+     * filesystem object inside this window.** The window spans exactly
+     * the umask()/bind()/umask() triple below -- no allocation, no
+     * logging, no callback, nothing but the one bind() syscall -- and
+     * the threads that could be running alongside it (the resolver
+     * thread's getaddrinfo(), OpenSSL's own workers) only ever read
+     * configuration, never create files. Should that ever stop being
+     * true, the fix is not a wider umask: it is to stop sharing the
+     * attribute at all (bind to an abstract socket, or bind under a
+     * private 0700 directory and rename into place). Both were
+     * considered and deliberately not taken here -- an abstract socket
+     * has no filesystem permissions to enforce at all, and AF_UNIX
+     * sockets cannot be rename()d into place while bound.
+     * The 0077 tightening is also not the only defence: chmod(0700)
+     * below runs before listen(), so the socket is unreachable until
+     * its mode is right regardless of what umask did, and every peer is
+     * additionally authenticated by SO_PEERCRED. */
+    {
+        mode_t previous_umask = umask(0077);
+        int bound = bind(listener, (struct sockaddr *) &address,
+                         sizeof(address));
+        int saved_errno = errno;
+        umask(previous_umask);
+        if (bound < 0) {
+            close(listener);
+            errno = saved_errno;
+            return -1;
+        }
+    }
+    if (chmod(path, 0700) < 0 || listen(listener, 16) < 0) {
         int saved_errno = errno;
         close(listener);
         unlink(path);
@@ -134,10 +237,28 @@ int
 magnus_cell_accept(int listener, int *clients, size_t max_clients,
                    bool nonblocking)
 {
+    return magnus_cell_accept_uid(listener, clients, max_clients,
+                                  nonblocking, geteuid());
+}
+
+int
+magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
+                       bool nonblocking, uid_t expected_uid)
+{
     int client = accept4(listener, NULL, NULL,
                          SOCK_CLOEXEC
                              | (nonblocking ? SOCK_NONBLOCK : 0));
-    if (client < 0) return -1;
+    /* cycle0831 L-7: each of the three "nothing placed" exits now
+     * names itself -- see magnus_cell_accept_t. errno is left exactly
+     * as accept4() set it on the NONE path and deliberately not
+     * touched on the other two (close() cannot fail meaningfully on a
+     * freshly accepted socket, and a caller that logs strerror(errno)
+     * for a *rejected* peer would be printing noise). */
+    if (client < 0) return MAGNUS_CELL_ACCEPT_NONE;
+    if (!magnus_cell_peer_matches_uid(client, expected_uid)) {
+        close(client);
+        return MAGNUS_CELL_ACCEPT_REJECTED;
+    }
     for (size_t i = 0; i < max_clients; i++) {
         if (clients[i] < 0) {
             clients[i] = client;
@@ -145,5 +266,68 @@ magnus_cell_accept(int listener, int *clients, size_t max_clients,
         }
     }
     close(client);
-    return -1;
+    return MAGNUS_CELL_ACCEPT_FULL;
+}
+
+int
+magnus_cell_accept_round(const char *cell_name, int listener, int *clients,
+                         size_t max_clients, bool nonblocking)
+{
+    return magnus_cell_accept_round_uid(cell_name, listener, clients,
+                                        max_clients, nonblocking, geteuid());
+}
+
+int
+magnus_cell_accept_round_uid(const char *cell_name, int listener,
+                             int *clients, size_t max_clients,
+                             bool nonblocking, uid_t expected_uid)
+{
+    /* Process-global on purpose: every caller of this function is a
+     * cell process with exactly one listener, so one set of counters
+     * per process is one set per cell. `pending_*` is what has not
+     * been printed yet; the totals are what the line reports, so a
+     * burst suppressed by the throttle is never lost -- it is folded
+     * into the next line the same second-granularity throttle allows. */
+    static unsigned long long rejected_total;
+    static unsigned long long full_total;
+    static unsigned long long pending_rejected;
+    static unsigned long long pending_full;
+    static time_t last_report;
+    unsigned rounds;
+    int placed = 0;
+
+    for (rounds = 0; rounds < MAGNUS_CELL_ACCEPT_ROUND_MAX; rounds++) {
+        int result = magnus_cell_accept_uid(listener, clients, max_clients,
+                                           nonblocking, expected_uid);
+        if (result >= 0) {
+            placed++;
+            continue;
+        }
+        if (result == MAGNUS_CELL_ACCEPT_REJECTED) {
+            rejected_total++;
+            pending_rejected++;
+            continue;
+        }
+        if (result == MAGNUS_CELL_ACCEPT_FULL) {
+            full_total++;
+            pending_full++;
+            continue;
+        }
+        break; /* MAGNUS_CELL_ACCEPT_NONE: backlog drained. */
+    }
+    if (pending_rejected > 0 || pending_full > 0) {
+        time_t now = time(NULL);
+        if (now != last_report) {
+            fprintf(stderr,
+                    "magnus: %s accept: turned away %llu peer(s) on bad "
+                    "credentials and %llu with the client table full "
+                    "(cumulative %llu / %llu); %d placed this round\n",
+                    cell_name, pending_rejected, pending_full,
+                    rejected_total, full_total, placed);
+            pending_rejected = 0;
+            pending_full = 0;
+            last_report = now;
+        }
+    }
+    return placed;
 }

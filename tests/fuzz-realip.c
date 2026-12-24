@@ -149,6 +149,12 @@ main(void)
             memcpy(req.headers[0].value, xff_buf, xff_len);
             req.headers[0].value[xff_len] = '\0';
             req.header_count = 1;
+            /* Cycle1031 H-2: resolution reads the combined buffer, so the
+             * fuzzed bytes have to reach it -- a NUL inside them makes
+             * collection fail (the server answers 431 there), which is a
+             * legitimate outcome here, not a reason to stop fuzzing. */
+            (void) magnus_http_collect_field(&req, "x-forwarded-for", 15,
+                                             req.headers[0].value, xff_len);
 
             (void) magnus_realip_resolve_headers(&req, trusted, 2, &out_ip);
 
@@ -165,6 +171,8 @@ main(void)
             memcpy(req.headers[1].value, fwd_buf, fwd_len);
             req.headers[1].value[fwd_len] = '\0';
             req.header_count = 2;
+            (void) magnus_http_collect_field(&req, "forwarded", 9,
+                                             req.headers[1].value, fwd_len);
 
             (void) magnus_realip_resolve_headers(&req, trusted, 2, &out_ip);
         }

@@ -42,6 +42,35 @@ main(void)
                                    &f);
     assert(!f.cacheable);
 
+    /* Cycle 1031 M-4: merged multi-header Cache-Control and Vary rules. */
+    magnus_cache_compute_freshness("no-store, max-age=60", NULL, NULL, false,
+                                   now, &f);
+    assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60, private", NULL, NULL, false,
+                                   now, &f);
+    assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60, max-age=10", NULL, NULL, false,
+                                   now, &f);
+    assert(f.cacheable);
+    assert(f.expires_at_ms >= now + 9000 && f.expires_at_ms <= now + 11000);
+    magnus_cache_compute_freshness("max-age=10, max-age=60", NULL, NULL, false,
+                                   now, &f);
+    assert(f.cacheable);
+    assert(f.expires_at_ms >= now + 9000 && f.expires_at_ms <= now + 11000);
+    magnus_cache_compute_freshness("max-age=60", NULL,
+                                   "Accept-Encoding, Accept-Encoding", false,
+                                   now, &f);
+    assert(f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL, "*, Accept-Encoding",
+                                   false, now, &f);
+    assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL, "Accept-Encoding, *",
+                                   false, now, &f);
+    assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL,
+                                   "Cookie, Accept-Encoding", false, now, &f);
+    assert(!f.cacheable);
+
     /* Expires (future and past), converted from wall-clock to this
      * module's own monotonic timeline. */
     {
@@ -247,6 +276,252 @@ main(void)
         magnus_cache_configure(MAGNUS_CACHE_MAX_ENTRIES_DEFAULT,
                                MAGNUS_CACHE_MAX_BYTES_DEFAULT,
                                MAGNUS_CACHE_MAX_ENTRY_BYTES_DEFAULT);
+    }
+
+    /* Cache key normalization (H1/H2/H3 shared key canonicalizer):
+     *   - Path normalized with magnus_http_normalize_target() (single-pass
+     *     percent-decoding, duplicate '/' merge, "."/".." resolution,
+     *     trailing '/' preserved) while query string stays verbatim.
+     *   - Host ASCII case-folded to lowercase with port preserved as-is.
+     *   - Double-encoding decoded once only ("%252e%252e" -> "%2e%2e",
+     *     never collapses into parent path).
+     *   - Encoded '?' (%3F) in path never collides with query delimiter '?'.
+     *   - Non-normalizable targets bypass cache cleanly. */
+    {
+        magnus_cache_freshness_t fr;
+        magnus_cache_entry_t *e;
+        const char *h, *b, *et, *lm;
+        size_t hl, bl;
+        char norm_host[256];
+        char norm_target[256];
+        uint64_t misses_before;
+
+        magnus_cache_purge_all();
+        magnus_cache_compute_freshness("max-age=60", NULL, NULL, false,
+                                       magnus_cache_now_ms(), &fr);
+
+        /* Equivalent path notations share a single cache entry and hit. */
+        magnus_cache_store("example.com", "/a/x?k=1", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "ax-body", 7,
+                           NULL, NULL, &fr);
+        assert(magnus_cache_entries_count() == 1);
+
+        const char *equiv_targets[] = {
+            "/a/x?k=1",
+            "/a/../a/x?k=1",
+            "/%61/x?k=1",
+            "//a/x?k=1",
+            "/./a/./x?k=1",
+            "/a/b/../x?k=1",
+            "/a%2fx?k=1",
+            "/a%2Fx?k=1",
+            NULL
+        };
+        for (size_t i = 0; equiv_targets[i] != NULL; i++) {
+            e = magnus_cache_lookup("example.com", equiv_targets[i]);
+            assert(e != NULL);
+            magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+            assert(bl == 7 && memcmp(b, "ax-body", 7) == 0);
+        }
+
+        /* Storing via a non-canonical spelling replaces in place rather
+         * than creating a duplicate entry. */
+        magnus_cache_store("example.com", "/a/../%61//x?k=1", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "ax-body2", 8,
+                           NULL, NULL, &fr);
+        assert(magnus_cache_entries_count() == 1);
+        e = magnus_cache_lookup("example.com", "/a/x?k=1");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 8 && memcmp(b, "ax-body2", 8) == 0);
+
+        /* Query string stays verbatim and undecoded; path stays case-sensitive. */
+        assert(magnus_cache_lookup("example.com", "/a/x?k=2") == NULL);
+        assert(magnus_cache_lookup("example.com", "/a/x?k=%31") == NULL);
+        assert(magnus_cache_lookup("example.com", "/a/x") == NULL);
+        assert(magnus_cache_lookup("example.com", "/a/x?") == NULL);
+        assert(magnus_cache_lookup("example.com", "/A/x?k=1") == NULL);
+
+        /* Trailing dot-segments normalize to trailing '/', distinct from
+         * the non-trailing-slash path. */
+        magnus_cache_store("example.com", "/dir/", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "dir-slash", 9,
+                           NULL, NULL, &fr);
+        assert(magnus_cache_lookup("example.com", "/dir/.") != NULL);
+        assert(magnus_cache_lookup("example.com", "/dir/sub/..") != NULL);
+        assert(magnus_cache_lookup("example.com", "/dir/sub/%2e%2e") != NULL);
+        assert(magnus_cache_lookup("example.com", "/dir") == NULL);
+
+        magnus_cache_store("example.com", "/", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "root", 4,
+                           NULL, NULL, &fr);
+        assert(magnus_cache_lookup("example.com", "/a/..") != NULL);
+        assert(magnus_cache_lookup("example.com", "/.") != NULL);
+        assert(magnus_cache_lookup("example.com", "///") != NULL);
+
+        /* Encoded '?' (%3F) in path must NOT collide with real query '?'. */
+        magnus_cache_purge_all();
+        magnus_cache_store("example.com", "/a%3Fb", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "path-qmark", 10,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/a?b", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "real-query", 10,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/a%3Fb?c=1", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "pq-and-q", 8,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/a?b?c=1", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "double-q", 8,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/a%253Fb", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "dbl-enc-q", 9,
+                           NULL, NULL, &fr);
+        assert(magnus_cache_entries_count() == 5);
+        e = magnus_cache_lookup("example.com", "/a%3fb");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 10 && memcmp(b, "path-qmark", 10) == 0);
+        e = magnus_cache_lookup("example.com", "/a?b");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 10 && memcmp(b, "real-query", 10) == 0);
+        e = magnus_cache_lookup("example.com", "/a%3fb?c=1");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 8 && memcmp(b, "pq-and-q", 8) == 0);
+        e = magnus_cache_lookup("example.com", "/a?b?c=1");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 8 && memcmp(b, "double-q", 8) == 0);
+        e = magnus_cache_lookup("example.com", "/a%253Fb");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 9 && memcmp(b, "dbl-enc-q", 9) == 0);
+
+        /* Double-encoding policy: decoded strictly once, never collapsed
+         * into parent path, and stored/looked up as a distinct entry. */
+        magnus_cache_purge_all();
+        magnus_cache_store("example.com", "/x", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "root-x", 6,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/a/%252e%252e/x", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "double-dotdot", 13,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/%252e%252e/x", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "lead-double-dd", 14,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/a/x", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "plain-ax", 8,
+                           NULL, NULL, &fr);
+        magnus_cache_store("example.com", "/%2561/x", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "double-enc-a", 12,
+                           NULL, NULL, &fr);
+        assert(magnus_cache_entries_count() == 5);
+
+        /* Single-encoded ".." collapses to /x, whereas double-encoded
+         * "%252e%252e" stays under /a/%2e%2e/x and never collapses. */
+        e = magnus_cache_lookup("example.com", "/a/%2e%2e/x");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 6 && memcmp(b, "root-x", 6) == 0);
+
+        e = magnus_cache_lookup("example.com", "/a/./%252e%252e/x");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 13 && memcmp(b, "double-dotdot", 13) == 0);
+
+        e = magnus_cache_lookup("example.com", "//%252e%252e/x");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 14 && memcmp(b, "lead-double-dd", 14) == 0);
+
+        e = magnus_cache_lookup("example.com", "/%61/x");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 8 && memcmp(b, "plain-ax", 8) == 0);
+
+        e = magnus_cache_lookup("example.com", "/%2561/x");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 12 && memcmp(b, "double-enc-a", 12) == 0);
+
+        /* Pre-normalized API used by H1/H2/H3 does NOT decode a second
+         * time when given the once-decoded key. */
+        assert(magnus_cache_normalize_key("Example.COM", "/a/%252e%252e/x",
+                                          norm_host, sizeof(norm_host),
+                                          norm_target, sizeof(norm_target)));
+        assert(strcmp(norm_host, "example.com") == 0);
+        assert(strcmp(norm_target, "/a/%2e%2e/x") == 0);
+        e = magnus_cache_lookup_normalized(norm_host, norm_target);
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 13 && memcmp(b, "double-dotdot", 13) == 0);
+
+        /* Host ASCII case-folding with port preserved as-is. */
+        magnus_cache_purge_all();
+        magnus_cache_store("Example.COM", "/h", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "host-noport", 11,
+                           NULL, NULL, &fr);
+        magnus_cache_store("Example.COM:8443", "/h", 200,
+                           "HTTP/1.1 200 OK\r\n", 18, "host-8443", 9,
+                           NULL, NULL, &fr);
+        assert(magnus_cache_entries_count() == 2);
+
+        e = magnus_cache_lookup("example.com", "/h");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 11 && memcmp(b, "host-noport", 11) == 0);
+
+        e = magnus_cache_lookup("EXAMPLE.COM:8443", "/h");
+        assert(e != NULL);
+        magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
+        assert(bl == 9 && memcmp(b, "host-8443", 9) == 0);
+
+        assert(magnus_cache_lookup("example.com:80", "/h") == NULL);
+
+        /* Non-normalizable targets bypass cache cleanly (no store, NULL
+         * lookup without bumping misses). */
+        magnus_cache_purge_all();
+        misses_before = magnus_cache_misses_total();
+        const char *bad_targets[] = {
+            "/../escape",
+            "/%2e%2e/escape",
+            "/a/../../escape",
+            "/%zz",
+            "/%4",
+            "/%00",
+            "/%0a",
+            "/%7f",
+            "relative",
+            "",
+            "/ok?bad=\n",
+            NULL
+        };
+        for (size_t i = 0; bad_targets[i] != NULL; i++) {
+            assert(!magnus_cache_normalize_key("example.com", bad_targets[i],
+                                               norm_host, sizeof(norm_host),
+                                               norm_target, sizeof(norm_target)));
+            magnus_cache_store("example.com", bad_targets[i], 200,
+                               "HTTP/1.1 200 OK\r\n", 18, "x", 1,
+                               NULL, NULL, &fr);
+            assert(magnus_cache_entries_count() == 0);
+            assert(magnus_cache_lookup("example.com", bad_targets[i]) == NULL);
+        }
+        assert(!magnus_cache_normalize_key("example.com", NULL,
+                                           norm_host, sizeof(norm_host),
+                                           norm_target, sizeof(norm_target)));
+        assert(!magnus_cache_normalize_key(NULL, "/a",
+                                           norm_host, sizeof(norm_host),
+                                           norm_target, sizeof(norm_target)));
+        assert(!magnus_cache_normalize_key("bad\rhost", "/a",
+                                           norm_host, sizeof(norm_host),
+                                           norm_target, sizeof(norm_target)));
+        assert(!magnus_cache_normalize_key("example.com", "/abcdef",
+                                           norm_host, sizeof(norm_host),
+                                           norm_target, 4));
+        assert(magnus_cache_misses_total() == misses_before);
+
+        magnus_cache_purge_all();
     }
 
     return 0;

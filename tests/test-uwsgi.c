@@ -149,6 +149,90 @@ main(void)
                                               &status) == -1);
     }
 
+    /* Cycle 2040, vulnerability 1-3: the same strtok_r(scratch, "\r\n",
+     * ...) CR/LF-as-independent-delimiters laundering tests/test-fastcgi.c
+     * documents in full, in this gateway's own copy of the translator. */
+    {
+        char out[1024];
+        unsigned status = 0;
+        const char *injected = "HTTP/1.1 200 OK\r\nX-Echo: a\r"
+                               "Set-Cookie: session=attacker\r\n";
+        out[0] = '\0';
+        assert(magnus_uwsgi_translate_headers(injected, strlen(injected), 0,
+                                              false, NULL, out, sizeof(out),
+                                              &status) == -1);
+        assert(strstr(out, "session=attacker") == NULL);
+    }
+    {
+        /* An LF-terminated block from a CGI-family app still translates,
+         * and every value it relays comes out with no stray CR or LF
+         * inside it. */
+        char out[1024];
+        unsigned status = 0;
+        const char *lf_only = "HTTP/1.1 200 OK\nContent-Type: text/html\n"
+                              "X-App: yes\n";
+        size_t index;
+        int n = magnus_uwsgi_translate_headers(lf_only, strlen(lf_only), 0,
+                                               false, NULL, out, sizeof(out),
+                                               &status);
+        assert(n > 0);
+        assert(status == 200);
+        assert(strstr(out, "Content-Type: text/html\r\n") != NULL);
+        assert(strstr(out, "X-App: yes\r\n") != NULL);
+        for (index = 0; index < (size_t) n; index++) {
+            if (out[index] == '\r')
+                assert(index + 1 < (size_t) n && out[index + 1] == '\n');
+            if (out[index] == '\n')
+                assert(index > 0 && out[index - 1] == '\r');
+        }
+    }
+
+    /* Cycle 1031 M-5: uWSGI response translator must reject
+     * Transfer-Encoding (fail-closed -> 502) and strip other RFC 9110
+     * 7.6.1 hop-by-hop headers, matching FastCGI/SCGI. */
+    {
+        char out[1024];
+        unsigned status = 0;
+        const char *te_hdrs[] = {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+            "Content-Type: text/plain\r\n",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n",
+            NULL
+        };
+        for (size_t i = 0; te_hdrs[i] != NULL; i++) {
+            out[0] = '\0';
+            assert(magnus_uwsgi_translate_headers(te_hdrs[i],
+                strlen(te_hdrs[i]), 5, false, NULL, out, sizeof(out),
+                &status) == -1);
+            assert(strstr(out, "Transfer-Encoding") == NULL);
+            assert(strstr(out, "transfer-encoding") == NULL);
+        }
+
+        {
+            const char *hop =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/plain\r\n"
+                "Keep-Alive: timeout=5\r\n"
+                "Upgrade: h2c\r\n"
+                "TE: trailers\r\n"
+                "Trailer: X-Sum\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "X-App: preserved\r\n";
+            int n = magnus_uwsgi_translate_headers(hop, strlen(hop), 5, false,
+                                                   NULL, out, sizeof(out),
+                                                   &status);
+            assert(n > 0);
+            assert(strstr(out, "Keep-Alive") == NULL);
+            assert(strstr(out, "Upgrade") == NULL);
+            assert(strstr(out, "TE:") == NULL);
+            assert(strstr(out, "Trailer:") == NULL);
+            assert(strstr(out, "Proxy-Connection") == NULL);
+            assert(strstr(out, "X-App: preserved\r\n") != NULL);
+            assert(strstr(out, "Content-Length: 5\r\n") != NULL);
+        }
+    }
+
     printf("test-uwsgi: ok\n");
     return 0;
 }

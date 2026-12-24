@@ -8,13 +8,36 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Adds one header field the way every protocol's own parser does
+ * (cycle1031 H-2): retained in headers[] *and* joined into the request's
+ * combined Cookie/X-Forwarded-For/Forwarded buffers, which is what
+ * magnus_realip_resolve_headers() actually reads. Asserts the collection
+ * succeeded, so a test case that would have been answered 431 in the
+ * server fails loudly here instead of silently resolving against a
+ * truncated chain -- use collect_header_overflows() below to assert that
+ * rejection on purpose. */
 static void
 set_header(magnus_http_request_t *request, const char *name, const char *value)
 {
     assert(request->header_count < MAGNUS_HTTP_MAX_HEADERS);
     magnus_http_header_t *h = &request->headers[request->header_count++];
+    assert(strlen(name) < sizeof(h->name));
+    assert(strlen(value) < sizeof(h->value));
     strcpy(h->name, name);
     strcpy(h->value, value);
+    assert(magnus_http_collect_field(request, name, strlen(name), value,
+                                     strlen(value)));
+}
+
+/* Like set_header(), but only for the combined buffers and without the
+ * 191-byte headers[] slot or the success assertion -- for values longer
+ * than a slot, and for asserting the fail-closed ceiling. */
+static bool
+collect_header(magnus_http_request_t *request, const char *name,
+               const char *value)
+{
+    return magnus_http_collect_field(request, name, strlen(name), value,
+                                     strlen(value));
 }
 
 int
@@ -113,6 +136,117 @@ main(void)
         assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
         inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
         assert(strcmp(ip_str, "198.51.100.99") == 0);
+    }
+
+    /* --- 3b. cycle1031 H-2: all occurrences, no 191-byte truncation, and
+     * the explicit Forwarded-vs-XFF coexistence policy --- */
+    {
+        magnus_cidr_t trusted[1];
+        magnus_http_request_t req;
+        struct in_addr resolved;
+        char ip_str[INET_ADDRSTRLEN];
+        char chain[MAGNUS_HTTP_FORWARDED_MAX * 2];
+        size_t at;
+        int hop;
+
+        assert(magnus_route_parse_cidr("10.0.0.0/8", &trusted[0].network,
+                                       &trusted[0].prefix_length));
+
+        /* A second X-Forwarded-For field used to be invisible: resolution
+         * saw only the first, so a client could append its own spoofed
+         * field (or push the proxy-appended hops into one) and keep the
+         * left-most, client-controlled hop as the resolved address. Both
+         * fields are now one chain, walked right to left. */
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "X-Forwarded-For", "1.1.1.1");
+        set_header(&req, "X-Forwarded-For", "203.0.113.7, 10.0.0.2");
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "203.0.113.7") == 0);
+
+        /* Same for Forwarded. */
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "Forwarded", "for=1.1.1.1");
+        set_header(&req, "Forwarded", "for=198.51.100.7, for=10.0.0.2");
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "198.51.100.7") == 0);
+
+        /* A chain longer than a 191-byte headers[] slot: the real client
+         * sits past byte 191, exactly where truncation used to drop it
+         * and leave the spoofed left-most hop as the only candidate. */
+        memset(&req, 0, sizeof(req));
+        at = (size_t) snprintf(chain, sizeof(chain), "1.1.1.1");
+        for (hop = 1; hop <= 24; hop++)
+            at += (size_t) snprintf(chain + at, sizeof(chain) - at,
+                                    ", 10.0.0.%d", hop);
+        snprintf(chain + at, sizeof(chain) - at, ", 203.0.113.251, 10.0.0.99");
+        assert(strlen(chain) > sizeof(req.headers[0].value));
+        assert(collect_header(&req, "X-Forwarded-For", chain));
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "203.0.113.251") == 0);
+
+        /* The combined buffer's own ceiling is fail-closed, not
+         * truncating: collection refuses, and the protocols answer 431. */
+        memset(&req, 0, sizeof(req));
+        at = (size_t) snprintf(chain, sizeof(chain), "203.0.113.1");
+        for (hop = 0; hop < 80; hop++)
+            at += (size_t) snprintf(chain + at, sizeof(chain) - at,
+                                    ", 203.0.113.%d", 2 + (hop % 250));
+        assert(strlen(chain) >= MAGNUS_HTTP_FORWARDED_MAX);
+        assert(!collect_header(&req, "X-Forwarded-For", chain));
+
+        /* Coexistence policy (explicit): Forwarded wins outright whenever
+         * it yields a hop, even when X-Forwarded-For disagrees -- a
+         * disagreement is client-inducible and so is deliberately NOT an
+         * error. See magnus_realip_resolve_headers()'s contract. */
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "Forwarded", "for=198.51.100.42");
+        set_header(&req, "X-Forwarded-For", "203.0.113.66");
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "198.51.100.42") == 0);
+
+        /* Field order on the wire does not change that precedence. */
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "X-Forwarded-For", "203.0.113.66");
+        set_header(&req, "Forwarded", "for=198.51.100.42");
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "198.51.100.42") == 0);
+
+        /* Nor does spreading either header over several fields. */
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "X-Forwarded-For", "203.0.113.66");
+        set_header(&req, "Forwarded", "for=10.0.0.4");
+        set_header(&req, "Forwarded", "for=198.51.100.42, for=10.0.0.5");
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "198.51.100.42") == 0);
+
+        /* Fallback is only for a Forwarded that yields nothing parseable
+         * at all (IPv6-only, no `for=`, garbage) -- then, and only then,
+         * X-Forwarded-For is read. */
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "Forwarded", "proto=https;by=10.0.0.1");
+        set_header(&req, "X-Forwarded-For", "203.0.113.66, 10.0.0.2");
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "203.0.113.66") == 0);
+
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "Forwarded", "for=\"[2001:db8::1]\"");
+        set_header(&req, "X-Forwarded-For", "203.0.113.66");
+        assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+        inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+        assert(strcmp(ip_str, "203.0.113.66") == 0);
+
+        /* Neither header present: nothing resolved, caller keeps the
+         * direct peer. */
+        memset(&req, 0, sizeof(req));
+        set_header(&req, "X-Debug", "1");
+        assert(!magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
     }
 
     /* --- 4. PROXY Protocol v1 (Text) --- */

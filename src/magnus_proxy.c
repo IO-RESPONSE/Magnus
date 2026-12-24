@@ -25,14 +25,68 @@ magnus_proxy_is_hop_by_hop(const char *name)
     return false;
 }
 
+/* Appends an additional header field value onto a comma-separated
+ * capture buffer (RFC 9110 5.3) instead of overwriting earlier values
+ * (cycle1031 M-4). Sets *overflowed to true if a single value or the
+ * merged list does not fit in dst_capacity, so callers fail closed
+ * rather than truncating away a trailing no-store/private/Vary:*. */
+static void
+magnus_proxy_merge_header(char *dst, size_t dst_capacity, const char *value,
+                          bool *overflowed)
+{
+    const char *start = value;
+    const char *end;
+    size_t value_length;
+
+    if (*overflowed) return;
+    while (*start == ' ' || *start == '\t') start++;
+    end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    value_length = (size_t) (end - start);
+    if (value_length == 0) return;
+
+    if (dst[0] == '\0') {
+        if (value_length >= dst_capacity) {
+            *overflowed = true;
+            dst[0] = '\0';
+            return;
+        }
+        memcpy(dst, start, value_length);
+        dst[value_length] = '\0';
+    } else {
+        size_t current_length = strlen(dst);
+        if (current_length + 2 + value_length >= dst_capacity) {
+            *overflowed = true;
+            return;
+        }
+        dst[current_length] = ',';
+        dst[current_length + 1] = ' ';
+        memcpy(dst + current_length + 2, start, value_length);
+        dst[current_length + 2 + value_length] = '\0';
+    }
+}
+
 static bool
 magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
                                size_t reason_capacity)
 {
-    char *space = strchr(line, ' ');
+    char *space;
     char *end;
     unsigned long code;
 
+    /* Cycle 2040, vulnerability 1-3 (the "additional observation" on
+     * this same function): without an "HTTP/<digit>" prefix check, any
+     * non-HTTP service whose first line happened to contain a space
+     * followed by three digits -- an SSRF target speaking SMTP, Redis,
+     * or anything else -- was promoted to a well-formed HTTP/1.1
+     * response and relayed to the client. The version itself is not
+     * otherwise interpreted (this relay always speaks HTTP/1.1
+     * downstream, as the status line written below shows), only
+     * required to be present. */
+    if (strncmp(line, "HTTP/", 5) != 0) return false;
+    if (!isdigit((unsigned char) line[5])) return false;
+
+    space = strchr(line + 5, ' ');
     if (space == NULL) return false;
     space++;
     code = strtoul(space, &end, 10);
@@ -56,7 +110,7 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
                                        magnus_proxy_response_info_t *info,
                                        size_t *out_cacheable_prefix_length)
 {
-    char *saveptr = NULL;
+    magnus_http_header_lines_t lines;
     char *line;
     char reason[64] = "Upstream Response";
     unsigned status;
@@ -105,9 +159,20 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     char last_modified[sizeof(info->last_modified)] = "";
     char vary[sizeof(info->vary)] = "";
     char content_type[sizeof(info->content_type)] = "";
+    bool cache_control_overflow = false;
+    bool vary_overflow = false;
 
-    (void) header_length;
-    line = strtok_r(raw, "\r\n", &saveptr);
+    /* Cycle 2040, vulnerability 1-3: header_length is the real boundary
+     * now (it used to be ignored outright), and the block is split on
+     * CRLF *sequences* only -- never on a bare CR or a bare LF, which
+     * strtok_r(raw, "\r\n", ...) accepted as independent delimiters and
+     * so laundered an injected byte inside an upstream header value into
+     * a complete extra header field on the way out. Any such byte now
+     * fails the whole response closed (-1, which every caller turns into
+     * 502 Bad Gateway) rather than being relayed in any form. See
+     * magnus_http_header_lines_t's own doc comment. */
+    magnus_http_header_lines_init(&lines, raw, header_length, false);
+    line = magnus_http_header_lines_next(&lines);
     if (line == NULL || !magnus_proxy_parse_status_line(line, &status, reason,
                                                          sizeof(reason))) {
         return -1;
@@ -117,8 +182,8 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     if (written < 0 || (size_t) written >= out_capacity) return -1;
     total = (size_t) written;
 
-    for (line = strtok_r(NULL, "\r\n", &saveptr); line != NULL;
-         line = strtok_r(NULL, "\r\n", &saveptr)) {
+    for (line = magnus_http_header_lines_next(&lines); line != NULL;
+         line = magnus_http_header_lines_next(&lines)) {
         char *colon = strchr(line, ':');
         char name[64];
         size_t name_length;
@@ -169,17 +234,23 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
              * would also receive it from. */
             has_set_cookie = true;
         } else if (strcasecmp(name, "cache-control") == 0) {
-            strncpy(cache_control, value, sizeof(cache_control) - 1);
+            magnus_proxy_merge_header(cache_control, sizeof(cache_control),
+                                      value, &cache_control_overflow);
         } else if (strcasecmp(name, "expires") == 0) {
             strncpy(expires, value, sizeof(expires) - 1);
+            expires[sizeof(expires) - 1] = '\0';
         } else if (strcasecmp(name, "etag") == 0) {
             strncpy(etag, value, sizeof(etag) - 1);
+            etag[sizeof(etag) - 1] = '\0';
         } else if (strcasecmp(name, "last-modified") == 0) {
             strncpy(last_modified, value, sizeof(last_modified) - 1);
+            last_modified[sizeof(last_modified) - 1] = '\0';
         } else if (strcasecmp(name, "vary") == 0) {
-            strncpy(vary, value, sizeof(vary) - 1);
+            magnus_proxy_merge_header(vary, sizeof(vary), value,
+                                      &vary_overflow);
         } else if (strcasecmp(name, "content-type") == 0) {
             strncpy(content_type, value, sizeof(content_type) - 1);
+            content_type[sizeof(content_type) - 1] = '\0';
         } else if (strcasecmp(name, "content-encoding") == 0) {
             /* Presence alone matters (roadmap 2a-2) -- a response the
              * upstream already encoded itself is never eligible for a
@@ -204,6 +275,11 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
+
+    /* A bare CR/LF anywhere in the block stops the loop above early --
+     * reject the response outright instead of relaying the (necessarily
+     * truncated, and possibly injection-bearing) part that did parse. */
+    if (magnus_http_header_lines_malformed(&lines)) return -1;
 
     if (content_length_seen && !content_length_valid) return -1;
 
@@ -253,7 +329,12 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         total += (size_t) written;
     }
 
+    if (cache_control_overflow) strcpy(cache_control, "no-store");
+    if (vary_overflow) strcpy(vary, "*");
+
     info->status = status;
+    info->has_transfer_encoding = transfer_encoding_seen;
+    info->cache_header_overflow = cache_control_overflow || vary_overflow;
     info->has_content_length = content_length_seen && !transfer_encoding_seen;
     info->content_length = info->has_content_length ? content_length : 0;
     info->upstream_poolable = info->has_content_length && !upstream_wants_close;

@@ -112,13 +112,56 @@ size_t magnus_cache_entry_byte_limit(void);
  * clock's timeline. */
 uint64_t magnus_cache_now_ms(void);
 
-/* Looks up a stored entry for (host, target) -- exact, case-sensitive
- * match on both (host is whatever the client's own Host header said;
- * target is the raw request-target including any query string, so two
- * URLs differing only in query string are two distinct entries). Returns
- * NULL if nothing is stored. Bumps the entry to the front of the LRU list
- * on any hit, fresh or stale alike -- a stale-but-still-useful-for-
- * revalidation entry is exactly as "recently wanted" as a fresh one. */
+/* Normalizes a (host, target) pair into the canonical cache key shared
+ * across HTTP/1.1, HTTP/2, and HTTP/3:
+ *
+ *   - Host: ASCII case-folded to lowercase (`Example.COM:8443` ->
+ *     `example.com:8443`). Any explicit port suffix is preserved as-is,
+ *     matching route matching's MAGNUS_ROUTE_MATCH_HOST (strcasecmp in
+ *     src/magnus_route.c) and keeping port-sensitive upstream responses
+ *     separated.
+ *   - Target: only the path portion (before the first '?') is normalized
+ *     with magnus_http_normalize_target() -- the exact same canonicalizer
+ *     used by route matching (percent-decoding, duplicate '/' merging,
+ *     "."/".." resolution, trailing '/' preservation). The query string
+ *     (from '?' onward, if any) is preserved verbatim and undecoded. If
+ *     the normalized path itself contains '?' (from a percent-encoded
+ *     %3F in the path), an unambiguous 0x1F unit-separator byte is placed
+ *     between the normalized path and the query string so `/a%3Fb` never
+ *     collides with `/a?b` (nor `/a%3Fb?c=1` with `/a?b?c=1`).
+ *   - Double-encoding policy: percent-decoding is strictly single-pass
+ *     (one decode pass via magnus_http_normalize_target()). A double-
+ *     encoded sequence such as `/a/%252e%252e/x` decodes once to
+ *     `/a/%2e%2e/x` and is keyed under that literal once-decoded form --
+ *     never decoded a second time and never collapsed into a parent path.
+ *     Callers that normalize once into their own cache_host/cache_target
+ *     buffers MUST use magnus_cache_lookup_normalized() and
+ *     magnus_cache_store_normalized() so the key is never decoded twice.
+ *
+ * Returns false (writing nothing callers should rely on) if either input
+ * is NULL, `target` is un-normalizable (malformed/truncated percent-
+ * escape, control byte or DEL in path or query, ".." climbing above the
+ * root, or not starting with '/'), `host` contains a control byte or DEL,
+ * or either normalized output would not fit in its destination buffer
+ * (never silently truncates). Callers treat false as a cache bypass
+ * without interfering with the dispatch admission gate's 400 policy. */
+bool magnus_cache_normalize_key(const char *host, const char *target,
+                                char *out_host, size_t out_host_capacity,
+                                char *out_target, size_t out_target_capacity);
+
+/* Looks up a stored entry for an ALREADY-normalized (host, target) key
+ * produced by magnus_cache_normalize_key() -- exact byte match, never
+ * re-normalizes or re-decodes (preserving the single-pass double-encoding
+ * policy). Returns NULL if nothing is stored (incrementing misses). Bumps
+ * the entry to the front of the LRU list on any hit, fresh or stale
+ * alike. */
+magnus_cache_entry_t *magnus_cache_lookup_normalized(const char *host,
+                                                     const char *target);
+
+/* Looks up a stored entry for a raw (host, target) pair after normalizing
+ * once via magnus_cache_normalize_key(). Returns NULL without touching
+ * miss counters (cache bypass) if normalization fails; otherwise
+ * delegates to magnus_cache_lookup_normalized(). */
 magnus_cache_entry_t *magnus_cache_lookup(const char *host,
                                           const char *target);
 
@@ -145,15 +188,29 @@ void magnus_cache_entry_data(const magnus_cache_entry_t *entry,
                              const char **body, size_t *body_length,
                              const char **etag, const char **last_modified);
 
-/* Stores (or replaces, if one already exists for the same host+target) an
- * entry. No-op -- silently declining to cache, never an error the caller
- * needs to react to -- if `!freshness->cacheable`, if
+/* Stores (or replaces, if one already exists for the same normalized
+ * host+target) an entry using an ALREADY-normalized key produced by
+ * magnus_cache_normalize_key() -- never re-normalizes or re-decodes.
+ * No-op -- silently declining to cache, never an error the caller needs
+ * to react to -- if `!freshness->cacheable`, if
  * `headers_block_length + body_length` exceeds the runtime-effective
  * per-entry budget (magnus_cache_configure()'s own max_entry_bytes), or
- * on allocation failure: caching is
- * always a pure optimization this codebase can safely decline at any
- * point without affecting correctness. `etag`/`last_modified` may be NULL
- * or "" if that validator was absent from the response. */
+ * on allocation failure: caching is always a pure optimization this
+ * codebase can safely decline at any point without affecting correctness.
+ * `etag`/`last_modified` may be NULL or "" if that validator was absent
+ * from the response. */
+void magnus_cache_store_normalized(const char *host, const char *target,
+                                   unsigned status,
+                                   const char *headers_block,
+                                   size_t headers_block_length,
+                                   const char *body, size_t body_length,
+                                   const char *etag, const char *last_modified,
+                                   const magnus_cache_freshness_t *freshness);
+
+/* Normalizes a raw (host, target) pair once via
+ * magnus_cache_normalize_key() and stores via
+ * magnus_cache_store_normalized(). Silently bypasses (no-op) if
+ * normalization fails. */
 void magnus_cache_store(const char *host, const char *target, unsigned status,
                         const char *headers_block, size_t headers_block_length,
                         const char *body, size_t body_length,

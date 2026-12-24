@@ -656,6 +656,69 @@ main(void)
         assert(!config.routes[0].root_set);
     }
 
+    /* cycle2031 F-3/F-7: fastcgi_root/scgi_root/uwsgi_root must be
+     * absolute *and* name at least one segment. Before this, config mode
+     * asked only "non-empty, and a directory on disk", so both a
+     * relative root (F-7 -- accepted at load, then 502 on every CGI
+     * request because magnus_path_within_root() cannot anchor a relative
+     * prefix) and "/" (F-3 -- the arbitrary-file-execution
+     * configuration, since SCRIPT_FILENAME becomes "/" + request path)
+     * loaded cleanly. Both are now refused by the same predicate the
+     * --fastcgi-root/--scgi-root/--uwsgi-root CLI gate uses, which is
+     * also what `magnusctl check` runs. */
+    {
+        static const char *const kinds[] = { "fastcgi", "scgi", "uwsgi" };
+        char content[512];
+
+        /* The predicate itself, directly. */
+        assert(!magnus_config_cgi_root_acceptable(NULL));
+        assert(!magnus_config_cgi_root_acceptable(""));
+        assert(!magnus_config_cgi_root_acceptable("/"));
+        assert(!magnus_config_cgi_root_acceptable("//"));
+        assert(!magnus_config_cgi_root_acceptable("///"));
+        assert(!magnus_config_cgi_root_acceptable("srv"));
+        assert(!magnus_config_cgi_root_acceptable("./srv"));
+        assert(!magnus_config_cgi_root_acceptable("../srv"));
+        assert(magnus_config_cgi_root_acceptable("/srv"));
+        assert(magnus_config_cgi_root_acceptable("/srv/"));
+        assert(magnus_config_cgi_root_acceptable("/var/www/app"));
+        /* "//srv" is an odd but genuine absolute path with a segment;
+         * the gate's job is to refuse rootlessness, not to normalize. */
+        assert(magnus_config_cgi_root_acceptable("//srv"));
+
+        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+            /* "/" is a real directory, so the pre-existing stat()+
+             * S_ISDIR check cannot be what rejects it -- this is the new
+             * rule doing the work. */
+            snprintf(content, sizeof(content),
+                     "port = 8080\n%s_upstream = 127.0.0.1:9000\n"
+                     "%s_root = /\n", kinds[k], kinds[k]);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            assert(strstr(error, "absolute path") != NULL);
+
+            /* A relative root, likewise naming a directory that really
+             * exists relative to this process's CWD ("." always does). */
+            snprintf(content, sizeof(content),
+                     "port = 8080\n%s_upstream = 127.0.0.1:9000\n"
+                     "%s_root = .\n", kinds[k], kinds[k]);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            assert(strstr(error, "absolute path") != NULL);
+
+            /* An absolute sub-root still loads: the gate is not a ban. */
+            snprintf(content, sizeof(content),
+                     "port = 8080\n%s_upstream = 127.0.0.1:9000\n"
+                     "%s_root = %s\n", kinds[k], kinds[k], scratch_dir);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_OK);
+        }
+        assert(strcmp(config.uwsgi_root, scratch_dir) == 0);
+    }
+
     unlink(config_path);
     unlink(cert_path);
     unlink(key_path);

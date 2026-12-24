@@ -57,6 +57,316 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
 }
 
 
+/* Hex digit value, or -1 for any byte that is not one -- the single
+ * place magnus_http_normalize_target() below decides whether a
+ * percent-escape is well formed. */
+static int
+magnus_hex_value(unsigned char value)
+{
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+    return -1;
+}
+
+bool
+magnus_http_path_traversal_safe(const char *target)
+{
+    size_t path_length;
+    size_t index = 0;
+    if (target == NULL || target[0] != '/') return false;
+    path_length = strcspn(target, "?");
+    if (memchr(target, '%', path_length) != NULL) return false;
+    while (index < path_length) {
+        size_t segment_start;
+        size_t segment_length;
+        /* target[index] is always the '/' that opens this segment --
+         * true on the first pass (target[0] == '/', checked above) and
+         * on every later one (the inner scan below only ever stops on a
+         * '/' or at path_length). */
+        index++;
+        segment_start = index;
+        while (index < path_length && target[index] != '/') index++;
+        segment_length = index - segment_start;
+        if (segment_length == 0) {
+            /* An empty segment is "//" *inside* the path -- rejected --
+             * unless this is the path's single trailing '/', which is
+             * an ordinary directory request. */
+            if (index < path_length) return false;
+            break;
+        }
+        if ((segment_length == 1 && target[segment_start] == '.')
+            || (segment_length == 2
+                && memcmp(target + segment_start, "..", 2) == 0))
+            return false;
+    }
+    return true;
+}
+
+bool
+magnus_http_normalize_target(const char *target, char *out,
+                             size_t out_capacity)
+{
+    char decoded[MAGNUS_HTTP_NORMALIZED_MAX];
+    size_t decoded_length = 0;
+    size_t path_length;
+    size_t query_length;
+    size_t index;
+    size_t used;
+    bool trailing_slash;
+
+    if (target == NULL || out == NULL || out_capacity < 2
+        || target[0] != '/')
+        return false;
+    path_length = strcspn(target, "?");
+
+    /* Pass 1 -- single-pass percent-decoding. A malformed or truncated
+     * escape, and any escape that decodes to a control character, DEL
+     * or NUL, make the whole target un-normalizable: there is no
+     * canonical path to compare routes against, so the caller answers
+     * 400 rather than guessing. %2F deliberately *does* decode to a
+     * real '/' here and therefore becomes a segment separator in pass
+     * 2 -- the same reading nginx and every mainstream application
+     * framework apply, which is exactly why a byte-prefix route match
+     * on the raw target disagreed with them. Decoding runs strictly
+     * once (never recursively), so double-encoded input such as
+     * "/a/%252e%252e/x" decodes to "/a/%2e%2e/x" and is NOT collapsed
+     * into a parent path in pass 2. */
+    for (index = 0; index < path_length; index++) {
+        unsigned char byte = (unsigned char) target[index];
+        if (byte == '%') {
+            int high;
+            int low;
+            if (index + 2 >= path_length) return false;
+            high = magnus_hex_value((unsigned char) target[index + 1]);
+            low = magnus_hex_value((unsigned char) target[index + 2]);
+            if (high < 0 || low < 0) return false;
+            byte = (unsigned char) ((high << 4) | low);
+            index += 2;
+        }
+        if (byte < 0x20 || byte == 0x7f) return false;
+        if (decoded_length + 1 >= sizeof(decoded)) return false;
+        decoded[decoded_length++] = (char) byte;
+    }
+    decoded[decoded_length] = '\0';
+    if (decoded_length == 0 || decoded[0] != '/') return false;
+
+    /* Pass 2 -- separator merging and "."/".." resolution, building the
+     * result directly into `out` as "/seg/seg/...". `used` is always
+     * the current length, never below 1 (the leading '/'). */
+    trailing_slash = decoded_length > 1 && decoded[decoded_length - 1] == '/';
+    out[0] = '/';
+    used = 1;
+    index = 0;
+    while (index < decoded_length) {
+        size_t segment_start;
+        size_t segment_length;
+        while (index < decoded_length && decoded[index] == '/') index++;
+        segment_start = index;
+        while (index < decoded_length && decoded[index] != '/') index++;
+        segment_length = index - segment_start;
+        if (segment_length == 0) break;
+        if (segment_length == 1 && decoded[segment_start] == '.') {
+            if (index == decoded_length) trailing_slash = true;
+            continue;
+        }
+        if (segment_length == 2
+            && memcmp(decoded + segment_start, "..", 2) == 0) {
+            size_t scan;
+            if (index == decoded_length) trailing_slash = true;
+            /* Nothing left to pop: the target reaches above the root.
+             * Unlike a "." or an extra '/', this has no canonical
+             * meaning to fall back on, so the whole target is
+             * rejected -- nginx's own answer to "/../x" too. */
+            if (used <= 1) return false;
+            scan = used;
+            while (scan > 0 && out[scan - 1] != '/') scan--;
+            used = scan > 1 ? scan - 1 : 1;
+            continue;
+        }
+        if (used > 1) {
+            if (used + 1 >= out_capacity) return false;
+            out[used++] = '/';
+        }
+        if (used + segment_length >= out_capacity) return false;
+        memcpy(out + used, decoded + segment_start, segment_length);
+        used += segment_length;
+    }
+    /* A trailing '/' survives normalization ("/dir/" and "/dir" are not
+     * the same request to an upstream), but never doubles the leading
+     * one for a target that normalized down to the root itself. */
+    if (trailing_slash && used > 1) {
+        if (used + 1 >= out_capacity) return false;
+        out[used++] = '/';
+    }
+    /* The query string rides along verbatim and undecoded: route
+     * `query:<name>` matching reads it out of request->target itself,
+     * and decoding it here would change what a `path_prefix` that
+     * happens to extend past the '?' compares against. */
+    query_length = strlen(target + path_length);
+    if (used + query_length >= out_capacity) return false;
+    memcpy(out + used, target + path_length, query_length);
+    used += query_length;
+    out[used] = '\0';
+    return true;
+}
+
+bool
+magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char full[MAGNUS_HTTP_NORMALIZED_MAX];
+    char suffix[MAGNUS_HTTP_NORMALIZED_MAX];
+    const char *raw = target + 6;
+    const char *query = raw + strcspn(raw, "?");
+    size_t query_length = strlen(query);
+    size_t used = 0;
+
+    /* A pop across the mount point is invalid even if later segments
+     * rebuild /proxy. Check the suffix independently before stripping
+     * the mount from the canonical route subject. The query rides along
+     * verbatim in both normalizations, so compare path parts only: a
+     * bare "/proxy?x=1" has an empty remainder whose canonical forward
+     * path is "/" plus the query, never an empty request-target. */
+    if (!magnus_http_normalize_target(*raw && *raw != '?' ? raw : "/",
+                                      suffix, sizeof(suffix))
+        || !magnus_http_normalize_target(target, full, sizeof(full))
+        || strncmp(full, "/proxy", 6) != 0
+        || (full[6] != '\0' && full[6] != '/' && full[6] != '?'))
+        return false;
+    const char *path = full[6] == '/' ? full + 6 : "/";
+    /* Both normalizations end with the verbatim query, so the path
+     * length is what remains after subtracting it -- a decoded %3F in
+     * the path is data, not the query delimiter, and must survive. */
+    size_t length = full[6] == '/' ? strlen(path) - query_length : 1;
+    size_t suffix_length = strlen(suffix) - (full[6] == '/' ? query_length : 0);
+    if (length != suffix_length || memcmp(path, suffix, length) != 0)
+        return false;
+
+    /* Serialize path data safely. Only the original query is a query,
+     * even if the decoded path itself contains a '?' or a '%'; a
+     * backslash is escaped too so no upstream can read it as a
+     * separator the route decision never saw. */
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) path[i];
+        if (c == ' ' || c == '?' || c == '#' || c == '%' || c == '\\'
+            || c == '"' || c == '<' || c == '>' || c >= 128) {
+            if (used + 3 >= capacity) return false;
+            out[used++] = '%';
+            out[used++] = hex[c >> 4];
+            out[used++] = hex[c & 15];
+        } else {
+            if (used + 1 >= capacity) return false;
+            out[used++] = (char) c;
+        }
+    }
+    if (used + query_length >= capacity) return false;
+    memcpy(out + used, query, query_length + 1);
+    return true;
+}
+
+bool
+magnus_http_pseudo_value_valid(const uint8_t *value, size_t length)
+{
+    if (value == NULL && length > 0) return false;
+    for (size_t i = 0; i < length; i++) {
+        if (value[i] <= 0x20 || value[i] == 0x7f) return false;
+    }
+    return true;
+}
+
+/* Cycle1031 H-3 -- see magnus_http_set_authority()'s own contract in
+ * src/magnus_http.h for every rule enforced here and why each one has to
+ * be shared by all three protocols rather than re-decided per parser. */
+bool
+magnus_http_set_authority(magnus_http_request_t *request,
+                          const uint8_t *value, size_t length,
+                          bool is_pseudo)
+{
+    char candidate[sizeof(request->host)];
+
+    if (request == NULL || (value == NULL && length > 0)) return false;
+    if (length >= sizeof(request->host)) return false;
+    /* One byte-validity rule for `Host` and `:authority` alike: no SP,
+     * HTAB, CR, LF, NUL, other C0 control, or DEL anywhere in the
+     * value. */
+    if (!magnus_http_pseudo_value_valid(value, length)) return false;
+    /* A repeat of either spelling is rejected before anything is stored,
+     * so a duplicate can never overwrite the first occurrence either. */
+    if (is_pseudo ? request->authority_seen : request->host_seen)
+        return false;
+    if (length > 0) memcpy(candidate, value, length);
+    candidate[length] = '\0';
+
+    /* Conflict check, in whichever order the two arrive. Reaching here
+     * with the *other* spelling already seen means request->host holds
+     * that other spelling's value (nothing else writes it), so comparing
+     * against it is comparing against exactly its counterpart. An empty
+     * value on either side is no authority at all and never conflicts. */
+    if ((is_pseudo ? request->host_seen : request->authority_seen)
+        && length > 0 && request->host[0] != '\0'
+        && strcasecmp(candidate, request->host) != 0)
+        return false;
+
+    if (is_pseudo) {
+        request->authority_seen = true;
+        /* `:authority` wins over `host`, but only when it actually
+         * carries a value -- an empty one must not wipe a `host` that
+         * already filled this in. */
+        if (length > 0) memcpy(request->host, candidate, length + 1);
+    } else {
+        request->host_seen = true;
+        if (request->host[0] == '\0' && length > 0)
+            memcpy(request->host, candidate, length + 1);
+    }
+    return true;
+}
+
+/* Joins one more occurrence of a repeated field onto `destination`,
+ * separated from what is already there by `separator` -- RFC 9110 5.3's
+ * own definition of a repeated field's single combined value. Returns
+ * false (leaving `destination` exactly as it was) when the result would
+ * not fit, or when the occurrence carries a NUL: a partial combination is
+ * precisely the silent truncation magnus_http_collect_field() exists to
+ * stop, so the caller fails the request instead. */
+static bool
+magnus_http_append_combined(char *destination, size_t capacity,
+                            const char *separator, const char *value,
+                            size_t value_length)
+{
+    size_t used = strlen(destination);
+    size_t separator_length = used > 0 ? strlen(separator) : 0;
+
+    if (value_length == 0) return true;
+    if (memchr(value, 0, value_length) != NULL) return false;
+    if (used + separator_length + value_length >= capacity) return false;
+    memcpy(destination + used, separator, separator_length);
+    memcpy(destination + used + separator_length, value, value_length);
+    destination[used + separator_length + value_length] = '\0';
+    return true;
+}
+
+bool
+magnus_http_collect_field(magnus_http_request_t *request, const char *name,
+                          size_t name_length, const char *value,
+                          size_t value_length)
+{
+    if (request == NULL || (value == NULL && value_length > 0)) return false;
+    if (magnus_equal_ci(name, name_length, "x-forwarded-for"))
+        return magnus_http_append_combined(request->x_forwarded_for,
+                                           sizeof(request->x_forwarded_for),
+                                           ", ", value, value_length);
+    if (magnus_equal_ci(name, name_length, "forwarded"))
+        return magnus_http_append_combined(request->forwarded,
+                                           sizeof(request->forwarded),
+                                           ", ", value, value_length);
+    if (magnus_equal_ci(name, name_length, "cookie"))
+        return magnus_http_append_combined(request->cookie,
+                                           sizeof(request->cookie),
+                                           "; ", value, value_length);
+    return true;
+}
+
 bool
 magnus_http_extract_cookie(const char *value, size_t value_length,
                            const char *name, char *out, size_t out_capacity)
@@ -85,6 +395,64 @@ magnus_http_extract_cookie(const char *value, size_t value_length,
     return false;
 }
 
+/* Cycle 2040, vulnerability 1-3 -- see magnus_http_header_lines_t's own
+ * doc comment in src/magnus_http.h for the response-header-injection
+ * laundering this replaces strtok_r(block, "\r\n", ...) to stop. */
+void
+magnus_http_header_lines_init(magnus_http_header_lines_t *lines, char *block,
+                              size_t length, bool allow_bare_lf)
+{
+    lines->cursor = block;
+    lines->end = block + length;
+    lines->allow_bare_lf = allow_bare_lf;
+    lines->malformed = false;
+}
+
+char *
+magnus_http_header_lines_next(magnus_http_header_lines_t *lines)
+{
+    char *start = lines->cursor;
+    char *scan;
+
+    if (lines->malformed || start >= lines->end) return NULL;
+
+    for (scan = start; scan < lines->end; scan++) {
+        if (*scan == '\r') {
+            /* Only a full CRLF ends a line. A CR that is not followed by
+             * LF is a control byte inside a field, never a boundary. */
+            if (scan + 1 < lines->end && scan[1] == '\n') {
+                *scan = '\0';
+                lines->cursor = scan + 2;
+                return start;
+            }
+            lines->malformed = true;
+            return NULL;
+        }
+        if (*scan == '\n') {
+            if (!lines->allow_bare_lf) {
+                lines->malformed = true;
+                return NULL;
+            }
+            *scan = '\0';
+            lines->cursor = scan + 1;
+            return start;
+        }
+    }
+
+    /* Unterminated final line: already NUL-terminated by the caller at
+     * block[length] (a documented precondition) -- hand it back as the
+     * last line rather than inventing a boundary or failing a block
+     * whose last field simply stops at the blank-line separator. */
+    lines->cursor = lines->end;
+    return start;
+}
+
+bool
+magnus_http_header_lines_malformed(const magnus_http_header_lines_t *lines)
+{
+    return lines->malformed;
+}
+
 magnus_http_result_t
 magnus_http_parse(const char *data, size_t length, magnus_http_request_t *request)
 {
@@ -93,7 +461,6 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
     const char *space;
     const char *line_end;
     size_t field_length;
-    bool host_seen = false;
 
     memset(request, 0, sizeof(*request));
     line_end = memmem(cursor, (size_t) (end - cursor), "\r\n", 2);
@@ -147,7 +514,19 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
                 return MAGNUS_HTTP_BAD_REQUEST;
         magnus_proxy_field(request, cursor, name_length, value,
                            (size_t) (line_end - value));
-        if (request->header_count < MAGNUS_HTTP_MAX_HEADERS) {
+        /* Cycle1031 H-2: the whole value of Cookie/X-Forwarded-For/
+         * Forwarded, every occurrence joined, independent of the
+         * 191-byte slot below -- and fail closed rather than keep a
+         * prefix when it no longer fits. */
+        if (!magnus_http_collect_field(request, cursor, name_length, value,
+                                       (size_t) (line_end - value)))
+            return MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE;
+        /* Cycle1031 H-2: a request with more fields than can be retained
+         * is rejected, never served with the remainder invisible to
+         * route matching. */
+        if (request->header_count >= MAGNUS_HTTP_MAX_HEADERS)
+            return MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE;
+        {
             magnus_http_header_t *stored
                 = &request->headers[request->header_count];
             size_t value_length = (size_t) (line_end - value);
@@ -160,16 +539,26 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
             stored->name[stored_name_length] = '\0';
             memcpy(stored->value, value, stored_value_length);
             stored->value[stored_value_length] = '\0';
+            stored->value_truncated = stored_value_length < value_length;
             request->header_count++;
         }
         if (magnus_equal_ci(cursor, name_length, "host")) {
-            size_t value_length = (size_t) (line_end - value);
-            if (host_seen || value == line_end) return MAGNUS_HTTP_BAD_REQUEST;
-            host_seen = true;
-            if (value_length < sizeof(request->host)) {
-                memcpy(request->host, value, value_length);
-                request->host[value_length] = '\0';
-            }
+            /* RFC 9110 5.5: a field's value includes neither leading nor
+             * trailing OWS, so the parser -- not the value's consumers --
+             * strips it. Leading OWS came off above; trailing OWS comes
+             * off here, because magnus_http_set_authority() now rejects
+             * whitespace *inside* an authority on every protocol and must
+             * not see `Host: example.com ` as carrying any. */
+            const char *host_end = line_end;
+            while (host_end > value
+                   && (host_end[-1] == ' ' || host_end[-1] == '\t'))
+                host_end--;
+            if (host_end == value
+                || !magnus_http_set_authority(request,
+                                              (const uint8_t *) value,
+                                              (size_t) (host_end - value),
+                                              false))
+                return MAGNUS_HTTP_BAD_REQUEST;
         }
         if (magnus_equal_ci(cursor, name_length, "connection")) {
             size_t value_length = (size_t) (line_end - value);
@@ -178,13 +567,6 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
             else if (!request->http_11
                      && magnus_equal_ci(value, value_length, "keep-alive"))
                 request->close_connection = false;
-        }
-        if (magnus_equal_ci(cursor, name_length, "cookie")) {
-            size_t value_length = (size_t) (line_end - value);
-            (void) magnus_http_extract_cookie(value, value_length,
-                                         MAGNUS_AFFINITY_COOKIE_NAME,
-                                         request->affinity_key,
-                                         sizeof(request->affinity_key));
         }
         if (magnus_equal_ci(cursor, name_length, "content-length")) {
             size_t value_length = (size_t) (line_end - value);
@@ -215,7 +597,17 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         }
         cursor = line_end + 2;
     }
-    if (request->http_11 && !host_seen) return MAGNUS_HTTP_BAD_REQUEST;
+    if (request->http_11 && !request->host_seen) return MAGNUS_HTTP_BAD_REQUEST;
+    /* Affinity key read from the *combined* cookie value (cycle1031
+     * H-2), so a client whose MAGNUS_AFFINITY pair sits in a second
+     * `Cookie:` field, or past byte 191 of a long one, still lands on the
+     * backend it is pinned to instead of silently losing its session. */
+    if (request->cookie[0] != '\0')
+        (void) magnus_http_extract_cookie(request->cookie,
+                                          strlen(request->cookie),
+                                          MAGNUS_AFFINITY_COOKIE_NAME,
+                                          request->affinity_key,
+                                          sizeof(request->affinity_key));
     request->head_only = strcmp(request->method, "HEAD") == 0;
     return MAGNUS_HTTP_OK;
 }
@@ -223,8 +615,20 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
 const char *
 magnus_http_header_find(const magnus_http_request_t *request, const char *name)
 {
-    for (size_t i = 0; i < request->header_count; i++)
-        if (strcasecmp(request->headers[i].name, name) == 0)
-            return request->headers[i].value;
+    size_t cursor = 0;
+    const magnus_http_header_t *field
+        = magnus_http_header_next(request, name, &cursor);
+    return field != NULL ? field->value : NULL;
+}
+
+const magnus_http_header_t *
+magnus_http_header_next(const magnus_http_request_t *request, const char *name,
+                        size_t *cursor)
+{
+    if (request == NULL || cursor == NULL) return NULL;
+    while (*cursor < request->header_count) {
+        const magnus_http_header_t *field = &request->headers[(*cursor)++];
+        if (strcasecmp(field->name, name) == 0) return field;
+    }
     return NULL;
 }

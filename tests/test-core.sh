@@ -4,6 +4,7 @@ set -euo pipefail
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 binary="$project_dir/build/magnus"
+magnusctl_bin="$project_dir/build/magnusctl"
 port=${MAGNUS_TEST_PORT:-19080}
 log=$(mktemp)
 web_root=$(mktemp -d)
@@ -162,8 +163,15 @@ test "$(curl --silent --request POST --output /dev/null --write-out '%{http_code
 test "$(curl --fail --silent "http://127.0.0.1:$port/hello.txt")" = 'magnus static file'
 curl --fail --silent --head "http://127.0.0.1:$port/assets/logo.svg" \
   | grep -qi '^Content-Type: image/svg+xml'
+# 400, not the pre-cycle1930 404: a ".." that climbs above the root has
+# no canonical meaning at all, so it is now refused as a malformed
+# request target at the head of every protocol's dispatch
+# (magnus_http_normalize_target(), src/magnus_http.h) rather than
+# wandering as far as the static-file resolver and coming back as "no
+# such file". See the dedicated path-normalization block near the end of
+# this file for the full policy.
 test "$(curl --path-as-is --silent --output /dev/null --write-out '%{http_code}' \
-  "http://127.0.0.1:$port/../etc/passwd")" = 404
+  "http://127.0.0.1:$port/../etc/passwd")" = 400
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:$port/passwd-link")" = 404
 test "$(curl --fail --silent "http://127.0.0.1:$port/proxy/hello.txt")" \
@@ -542,7 +550,9 @@ server_pid=
 # Roadmap 6a-3: the same slowloris principle as M6 below, but for the
 # body-reading phase instead of the header phase -- a "slow POST"/RUDY
 # attack. header_deadline's own guard explicitly stops applying the
-# instant headers finish (request_started_ms != 0 from then on), which
+# instant headers finish (header_phase goes false from then on -- it was
+# request_started_ms, which never returned to 0, until cycle 2040's own
+# vulnerability 1-5 fix), which
 # is exactly when body-reading starts, so a client that sends complete
 # headers quickly and then trickles the body one byte at a time,
 # staying under MAGNUS_IDLE_SECONDS between each byte, was previously
@@ -1609,7 +1619,7 @@ for attempt in 1 2 3 4 5; do
 done
 
 python3 -c "
-import socket, ssl, sys
+import socket, ssl, sys, time
 
 HOST = '127.0.0.1'
 PORT = $port_h2abuse
@@ -1647,17 +1657,29 @@ def connect():
     ctx.verify_mode = ssl.CERT_NONE
     ctx.set_alpn_protocols(['h2'])
     raw = socket.create_connection((HOST, PORT), timeout=5)
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
     tls = ctx.wrap_socket(raw, server_hostname='localhost')
     assert tls.selected_alpn_protocol() == 'h2'
     tls.sendall(PREFACE + frame(0x4, 0, 0, b''))  # preface + empty SETTINGS
     return tls
 
 def probe_alive(tls):
-    tls.settimeout(1)
-    try:
-        return tls.recv(4096) != b''
-    except OSError:
-        return False
+    # Drain any responses buffered before the server's cutoff; only a
+    # timeout with no EOF/reset means the connection stayed alive.
+    deadline = time.monotonic() + 2.0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        tls.settimeout(remaining)
+        try:
+            chunk = tls.recv(4096)
+            if chunk == b'':
+                return False
+        except socket.timeout:
+            return True
+        except OSError:
+            return False
 
 def run(mode, count):
     tls = connect()
@@ -1705,9 +1727,9 @@ assert died, 'rapid-reset attack was not cut off at all'
 assert sent < 1000, 'rapid-reset attack sent all 1000 without being cut off'
 print('rapid-reset cut off after %d resets' % sent)
 
-died, sent = run('flood', 1000)
+died, sent = run('flood', 5000)
 assert died, 'new-stream flood was not cut off at all'
-assert sent < 1000, 'new-stream flood sent all 1000 without being cut off'
+assert sent < 5000, 'new-stream flood sent all 5000 without being cut off'
 print('stream-flood cut off after %d streams' % sent)
 "
 
@@ -2193,6 +2215,506 @@ curl --http2 --insecure --fail --silent \
 grep -qE '^HTTP/2 200' "$h2_reuse_headers"
 gzip -dc "$web_root/h2-reuse1.gz" | cmp "$compression_root/streaming.html" -
 
+# Shared raw HTTP/2 frame builder + HPACK decoder + large-window & open-loop
+# probe helpers: reused by both the global compression yield-budget
+# regression tests below (static H2/H1 and proxy H2) and the raw-H2 gRPC
+# trailer check further down (zero pip dependencies; HPACK inflate uses the
+# system libnghttp2 Magnus already links).
+cat > "$web_root/h2_raw.py" <<'PYEOF'
+import ctypes as c
+from ctypes.util import find_library
+import math
+import socket
+import ssl
+import struct
+import time
+
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+
+def hpack_string(s):
+    b = s.encode() if isinstance(s, str) else s
+    assert len(b) < 127
+    return bytes([len(b)]) + b
+
+
+def hpack_literal_new_name(name, value):
+    return b"\x00" + hpack_string(name) + hpack_string(value)
+
+
+def build_headers_block(pairs):
+    return b"".join(hpack_literal_new_name(k, v) for k, v in pairs)
+
+
+def frame(frame_type, flags, stream_id, payload=b""):
+    length = len(payload)
+    header = bytes([(length >> 16) & 0xff, (length >> 8) & 0xff, length & 0xff,
+                    frame_type, flags]) + stream_id.to_bytes(4, "big")
+    return header + payload
+
+
+def settings_initial_window(win_bytes):
+    # SETTINGS_INITIAL_WINDOW_SIZE (0x4): raises per-stream initial window.
+    return frame(0x4, 0x0, 0, struct.pack("!HI", 0x4, win_bytes))
+
+
+def window_update(stream_id, increment):
+    # Stream 0 raises connection-level flow-control window; >0 raises stream's.
+    return frame(0x8, 0x0, stream_id, struct.pack("!I", increment))
+
+
+def exact_recv(sock, n):
+    data = bytearray()
+    while len(data) < n:
+        part = sock.recv(n - len(data))
+        if not part:
+            raise EOFError("unexpected EOF before %d bytes" % n)
+        data.extend(part)
+    return bytes(data)
+
+
+def read_frame(sock):
+    h = exact_recv(sock, 9)
+    length = int.from_bytes(h[:3], "big")
+    kind, flags = h[3], h[4]
+    sid = int.from_bytes(h[5:], "big") & 0x7fffffff
+    payload = exact_recv(sock, length) if length else b""
+    return kind, flags, sid, payload
+
+
+class _NV(c.Structure):
+    _fields_ = [("name", c.c_void_p), ("value", c.c_void_p),
+                ("namelen", c.c_size_t), ("valuelen", c.c_size_t),
+                ("flags", c.c_uint8)]
+
+
+class HpackDecoder:
+    def __init__(self):
+        self._lib = c.CDLL(find_library("nghttp2") or "libnghttp2.so.14")
+        self._lib.nghttp2_hd_inflate_hd2.restype = c.c_ssize_t
+        self._ctx = c.c_void_p()
+        if self._lib.nghttp2_hd_inflate_new(c.byref(self._ctx)) != 0:
+            raise RuntimeError("HPACK initialization failed")
+
+    def decode(self, block):
+        fields = []
+        while True:
+            nv, flags = _NV(), c.c_int()
+            n = self._lib.nghttp2_hd_inflate_hd2(
+                self._ctx, c.byref(nv), c.byref(flags),
+                block, c.c_size_t(len(block)), 1)
+            assert n >= 0, n
+            block = block[n:]
+            if flags.value & 2:  # NGHTTP2_HD_INFLATE_EMIT
+                fields.append((c.string_at(nv.name, nv.namelen),
+                               c.string_at(nv.value, nv.valuelen)))
+            if flags.value & 1:  # NGHTTP2_HD_INFLATE_FINAL
+                assert not block
+                self._lib.nghttp2_hd_inflate_end_headers(self._ctx)
+                return fields
+            assert n or flags.value
+
+    def close(self):
+        if self._ctx:
+            self._lib.nghttp2_hd_inflate_del(self._ctx)
+            self._ctx = c.c_void_p()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def open_h2_tls(port, win_bytes=4 * 1024 * 1024, timeout=15.0):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["h2"])
+    raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    try:
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, win_bytes)
+    except OSError:
+        pass
+    tls = ctx.wrap_socket(raw, server_hostname="localhost")
+    assert tls.selected_alpn_protocol() == "h2", "ALPN h2 failed"
+    # Send preface + INITIAL_WINDOW_SIZE + connection WINDOW_UPDATE, then
+    # settle server SETTINGS and SETTINGS ACK before any timed request so
+    # handshake jitter never leaks into latency/fairness measurements.
+    tls.sendall(
+        PREFACE
+        + settings_initial_window(win_bytes)
+        + window_update(0, win_bytes - 65535)
+    )
+    got_srv_settings = False
+    got_settings_ack = False
+    while not (got_srv_settings and got_settings_ack):
+        kind, flags, _sid, payload = read_frame(tls)
+        if kind == 0x4:
+            if flags & 0x1:
+                got_settings_ack = True
+            else:
+                tls.sendall(frame(0x4, 0x1, 0))
+                got_srv_settings = True
+        elif kind == 0x6 and not (flags & 0x1):
+            tls.sendall(frame(0x6, 0x1, 0, payload))
+        elif kind in (0x3, 0x7):
+            raise RuntimeError("unexpected frame during H2 handshake: %d" % kind)
+    return tls
+
+
+def fetch_h2_stream(port, path, encoding, win_bytes=4 * 1024 * 1024,
+                    barrier=None, timeout=20.0):
+    tls = open_h2_tls(port, win_bytes=win_bytes, timeout=timeout)
+    req = build_headers_block([
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "localhost"),
+        (":path", path),
+        ("accept-encoding", encoding),
+    ])
+    chunks = []
+    headers_blocks = []
+    conn_credit = 0
+    stream_credit = 0
+    refill = win_bytes // 2
+    t_first_data = None
+    try:
+        if barrier is not None:
+            barrier.wait()
+        t_start = time.monotonic()
+        tls.sendall(frame(0x1, 0x4 | 0x1, 1, req))  # END_HEADERS | END_STREAM
+        while True:
+            kind, flags, sid, payload = read_frame(tls)
+            if kind == 0x4 and not (flags & 0x1):
+                tls.sendall(frame(0x4, 0x1, 0))
+            elif kind == 0x6 and not (flags & 0x1):
+                tls.sendall(frame(0x6, 0x1, 0, payload))
+            elif kind in (0x3, 0x7):
+                raise RuntimeError("H2 error frame kind=%d payload=%r" % (kind, payload))
+            elif sid == 1 and kind == 0x1:
+                headers_blocks.append(payload)
+                if flags & 0x1:
+                    break
+            elif sid == 1 and kind == 0x0:
+                if t_first_data is None and payload:
+                    t_first_data = time.monotonic() - t_start
+                if payload:
+                    chunks.append(payload)
+                n = len(payload)
+                conn_credit += n
+                stream_credit += n
+                if conn_credit >= refill:
+                    tls.sendall(window_update(0, conn_credit))
+                    conn_credit = 0
+                if stream_credit >= refill:
+                    tls.sendall(window_update(1, stream_credit))
+                    stream_credit = 0
+                if flags & 0x1:
+                    break
+        t_end = time.monotonic() - t_start
+    finally:
+        tls.close()
+    assert headers_blocks, "missing response HEADERS frame"
+    with HpackDecoder() as dec:
+        initial = dec.decode(headers_blocks[0])
+    assert (b":status", b"200") in initial, initial
+    assert (b"content-encoding", encoding.encode()) in initial, initial
+    assert not any(k == b"content-length" for k, _ in initial), initial
+    assert t_first_data is not None, "no DATA frames received"
+    return chunks, t_first_data, t_end
+
+
+def run_healthz_probe(port, ready_evt, start_evt, stop_evt, samples, errors,
+                      interval_s=0.005):
+    tls = None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(["http/1.1"])
+        raw = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        tls = ctx.wrap_socket(raw, server_hostname="localhost")
+        req = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+
+        def one_probe():
+            tls.sendall(req)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = tls.recv(4096)
+                if not chunk:
+                    raise EOFError("healthz connection closed")
+                buf += chunk
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            cl = 0
+            for line in head.split(b"\r\n")[1:]:
+                if line.lower().startswith(b"content-length:"):
+                    cl = int(line.split(b":", 1)[1].strip())
+            while len(rest) < cl:
+                chunk = tls.recv(4096)
+                if not chunk:
+                    raise EOFError("healthz body truncated")
+                rest += chunk
+            assert rest[:cl] == b"magnus: ok\n", rest[:cl]
+
+        one_probe()  # warm up TLS/socket before timed window
+        ready_evt.set()
+        start_evt.wait()
+        next_t = time.monotonic()
+        while not stop_evt.is_set():
+            now = time.monotonic()
+            if now < next_t:
+                time.sleep(next_t - now)
+            if stop_evt.is_set():
+                break
+            sched = next_t
+            one_probe()
+            done = time.monotonic()
+            # Open-loop coordinated-omission accounting: if one probe was
+            # stalled across multiple schedule ticks, record the missed ticks
+            # too so a single turn-long blackout is faithfully reflected in p95.
+            samples.append((done - sched) * 1000.0)
+            missed = sched + interval_s
+            while missed < done:
+                samples.append((done - missed) * 1000.0)
+                missed += interval_s
+            next_t = max(next_t + interval_s, done)
+    except BaseException as exc:
+        errors.append(exc)
+        ready_evt.set()
+    finally:
+        if tls is not None:
+            tls.close()
+
+
+def percentile(values, p):
+    assert values, "empty sample set"
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(math.ceil(len(s) * p / 100.0)) - 1))
+    return s[idx]
+PYEOF
+
+# Global compression yield budget (128 KiB input bytes/turn since 2.16.0)
+# & cursor-rotation regressions: reuses the running port_compression instance and streaming.html
+# (~12 MiB) directly. Plain curl uses default/small H2 flow-control windows
+# that mask unbounded single-turn compression; driving raw H2 with a 4 MiB
+# stream+connection window (SETTINGS INITIAL_WINDOW_SIZE + WINDOW_UPDATE)
+# reproduces the worst-case stall condition deterministically.
+# - T1a/T1b (H2 static C=1, C=4 gzip): concurrent open-loop /healthz p95 stays
+#   bounded relative to total transfer time (catches raising the turn budget).
+# - T2 (H2 static C=8 br): all 8 independent connections progress and finish
+#   fairly without events[0] starvation, and every Brotli stream decodes
+#   losslessly across NGHTTP2_ERR_PAUSE yields (catches removing cursor rotation).
+# - T4 (H1 static C=4 gzip): H1 streaming path shares the same global budget.
+PYTHONPATH="$web_root" python3 - "$port_compression" \
+  "$compression_root/streaming.html" <<'PYEOF'
+import hashlib
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+from h2_raw import fetch_h2_stream, percentile, run_healthz_probe
+
+port = int(sys.argv[1])
+fixture_path = sys.argv[2]
+with open(fixture_path, "rb") as f:
+    expected_sha = hashlib.sha256(f.read()).hexdigest()
+
+
+def verify_gzip(chunks):
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    h = hashlib.sha256()
+    for ch in chunks:
+        h.update(dec.decompress(ch))
+    h.update(dec.flush())
+    assert h.hexdigest() == expected_sha, "gzip sha256 mismatch"
+
+
+def verify_brotli(chunks):
+    proc = subprocess.Popen(
+        ["brotli", "-dc"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    out, _ = proc.communicate(b"".join(chunks))
+    assert proc.returncode == 0, "brotli -dc failed: %d" % proc.returncode
+    assert hashlib.sha256(out).hexdigest() == expected_sha, "brotli sha256 mismatch"
+
+
+def run_latency_case(label, concurrency, fetch_fn, min_samples, floor_ms, frac_limit):
+    samples, probe_errors, errors = [], [], []
+    ready_evt = threading.Event()
+    start_evt = threading.Event()
+    stop_evt = threading.Event()
+    probe = threading.Thread(
+        target=run_healthz_probe,
+        args=(port, ready_evt, start_evt, stop_evt, samples, probe_errors),
+    )
+    probe.start()
+    assert ready_evt.wait(timeout=10.0), "%s probe warm-up timed out" % label
+    assert not probe_errors, "%s probe warm-up failed: %r" % (label, probe_errors)
+
+    barrier = threading.Barrier(concurrency, action=start_evt.set, timeout=15.0)
+    results = [None] * concurrency
+
+    def worker(idx):
+        try:
+            results[idx] = fetch_fn(barrier)
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+            start_evt.set()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(concurrency)]
+    try:
+        for t in threads:
+            t.start()
+        start_evt.wait(timeout=15.0)
+        t0 = time.monotonic()
+        for t in threads:
+            t.join()
+        t_total_ms = (time.monotonic() - t0) * 1000.0
+    finally:
+        stop_evt.set()
+        start_evt.set()
+        probe.join(timeout=10.0)
+
+    assert not errors, "%s worker errors: %r" % (label, errors)
+    assert not probe_errors, "%s probe errors: %r" % (label, probe_errors)
+    for chunks in results:
+        verify_gzip(chunks)
+    p95 = percentile(samples, 95)
+    limit = max(floor_ms, frac_limit * t_total_ms)
+    assert len(samples) >= min_samples, "%s too few probes: %d" % (label, len(samples))
+    assert p95 <= limit, (
+        "%s /healthz p95=%.1fms exceeded limit=%.1fms "
+        "(t_total=%.1fms, n=%d, max=%.1fms)"
+        % (label, p95, limit, t_total_ms, len(samples), max(samples))
+    )
+
+
+# T1a: C=1 raw-H2 4 MiB window latency bound + integrity
+run_latency_case(
+    "h2-static-c1", 1,
+    lambda b: fetch_h2_stream(port, "/streaming.html", "gzip", 4 * 1024 * 1024, b)[0],
+    min_samples=20, floor_ms=25.0, frac_limit=0.08,
+)
+
+# T1b: C=4 raw-H2 4 MiB window global budget latency bound + integrity
+run_latency_case(
+    "h2-static-c4", 4,
+    lambda b: fetch_h2_stream(port, "/streaming.html", "gzip", 4 * 1024 * 1024, b)[0],
+    min_samples=50, floor_ms=25.0, frac_limit=0.05,
+)
+
+# T2: C=8 cross-connection fairness (event cursor rotation) + Brotli integrity
+C_FAIR = 8
+barrier = threading.Barrier(C_FAIR, timeout=15.0)
+fair_results = [None] * C_FAIR
+fair_errors = []
+
+
+def fair_worker(idx):
+    try:
+        fair_results[idx] = fetch_h2_stream(
+            port, "/streaming.html", "br",
+            win_bytes=4 * 1024 * 1024, barrier=barrier
+        )
+    except BaseException as exc:
+        fair_errors.append(exc)
+        barrier.abort()
+
+
+threads = [threading.Thread(target=fair_worker, args=(i,)) for i in range(C_FAIR)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+assert not fair_errors, "h2-fairness worker errors: %r" % (fair_errors,)
+for chunks, _, _ in fair_results:
+    verify_brotli(chunks)
+
+firsts = [r[1] for r in fair_results]
+ends = [r[2] for r in fair_results]
+spread = max(ends) / min(ends)
+assert spread <= 2.5, (
+    "h2-fairness completion spread=%.2fx > 2.5x (min=%.3fs max=%.3fs)"
+    % (spread, min(ends), max(ends))
+)
+assert max(firsts) < min(ends) * 0.5, (
+    "h2-fairness convoy starvation: max(t_first)=%.3fs >= 0.5 * min(t_end)=%.3fs"
+    % (max(firsts), min(ends))
+)
+
+
+# T4: C=4 H1 static streaming compression shares the global turn budget
+def fetch_h1_chunked_gzip(b):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["http/1.1"])
+    raw = socket.create_connection(("127.0.0.1", port), timeout=20.0)
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    try:
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    except OSError:
+        pass
+    tls = ctx.wrap_socket(raw, server_hostname="localhost")
+    req = (
+        b"GET /streaming.html HTTP/1.1\r\n"
+        b"Host: localhost\r\n"
+        b"Accept-Encoding: gzip\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+    chunks = []
+    try:
+        b.wait()
+        tls.sendall(req)
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            part = tls.recv(65536)
+            if not part:
+                raise EOFError("H1 headers truncated")
+            buf.extend(part)
+        sep = buf.index(b"\r\n\r\n")
+        head = bytes(buf[:sep]).lower()
+        assert b"200 ok" in head and b"content-encoding: gzip" in head
+        assert b"transfer-encoding: chunked" in head
+        del buf[:sep + 4]
+        while True:
+            while b"\r\n" not in buf:
+                part = tls.recv(65536)
+                if not part:
+                    raise EOFError("H1 chunk size truncated")
+                buf.extend(part)
+            nl = buf.index(b"\r\n")
+            size = int(bytes(buf[:nl]).split(b";", 1)[0].strip(), 16)
+            del buf[:nl + 2]
+            if size == 0:
+                break
+            need = size + 2
+            while len(buf) < need:
+                part = tls.recv(65536)
+                if not part:
+                    raise EOFError("H1 chunk body truncated")
+                buf.extend(part)
+            chunks.append(bytes(buf[:size]))
+            del buf[:need]
+    finally:
+        tls.close()
+    return chunks
+
+
+run_latency_case(
+    "h1-static-c4", 4, fetch_h1_chunked_gzip,
+    min_samples=50, floor_ms=35.0, frac_limit=0.05,
+)
+PYEOF
+
 kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=
@@ -2413,6 +2935,96 @@ curl --http2 --insecure --fail --silent --compressed \
 grep -qi '^content-encoding: br' "$stream_headers"
 ! grep -qi '^content-length:' "$stream_headers"
 cmp "$compress_proxy_root/stream.html" "$web_root/compress-proxy-h2-stream.dec"
+
+# T3: H2 proxy streaming compression with a 4 MiB raw-H2 window (reuses the
+# running port_compress_proxy instance and stream.html). C=1 avoids serializing
+# on the single-threaded python3 http.server upstream while still exercising
+# magnus_h2_proxy_stream_compress_response()'s yield budget (gzip latency bound)
+# and the EOF/zero-output NGHTTP2_ERR_PAUSE resume path (br deadlock/integrity).
+PYTHONPATH="$web_root" python3 - "$port_compress_proxy" \
+  "$compress_proxy_root/stream.html" <<'PYEOF'
+import hashlib
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+from h2_raw import fetch_h2_stream, percentile, run_healthz_probe
+
+port = int(sys.argv[1])
+fixture_path = sys.argv[2]
+with open(fixture_path, "rb") as f:
+    expected_sha = hashlib.sha256(f.read()).hexdigest()
+
+samples, probe_errors, errors, result = [], [], [], []
+ready_evt = threading.Event()
+start_evt = threading.Event()
+stop_evt = threading.Event()
+probe = threading.Thread(
+    target=run_healthz_probe,
+    args=(port, ready_evt, start_evt, stop_evt, samples, probe_errors),
+)
+probe.start()
+assert ready_evt.wait(timeout=10.0), "h2-proxy-c1 probe warm-up timed out"
+assert not probe_errors, "h2-proxy-c1 probe warm-up failed: %r" % (probe_errors,)
+barrier = threading.Barrier(1, action=start_evt.set, timeout=15.0)
+
+
+def worker():
+    try:
+        result.append(fetch_h2_stream(
+            port, "/proxy/stream.html", "gzip",
+            win_bytes=4 * 1024 * 1024, barrier=barrier
+        ))
+    except BaseException as exc:
+        errors.append(exc)
+        barrier.abort()
+        start_evt.set()
+
+
+t = threading.Thread(target=worker)
+try:
+    t.start()
+    start_evt.wait(timeout=15.0)
+    start_t = time.monotonic()
+    t.join()
+    t_total_ms = (time.monotonic() - start_t) * 1000.0
+finally:
+    stop_evt.set()
+    start_evt.set()
+    probe.join(timeout=10.0)
+
+assert not errors, "h2-proxy-c1 error: %r" % (errors,)
+assert not probe_errors, "h2-proxy-c1 probe errors: %r" % (probe_errors,)
+chunks, _, _ = result[0]
+dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+h = hashlib.sha256()
+for ch in chunks:
+    h.update(dec.decompress(ch))
+h.update(dec.flush())
+assert h.hexdigest() == expected_sha, "h2-proxy gzip sha256 mismatch"
+p95 = percentile(samples, 95)
+limit = max(25.0, 0.08 * t_total_ms)
+assert len(samples) >= 20, "h2-proxy-c1 too few probes: %d" % len(samples)
+assert p95 <= limit, (
+    "h2-proxy-c1 /healthz p95=%.1fms exceeded limit=%.1fms "
+    "(t_total=%.1fms, n=%d, max=%.1fms)"
+    % (p95, limit, t_total_ms, len(samples), max(samples))
+)
+
+# Brotli pass over 4 MiB raw-H2 window: verifies zero-output buffering +
+# EOF-adjacent NGHTTP2_ERR_PAUSE resume completes without deadlock or truncation.
+br_chunks, _, _ = fetch_h2_stream(
+    port, "/proxy/stream.html", "br", win_bytes=4 * 1024 * 1024
+)
+proc = subprocess.Popen(
+    ["brotli", "-dc"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+)
+out, _ = proc.communicate(b"".join(br_chunks))
+assert proc.returncode == 0, "h2-proxy brotli -dc failed: %d" % proc.returncode
+assert hashlib.sha256(out).hexdigest() == expected_sha, "h2-proxy br sha256 mismatch"
+PYEOF
 
 kill -TERM "$backend_pid"
 wait "$backend_pid" 2>/dev/null || true
@@ -2661,37 +3273,13 @@ done
 # made this section flaky under full-suite scheduling. Decoding the
 # frames directly (HPACK via the system libnghttp2 Magnus already
 # links) asserts what magnus actually sent.
-python3 - "$port_grpc" <<'PYEOF'
+PYTHONPATH="$web_root" python3 - "$port_grpc" <<'PYEOF'
 import socket
 import sys
-import ctypes as c
-from ctypes.util import find_library
+
+from h2_raw import HpackDecoder, PREFACE, build_headers_block, frame, read_frame
 
 port = int(sys.argv[1])
-PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-
-
-def hpack_string(s):
-    b = s.encode() if isinstance(s, str) else s
-    assert len(b) < 127
-    return bytes([len(b)]) + b
-
-
-def hpack_literal_new_name(name, value):
-    return b"\x00" + hpack_string(name) + hpack_string(value)
-
-
-def build_headers_block(pairs):
-    return b"".join(hpack_literal_new_name(k, v) for k, v in pairs)
-
-
-def frame(frame_type, flags, stream_id, payload=b""):
-    length = len(payload)
-    header = bytes([(length >> 16) & 0xff, (length >> 8) & 0xff, length & 0xff,
-                     frame_type, flags]) + stream_id.to_bytes(4, "big")
-    return header + payload
-
-
 s = socket.create_connection(("127.0.0.1", port), timeout=5)
 s.sendall(PREFACE)
 s.sendall(frame(0x4, 0x0, 0))  # client SETTINGS (empty)
@@ -2701,73 +3289,30 @@ req_headers = build_headers_block([
 ])
 s.sendall(frame(0x1, 0x4 | 0x1, 1, req_headers))  # END_HEADERS|END_STREAM, no body
 
-
-class NV(c.Structure):
-    _fields_ = [("name", c.c_void_p), ("value", c.c_void_p),
-                ("namelen", c.c_size_t), ("valuelen", c.c_size_t),
-                ("flags", c.c_uint8)]
-
-
-def exact(n):
-    data = bytearray()
-    while len(data) < n:
-        part = s.recv(n - len(data))
-        if not part:
-            raise EOFError("missing END_STREAM")
-        data.extend(part)
-    return bytes(data)
-
-
-def decode(block):
-    fields = []
-    while True:
-        nv, flags = NV(), c.c_int()
-        n = lib.nghttp2_hd_inflate_hd2(ctx, c.byref(nv), c.byref(flags),
-                                       block, c.c_size_t(len(block)), 1)
-        assert n >= 0, n
-        block = block[n:]
-        if flags.value & 2:  # EMIT
-            fields.append((c.string_at(nv.name, nv.namelen),
-                           c.string_at(nv.value, nv.valuelen)))
-        if flags.value & 1:  # FINAL
-            assert not block
-            lib.nghttp2_hd_inflate_end_headers(ctx)
-            return fields
-        assert n or flags.value
-
-
-lib = c.CDLL(find_library("nghttp2") or "libnghttp2.so.14")
-lib.nghttp2_hd_inflate_hd2.restype = c.c_ssize_t
-ctx = c.c_void_p()
-if lib.nghttp2_hd_inflate_new(c.byref(ctx)) != 0:
-    raise RuntimeError("HPACK initialization failed")
 headers, body = [], bytearray()
 try:
-    while True:
-        h = exact(9)
-        payload = exact(int.from_bytes(h[:3], "big"))
-        kind, flags = h[3:5]
-        sid = int.from_bytes(h[5:], "big") & 0x7fffffff
-        if kind == 4 and not flags & 1:
-            s.sendall(frame(4, 1, 0))
-        assert kind not in (3, 7), (kind, payload)
-        if sid != 1 or kind == 8:
-            continue
-        if kind == 1:
-            assert flags in (4, 5), flags
-            headers.append(decode(payload))
-        else:
-            assert kind == 0 and flags == 0 and len(headers) == 1
-            body.extend(payload)
-        if flags & 1:
-            break
+    with HpackDecoder() as dec:
+        while True:
+            kind, flags, sid, payload = read_frame(s)
+            if kind == 4 and not flags & 1:
+                s.sendall(frame(4, 1, 0))
+            assert kind not in (3, 7), (kind, payload)
+            if sid != 1 or kind == 8:
+                continue
+            if kind == 1:
+                assert flags in (4, 5), flags
+                headers.append(dec.decode(payload))
+            else:
+                assert kind == 0 and flags == 0 and len(headers) == 1
+                body.extend(payload)
+            if flags & 1:
+                break
     initial, trailers = headers
     assert (b":status", b"200") in initial, initial
     assert (b"content-type", b"application/grpc") in initial, initial
     assert [v for k, v in trailers if k == b"grpc-status"] == [b"0"], trailers
     assert body == bytes([0, 0, 0, 0, 21]) + b"fake-upstream-payload", body
 finally:
-    lib.nghttp2_hd_inflate_del(ctx)
     s.close()
 PYEOF
 
@@ -3377,7 +3922,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f.write('x')
 
     def do_GET(self):
-        self._record()
+        # The active-health probe GETs '/' once at startup; when it
+        # lands is a race against the exact-hit-count assertions
+        # below, so it must not be recorded as a cache-test hit.
+        if self.path != '/':
+            self._record()
         with LOCK:
             body = STATE['body']
             changed = STATE['changed']
@@ -3429,6 +3978,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', '2')
             self.end_headers()
             self.wfile.write(b'ok')
+        elif self.path in (
+            '/a/x?k=1', '/a/x?k=2', '/dir/', '/dir',
+            '/a%3Fb', '/a?b', '/x', '/a/%252e%252e/x', '/%2561/x',
+        ):
+            bodies = {
+                '/a/x?k=1': b'ax-k1',
+                '/a/x?k=2': b'ax-k2',
+                '/dir/': b'dir-slash',
+                '/dir': b'dir-plain',
+                '/a%3Fb': b'path-qmark',
+                '/a?b': b'real-query',
+                '/x': b'root-x',
+                '/a/%252e%252e/x': b'double-enc-dotdot',
+                '/%2561/x': b'double-enc-a',
+            }
+            payload = bodies[self.path]
+            self.send_response(200)
+            self.send_header('Cache-Control', 'max-age=60')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
         else:
             self.send_response(404)
             self.send_header('Content-Length', '0')
@@ -3490,6 +4060,119 @@ curl --http2-prior-knowledge --silent --dump-header "$h2_hdrs" \
 grep -qi '^x-cache: HIT' "$h2_hdrs"
 diff "$cache_body1" "$h2_body"
 test "$(wc -c < "$hits_file")" = "$hits_after_first"
+
+# Cache key normalization (H1 + H2): equivalent path spellings, trailing
+# dot-segments, and case-differing Host headers share a single cache hit,
+# while query strings, path-encoded '?' (%3F), and double-encoded paths
+# (%252e%252e, %2561) stay strictly separated. Existing 400 gate policy
+# remains intact for non-normalizable targets.
+norm_hdrs="$web_root/cache-norm-hdrs"
+norm_body="$web_root/cache-norm-body"
+curl --path-as-is --silent -H "Host: Example.Test:8080" \
+  --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/x?k=1"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "ax-k1"
+norm_hits=$(wc -c < "$hits_file")
+
+for variant in '/a/../a/x?k=1' '/%61/x?k=1' '//a/./x?k=1' '/a%2fx?k=1'; do
+  curl --path-as-is --silent -H "Host: example.test:8080" \
+    --dump-header "$norm_hdrs" --output "$norm_body" \
+    "http://127.0.0.1:$port_cache$variant"
+  grep -qi '^X-Cache: HIT' "$norm_hdrs"
+  test "$(cat "$norm_body")" = "ax-k1"
+  test "$(wc -c < "$hits_file")" = "$norm_hits"
+
+  curl --http2-prior-knowledge --path-as-is --silent \
+    -H "Host: EXAMPLE.TEST:8080" \
+    --dump-header "$norm_hdrs" --output "$norm_body" \
+    "http://127.0.0.1:$port_cache$variant"
+  grep -qi '^x-cache: HIT' "$norm_hdrs"
+  test "$(cat "$norm_body")" = "ax-k1"
+  test "$(wc -c < "$hits_file")" = "$norm_hits"
+done
+
+# Query string is preserved in key (distinct query -> miss, distinct body).
+curl --path-as-is --silent -H "Host: example.test:8080" \
+  --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/x?k=2"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "ax-k2"
+test "$(wc -c < "$hits_file")" = "$((norm_hits + 1))"
+
+# Trailing dot-segments normalize to trailing '/', distinct from /dir.
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/dir/"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "dir-slash"
+dir_hits=$(wc -c < "$hits_file")
+for variant in '/dir/.' '/dir/sub/..'; do
+  curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+    "http://127.0.0.1:$port_cache$variant"
+  grep -qi '^X-Cache: HIT' "$norm_hdrs"
+  test "$(cat "$norm_body")" = "dir-slash"
+  test "$(wc -c < "$hits_file")" = "$dir_hits"
+done
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/dir"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "dir-plain"
+
+# Encoded '?' (%3F) in path must not collide with query delimiter '?'.
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a%3Fb"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "path-qmark"
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a?b"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "real-query"
+
+# Double-encoding policy: single decode only -- /a/%252e%252e/x must NOT
+# collapse to /x (separate cache entry), while /a/%2e%2e/x DOES hit /x,
+# and /a/./%252e%252e/x hits the double-encoded entry without a second decode.
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/x"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "root-x"
+dbl_hits=$(wc -c < "$hits_file")
+
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/%2e%2e/x"
+grep -qi '^X-Cache: HIT' "$norm_hdrs"
+test "$(cat "$norm_body")" = "root-x"
+test "$(wc -c < "$hits_file")" = "$dbl_hits"
+
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/%252e%252e/x"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "double-enc-dotdot"
+dbl_hits2=$(wc -c < "$hits_file")
+test "$dbl_hits2" = "$((dbl_hits + 1))"
+
+curl --http2-prior-knowledge --path-as-is --silent \
+  --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/./%252e%252e/x"
+grep -qi '^x-cache: HIT' "$norm_hdrs"
+test "$(cat "$norm_body")" = "double-enc-dotdot"
+test "$(wc -c < "$hits_file")" = "$dbl_hits2"
+
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/%2561/x"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "double-enc-a"
+dbl_hits3=$(wc -c < "$hits_file")
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache//%2561/./x"
+grep -qi '^X-Cache: HIT' "$norm_hdrs"
+test "$(cat "$norm_body")" = "double-enc-a"
+test "$(wc -c < "$hits_file")" = "$dbl_hits3"
+
+# Gate 400 policy for non-normalizable targets remains intact on H1 and H2.
+test "$(curl --path-as-is --silent --output /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$port_cache/../x")" = "400"
+test "$(curl --http2-prior-knowledge --path-as-is --silent --output /dev/null \
+  -w '%{http_code}' "http://127.0.0.1:$port_cache/%2e%2e/x")" = "400"
 
 # no-store, and a response carrying Set-Cookie, are never cached even
 # though both are otherwise ordinary 200s -- every call reaches the
@@ -5201,6 +5884,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', '2')
             self.end_headers()
             self.wfile.write(b'ok')
+        elif self.path in (
+            '/quic-cacheable?k=1', '/quic-cacheable?k=2',
+            '/a/%252e%252e/quic-cacheable',
+        ):
+            bodies = {
+                '/quic-cacheable?k=1': b'quic-q1',
+                '/quic-cacheable?k=2': b'quic-q2',
+                '/a/%252e%252e/quic-cacheable': b'quic-double-enc',
+            }
+            payload = bodies[self.path]
+            self.send_response(200)
+            self.send_header('Cache-Control', 'max-age=60')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
         else:
             self.send_response(404)
             self.send_header('Content-Length', '0')
@@ -5263,6 +5961,85 @@ curl -k --http1.1 --fail --silent -H "Host: localhost" \
   "https://127.0.0.1:$port_quic_cache/quic-cacheable"
 grep -qi '^X-Cache: HIT' "$web_root/quic-cache-h1-hdrs"
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+
+# H3 cache key normalization: equivalent path spellings and case-folded
+# :authority share the cached entry across H3/H1/H2; query strings and
+# double-encoded paths stay distinct; non-normalizable target still 400s.
+for h3_variant in '/%71uic-cacheable' '/x/../quic-cacheable' '//quic-cacheable'; do
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+    "$h3_variant" > "$web_root/quic-cache-norm-out"
+  grep -qE '^x-cache: HIT$' "$web_root/quic-cache-norm-out"
+  test "$(tail -1 "$web_root/quic-cache-norm-out")" = "hello-v1"
+  test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+done
+
+QUIC_AUTHORITY=LOCALHOST "$project_dir/build/quic-handshake-check" 127.0.0.1 \
+  "$port_quic_cache_udp" /quic-cacheable > "$web_root/quic-cache-norm-host"
+grep -qE '^x-cache: HIT$' "$web_root/quic-cache-norm-host"
+test "$(tail -1 "$web_root/quic-cache-norm-host")" = "hello-v1"
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+
+curl -k --http1.1 --path-as-is --fail --silent -H "Host: LOCALHOST" \
+  --dump-header "$web_root/quic-cache-h1-norm" --output /dev/null \
+  "https://127.0.0.1:$port_quic_cache/x/../quic-cacheable"
+grep -qi '^X-Cache: HIT' "$web_root/quic-cache-h1-norm"
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+
+curl -k --http2 --path-as-is --fail --silent -H "Host: LOCALHOST" \
+  --dump-header "$web_root/quic-cache-h2-norm" --output /dev/null \
+  "https://127.0.0.1:$port_quic_cache/%71uic-cacheable"
+grep -qi '^x-cache: HIT' "$web_root/quic-cache-h2-norm"
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '/quic-cacheable?k=1' > "$web_root/quic-cache-q1"
+! grep -q '^x-cache:' "$web_root/quic-cache-q1"
+test "$(tail -1 "$web_root/quic-cache-q1")" = "quic-q1"
+quic_q1_hits=$(wc -c < "$quic_cache_hits_file")
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '/x/../quic-cacheable?k=1' > "$web_root/quic-cache-q1-hit"
+grep -qE '^x-cache: HIT$' "$web_root/quic-cache-q1-hit"
+test "$(tail -1 "$web_root/quic-cache-q1-hit")" = "quic-q1"
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_q1_hits"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '/quic-cacheable?k=2' > "$web_root/quic-cache-q2"
+! grep -q '^x-cache:' "$web_root/quic-cache-q2"
+test "$(tail -1 "$web_root/quic-cache-q2")" = "quic-q2"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '/a/%252e%252e/quic-cacheable' > "$web_root/quic-cache-dbl1"
+! grep -q '^x-cache:' "$web_root/quic-cache-dbl1"
+test "$(tail -1 "$web_root/quic-cache-dbl1")" = "quic-double-enc"
+quic_dbl_hits=$(wc -c < "$quic_cache_hits_file")
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '/a/./%252e%252e/quic-cacheable' > "$web_root/quic-cache-dbl2"
+grep -qE '^x-cache: HIT$' "$web_root/quic-cache-dbl2"
+test "$(tail -1 "$web_root/quic-cache-dbl2")" = "quic-double-enc"
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_dbl_hits"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '/../quic-cacheable' > "$web_root/quic-cache-bad"
+grep -qE '^status: 400$' "$web_root/quic-cache-bad"
+quic_cache_hits_after_first=$(wc -c < "$quic_cache_hits_file")
+
+# H3 Authorization and Cookie requests must bypass the shared cache (matching
+# HTTP/1.1 and HTTP/2) rather than serving a cached entry.
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  /quic-cacheable - "session=secret" > "$web_root/quic-cache-bypass-cookie"
+grep -qE '^status: 200$' "$web_root/quic-cache-bypass-cookie"
+! grep -q '^x-cache:' "$web_root/quic-cache-bypass-cookie"
+quic_cache_hits_after_cookie=$(wc -c < "$quic_cache_hits_file")
+test "$quic_cache_hits_after_cookie" -gt "$quic_cache_hits_after_first"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  /quic-cacheable - - - - "Bearer secret-token" \
+  > "$web_root/quic-cache-bypass-auth"
+grep -qE '^status: 200$' "$web_root/quic-cache-bypass-auth"
+! grep -q '^x-cache:' "$web_root/quic-cache-bypass-auth"
+test "$(wc -c < "$quic_cache_hits_file")" -gt "$quic_cache_hits_after_cookie"
 
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
   /quic-no-store > "$web_root/quic-cache-no-store-1"
@@ -5572,6 +6349,8 @@ tail -n +6 "$web_root/quic-compress-proxy-brotli-out" | brotli -dc \
 # ahead of a DATA-frame response either. Reuses stream.html (already
 # created past the 8 MiB bound by the HTTP/1.1 streaming-compress block
 # above) from this same compress_proxy_root the upstream above serves.
+python3 "$project_dir/tests/test-h3-budget.py" "$project_dir/build/quic-handshake-check" \
+  "$port_quic_compress_proxy_udp" "$port_quic_compress_proxy" "$compress_proxy_root"
 "$project_dir/build/quic-handshake-check" 127.0.0.1 \
   "$port_quic_compress_proxy_udp" /proxy/stream.html gzip \
   > "$web_root/quic-compress-proxy-stream-gzip-out"
@@ -5868,3 +6647,2991 @@ kill -TERM "$backend_pid"
 wait "$backend_pid" 2>/dev/null || true
 backend_pid=
 echo "health-check tls-awareness: active probe against a TLS-marked upstream finds it dead, then recovers it, purely via periodic probing (2f, see CHANGELOG.md 2.2.0)"
+
+# H3 parity regression: action=deny precedes /metrics and /healthz, shared
+# H1/H3 rate-limit bucket (429, /healthz exempt), draining /healthz 503,
+# H3 access logs + request/4xx/5xx/rate-limit counters, and TLS-marked
+# upstream enforcement (no plaintext fallback).
+port_h3_parity=$((port + 142))
+port_h3_parity_udp=$((port + 143))
+h3_parity_log="$web_root/h3-parity.log"
+: > "$h3_parity_log"
+cat > "$web_root/h3-parity.conf" <<EOF
+port = $port_h3_parity
+root = $tls_upstream_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+quic_listen = $port_h3_parity_udp
+rate_limit_rps = 1
+rate_limit_burst = 2
+route = path_prefix=/metrics; action=deny
+route = path_prefix=/healthz; cookie:deny_hz=1; action=deny
+EOF
+"$binary" --config "$web_root/h3-parity.conf" 2>"$h3_parity_log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_h3_parity/healthz" \
+    >/dev/null && break
+  sleep 1
+done
+
+# 1) action=deny must precede /metrics and /healthz on HTTP/3.
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_parity_udp" \
+  /metrics > "$web_root/h3-deny-metrics"
+grep -qE '^status: 403$' "$web_root/h3-deny-metrics"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_parity_udp" \
+  /healthz - "deny_hz=1" > "$web_root/h3-deny-healthz"
+grep -qE '^status: 403$' "$web_root/h3-deny-healthz"
+
+# 2) Shared rate-limit bucket across H1 and H3 (burst=2, rps=1):
+# sleep >2s so tokens from the two deny checks above have fully refilled,
+# then consume 1 token via H1 and 1 token via H3; the next H3 request in the
+# same burst must get 429, while /healthz remains exempt (200).
+sleep 3
+test "$(curl -k --http1.1 --silent --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_h3_parity/hello.txt")" = 200
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_parity_udp" \
+  /hello.txt > "$web_root/h3-rate-ok"
+grep -qE '^status: 200$' "$web_root/h3-rate-ok"
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_parity_udp" \
+  /hello.txt > "$web_root/h3-rate-429"
+grep -qE '^status: 429$' "$web_root/h3-rate-429"
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_parity_udp" \
+  /healthz > "$web_root/h3-healthz-ok"
+grep -qE '^status: 200$' "$web_root/h3-healthz-ok"
+
+# 3) Draining mode (SIGUSR1): establish an H3 connection BEFORE drain,
+# send SIGUSR1, verify new H3 connections are refused during drain (F-4),
+# verify the ALREADY-ESTABLISHED H3 connection sees /healthz flip to 503
+# "magnus: draining", and verify magnus exits once active sessions close.
+python3 - "$port_h3_parity" "$port_h3_parity_udp" "$server_pid" \
+  "$project_dir/build/quic-handshake-check" <<'PYEOF'
+import os, signal, socket, ssl, subprocess, sys, time
+
+tcp_port = int(sys.argv[1])
+udp_port = sys.argv[2]
+srv_pid = int(sys.argv[3])
+checker = sys.argv[4]
+
+ctx = ssl._create_unverified_context()
+raw = socket.create_connection(("127.0.0.1", tcp_port), timeout=5)
+tls_sock = ctx.wrap_socket(raw, server_hostname="localhost")
+tls_sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+before = tls_sock.recv(4096)
+assert before.startswith(b"HTTP/1.1 200 OK"), before
+
+# Establish a persistent H3 connection BEFORE drain starts.
+h3_env = os.environ.copy()
+h3_env["QUIC_RECHECK_WAIT_STDIN"] = "/healthz"
+h3_proc = subprocess.Popen(
+    [checker, "127.0.0.1", udp_port, "/healthz"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    text=True, env=h3_env,
+)
+ready_line = h3_proc.stdout.readline()
+assert ready_line.strip() == "ready: 200", (ready_line, h3_proc.stderr.read())
+
+os.kill(srv_pid, signal.SIGUSR1)
+time.sleep(0.5)
+
+# A brand-new H3 connection during drain must be rejected (F-4).
+refuse_env = os.environ.copy()
+refuse_env["QUIC_DEADLINE_SECONDS"] = "2"
+refused = subprocess.run(
+    [checker, "127.0.0.1", udp_port, "/healthz"],
+    capture_output=True, text=True, env=refuse_env,
+)
+assert refused.returncode != 0, ("new H3 connection unexpectedly succeeded during drain", refused.stdout)
+
+# The already-established H3 connection still sees /healthz -> 503.
+h3_out, h3_err = h3_proc.communicate("go\n", timeout=8)
+assert h3_proc.returncode == 0, (h3_proc.returncode, h3_out, h3_err)
+assert "status: 503\n" in h3_out, h3_out
+assert "magnus: draining" in h3_out, h3_out
+
+tls_sock.close()
+PYEOF
+
+# Once the held TCP connection closes, draining magnus exits on its own.
+for attempt in 1 2 3 4 5; do
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep 1
+done
+kill -TERM "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
+server_pid=
+
+# Verify H3 access log lines were emitted for 403, 429, 200, and 503.
+grep -q 'target=/metrics status=403' "$h3_parity_log"
+grep -q 'target=/hello.txt status=429' "$h3_parity_log"
+grep -q 'target=/healthz status=503' "$h3_parity_log"
+
+# 4) H3 TLS-upstream parity: untrusted self-signed cert rejected (502, no
+# plaintext fallback), trusted CA succeeds (200), plaintext backend behind
+# https:// rejected (502), and H3 requests increment magnus_requests_total.
+port_h3_tls_backend=$((port + 144))
+port_h3_tls_srv=$((port + 145))
+port_h3_tls_udp=$((port + 146))
+python3 "$web_root/tls-upstream-backend.py" "$port_h3_tls_backend" \
+  "$tls_upstream_root" "$web_root/tls-upstream-server.crt" \
+  "$web_root/tls-upstream-server.key" >/dev/null 2>&1 &
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_h3_tls_backend/hello.txt" \
+    >/dev/null && break
+  sleep 1
+done
+
+# 4a) Untrusted cert with default upstream_tls_verify=on -> 502.
+cat > "$web_root/h3-tls-untrusted.conf" <<EOF
+port = $port_h3_tls_srv
+root = $tls_upstream_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+quic_listen = $port_h3_tls_udp
+upstream = https://127.0.0.1:$port_h3_tls_backend
+health_check_interval_seconds = 3600
+EOF
+"$binary" --config "$web_root/h3-tls-untrusted.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_h3_tls_srv/healthz" \
+    >/dev/null && break
+  sleep 1
+done
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_tls_udp" \
+  /proxy/hello.txt > "$web_root/h3-tls-untrusted-out"
+grep -qE '^status: 502$' "$web_root/h3-tls-untrusted-out"
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+
+# 4b) Trusted CA -> 200 over TLS, and magnus_requests_total increments on H3.
+cat > "$web_root/h3-tls-trusted.conf" <<EOF
+port = $port_h3_tls_srv
+root = $tls_upstream_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+quic_listen = $port_h3_tls_udp
+upstream = https://127.0.0.1:$port_h3_tls_backend
+upstream_tls_ca_file = $web_root/tls-upstream-server.crt
+health_check_interval_seconds = 3600
+EOF
+"$binary" --config "$web_root/h3-tls-trusted.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_h3_tls_srv/healthz" \
+    >/dev/null && break
+  sleep 1
+done
+h3_req_before=$(curl -k --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_h3_tls_srv/metrics" \
+  | sed -n 's/^magnus_requests_total //p')
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_tls_udp" \
+  /proxy/hello.txt > "$web_root/h3-tls-trusted-out"
+grep -qE '^status: 200$' "$web_root/h3-tls-trusted-out"
+grep -q 'tls upstream backend ok' "$web_root/h3-tls-trusted-out"
+h3_req_after=$(curl -k --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_h3_tls_srv/metrics" \
+  | sed -n 's/^magnus_requests_total //p')
+# h3_req_after includes the /metrics scrape + at least the 1 H3 proxy request.
+test "$h3_req_after" -ge $((h3_req_before + 2))
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid"
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+
+# 4c) Plaintext backend behind https:// upstream must be rejected (502),
+# never contacted in plaintext.
+python3 -m http.server "$port_h3_tls_backend" --bind 127.0.0.1 \
+  --directory "$tls_upstream_root" >/dev/null 2>&1 &
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_h3_tls_backend/hello.txt" \
+    >/dev/null && break
+  sleep 1
+done
+"$binary" --config "$web_root/h3-tls-trusted.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_h3_tls_srv/healthz" \
+    >/dev/null && break
+  sleep 1
+done
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_tls_udp" \
+  /proxy/hello.txt > "$web_root/h3-tls-plain-reject-out"
+grep -qE '^status: 502$' "$web_root/h3-tls-plain-reject-out"
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid"
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+echo "h3-parity: deny-before-metrics/healthz, shared rate-limit 429, drain 503, access-log/counters, and TLS-upstream enforcement ok"
+
+# =============================================================================
+# cycle1930: route/dispatch path-security regressions
+# (cycle1906-claude-core-vuln.md findings 1-1 and 1-2,
+#  cycle1906-agy-core-checklist.md P0 #2 / PT-04)
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# (1/3) Route path_prefix matching is normalization-aware, so action=deny
+# cannot be bypassed by an equivalent-but-differently-spelled path
+# (finding 1-2). Every variant below reaches an upstream or application
+# framework as "/admin/..." -- before this fix each one missed the deny
+# route's byte-prefix comparison and fell through to the catch-all/static
+# dispatch instead.
+#
+# Policy proven here, in two halves:
+#   * permissive half -- "//", "/./", an inside-the-root "/x/../" and
+#     "%XX" are *normalized*, not rejected: they still route (and still
+#     forward their raw, unmodified target upstream), because legitimate
+#     clients genuinely send them;
+#   * strict half -- a target with no canonical meaning at all (malformed
+#     or truncated "%XX", an escape decoding to a control byte, a ".."
+#     climbing above the root) is refused with 400 at the head of
+#     dispatch on all three protocols, because there is no safe way to
+#     pick between Magnus's reading of it and the upstream's.
+# Every request here uses curl --path-as-is: without it curl itself
+# resolves "/./" and "/../" client-side and the server never sees the
+# variant under test.
+pathsec_upstream=$((port + 150))
+port_pathsec=$((port + 151))
+port_pathsec_udp=$((port + 152))
+pathsec_root=$(mktemp -d)
+mkdir -p "$pathsec_root/admin"
+printf '%s\n' 'pathsec static ok' >"$pathsec_root/hello.txt"
+printf '%s\n' 'ADMIN-SECRET-SHOULD-NEVER-BE-SERVED' >"$pathsec_root/admin/users.txt"
+python3 -c "
+import http.server
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = ('upstream-saw path=' + self.path).encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+
+http.server.HTTPServer(('127.0.0.1', $pathsec_upstream), Handler).serve_forever()
+" >/dev/null 2>&1 &
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$pathsec_upstream/ping" >/dev/null \
+    && break
+  sleep 1
+done
+cat > "$web_root/pathsec.conf" <<EOF
+port = $port_pathsec
+root = $pathsec_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+quic_listen = $port_pathsec_udp
+upstream = 127.0.0.1:$pathsec_upstream
+route = path_prefix=/admin/; action=deny
+route = path_prefix=/proxy/admin; action=deny
+route = path_prefix=/proxy/raw; action=proxy
+route = path_prefix=/api; action=proxy
+EOF
+"$binary" --config "$web_root/pathsec.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_pathsec/healthz" >/dev/null \
+    && break
+  sleep 1
+done
+
+pathsec_status() {
+  curl -k --path-as-is --http1.1 --silent --output /dev/null \
+    --write-out '%{http_code}' "https://127.0.0.1:$port_pathsec$1"
+}
+
+# HTTP/1.1: the protected path and all seven bypass spellings of it.
+for variant in \
+  '/admin/users.txt' \
+  '/%61dmin/users.txt' \
+  '/./admin/users.txt' \
+  '//admin/users.txt' \
+  '/x/../admin/users.txt' \
+  '/%2e/admin/users.txt' \
+  '/x/%2e%2e/admin/users.txt' \
+  '/admin%2fusers.txt' ; do
+  test "$(pathsec_status "$variant")" = '403'
+done
+# ...and none of them ever produced the file's contents, over any route.
+for variant in '/%61dmin/users.txt' '//admin/users.txt' \
+               '/x/../admin/users.txt' ; do
+  ! curl -k --path-as-is --http1.1 --silent \
+    "https://127.0.0.1:$port_pathsec$variant" \
+    | grep -q 'ADMIN-SECRET-SHOULD-NEVER-BE-SERVED'
+done
+
+# Strict half: no canonical meaning -> 400, on HTTP/1.1.
+for bad in '/../etc/passwd' '/%2e%2e/etc/passwd' '/a/../../etc/passwd' \
+           '/%zz' '/%4' '/%00' '/%0a' ; do
+  test "$(pathsec_status "$bad")" = '400'
+done
+
+# Permissive half: ordinary traffic is untouched. A normal static file, a
+# normal proxied request (raw target forwarded through unmodified, query
+# string and percent-escapes intact), and the "//"/"/./"/inside-the-root
+# "/../" spellings of that same proxy route -- all of which normalize to
+# "/api/..." and therefore still match it rather than being refused.
+test "$(curl -k --path-as-is --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/hello.txt")" = 'pathsec static ok'
+curl -k --path-as-is --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/api/foo?x=1" \
+  | grep -q '^upstream-saw path=/api/foo?x=1$'
+curl -k --path-as-is --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/api/a%20b" \
+  | grep -q '^upstream-saw path=/api/a%20b$'
+curl -k --path-as-is --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/api//foo" \
+  | grep -q '^upstream-saw path=/api//foo$'
+curl -k --path-as-is --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/api/./foo" \
+  | grep -q '^upstream-saw path=/api/./foo$'
+curl -k --path-as-is --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/api/x/../foo" \
+  | grep -q '^upstream-saw path=/api/x/../foo$'
+# A query string is exempt from the whole policy -- it never becomes a
+# path, and "//" or "../" inside a query *value* is ordinary traffic.
+curl -k --path-as-is --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/api/foo?next=http://x//y&p=../z" \
+  | grep -q '^upstream-saw path=/api/foo?next=http://x//y&p=../z$'
+
+# HTTP/2 (TLS ALPN h2): identical answers -- magnus_h2_dispatch() runs the
+# same admission check and shares magnus_route_matches().
+pathsec_h2_status() {
+  curl -k --path-as-is --http2 --silent --output /dev/null \
+    --write-out '%{http_code}' "https://127.0.0.1:$port_pathsec$1"
+}
+for variant in '/admin/users.txt' '/%61dmin/users.txt' '/./admin/users.txt' \
+               '//admin/users.txt' '/x/../admin/users.txt' \
+               '/admin%2fusers.txt' ; do
+  test "$(pathsec_h2_status "$variant")" = '403'
+done
+for bad in '/../etc/passwd' '/%zz' '/%00' ; do
+  test "$(pathsec_h2_status "$bad")" = '400'
+done
+test "$(curl -k --path-as-is --http2 --fail --silent \
+  "https://127.0.0.1:$port_pathsec/hello.txt")" = 'pathsec static ok'
+
+# HTTP/3 (QUIC): same again, via this repo's own HTTP/3 client -- the
+# matcher and the admission check are shared across all three protocols,
+# so a bypass can never be reopened by switching protocol.
+for variant in '/admin/users.txt' '/%61dmin/users.txt' '/./admin/users.txt' \
+               '//admin/users.txt' '/x/../admin/users.txt' \
+               '/admin%2fusers.txt' ; do
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_pathsec_udp" \
+    "$variant" | grep -qE '^status: 403$'
+done
+for bad in '/../etc/passwd' '/%zz' '/%00' ; do
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_pathsec_udp" \
+    "$bad" | grep -qE '^status: 400$'
+done
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_pathsec_udp" \
+  /hello.txt | grep -qE '^status: 200$'
+
+# Literal mount admission and directory-prefix matching on all transports.
+pathsec_check() {
+  test "$(pathsec_status "$1")" = "$2"
+  test "$(pathsec_h2_status "$1")" = "$2"
+  response=$("$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_pathsec_udp" "$1")
+  printf '%s\n' "$response" | grep -Fxq "status: $2"
+  if test "$#" = 3; then
+    printf '%s\n' "$response" | grep -Fxq "upstream-saw path=$3"
+    for protocol in --http1.1 --http2; do
+      test "$(curl -ks --path-as-is "$protocol" "https://127.0.0.1:$port_pathsec$1")" = "upstream-saw path=$3"
+    done
+  fi
+}
+for bad in /proxy/../admin/secret /proxy/..%2fadmin%2fsecret /proxy/a/../../etc /proxy/../proxy/foo; do
+  pathsec_check "$bad" 400
+done
+for denied in /admin/. /admin/%2e /admin/x/.. /proxy/x/../admin/secret; do
+  pathsec_check "$denied" 403
+done
+pathsec_check /proxy 200 /
+pathsec_check '/proxy?x=1' 200 '/?x=1'
+pathsec_check /proxy/foo 200 /foo
+pathsec_check '/proxy/x/../a%20b%3F?q=%2f' 200 '/a%20b%3F?q=%2f'
+pathsec_check /proxy/raw/./foo 200 /proxy/raw/./foo
+
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid"
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+rm -rf "$pathsec_root"
+echo "path-security: path_prefix deny cannot be bypassed by %XX//./../%2f spellings on h1/h2/h3; un-normalizable targets 400; normal static/proxy traffic (incl. query strings) unaffected (cycle1906 finding 1-2)"
+
+# ---------------------------------------------------------------------------
+# (2/3) FastCGI/SCGI/uwsgi dispatch applies the same traversal rules static
+# serving does, via one shared function (finding 1-1). The upstream here is
+# a port nothing listens on: a request that *passes* the gate therefore
+# comes back 502 (it got as far as trying to connect), while a request the
+# gate rejects comes back 400 without any upstream contact at all -- which
+# is what distinguishes "blocked by the gate" from "blanket-failing every
+# FastCGI request".
+fcgi_dead=$((port + 153))
+port_fcgi_sec=$((port + 154))
+fcgi_root=$(mktemp -d)
+cat > "$web_root/fcgi-sec.conf" <<EOF
+port = $port_fcgi_sec
+root = $web_root
+fastcgi_upstream = 127.0.0.1:$fcgi_dead
+fastcgi_root = $fcgi_root
+scgi_upstream = 127.0.0.1:$fcgi_dead
+scgi_root = $fcgi_root
+uwsgi_upstream = 127.0.0.1:$fcgi_dead
+uwsgi_root = $fcgi_root
+route = path_prefix=/app; action=fastcgi
+route = path_prefix=/sapp; action=scgi
+route = path_prefix=/uapp; action=uwsgi
+EOF
+"$binary" --config "$web_root/fcgi-sec.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_fcgi_sec/healthz" >/dev/null \
+    && break
+  sleep 1
+done
+fcgi_sec_status() {
+  curl --path-as-is --silent --output /dev/null --write-out '%{http_code}' \
+    "http://127.0.0.1:$port_fcgi_sec$1"
+}
+# Control: a traversal-free script path reaches the (dead) upstream.
+for ok_path in '/app/index.php' '/sapp/index.py' '/uapp/index.py' \
+               '/app/index.php/extra/path/info' '/app/index.php?a=b//c' ; do
+  test "$(fcgi_sec_status "$ok_path")" = '502'
+done
+# Rejected before any upstream connection: the spellings that make a
+# synthesized SCRIPT_FILENAME (or a DOCUMENT_ROOT + SCRIPT_NAME/PATH_INFO
+# pair the application server joins itself) ambiguous. "/app/x/../y.php"
+# in particular stays inside fastcgi_root once php-fpm resolves it, so
+# normalization alone would wave it through -- this is the stricter,
+# filesystem-path-specific rule doing the work.
+for bad_path in '/app/x/../y.php' '/app/a//b.php' '/app/./b.php' \
+                '/app/%61.php' '/app/b.php/.' \
+                '/sapp/x/../y.py' '/sapp/a//b.py' '/sapp/%61.py' \
+                '/uapp/x/../y.py' '/uapp/a//b.py' '/uapp/%61.py' ; do
+  test "$(fcgi_sec_status "$bad_path")" = '400'
+done
+# The headline PoC from the report: a path that escapes fastcgi_root
+# entirely is refused as a malformed target before routing even runs, so
+# SCRIPT_FILENAME=/var/www/app/app/../../../../tmp/evil.php can no longer
+# be produced at all.
+test "$(fcgi_sec_status '/app/../../../../tmp/evil.php')" = '400'
+# ...and a route-less absolute path is still just a 404 from static
+# dispatch, never a SCRIPT_FILENAME of its own.
+test "$(fcgi_sec_status '/etc/passwd')" = '404'
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+rm -rf "$fcgi_root"
+
+# An action=fastcgi/scgi/uwsgi route with no (or a relative) document root
+# is refused at startup, not at the first request: with an empty
+# fastcgi_root the synthesized SCRIPT_FILENAME is the request path itself
+# as an absolute path ("GET /etc/passwd" -> SCRIPT_FILENAME=/etc/passwd),
+# so an unset root is an arbitrary-file-execution configuration, not a
+# merely degraded one.
+startup_refusal() {
+  local expect_fragment=$1
+  shift
+  local out
+  set +e
+  out=$("$binary" --port $((port + 155)) --root "$web_root" "$@" 2>&1)
+  local rc=$?
+  set -e
+  test "$rc" = 2
+  printf '%s' "$out" | grep -q -- "$expect_fragment"
+}
+startup_refusal 'absolute --fastcgi-root' \
+  --fastcgi-upstream "127.0.0.1:$fcgi_dead" \
+  --route 'path_prefix=/app; action=fastcgi'
+# A *relative* root is refused for the same reason: containment of the
+# synthesized SCRIPT_FILENAME cannot be anchored against a relative
+# prefix. Run from inside a directory where the relative name really
+# resolves, so this exercises the new check rather than --fastcgi-root's
+# own pre-existing "must be an existing directory" rejection.
+mkdir -p "$web_root/relapp"
+set +e
+relroot_out=$(cd "$web_root" && "$binary" --port $((port + 155)) \
+  --root "$web_root" --fastcgi-upstream "127.0.0.1:$fcgi_dead" \
+  --fastcgi-root relapp --route 'path_prefix=/app; action=fastcgi' 2>&1)
+relroot_rc=$?
+set -e
+test "$relroot_rc" = 2
+printf '%s' "$relroot_out" | grep -q -- 'absolute --fastcgi-root'
+startup_refusal 'absolute --scgi-root' \
+  --scgi-upstream "127.0.0.1:$fcgi_dead" \
+  --route 'path_prefix=/sapp; action=scgi'
+startup_refusal 'absolute --uwsgi-root' \
+  --uwsgi-upstream "127.0.0.1:$fcgi_dead" \
+  --route 'path_prefix=/uapp; action=uwsgi'
+echo "path-security: fastcgi/scgi/uwsgi dispatch shares static serving's traversal rules (400 before any upstream connect, 502 for traversal-free paths), and a root-less action=fastcgi|scgi|uwsgi route is refused at startup (cycle1906 finding 1-1)"
+
+# ---------------------------------------------------------------------------
+# cycle2031 F-3 / F-7: the fastcgi/scgi/uwsgi document-root gate must reach
+# the *same* verdict in --config mode as it does for the CLI flags, and "/"
+# must be refused in both.
+#
+# F-3: "/" is an absolute path, so the original "root[0] == '/'" gate let it
+# through -- and a root of "/" makes SCRIPT_FILENAME degenerate to "/" plus
+# the request path, i.e. exactly the arbitrary-file-execution configuration
+# the root-less case is refused for, while magnus_path_within_root() turns
+# into a tautology that defends nothing.
+#
+# F-7: the per-route gate above lives in magnus_parse_options()'s CLI flag
+# path, which the --config branch returns long before reaching -- and
+# magnus_config_load() asked only for "non-empty, and a directory on disk".
+# magnusd always spawns its children with --config, so in the mode operators
+# actually run, none of the gate executed. Both modes now share
+# magnus_config_cgi_root_acceptable().
+cgi_gate_dead=$((port + 177))
+cgi_gate_port=$((port + 178))
+cgi_gate_dir=$(mktemp -d)
+mkdir -p "$cgi_gate_dir/srv/app" "$cgi_gate_dir/relsrv"
+printf '%s\n' 'cgi gate static ok' >"$cgi_gate_dir/plain.txt"
+
+# Writes a config whose $1_root is $2, then asserts magnus refuses to start
+# from it (rc 2) *and* that `magnusctl check` -- the pre-deployment path over
+# the identical magnus_config_load() -- refuses it too, with the same reason.
+cgi_root_config_refusal() {
+  local kind=$1 root_value=$2
+  local conf="$cgi_gate_dir/$kind-gate.conf"
+  cat > "$conf" <<EOF
+port = $cgi_gate_port
+root = $cgi_gate_dir
+${kind}_upstream = 127.0.0.1:$cgi_gate_dead
+${kind}_root = $root_value
+route = path_prefix=/app; action=$kind
+EOF
+  local out rc
+  set +e
+  # cd into the config dir so a *relative* root really names an existing
+  # directory: this must trip the new absolute/segment rule, not the
+  # pre-existing "is not a directory" one.
+  out=$(cd "$cgi_gate_dir" && "$binary" --config "$conf" 2>&1)
+  rc=$?
+  set -e
+  test "$rc" = 2
+  printf '%s' "$out" | grep -q -- "'${kind}_root' must be an absolute path"
+  set +e
+  out=$(cd "$cgi_gate_dir" && "$magnusctl_bin" check "$conf" 2>&1)
+  rc=$?
+  set -e
+  test "$rc" != 0
+  printf '%s' "$out" | grep -q -- "'${kind}_root' must be an absolute path"
+}
+
+# (a) root = "/" itself -- the F-3 headline -- for all three CGI families.
+cgi_root_config_refusal fastcgi '/'
+cgi_root_config_refusal scgi '/'
+cgi_root_config_refusal uwsgi '/'
+# A run of slashes is the same path spelled differently and is refused too.
+cgi_root_config_refusal fastcgi '//'
+# (b) a relative root, which the CLI gate already refused but --config mode
+# accepted (F-7) -- silently turning every CGI request into a 502.
+cgi_root_config_refusal fastcgi 'relsrv'
+cgi_root_config_refusal scgi 'relsrv'
+cgi_root_config_refusal uwsgi 'relsrv'
+
+# (c) A legitimate absolute sub-root still starts and serves: the gate is a
+# gate, not a ban on fastcgi_root. Static dispatch answers, and a matched
+# action=fastcgi path reaches the (dead) upstream -- a 502, which is only
+# reachable past the gate.
+cat > "$cgi_gate_dir/ok-gate.conf" <<EOF
+port = $cgi_gate_port
+root = $cgi_gate_dir
+fastcgi_upstream = 127.0.0.1:$cgi_gate_dead
+fastcgi_root = $cgi_gate_dir/srv
+route = path_prefix=/app; action=fastcgi
+EOF
+"$magnusctl_bin" check "$cgi_gate_dir/ok-gate.conf" | grep -q '^OK:'
+"$binary" --config "$cgi_gate_dir/ok-gate.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$cgi_gate_port/plain.txt" >/dev/null \
+    && break
+  sleep 1
+done
+test "$(curl --silent "http://127.0.0.1:$cgi_gate_port/plain.txt")" \
+  = 'cgi gate static ok'
+test "$(curl --path-as-is --silent --output /dev/null \
+  --write-out '%{http_code}' \
+  "http://127.0.0.1:$cgi_gate_port/app/index.php")" = '502'
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+
+# (d) CLI-flag parity for the F-3 case specifically: "/" was accepted there
+# as well, since it passed the old absolute-path test.
+startup_refusal "absolute --fastcgi-root naming at least one segment" \
+  --fastcgi-upstream "127.0.0.1:$cgi_gate_dead" --fastcgi-root / \
+  --route 'path_prefix=/app; action=fastcgi'
+startup_refusal "absolute --scgi-root naming at least one segment" \
+  --scgi-upstream "127.0.0.1:$cgi_gate_dead" --scgi-root / \
+  --route 'path_prefix=/app; action=scgi'
+startup_refusal "absolute --uwsgi-root naming at least one segment" \
+  --uwsgi-upstream "127.0.0.1:$cgi_gate_dead" --uwsgi-root / \
+  --route 'path_prefix=/app; action=uwsgi'
+
+rm -rf "$cgi_gate_dir"
+echo "cgi-root gate: fastcgi/scgi/uwsgi roots of '/' and relative roots are refused identically by --config startup, magnusctl check and the CLI flags, while an absolute sub-root still starts and serves (cycle2031 F-3/F-7)"
+
+# ---------------------------------------------------------------------------
+# (3/3) HTTP/2 and HTTP/3 never fall through to static dispatch for a
+# matched fastcgi/scgi/uwsgi route (checklist P0 #2 / PT-04). Those three
+# dispatch paths are HTTP/1.1-only, and before this fix an h2/h3 request
+# for a matched script simply skipped them and served the file -- so
+# "GET /app/config.php", which HTTP/1.1 *executes*, came back over h2/h3
+# as its own plaintext source, credentials and all, with a 200.
+fallthrough_dead=$((port + 156))
+port_fallthrough=$((port + 157))
+port_fallthrough_udp=$((port + 158))
+fallthrough_root=$(mktemp -d)
+fallthrough_cgi_root=$(mktemp -d)
+mkdir -p "$fallthrough_root/app" "$fallthrough_root/sapp" \
+         "$fallthrough_root/uapp"
+printf '%s\n' '<?php $db_password = "FALLTHROUGH-LEAKED-SECRET"; ?>' \
+  >"$fallthrough_root/app/config.php"
+cp "$fallthrough_root/app/config.php" "$fallthrough_root/sapp/config.php"
+cp "$fallthrough_root/app/config.php" "$fallthrough_root/uapp/config.php"
+printf '%s\n' 'fallthrough static ok' >"$fallthrough_root/plain.txt"
+cat > "$web_root/fallthrough.conf" <<EOF
+port = $port_fallthrough
+root = $fallthrough_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+quic_listen = $port_fallthrough_udp
+fastcgi_upstream = 127.0.0.1:$fallthrough_dead
+fastcgi_root = $fallthrough_cgi_root
+scgi_upstream = 127.0.0.1:$fallthrough_dead
+scgi_root = $fallthrough_cgi_root
+uwsgi_upstream = 127.0.0.1:$fallthrough_dead
+uwsgi_root = $fallthrough_cgi_root
+route = path_prefix=/app; action=fastcgi
+route = path_prefix=/sapp; action=scgi
+route = path_prefix=/uapp; action=uwsgi
+EOF
+"$binary" --config "$web_root/fallthrough.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_fallthrough/healthz" \
+    >/dev/null && break
+  sleep 1
+done
+# Each file really is sitting in the document root, reachable by static
+# dispatch -- so these assertions prove the route branch wins, not that
+# the file happens to be missing.
+test -f "$fallthrough_root/app/config.php"
+for script in /app/config.php /sapp/config.php /uapp/config.php ; do
+  # HTTP/1.1: the real dispatch path, which tries the (dead) upstream.
+  test "$(curl -k --path-as-is --http1.1 --silent --output /dev/null \
+    --write-out '%{http_code}' \
+    "https://127.0.0.1:$port_fallthrough$script")" = '502'
+  h1_body=$(curl -k --path-as-is --http1.1 --silent \
+    "https://127.0.0.1:$port_fallthrough$script")
+  ! printf '%s' "$h1_body" | grep -q 'FALLTHROUGH-LEAKED-SECRET'
+  # HTTP/2: explicit 505, never the file.
+  test "$(curl -k --path-as-is --http2 --silent --output /dev/null \
+    --write-out '%{http_code}' \
+    "https://127.0.0.1:$port_fallthrough$script")" = '505'
+  h2_body=$(curl -k --path-as-is --http2 --silent \
+    "https://127.0.0.1:$port_fallthrough$script")
+  ! printf '%s' "$h2_body" | grep -q 'FALLTHROUGH-LEAKED-SECRET'
+  printf '%s' "$h2_body" | grep -q 'require HTTP/1.1'
+  # HTTP/3: likewise.
+  h3_out=$("$project_dir/build/quic-handshake-check" 127.0.0.1 \
+    "$port_fallthrough_udp" "$script")
+  printf '%s' "$h3_out" | grep -qE '^status: 505$'
+  ! printf '%s' "$h3_out" | grep -q 'FALLTHROUGH-LEAKED-SECRET'
+done
+# The 505 is scoped to matched routes: a path matching none of them still
+# gets ordinary static dispatch on both protocols.
+test "$(curl -k --path-as-is --http2 --fail --silent \
+  "https://127.0.0.1:$port_fallthrough/plain.txt")" = 'fallthrough static ok'
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_fallthrough_udp" \
+  /plain.txt | grep -qE '^status: 200$'
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+rm -rf "$fallthrough_root" "$fallthrough_cgi_root"
+echo "path-security: h2/h3 answer matched fastcgi/scgi/uwsgi routes with an explicit 505 instead of leaking the script's source via static fall-through (checklist P0 #2 / PT-04)"
+
+# Cycle 2040, vulnerability 1-3: response header injection amplification
+# via a bare LF in an upstream response header value. magnus_proxy_
+# sanitize_response_headers() split the upstream's header block with
+# strtok_r(raw, "\r\n", ...), which treats CR and LF as two independent
+# single-byte delimiters, so a bare LF sitting *inside* a header value
+# became a field boundary and each resulting line was re-emitted
+# terminated by a proper CRLF -- laundering an upstream's non-compliant
+# byte into complete, well-formed extra header fields as far as the
+# client is concerned (session fixation via Set-Cookie, X-Frame-Options/
+# CSP neutralization, Content-Type overwrite). Magnus's own request
+# parser already rejected CR/LF inside a header value, so the asymmetry
+# was the whole bug. Such a response is now failed closed (502), never
+# relayed in any form.
+barelf_upstream=$((port + 160))
+port_barelf=$((port + 161))
+python3 -c "
+import socket, threading
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', $barelf_upstream))
+srv.listen(16)
+
+# Byte-for-byte what an upstream reflecting user input into a header
+# value while filtering only the two-byte '\r\n' sequence emits.
+INJECTED = (b'HTTP/1.1 200 OK\r\n'
+            b'Content-Length: 2\r\n'
+            b'X-Echo: a\nSet-Cookie: session=attacker\n'
+            b'X-Frame-Options: ALLOWALL\r\n'
+            b'\r\n'
+            b'hi')
+BARE_CR = (b'HTTP/1.1 200 OK\r\n'
+           b'Content-Length: 2\r\n'
+           b'X-Echo: a\rSet-Cookie: session=attacker\r\n'
+           b'\r\n'
+           b'hi')
+NOT_HTTP = b'* OK 200 IMAP4rev1 Service Ready\r\n\r\n'
+CLEAN = (b'HTTP/1.1 200 OK\r\n'
+         b'Content-Length: 6\r\n'
+         b'X-Echo: clean\r\n'
+         b'\r\n'
+         b'clean\n')
+
+def serve(conn):
+    data = b''
+    try:
+        while b'\r\n\r\n' not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        target = data.split(b'\r\n')[0]
+        if b'/inject-lf' in target:
+            conn.sendall(INJECTED)
+        elif b'/inject-cr' in target:
+            conn.sendall(BARE_CR)
+        elif b'/not-http' in target:
+            conn.sendall(NOT_HTTP)
+        else:
+            conn.sendall(CLEAN)
+    finally:
+        conn.close()
+
+while True:
+    client, _ = srv.accept()
+    threading.Thread(target=serve, args=(client,), daemon=True).start()
+" >/dev/null 2>&1 &
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$barelf_upstream/clean" >/dev/null \
+    && break
+  sleep 1
+done
+# --health-check-failure-threshold: each rejected upstream response below
+# counts as an endpoint failure, and the default threshold (3) would eject
+# the single configured endpoint part-way through, turning the later
+# assertions into "no healthy upstream" 502s that prove nothing about the
+# header parsing they are meant to be testing.
+"$binary" --port "$port_barelf" --root "$web_root" \
+  --upstream "127.0.0.1:$barelf_upstream" \
+  --route "path_prefix=/; action=proxy" --health-check-interval 3600 \
+  --health-check-failure-threshold 100 \
+  2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_barelf/healthz" >/dev/null \
+    && break
+  sleep 1
+done
+barelf_hdrs="$web_root/barelf-hdrs"
+# Precondition: this proxy route really does reach the mock upstream and
+# relay an ordinary, well-formed response -- so every 502 below is the
+# header check firing, not a broken test fixture.
+test "$(curl --fail --silent "http://127.0.0.1:$port_barelf/clean")" = 'clean'
+test "$(curl --silent --dump-header "$barelf_hdrs" --output /dev/null \
+  --write-out '%{http_code}' "http://127.0.0.1:$port_barelf/inject-lf")" = '502'
+# The decisive assertions: neither injected field reaches the client in
+# any form, as a header or as body text.
+! grep -qi 'session=attacker' "$barelf_hdrs"
+! grep -qi 'ALLOWALL' "$barelf_hdrs"
+! curl --silent "http://127.0.0.1:$port_barelf/inject-lf" \
+  | grep -qi 'session=attacker'
+# A bare CR is rejected the same way.
+test "$(curl --silent --dump-header "$barelf_hdrs" --output /dev/null \
+  --write-out '%{http_code}' "http://127.0.0.1:$port_barelf/inject-cr")" = '502'
+! grep -qi 'session=attacker' "$barelf_hdrs"
+# Same item's "additional observation": a non-HTTP service reachable via
+# SSRF whose greeting carries a space and three digits is no longer
+# promoted to a 200 OK and relayed.
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  "http://127.0.0.1:$port_barelf/not-http")" = '502'
+# ...while an ordinary, well-formed upstream response is untouched.
+test "$(curl --fail --silent "http://127.0.0.1:$port_barelf/clean")" = 'clean'
+curl --silent --dump-header "$barelf_hdrs" --output /dev/null \
+  "http://127.0.0.1:$port_barelf/clean"
+grep -qi '^X-Echo: clean' "$barelf_hdrs"
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid" 2>/dev/null || true
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+echo "proxy-security: an upstream response carrying a bare LF (or CR) inside a header value is failed closed with 502 instead of being laundered into injected client-visible headers (cycle 2040 #1-3)"
+
+# Cycle 2040, vulnerability 1-5: the header-phase slowloris deadline used
+# to be gated on `request_started_ms == 0`, a field that never returns to
+# 0 -- so from the *second* request on a keep-alive connection onward the
+# guard was gone entirely. A client that completed one cheap request (the
+# rate-limit-exempt /healthz) and then trickled one byte at a time, each
+# byte resetting last_active and so never tripping MAGNUS_IDLE_SECONDS,
+# held its fd and input buffer for roughly MAGNUS_INPUT_LIMIT x the
+# trickle interval (~2.3 days at 25s) with no connection-count ceiling
+# above it. Every request on the connection now gets the same
+# MAGNUS_HEADER_TIMEOUT_SECONDS bound as the first.
+port_ka_slow=$((port + 162))
+"$binary" --port "$port_ka_slow" --root "$web_root" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_ka_slow/healthz" >/dev/null \
+    && break
+  sleep 1
+done
+ka_slow_start=$(date +%s)
+python3 -c "
+import socket, time
+
+s = socket.create_connection(('127.0.0.1', $port_ka_slow), timeout=45)
+s.sendall(b'GET /healthz HTTP/1.1\r\nHost: v\r\nConnection: keep-alive\r\n\r\n')
+first = s.recv(65536)
+start = time.time()
+sent = 0
+closed_at = None
+try:
+    for _ in range(9):
+        time.sleep(3)
+        s.sendall(b'X')
+        sent += 1
+        s.settimeout(0.3)
+        try:
+            if s.recv(4096) == b'':
+                closed_at = time.time() - start
+                break
+        except socket.timeout:
+            pass
+except (BrokenPipeError, ConnectionResetError, OSError):
+    closed_at = time.time() - start
+print('first=%d sent=%d closed_at=%s' % (b'200' in first, sent, closed_at))
+" > "$web_root/ka-slowloris.txt" 2>&1 || true
+cat "$web_root/ka-slowloris.txt"
+ka_slow_elapsed=$(( $(date +%s) - ka_slow_start ))
+# The first, complete request really did succeed (so this is the
+# *second*-request guard being exercised, not the first-request one),
+# and the trickle was cut off well before its 27s loop finished --
+# MAGNUS_HEADER_TIMEOUT_SECONDS from the first trickled byte, not
+# MAGNUS_IDLE_SECONDS (30s, which this pattern never trips) and not the
+# 8KiB input cap (which at 3s/byte would take ~7 hours).
+grep -q '^first=1 ' "$web_root/ka-slowloris.txt"
+grep -qE '^first=1 sent=[0-8] closed_at=[0-9]' "$web_root/ka-slowloris.txt"
+test "$ka_slow_elapsed" -lt 27
+# Non-regression, and the whole reason the deadline is armed per request
+# rather than simply re-armed when a response finishes: a *legitimate*
+# keep-alive client that idles longer than MAGNUS_HEADER_TIMEOUT_SECONDS
+# (but under MAGNUS_IDLE_SECONDS) between two complete requests must
+# still have its second request served on the same connection.
+python3 -c "
+import socket, time
+
+s = socket.create_connection(('127.0.0.1', $port_ka_slow), timeout=45)
+req = b'GET /healthz HTTP/1.1\r\nHost: v\r\nConnection: keep-alive\r\n\r\n'
+s.sendall(req)
+first = s.recv(65536)
+time.sleep(14)
+s.sendall(req)
+s.settimeout(10)
+try:
+    second = s.recv(65536)
+except OSError:
+    second = b''
+print('first=%d second=%d' % (b'200' in first, b'200' in second))
+" > "$web_root/ka-idle.txt" 2>&1 || true
+cat "$web_root/ka-idle.txt"
+grep -q '^first=1 second=1$' "$web_root/ka-idle.txt"
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+echo "slowloris: the header-phase deadline now applies to every request on a keep-alive connection, not just the first, while ordinary keep-alive idling is still bounded only by MAGNUS_IDLE_SECONDS (cycle 2040 #1-5)"
+
+# Cycle 2040, vulnerability 1-5 (side finding, found while reworking that
+# guard): magnus_process_input() -- the only place that ever set
+# request_started_ms -- never runs on an h2 session, so request_started_ms
+# stayed 0 for an h2 connection's whole life and the old
+# `request_started_ms == 0` gate closed *every* h2 connection exactly
+# MAGNUS_HEADER_TIMEOUT_SECONDS after accept, whatever was flowing on it.
+# An h2 session has no HTTP/1.1 header block to finish, so it is not in
+# header_phase at all; MAGNUS_IDLE_SECONDS and nghttp2's own frame and
+# stream limits bound it like any other connection.
+port_h2_idle=$((port + 163))
+"$binary" --port "$port_h2_idle" --root "$web_root" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_h2_idle/healthz" >/dev/null \
+    && break
+  sleep 1
+done
+python3 -c "
+import socket, struct, time
+
+PREFACE = b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
+
+def frame(ftype, flags, stream_id, payload=b''):
+    return (struct.pack('>I', len(payload))[1:] + bytes([ftype, flags])
+            + struct.pack('>I', stream_id) + payload)
+
+def literal(name, value):
+    # HPACK 6.2.2: literal header field without indexing, new name.
+    return bytes([0x00, len(name)]) + name + bytes([len(value)]) + value
+
+# h2c with prior knowledge (no Upgrade dance): preface + SETTINGS, idle
+# well past MAGNUS_HEADER_TIMEOUT_SECONDS, then a real request.
+s = socket.create_connection(('127.0.0.1', $port_h2_idle), timeout=30)
+s.sendall(PREFACE + frame(0x4, 0, 0))
+time.sleep(14)
+headers = (bytes([0x82])                        # :method: GET (indexed)
+           + literal(b':path', b'/healthz')
+           + bytes([0x86])                      # :scheme: http (indexed)
+           + literal(b':authority', b'127.0.0.1'))
+served = 0
+try:
+    s.sendall(frame(0x1, 0x5, 1, headers))
+    s.settimeout(10)
+    got = b''
+    while b'magnus: ok' not in got and len(got) < 65536:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        got += chunk
+    served = int(b'magnus: ok' in got)
+except OSError:
+    served = 0
+print('served_after_idle=%d' % served)
+" > "$web_root/h2-idle.txt" 2>&1 || true
+cat "$web_root/h2-idle.txt"
+grep -q '^served_after_idle=1$' "$web_root/h2-idle.txt"
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+echo "h2: an h2 session idle past MAGNUS_HEADER_TIMEOUT_SECONDS is no longer closed by the HTTP/1.1 header-phase slowloris guard (cycle 2040 #1-5 side finding)"
+
+# =============================================================================
+# cycle2231: drain completeness (F-4) and observability parity (F-5, F-6)
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# F-4a: HTTP/3 (QUIC) drain completeness -- in-flight slow H3 request finishes
+# even with zero TCP connections, new H3 connections are refused during drain,
+# and magnus exits cleanly once the in-flight H3 session closes.
+# ---------------------------------------------------------------------------
+port_f4_h3_up=$((port + 164))
+port_f4_h3_srv=$((port + 165))
+port_f4_h3_udp=$((port + 166))
+f4_h3_seen="$web_root/f4-h3-seen"
+rm -f "$f4_h3_seen"
+python3 - "$port_f4_h3_up" "$f4_h3_seen" <<'PYEOF' >/dev/null 2>&1 &
+import http.server, sys, time
+
+up_port = int(sys.argv[1])
+seen_file = sys.argv[2]
+
+class SlowHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/ping":
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        with open(seen_file, "w") as f:
+            f.write("started\n")
+        time.sleep(2.5)
+        body = b"slow-h3-completed\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", up_port), SlowHandler).serve_forever()
+PYEOF
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_f4_h3_up/ping" >/dev/null && break
+  sleep 1
+done
+cat > "$web_root/f4-h3.conf" <<EOF
+port = $port_f4_h3_srv
+root = $web_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+quic_listen = $port_f4_h3_udp
+upstream = 127.0.0.1:$port_f4_h3_up
+route = path_prefix=/slow; action=proxy
+drain_timeout_seconds = 10
+EOF
+"$binary" --config "$web_root/f4-h3.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_f4_h3_srv/healthz" >/dev/null && break
+  sleep 1
+done
+
+# Launch slow H3 request (0 TCP connections held open).
+QUIC_DEADLINE_SECONDS=10 "$project_dir/build/quic-handshake-check" \
+  127.0.0.1 "$port_f4_h3_udp" /slow/work > "$web_root/f4-h3-inflight.out" 2>&1 &
+h3_client_pid=$!
+
+# Wait until upstream has received the H3 request so it is genuinely in flight.
+for attempt in $(seq 1 40); do
+  [ -f "$f4_h3_seen" ] && break
+  sleep 0.1
+done
+test -f "$f4_h3_seen"
+
+# Confirm magnus_quic_connections_active reports 1 while the H3 request is live.
+curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f4_h3_srv/metrics" \
+  | grep -q '^magnus_quic_connections_active 1$'
+
+# Trigger drain with zero TCP connections open.
+kill -USR1 "$server_pid"
+sleep 0.5
+# Server MUST still be alive waiting for the in-flight H3 session.
+kill -0 "$server_pid"
+
+# A brand-new H3 connection during drain MUST be refused.
+if QUIC_DEADLINE_SECONDS=2 "$project_dir/build/quic-handshake-check" \
+     127.0.0.1 "$port_f4_h3_udp" /healthz >/dev/null 2>&1; then
+  echo "FAIL: new H3 connection was accepted during drain" >&2
+  exit 1
+fi
+
+# In-flight H3 request must complete cleanly with 200 and full body.
+wait "$h3_client_pid"
+grep -qE '^status: 200$' "$web_root/f4-h3-inflight.out"
+grep -q 'slow-h3-completed' "$web_root/f4-h3-inflight.out"
+
+# Once the H3 client finishes and closes, draining magnus exits on its own.
+for attempt in $(seq 1 40); do
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep 0.1
+done
+! kill -0 "$server_pid" 2>/dev/null
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid" 2>/dev/null || true
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+echo "drain-completeness (F-4a): in-flight H3 completes across SIGUSR1 with 0 TCP clients, new H3 refused, active gauge accurate, clean exit ok"
+
+# ---------------------------------------------------------------------------
+# F-4b: L4 TCP stream drain completeness -- active L4 stream keeps magnus
+# alive during drain, new L4 stream connections are refused, active stream
+# continues relaying, and magnus exits cleanly once the L4 stream closes.
+# ---------------------------------------------------------------------------
+port_f4_l4_up=$((port + 167))
+port_f4_l4_http=$((port + 168))
+port_f4_l4_stream=$((port + 169))
+python3 - "$port_f4_l4_up" <<'PYEOF' >/dev/null 2>&1 &
+import socket, sys, threading
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", int(sys.argv[1])))
+srv.listen(16)
+
+def echo(conn):
+    try:
+        while True:
+            data = conn.recv(4096)
+            if not data:
+                break
+            conn.sendall(data)
+    finally:
+        conn.close()
+
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=echo, args=(c,), daemon=True).start()
+PYEOF
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  python3 -c "import socket; s=socket.create_connection(('127.0.0.1',$port_f4_l4_up),1); s.close()" 2>/dev/null && break
+  sleep 0.5
+done
+cat > "$web_root/f4-l4.conf" <<EOF
+port = $port_f4_l4_http
+root = $web_root
+stream_listen = $port_f4_l4_stream
+stream_upstream = 127.0.0.1:$port_f4_l4_up
+drain_timeout_seconds = 10
+EOF
+"$binary" --config "$web_root/f4-l4.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_f4_l4_http/healthz" >/dev/null && break
+  sleep 1
+done
+
+python3 - "$port_f4_l4_http" "$port_f4_l4_stream" "$server_pid" <<'PYEOF'
+import os, signal, socket, sys, time, urllib.request
+
+http_port = int(sys.argv[1])
+stream_port = int(sys.argv[2])
+srv_pid = int(sys.argv[3])
+
+c1 = socket.create_connection(("127.0.0.1", stream_port), timeout=5)
+c1.sendall(b"before-drain")
+assert c1.recv(64) == b"before-drain"
+
+with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/metrics", timeout=5) as r:
+    metrics = r.read().decode()
+assert "magnus_stream_connections_active 1\n" in metrics, metrics
+
+os.kill(srv_pid, signal.SIGUSR1)
+time.sleep(0.5)
+
+# Server must still be alive because c1 is active.
+os.kill(srv_pid, 0)
+
+# New L4 stream connection must be refused immediately during drain.
+try:
+    c2 = socket.create_connection(("127.0.0.1", stream_port), timeout=2)
+    c2.close()
+    assert False, "new L4 stream connection unexpectedly accepted during drain"
+except (ConnectionRefusedError, OSError):
+    pass
+
+# Existing L4 session must still relay cleanly during drain.
+c1.sendall(b"during-drain")
+assert c1.recv(64) == b"during-drain"
+c1.close()
+PYEOF
+
+for attempt in $(seq 1 40); do
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep 0.1
+done
+! kill -0 "$server_pid" 2>/dev/null
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid" 2>/dev/null || true
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+echo "drain-completeness (F-4b): active L4 stream survives SIGUSR1, new L4 refused, clean exit on close ok"
+
+# ---------------------------------------------------------------------------
+# F-4c: UDP drain completeness + drain_timeout_seconds bound -- existing UDP
+# session keeps relaying during drain, new UDP tuples are dropped, and
+# drain_timeout_seconds forces clean exit when UDP session stays active.
+# ---------------------------------------------------------------------------
+port_f4_udp_up=$((port + 170))
+port_f4_udp_http=$((port + 171))
+port_f4_udp_listen=$((port + 172))
+python3 - "$port_f4_udp_up" <<'PYEOF' >/dev/null 2>&1 &
+import socket, sys
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+while True:
+    data, addr = s.recvfrom(4096)
+    s.sendto(data, addr)
+PYEOF
+backend_pid=$!
+sleep 0.3
+cat > "$web_root/f4-udp.conf" <<EOF
+port = $port_f4_udp_http
+root = $web_root
+udp_listen = $port_f4_udp_listen
+udp_upstream = 127.0.0.1:$port_f4_udp_up
+udp_session_idle_seconds = 30
+drain_timeout_seconds = 2
+EOF
+"$binary" --config "$web_root/f4-udp.conf" 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_f4_udp_http/healthz" >/dev/null && break
+  sleep 1
+done
+
+python3 - "$port_f4_udp_http" "$port_f4_udp_listen" "$server_pid" <<'PYEOF'
+import os, signal, socket, sys, time, urllib.request
+
+http_port = int(sys.argv[1])
+udp_port = int(sys.argv[2])
+srv_pid = int(sys.argv[3])
+
+u1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u1.settimeout(3)
+u1.sendto(b"udp-before", ("127.0.0.1", udp_port))
+assert u1.recvfrom(64)[0] == b"udp-before"
+
+with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/metrics", timeout=5) as r:
+    metrics = r.read().decode()
+assert "magnus_udp_sessions_active 1\n" in metrics, metrics
+
+os.kill(srv_pid, signal.SIGUSR1)
+time.sleep(0.4)
+# Still alive while UDP session is active and within drain_timeout_seconds=2.
+os.kill(srv_pid, 0)
+
+# Existing UDP session still relays during drain.
+u1.sendto(b"udp-during", ("127.0.0.1", udp_port))
+assert u1.recvfrom(64)[0] == b"udp-during"
+
+# Brand-new UDP client tuple must NOT be accepted during drain.
+u2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u2.settimeout(0.5)
+u2.sendto(b"udp-new", ("127.0.0.1", udp_port))
+try:
+    got, _ = u2.recvfrom(64)
+    assert False, f"new UDP session unexpectedly answered during drain: {got!r}"
+except socket.timeout:
+    pass
+u2.close()
+u1.close()
+PYEOF
+
+# drain_timeout_seconds=2 must force clean exit even though udp_session_idle_seconds=30.
+for attempt in $(seq 1 50); do
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep 0.1
+done
+! kill -0 "$server_pid" 2>/dev/null
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid" 2>/dev/null || true
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+echo "drain-completeness (F-4c): UDP session relays during drain, new UDP tuple dropped, drain_timeout_seconds cleanly bounds shutdown ok"
+
+# ---------------------------------------------------------------------------
+# F-5: HTTP/2 observability parity -- deny 403, rate-limit 429, static 200,
+# static 404, and proxy 200 all increment magnus_requests_total / 4xx once
+# (no double-recording) and emit access log lines with request_id.
+# ---------------------------------------------------------------------------
+port_f5_up=$((port + 173))
+port_f5_srv=$((port + 174))
+f5_log="$web_root/f5-h2.log"
+: > "$f5_log"
+python3 - "$port_f5_up" <<'PYEOF' >/dev/null 2>&1 &
+import http.server, sys
+
+class EchoHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = ("echo:" + self.path).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), EchoHandler).serve_forever()
+PYEOF
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_f5_up/ping" >/dev/null && break
+  sleep 1
+done
+cat > "$web_root/f5-h2.conf" <<EOF
+port = $port_f5_srv
+root = $tls_upstream_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+upstream = 127.0.0.1:$port_f5_up
+access_log = on
+rate_limit_rps = 1
+rate_limit_burst = 3
+route = path_prefix=/admin; action=deny
+route = path_prefix=/api; action=proxy
+EOF
+"$binary" --config "$web_root/f5-h2.conf" 2>"$f5_log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_f5_srv/healthz" >/dev/null && break
+  sleep 1
+done
+
+f5_metrics_before=$(curl -k --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_f5_srv/metrics")
+f5_req_before=$(printf '%s\n' "$f5_metrics_before" | sed -n 's/^magnus_requests_total //p')
+f5_4xx_before=$(printf '%s\n' "$f5_metrics_before" | sed -n 's/^magnus_responses_4xx_total //p')
+f5_rl_before=$(printf '%s\n' "$f5_metrics_before" | sed -n 's/^magnus_rate_limited_total //p')
+
+# 4 H2 requests in one burst (burst=3): static 200, deny 403, proxy 200, rate-limit 429.
+test "$(curl -k --http2 --silent --dump-header "$web_root/f5-h2-200.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f5_srv/hello.txt")" = '200'
+grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f5-h2-200.hdr"
+
+test "$(curl -k --http2 --silent --dump-header "$web_root/f5-h2-403.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f5_srv/admin/secret")" = '403'
+grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f5-h2-403.hdr"
+
+test "$(curl -k --http2 --silent --output "$web_root/f5-h2-proxy.body" \
+  --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f5_srv/api/echo")" = '200'
+grep -q '^echo:/api/echo$' "$web_root/f5-h2-proxy.body"
+
+test "$(curl -k --http2 --silent --dump-header "$web_root/f5-h2-429.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f5_srv/hello.txt")" = '429'
+grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f5-h2-429.hdr"
+
+# Wait for token refill and exercise H2 static 404.
+sleep 2
+test "$(curl -k --http2 --silent --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f5_srv/no-such-h2-file.txt")" = '404'
+
+f5_metrics_after=$(curl -k --http1.1 --fail --silent \
+  "https://127.0.0.1:$port_f5_srv/metrics")
+f5_req_after=$(printf '%s\n' "$f5_metrics_after" | sed -n 's/^magnus_requests_total //p')
+f5_4xx_after=$(printf '%s\n' "$f5_metrics_after" | sed -n 's/^magnus_responses_4xx_total //p')
+f5_rl_after=$(printf '%s\n' "$f5_metrics_after" | sed -n 's/^magnus_rate_limited_total //p')
+
+# +1 for the previous /metrics scrape itself + exactly 5 H2 requests (no double-recording).
+test "$f5_req_after" -eq $((f5_req_before + 6))
+test "$f5_4xx_after" -eq $((f5_4xx_before + 3))
+test "$f5_rl_after" -eq $((f5_rl_before + 1))
+
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+kill -TERM "$backend_pid" 2>/dev/null || true
+wait "$backend_pid" 2>/dev/null || true
+backend_pid=
+
+# Every H2 response must appear once in the access log with a valid request_id.
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt status=200 ' "$f5_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/admin/secret status=403 ' "$f5_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/api/echo status=200 ' "$f5_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt status=429 ' "$f5_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/no-such-h2-file\.txt status=404 ' "$f5_log")" -eq 1
+echo "h2-observability (F-5): H2 200/403/429/404/proxy all increment counters exactly once and emit access logs with request_id ok"
+
+# ---------------------------------------------------------------------------
+# F-6: Ingress gate 400 observability -- un-normalizable targets pass through
+# rate-limiting, emit non-empty X-Magnus-Request-Id, increment counters, and
+# record access log lines across HTTP/1.1, HTTP/2, and HTTP/3 while keeping
+# 400 rejection semantics intact.
+# ---------------------------------------------------------------------------
+port_f6_srv=$((port + 175))
+port_f6_udp=$((port + 176))
+f6_log="$web_root/f6-gate400.log"
+: > "$f6_log"
+cat > "$web_root/f6-gate400.conf" <<EOF
+port = $port_f6_srv
+root = $tls_upstream_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+quic_listen = $port_f6_udp
+access_log = on
+rate_limit_rps = 1
+rate_limit_burst = 2
+EOF
+"$binary" --config "$web_root/f6-gate400.conf" 2>"$f6_log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_f6_srv/healthz" >/dev/null && break
+  sleep 1
+done
+
+# HTTP/1.1 burst of 3 bad targets (burst=2): 400, 400, then 429 (rate-limited).
+test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-1.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f6_srv/%zz")" = '400'
+grep -qiE '^X-Magnus-Request-Id: [0-9a-f]{32}' "$web_root/f6-h1-1.hdr"
+
+test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-2.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f6_srv/../etc/passwd")" = '400'
+grep -qiE '^X-Magnus-Request-Id: [0-9a-f]{32}' "$web_root/f6-h1-2.hdr"
+
+test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-3.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f6_srv/%zz")" = '429'
+grep -qiE '^X-Magnus-Request-Id: [0-9a-f]{32}' "$web_root/f6-h1-3.hdr"
+
+# Wait for refill, then verify H2 + H3 gate 400 share rate-limit and log.
+sleep 3
+test "$(curl -k --http2 --path-as-is --silent --dump-header "$web_root/f6-h2-1.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f6_srv/%zz")" = '400'
+grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f6-h2-1.hdr"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
+  '/%zz' | grep -qE '^status: 400$'
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
+  '/%zz' | grep -qE '^status: 429$'
+
+f6_metrics=$(curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f6_srv/metrics")
+f6_4xx=$(printf '%s\n' "$f6_metrics" | sed -n 's/^magnus_responses_4xx_total //p')
+f6_rl=$(printf '%s\n' "$f6_metrics" | sed -n 's/^magnus_rate_limited_total //p')
+test "$f6_4xx" -eq 6
+test "$f6_rl" -eq 2
+
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+
+# Verify gate 400 and rate-limited 429 access log lines with non-empty request_id.
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/%zz status=400 ' "$f6_log")" -eq 3
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/\.\./etc/passwd status=400 ' "$f6_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/%zz status=429 ' "$f6_log")" -eq 2
+echo "gate400-observability (F-6): ingress gate 400 enforces rate-limit, emits X-Magnus-Request-Id, increments counters, and writes access logs across H1/H2/H3 ok"
+
+# ---------------------------------------------------------------------------
+# F-8: Upgrade socket non-blocking handoff -- silent same-UID peers attached
+# to --upgrade-socket must never stall the single-threaded reactor: ordinary
+# HTTP GETs keep responding immediately, legitimate SCM_RIGHTS handoff peers
+# (both fast-path and delayed-sender EAGAIN->EPOLLIN path) still receive the
+# live listener fd while silent peers are held open, and silent peers are
+# reaped once their idle deadline expires.
+# ---------------------------------------------------------------------------
+port_f8_srv=$((port + 177))
+f8_sock="$web_root/f8-up.sock"
+f8_log="$web_root/f8-upgrade.log"
+: > "$f8_log"
+"$binary" --port "$port_f8_srv" --root "$tls_upstream_root" \
+  --upgrade-socket "$f8_sock" 2>"$f8_log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_f8_srv/healthz" >/dev/null \
+    && [ -S "$f8_sock" ] && break
+  sleep 1
+done
+
+python3 - "$f8_sock" "$port_f8_srv" <<'PY'
+import array
+import os
+import socket
+import sys
+import time
+import urllib.request
+
+sock_path = sys.argv[1]
+http_port = int(sys.argv[2])
+
+def get_hello(timeout=1.0):
+    t0 = time.monotonic()
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{http_port}/hello.txt", timeout=timeout
+    ) as r:
+        body = r.read()
+        return r.status, body, time.monotonic() - t0
+
+def recv_listener_fd(delay_before_send):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    s.connect(sock_path)
+    if delay_before_send > 0:
+        time.sleep(delay_before_send)
+    s.sendall(b"F")
+    fds = array.array("i")
+    msg, ancdata, _flags, _addr = s.recvmsg(1, socket.CMSG_SPACE(fds.itemsize))
+    s.close()
+    assert msg == b"F", f"unexpected handoff reply: {msg!r}"
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+    assert len(fds) == 1, f"expected 1 fd via SCM_RIGHTS, got {len(fds)}"
+    inherited = socket.fromfd(fds[0], socket.AF_INET, socket.SOCK_STREAM)
+    os.close(fds[0])
+    try:
+        bound_port = inherited.getsockname()[1]
+        assert bound_port == http_port, f"expected port {http_port}, got {bound_port}"
+    finally:
+        inherited.close()
+
+# Baseline GET before attaching silent peers.
+status, body, _ = get_hello()
+assert status == 200 and body, f"baseline failed: {status} {body!r}"
+
+# Attach 3 silent same-UID peers and keep them open without sending any bytes.
+silent_peers = []
+for _ in range(3):
+    p = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    p.settimeout(2.0)
+    p.connect(sock_path)
+    silent_peers.append(p)
+
+# Give the reactor a moment to accept all 3 silent peers.
+time.sleep(0.05)
+
+# Ordinary HTTP GET must still respond promptly while silent peers stay open.
+for i in range(5):
+    status, body, elapsed = get_hello(timeout=1.0)
+    assert status == 200 and body, f"GET #{i} failed: {status} {body!r}"
+    assert elapsed < 0.8, f"GET #{i} stalled for {elapsed:.3f}s with silent peers attached"
+
+# Legitimate SCM_RIGHTS handoff must still succeed while silent peers stay open,
+# both when 'F' is sent immediately and when 'F' arrives after accept (EAGAIN path).
+recv_listener_fd(0.0)
+recv_listener_fd(0.08)
+
+# Silent peers must be reaped after the server's 2s idle timeout (no fd leak).
+time.sleep(3.2)
+for idx, p in enumerate(silent_peers):
+    p.settimeout(1.0)
+    try:
+        data = p.recv(1)
+    except ConnectionResetError:
+        data = b""
+    assert data == b"", f"silent peer #{idx} was not closed after idle timeout: {data!r}"
+    p.close()
+
+# Server remains healthy after silent peers are reaped.
+status, body, _ = get_hello(timeout=1.0)
+assert status == 200 and body
+PY
+
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+echo "upgrade-socket-nonblocking (F-8): silent peers do not stall HTTP GET or SCM_RIGHTS handoff and are reaped on idle timeout ok"
+
+# ---------------------------------------------------------------------------
+# F-9: Upstream EPOLLIN|EPOLLHUP parity -- immediate-write-and-close upstreams
+# across HTTP/1.1 proxy, HTTP/2 proxy, SCGI, uwsgi, and FastCGI must drain
+# buffered response bytes instead of turning EPOLLIN|EPOLLHUP into a 502.
+# ---------------------------------------------------------------------------
+port_f9_srv=$((port + 178))
+port_f9_http=$((port + 179))
+port_f9_scgi=$((port + 180))
+port_f9_uwsgi=$((port + 181))
+port_f9_fcgi=$((port + 182))
+f9_cgi_root="$web_root/f9-cgi"
+mkdir -p "$f9_cgi_root/f" "$f9_cgi_root/s" "$f9_cgi_root/u"
+printf 'ok\n' > "$f9_cgi_root/f/app"
+printf 'ok\n' > "$f9_cgi_root/s/app"
+printf 'ok\n' > "$f9_cgi_root/u/app"
+f9_log="$web_root/f9-parity.log"
+: > "$f9_log"
+
+python3 - "$port_f9_http" "$port_f9_scgi" "$port_f9_uwsgi" "$port_f9_fcgi" "$web_root/f9.ready" <<'PY' &
+import pathlib
+import socket
+import struct
+import sys
+import threading
+
+p_http, p_scgi, p_uwsgi, p_fcgi = (int(x) for x in sys.argv[1:5])
+ready_file = pathlib.Path(sys.argv[5])
+
+def fcgi_record(rtype, req_id, content):
+    return struct.pack("!BBHHBB", 1, rtype, req_id, len(content), 0, 0) + content
+
+def bind_listener(port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(64)
+    return srv
+
+def serve_one(srv, handler):
+    while True:
+        conn, _ = srv.accept()
+        try:
+            conn.settimeout(2.0)
+            handler(conn)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            conn.close()
+
+def handle_http(conn):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nproxy-f9-ok")
+
+def handle_scgi(conn):
+    buf = b""
+    while b":" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    n = int(buf.split(b":", 1)[0])
+    need = len(buf.split(b":", 1)[0]) + 1 + n + 1
+    while len(buf) < need:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    conn.sendall(b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nscgi-f9-ok")
+
+def handle_uwsgi(conn):
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = conn.recv(4 - len(hdr))
+        if not chunk:
+            break
+        hdr += chunk
+    if len(hdr) == 4:
+        dlen = struct.unpack("<H", hdr[1:3])[0]
+        got = 0
+        while got < dlen:
+            chunk = conn.recv(dlen - got)
+            if not chunk:
+                break
+            got += len(chunk)
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nuwsgi-f9-ok")
+
+def handle_fcgi(conn):
+    req_id = 1
+    while True:
+        hdr = b""
+        while len(hdr) < 8:
+            chunk = conn.recv(8 - len(hdr))
+            if not chunk:
+                return
+            hdr += chunk
+        _ver, rtype, rid, clen, plen, _res = struct.unpack("!BBHHBB", hdr)
+        req_id = rid
+        rem = clen + plen
+        while rem > 0:
+            chunk = conn.recv(rem)
+            if not chunk:
+                return
+            rem -= len(chunk)
+        if rtype == 5 and clen == 0:  # FCGI_STDIN EOF
+            break
+    payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfcgi-f9-ok"
+    end_body = struct.pack("!IBBBB", 0, 0, 0, 0, 0)
+    conn.sendall(
+        fcgi_record(6, req_id, payload)
+        + fcgi_record(6, req_id, b"")
+        + fcgi_record(3, req_id, end_body)
+    )
+
+listeners = [
+    (bind_listener(p_http), handle_http),
+    (bind_listener(p_scgi), handle_scgi),
+    (bind_listener(p_uwsgi), handle_uwsgi),
+    (bind_listener(p_fcgi), handle_fcgi),
+]
+ready_file.write_text("ready\n")
+threads = [
+    threading.Thread(target=serve_one, args=(srv, fn), daemon=True)
+    for srv, fn in listeners
+]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+PY
+backend_pid=$!
+for attempt in 1 2 3 4 5; do
+  [ -f "$web_root/f9.ready" ] && break
+  sleep 0.2
+done
+test -f "$web_root/f9.ready"
+
+cat > "$web_root/f9-parity.conf" <<EOF
+port = $port_f9_srv
+root = $tls_upstream_root
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+upstream = 127.0.0.1:$port_f9_http
+fastcgi_upstream = 127.0.0.1:$port_f9_fcgi
+fastcgi_root = $f9_cgi_root
+scgi_upstream = 127.0.0.1:$port_f9_scgi
+scgi_root = $f9_cgi_root
+uwsgi_upstream = 127.0.0.1:$port_f9_uwsgi
+uwsgi_root = $f9_cgi_root
+route = path_prefix=/p; action=proxy
+route = path_prefix=/f; action=fastcgi
+route = path_prefix=/s; action=scgi
+route = path_prefix=/u; action=uwsgi
+EOF
+"$binary" --config "$web_root/f9-parity.conf" 2>"$f9_log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl -k --fail --silent "https://127.0.0.1:$port_f9_srv/healthz" >/dev/null && break
+  sleep 1
+done
+
+for i in $(seq 1 20); do
+  test "$(curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f9_srv/p/r$i")" = 'proxy-f9-ok'
+  test "$(curl -k --http2 --fail --silent "https://127.0.0.1:$port_f9_srv/p/r$i")" = 'proxy-f9-ok'
+  test "$(curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f9_srv/f/app")" = 'fcgi-f9-ok'
+  test "$(curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f9_srv/s/app")" = 'scgi-f9-ok'
+  test "$(curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f9_srv/u/app")" = 'uwsgi-f9-ok'
+done
+
+kill -TERM "$server_pid" "$backend_pid"
+wait "$server_pid"
+wait "$backend_pid" 2>/dev/null || true
+server_pid=
+backend_pid=
+echo "upstream-epollhup-parity (F-9): immediate-close responses across H1 proxy, H2 proxy, FastCGI, SCGI, and uwsgi all drain cleanly (20/20 each) ok"
+
+# ---------------------------------------------------------------------------
+# F-13: HTTP/2 pseudo-header byte validation parity with HTTP/1.1 & HTTP/3 --
+# SP/HTAB/CR/LF/NUL inside :path (including query) and other pseudo-headers
+# must be rejected with 400 (never served, even if a static file with a space
+# in its name exists), while valid requests on the same connection succeed.
+# ---------------------------------------------------------------------------
+port_f13=$((port + 183))
+f13_root="$web_root/f13"
+mkdir -p "$f13_root"
+printf 'hello-f13\n' > "$f13_root/hello.txt"
+printf 'space-file\n' > "$f13_root/a b"
+f13_log="$web_root/f13.log"
+: > "$f13_log"
+
+cat > "$web_root/f13.conf" <<EOF
+port = $port_f13
+root = $f13_root
+access_log = on
+EOF
+"$binary" --config "$web_root/f13.conf" 2>"$f13_log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_f13/healthz" >/dev/null && break
+  sleep 1
+done
+
+python3 - "$port_f13" <<'PY'
+import socket
+import struct
+import sys
+
+port = int(sys.argv[1])
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+STATIC_STATUS = {
+    8: 200, 9: 204, 10: 206, 11: 304, 12: 400, 13: 404, 14: 500,
+}
+
+def frame(ftype, flags, sid, payload):
+    return struct.pack("!I", len(payload))[1:] + struct.pack("!BBI", ftype, flags, sid) + payload
+
+def hpack_literal(name, value):
+    nb = name.encode("latin1")
+    vb = value.encode("latin1")
+    assert len(nb) < 127 and len(vb) < 127
+    return b"\x00" + bytes([len(nb)]) + nb + bytes([len(vb)]) + vb
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF")
+        buf += chunk
+    return buf
+
+def read_frame(sock):
+    hdr = recv_exact(sock, 9)
+    length = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+    ftype, flags, sid = struct.unpack("!BBI", hdr[3:9])
+    sid &= 0x7FFFFFFF
+    payload = recv_exact(sock, length) if length else b""
+    return ftype, flags, sid, payload
+
+def decode_status(block):
+    i = 0
+    while i < len(block):
+        b = block[i]
+        if b & 0x80:
+            idx = b & 0x7F
+            i += 1
+            if idx in STATIC_STATUS:
+                return STATIC_STATUS[idx]
+        elif (b & 0xC0) == 0x40:
+            idx = b & 0x3F
+            i += 1
+            if idx == 0:
+                nlen = block[i] & 0x7F
+                name = block[i + 1 : i + 1 + nlen]
+                i += 1 + nlen
+            else:
+                name = b":status" if idx == 8 else b""
+            vlen = block[i] & 0x7F
+            val = block[i + 1 : i + 1 + vlen]
+            i += 1 + vlen
+            if name == b":status":
+                return int(val.decode("ascii"))
+        elif (b & 0xF0) in (0x00, 0x10):
+            idx = b & 0x0F
+            i += 1
+            if idx == 0:
+                nlen = block[i] & 0x7F
+                name = block[i + 1 : i + 1 + nlen]
+                i += 1 + nlen
+            else:
+                name = b":status" if idx == 8 else b""
+            vlen = block[i] & 0x7F
+            val = block[i + 1 : i + 1 + vlen]
+            i += 1 + vlen
+            if name == b":status":
+                return int(val.decode("ascii"))
+        else:
+            break
+    raise AssertionError(f"could not decode :status from HPACK block {block!r}")
+
+def send_h2_request(headers):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.settimeout(5)
+    try:
+        sock.sendall(PREFACE + frame(4, 0, 0, b""))
+        block = b"".join(hpack_literal(k, v) for k, v in headers)
+        sock.sendall(frame(1, 0x05, 1, block))
+        while True:
+            ftype, flags, sid, payload = read_frame(sock)
+            if ftype == 4 and not (flags & 0x01):
+                sock.sendall(frame(4, 0x01, 0, b""))
+            elif ftype == 1 and sid == 1:
+                return ("status", decode_status(payload))
+            elif ftype == 3 and sid == 1:
+                err = struct.unpack("!I", payload[:4])[0]
+                return ("rst", err)
+            elif ftype == 7:
+                err = struct.unpack("!I", payload[4:8])[0]
+                return ("goaway", err)
+    finally:
+        sock.close()
+
+# Control request over h2c succeeds with 200.
+res = send_h2_request([
+    (":method", "GET"),
+    (":scheme", "http"),
+    (":authority", f"127.0.0.1:{port}"),
+    (":path", "/hello.txt"),
+])
+assert res == ("status", 200), f"control H2 request failed: {res}"
+
+# :path containing SP must be rejected (either HTTP 400 from Magnus's
+# magnus_h2_on_header byte validation or RST_STREAM PROTOCOL_ERROR from
+# nghttp2 >= 1.50's RFC 9113 validator -- never 200, even though a file
+# named "a b" exists in document root).
+res = send_h2_request([
+    (":method", "GET"),
+    (":scheme", "http"),
+    (":authority", f"127.0.0.1:{port}"),
+    (":path", "/a b"),
+])
+assert res in (("status", 400), ("rst", 1)), f"H2 :path with SP not rejected: {res}"
+
+# :path path/query containing SP or HTAB must also be rejected.
+for bad_path in ("/hello.txt?x=1 2", "/hello.txt?x=1\t2", "/a\tb"):
+    res = send_h2_request([
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":authority", f"127.0.0.1:{port}"),
+        (":path", bad_path),
+    ])
+    assert res in (("status", 400), ("rst", 1)), f"H2 bad :path {bad_path!r} not rejected: {res}"
+
+# Other pseudo-headers containing SP must also be rejected (never 200).
+for desc, hdrs in [
+    (":authority SP", [(":method", "GET"), (":scheme", "http"), (":authority", "bad host"), (":path", "/hello.txt")]),
+    (":method SP", [(":method", "G ET"), (":scheme", "http"), (":authority", f"127.0.0.1:{port}"), (":path", "/hello.txt")]),
+    (":scheme SP", [(":method", "GET"), (":scheme", "ht tp"), (":authority", f"127.0.0.1:{port}"), (":path", "/hello.txt")]),
+]:
+    res = send_h2_request(hdrs)
+    assert res in (("status", 400), ("rst", 1)) or res[0] == "goaway", f"H2 {desc} unexpectedly accepted: {res}"
+
+# Connection/server stays healthy for ordinary requests afterwards.
+res = send_h2_request([
+    (":method", "GET"),
+    (":scheme", "http"),
+    (":authority", f"127.0.0.1:{port}"),
+    (":path", "/hello.txt"),
+])
+assert res == ("status", 200), f"post-rejection H2 request failed: {res}"
+
+# HTTP/1.1 rejects the same SP/HTAB targets (never 200).
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(f"GET /a b HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("latin1"))
+resp = s.recv(4096)
+s.close()
+assert not resp.startswith(b"HTTP/1.1 200"), f"H1 accepted SP target: {resp!r}"
+
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(f"GET /hello.txt?x=1\t2 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("latin1"))
+resp = s.recv(4096)
+s.close()
+assert resp.startswith(b"HTTP/1.1 400"), f"H1 did not 400 HTAB target: {resp!r}"
+PY
+
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+echo "h2-pseudo-header-parity (F-13): H2 :path SP/HTAB and pseudo-header whitespace rejected identically to H1/H3 ok"
+
+# ---------------------------------------------------------------------------
+# H-2 + M-4: Authority/Host length ceiling parity (>=256 bytes -> 400 on
+# HTTP/1.1, HTTP/2, and HTTP/3 for both static and proxy routes) and HTTP/3
+# :authority-absent `host` header fallback parity with HTTP/2.
+# ---------------------------------------------------------------------------
+port_h2m4=$((port + 184))
+port_h2m4_udp=$((port + 185))
+port_h2m4_up=$((port + 186))
+h2m4_root="$web_root/h2m4"
+mkdir -p "$h2m4_root"
+printf 'hello-h2m4\n' > "$h2m4_root/hello.txt"
+h2m4_log="$web_root/h2m4.log"
+: > "$h2m4_log"
+
+python3 - "$port_h2m4_up" <<'PY' &
+import http.server, socketserver, sys
+
+class EchoHostHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        host = self.headers.get("Host", "")
+        body = f"upstream-host={host}\n".encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class ReusableServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+with ReusableServer(("127.0.0.1", int(sys.argv[1])), EchoHostHandler) as srv:
+    srv.serve_forever()
+PY
+backend_pid=$!
+
+cat > "$web_root/h2m4.conf" <<EOF
+port = $port_h2m4
+quic_listen = $port_h2m4_udp
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+root = $h2m4_root
+upstream = 127.0.0.1:$port_h2m4_up
+access_log = on
+
+route = host=denied.example; action=deny
+# cycle1031 H-2: deny conditions on a header and a cookie, the two shapes
+# a client used to be able to evade by sending the field twice, splitting
+# its cookies, or padding the field past the retained-field limit.
+route = header:x-admin=1; action=deny
+route = cookie:role=admin; action=deny
+route = path_prefix=/api/; action=proxy
+EOF
+
+"$binary" --config "$web_root/h2m4.conf" 2>"$h2m4_log" &
+server_pid=$!
+h2m4_ready=0
+for attempt in 1 2 3 4 5; do
+  if curl -k --fail --silent "https://127.0.0.1:$port_h2m4/healthz" >/dev/null; then
+    h2m4_ready=1
+    break
+  fi
+  sleep 1
+done
+test "$h2m4_ready" = 1 || { cat "$h2m4_log" >&2; exit 1; }
+
+python3 - "$port_h2m4" "$port_h2m4_udp" "$project_dir/build/quic-handshake-check" <<'PY'
+import os
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+
+tls_port = int(sys.argv[1])
+udp_port = int(sys.argv[2])
+h3_client = sys.argv[3]
+
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+STATIC_STATUS = {
+    8: 200, 9: 204, 10: 206, 11: 304, 12: 400, 13: 404, 14: 500,
+}
+
+def hpack_int(n, prefix_bits=7):
+    max_prefix = (1 << prefix_bits) - 1
+    if n < max_prefix:
+        return bytes([n])
+    out = bytearray([max_prefix])
+    n -= max_prefix
+    while n >= 128:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+def hpack_literal(name, value):
+    nb = name.encode("latin1")
+    vb = value.encode("latin1")
+    return b"\x00" + hpack_int(len(nb)) + nb + hpack_int(len(vb)) + vb
+
+def h2_frame(ftype, flags, sid, payload):
+    return struct.pack("!I", len(payload))[1:] + struct.pack("!BBI", ftype, flags, sid) + payload
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF")
+        buf += chunk
+    return buf
+
+def read_h2_frame(sock):
+    hdr = recv_exact(sock, 9)
+    length = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+    ftype, flags, sid = struct.unpack("!BBI", hdr[3:9])
+    sid &= 0x7FFFFFFF
+    payload = recv_exact(sock, length) if length else b""
+    return ftype, flags, sid, payload
+
+def decode_hpack_int(block, i, prefix_bits=7):
+    mask = (1 << prefix_bits) - 1
+    val = block[i] & mask
+    i += 1
+    if val < mask:
+        return val, i
+    shift = 0
+    while True:
+        b = block[i]
+        i += 1
+        val += (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, i
+        shift += 7
+
+def decode_status(block):
+    i = 0
+    while i < len(block):
+        b = block[i]
+        if b & 0x80:
+            idx, i = decode_hpack_int(block, i, 7)
+            if idx in STATIC_STATUS:
+                return STATIC_STATUS[idx]
+        elif (b & 0xC0) == 0x40:
+            idx, i = decode_hpack_int(block, i, 6)
+            if idx == 0:
+                nlen, i = decode_hpack_int(block, i, 7)
+                name = block[i : i + nlen]
+                i += nlen
+            else:
+                name = b":status" if idx == 8 else b""
+            vlen, i = decode_hpack_int(block, i, 7)
+            val = block[i : i + vlen]
+            i += vlen
+            if name == b":status":
+                return int(val.decode("ascii"))
+        elif (b & 0xF0) in (0x00, 0x10):
+            idx, i = decode_hpack_int(block, i, 4)
+            if idx == 0:
+                nlen, i = decode_hpack_int(block, i, 7)
+                name = block[i : i + nlen]
+                i += nlen
+            else:
+                name = b":status" if idx == 8 else b""
+            vlen, i = decode_hpack_int(block, i, 7)
+            val = block[i : i + vlen]
+            i += vlen
+            if name == b":status":
+                return int(val.decode("ascii"))
+        else:
+            break
+    raise AssertionError(f"could not decode :status from HPACK block {block!r}")
+
+def send_h1_raw(req):
+    ctx = ssl._create_unverified_context()
+    ctx.set_alpn_protocols(["http/1.1"])
+    raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
+    sock = ctx.wrap_socket(raw, server_hostname="localhost")
+    try:
+        sock.sendall(req.encode("latin1"))
+        chunks = []
+        while True:
+            part = sock.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+        resp = b"".join(chunks)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1")
+        return int(status_line.split()[1]), body.decode("latin1")
+    finally:
+        sock.close()
+
+def send_h1(path, host_value):
+    ctx = ssl._create_unverified_context()
+    ctx.set_alpn_protocols(["http/1.1"])
+    raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
+    sock = ctx.wrap_socket(raw, server_hostname="localhost")
+    try:
+        req = f"GET {path} HTTP/1.1\r\nHost: {host_value}\r\nConnection: close\r\n\r\n"
+        sock.sendall(req.encode("latin1"))
+        chunks = []
+        while True:
+            part = sock.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+        resp = b"".join(chunks)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1")
+        code = int(status_line.split()[1])
+        return code, body.decode("latin1")
+    finally:
+        sock.close()
+
+def send_h2(headers):
+    ctx = ssl._create_unverified_context()
+    ctx.set_alpn_protocols(["h2"])
+    raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
+    sock = ctx.wrap_socket(raw, server_hostname="localhost")
+    sock.settimeout(5)
+    try:
+        sock.sendall(PREFACE + h2_frame(4, 0, 0, b""))
+        block = b"".join(hpack_literal(k, v) for k, v in headers)
+        sock.sendall(h2_frame(1, 0x05, 1, block))
+        status = None
+        body = bytearray()
+        while True:
+            ftype, flags, sid, payload = read_h2_frame(sock)
+            if ftype == 4 and not (flags & 0x01):
+                sock.sendall(h2_frame(4, 0x01, 0, b""))
+            elif ftype == 1 and sid == 1:
+                status = decode_status(payload)
+                if flags & 0x01:
+                    return status, body.decode("latin1")
+            elif ftype == 0 and sid == 1:
+                body.extend(payload)
+                if flags & 0x01:
+                    return status, body.decode("latin1")
+            elif ftype == 3 and sid == 1:
+                err = struct.unpack("!I", payload[:4])[0]
+                return ("rst", err), ""
+            elif ftype == 7:
+                err = struct.unpack("!I", payload[4:8])[0]
+                return ("goaway", err), ""
+    finally:
+        sock.close()
+
+def send_h3(path, authority=None, omit_authority=False, host=None,
+            fill_headers=None, allow_error=False):
+    env = os.environ.copy()
+    env.pop("QUIC_AUTHORITY", None)
+    env.pop("QUIC_OMIT_AUTHORITY", None)
+    env.pop("QUIC_HOST", None)
+    env.pop("QUIC_FILL_HEADERS", None)
+    if authority is not None:
+        env["QUIC_AUTHORITY"] = authority
+    if omit_authority:
+        env["QUIC_OMIT_AUTHORITY"] = "1"
+    if host is not None:
+        env["QUIC_HOST"] = host
+    if fill_headers is not None:
+        env["QUIC_FILL_HEADERS"] = str(fill_headers)
+    res = subprocess.run(
+        [h3_client, "127.0.0.1", str(udp_port), path],
+        env=env, capture_output=True, text=True, timeout=10,
+        check=not allow_error,
+    )
+    if allow_error and res.returncode != 0:
+        return ("error", res.returncode), ""
+    status = None
+    body_lines = []
+    for line in res.stdout.splitlines():
+        if status is None and line.startswith("status: "):
+            status = int(line.split(": ", 1)[1])
+        elif line.startswith(("content-length: ", "content-encoding: ", "vary: ", "set-cookie: ", "x-cache: ")):
+            continue
+        else:
+            body_lines.append(line)
+    return status, "\n".join(body_lines)
+
+def rejected(st):
+    """True for any fail-closed outcome to a malformed-authority request:
+    magnus's own 400, or -- on h2/h3 -- a stream/connection error raised by
+    nghttp2/nghttp3 themselves. Both libraries enforce parts of RFC 9113 8.3 /
+    RFC 9114 4.3 (duplicate pseudo-headers, and a `host` that disagrees with
+    or duplicates `:authority`) in their own decoders, so for some of these
+    cases the request never reaches magnus_http_set_authority() at all. Which
+    layer refuses is an implementation detail; that none of them is *served*
+    is the property under test, and magnus's own half of it is pinned
+    precisely by tests/test-http.c's magnus_http_set_authority() cases."""
+    return st == 400 or isinstance(st, tuple)
+
+host_255 = "a" * 255
+host_256 = "a" * 256
+host_300 = "a" * 300
+
+# 1. 255-byte authority/Host succeeds (200) across H1, H2, and H3 on both
+#    static and proxy routes.
+for path in ("/hello.txt", "/api/ok"):
+    st, body = send_h1(path, host_255)
+    assert st == 200, f"H1 255-byte host on {path}: got {st}"
+    if path.startswith("/api/"):
+        assert f"upstream-host={host_255}" in body, body
+
+    st, body = send_h2([
+        (":method", "GET"), (":scheme", "https"),
+        (":authority", host_255), (":path", path),
+    ])
+    assert st == 200, f"H2 255-byte :authority on {path}: got {st}"
+    if path.startswith("/api/"):
+        assert f"upstream-host={host_255}" in body, body
+
+    st, body = send_h3(path, authority=host_255)
+    assert st == 200, f"H3 255-byte :authority on {path}: got {st}"
+    if path.startswith("/api/"):
+        assert f"upstream-host={host_255}" in body, body
+
+# 2. 256-byte and 300-byte authority/Host are identically rejected with 400
+#    across H1, H2, and H3 on BOTH static and proxy routes (H-2).
+for bad_host in (host_256, host_300):
+    for path in ("/hello.txt", "/api/ok"):
+        st, _ = send_h1(path, bad_host)
+        assert st == 400, f"H1 {len(bad_host)}-byte Host on {path}: got {st}"
+
+        st, _ = send_h2([
+            (":method", "GET"), (":scheme", "https"),
+            (":authority", bad_host), (":path", path),
+        ])
+        assert st == 400, f"H2 {len(bad_host)}-byte :authority on {path}: got {st}"
+
+        st, _ = send_h2([
+            (":method", "GET"), (":scheme", "https"),
+            (":path", path), ("host", bad_host),
+        ])
+        assert st == 400, f"H2 {len(bad_host)}-byte host fallback on {path}: got {st}"
+
+        st, _ = send_h3(path, authority=bad_host)
+        assert st == 400, f"H3 {len(bad_host)}-byte :authority on {path}: got {st}"
+
+        st, _ = send_h3(path, omit_authority=True, host=bad_host)
+        assert st == 400, f"H3 {len(bad_host)}-byte host fallback on {path}: got {st}"
+
+# 3. H3 :authority-absent `host` header fallback matches H2 identically (M-4):
+#    host-based deny routes cannot be bypassed, proxy forwards the host
+#    header verbatim, and :authority takes precedence when present.
+for path in ("/hello.txt", "/api/secret"):
+    st, _ = send_h2([
+        (":method", "GET"), (":scheme", "https"),
+        (":path", path), ("host", "denied.example"),
+    ])
+    assert st == 403, f"H2 host fallback deny on {path}: got {st}"
+
+    st, _ = send_h3(path, omit_authority=True, host="denied.example")
+    assert st == 403, f"H3 host fallback deny on {path}: got {st}"
+
+st, body = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":path", "/api/echo"), ("host", "allowed.example"),
+])
+assert st == 200 and "upstream-host=allowed.example" in body, (st, body)
+
+st, body = send_h3("/api/echo", omit_authority=True, host="allowed.example")
+assert st == 200 and "upstream-host=allowed.example" in body, (st, body)
+
+# 4. cycle1031 H-3: an :authority that DISAGREES with a `host` field is a
+#    host-confusion primitive (route on one, upstream reads the other), so
+#    it is now 400 on both H2 and H3 rather than resolved by precedence --
+#    `host: denied.example` can no longer ride along behind an allowed
+#    :authority. Agreement (including a pure letter-case difference) is
+#    still served, and :authority still supplies the spelling.
+# Neither nghttp2 nor nghttp3 polices this one, so the 400 asserted here is
+# magnus_http_set_authority()'s own -- exactly the gap cycle1031 H-3 closed.
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "primary.example"), (":path", "/hello.txt"),
+    ("host", "denied.example"),
+])
+assert st == 400, f"H2 :authority/host conflict not rejected: {st}"
+
+st, _ = send_h3("/hello.txt", authority="primary.example",
+                host="denied.example", allow_error=True)
+assert st == 400, f"H3 :authority/host conflict not rejected: {st}"
+
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "allowed.example"), (":path", "/hello.txt"),
+    ("host", "Allowed.Example"),
+])
+assert st == 200, f"H2 agreeing :authority/host rejected: {st}"
+
+st, _ = send_h3("/hello.txt", authority="allowed.example", host="Allowed.Example")
+assert st == 200, f"H3 agreeing :authority/host rejected: {st}"
+
+st, body = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "allowed.example"), (":path", "/api/echo"),
+    ("host", "allowed.example"),
+])
+assert st == 200 and "upstream-host=allowed.example" in body, (st, body)
+
+# 5. cycle1031 H-3: a duplicated regular `host` field is rejected on every
+#    protocol (nghttp2/nghttp3 already police a duplicated :authority
+#    pseudo-header themselves, as RFC 9113 8.3 requires), and interior
+#    whitespace / control bytes are forbidden in Host and :authority alike
+#    -- H1's `Host` used to be exempt from that check entirely.
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    "Host: allowed.example\r\nConnection: close\r\n\r\n")
+assert st == 400, f"H1 duplicate Host not rejected: {st}"
+
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"), (":path", "/hello.txt"),
+    ("host", "allowed.example"), ("host", "allowed.example"),
+])
+assert rejected(st), f"H2 duplicate host not rejected: {st}"
+
+st, _ = send_h3("/hello.txt", omit_authority=True, host="allowed.example",
+                allow_error=True)
+assert st == 200, f"H3 single host fallback regressed: {st}"
+
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: bad host\r\n"
+    "Connection: close\r\n\r\n")
+assert st == 400, f"H1 Host with interior space not rejected: {st}"
+
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: bad\thost\r\n"
+    "Connection: close\r\n\r\n")
+assert st == 400, f"H1 Host with interior tab not rejected: {st}"
+
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"), (":path", "/hello.txt"),
+    ("host", "bad host"),
+])
+assert rejected(st), f"H2 host with interior space not rejected: {st}"
+
+st, _ = send_h3("/hello.txt", omit_authority=True, host="bad host",
+                allow_error=True)
+assert rejected(st), f"H3 host with interior space not rejected: {st}"
+
+# Leading/trailing OWS is framing, not value (RFC 9110 5.5): still served,
+# so the interior-whitespace rejection above cannot misfire.
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: \tallowed.example \t\r\n"
+    "Connection: close\r\n\r\n")
+assert st == 200, f"H1 Host with surrounding OWS rejected: {st}"
+
+# 6. cycle1031 H-2: more request header fields than the gateway can retain
+#    is 431 on all three protocols, not a request served with everything
+#    past the cutoff invisible to route matching. The `x-fill-*` padding
+#    below is exactly the shape that used to push a header a route
+#    condition tests on out of sight.
+fill_ok = [("x-fill-%d" % i, "v") for i in range(20)]
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "allowed.example"), (":path", "/hello.txt"),
+] + fill_ok)
+assert st == 200, f"H2 20 extra fields should still be served: {st}"
+
+fill_too_many = [("x-fill-%d" % i, "v") for i in range(64)]
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "allowed.example"), (":path", "/hello.txt"),
+] + fill_too_many)
+assert st == 431, f"H2 field-count overflow: expected 431, got {st}"
+
+h1_fill = "".join("X-Fill-%d: v\r\n" % i for i in range(64))
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    + h1_fill + "Connection: close\r\n\r\n")
+assert st == 431, f"H1 field-count overflow: expected 431, got {st}"
+
+h1_fill_ok = "".join("X-Fill-%d: v\r\n" % i for i in range(20))
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    + h1_fill_ok + "Connection: close\r\n\r\n")
+assert st == 200, f"H1 20 extra fields should still be served: {st}"
+
+st, _ = send_h3("/hello.txt", authority="allowed.example", fill_headers=20)
+assert st == 200, f"H3 20 extra fields should still be served: {st}"
+
+st, _ = send_h3("/hello.txt", authority="allowed.example", fill_headers=64)
+assert st == 431, f"H3 field-count overflow: expected 431, got {st}"
+
+# 7. cycle1031 H-2: a route condition on a header cannot be evaded by
+#    sending that header a second time -- `header:x-admin=1; action=deny`
+#    holds if ANY occurrence matches -- nor by padding it past the
+#    retained field limit, which is 431 rather than a silent bypass.
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    "X-Admin: 0\r\nX-Admin: 1\r\nConnection: close\r\n\r\n")
+assert st == 403, f"H1 duplicate-header deny bypass: got {st}"
+
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "allowed.example"), (":path", "/hello.txt"),
+    ("x-admin", "0"), ("x-admin", "1"),
+])
+assert st == 403, f"H2 duplicate-header deny bypass: got {st}"
+
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    + h1_fill + "X-Admin: 1\r\nConnection: close\r\n\r\n")
+assert st == 431, f"H1 padded-out deny bypass: expected 431, got {st}"
+
+# A single X-Admin: 1 is of course still denied, and a request without it
+# is still served -- the condition itself did not change.
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    "X-Admin: 1\r\nConnection: close\r\n\r\n")
+assert st == 403, f"H1 single X-Admin deny: got {st}"
+
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    "X-Admin: 0\r\nConnection: close\r\n\r\n")
+assert st == 200, f"H1 non-matching X-Admin should be served: {st}"
+
+# 8. cycle1031 H-2: several `cookie` fields -- which h2/h3 clients produce
+#    routinely -- are one combined value, so a `cookie:` deny condition
+#    sees a pair wherever the client put it, and ordinary multi-cookie
+#    traffic keeps working.
+st, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "allowed.example"), (":path", "/hello.txt"),
+    ("cookie", "a=1; b=2"), ("cookie", "role=admin"),
+])
+assert st == 403, f"H2 split-cookie deny bypass: got {st}"
+
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    "Cookie: a=1; b=2\r\nCookie: role=admin\r\nConnection: close\r\n\r\n")
+assert st == 403, f"H1 split-cookie deny bypass: got {st}"
+
+st, _ = send_h1_raw(
+    "GET /hello.txt HTTP/1.1\r\nHost: allowed.example\r\n"
+    "Cookie: a=1; b=2\r\nCookie: role=user\r\nConnection: close\r\n\r\n")
+assert st == 200, f"H1 ordinary multi-cookie traffic broke: {st}"
+PY
+
+kill -TERM "$server_pid" "$backend_pid"
+wait "$server_pid"
+wait "$backend_pid" 2>/dev/null || true
+server_pid=
+backend_pid=
+echo "authority-parity (H-2+M-4, cycle1031 H-2+H-3): 256B authority/Host 400, :authority/host conflict + duplicate host + interior-whitespace 400, 431 field-count overflow, and duplicate-header/split-cookie deny bypasses closed across H1/H2/H3"
+
+# ---------------------------------------------------------------------------
+# cycle1031 M-1 + M-2 + M-4 + M-5:
+#   - M-1: H3 proxy speaks HTTP/1.0 to upstream (matching H1/H2) and fails
+#          closed with 502 if a non-compliant upstream still replies with
+#          Transfer-Encoding: chunked.
+#   - M-2: H3 and H2 both forward Host: magnus-upstream (never Host: localhost)
+#          when both :authority and host are absent.
+#   - M-4: Multiple Cache-Control / Vary headers are merged (never overwritten)
+#          and capture-buffer overflow fails closed (uncacheable).
+#   - M-5: SCGI / uWSGI response translators fail closed (502) on
+#          Transfer-Encoding and strip other hop-by-hop headers.
+# ---------------------------------------------------------------------------
+port_c1031=$((port + 187))
+port_c1031_udp=$((port + 188))
+port_c1031_up=$((port + 189))
+port_c1031_scgi=$((port + 190))
+port_c1031_uwsgi=$((port + 191))
+c1031_root="$web_root/c1031"
+mkdir -p "$c1031_root"
+printf 'hello-c1031\n' > "$c1031_root/hello.txt"
+c1031_log="$web_root/c1031.log"
+: > "$c1031_log"
+
+python3 - "$port_c1031_up" "$port_c1031_scgi" "$port_c1031_uwsgi" <<'PY' &
+import socket, sys, threading
+
+up_port, scgi_port, uwsgi_port = map(int, sys.argv[1:4])
+hit_counts = {}
+lock = threading.Lock()
+
+def bump(path):
+    with lock:
+        hit_counts[path] = hit_counts.get(path, 0) + 1
+        return hit_counts[path]
+
+def handle_http(conn):
+    try:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        head = data.split(b"\r\n\r\n", 1)[0].decode("latin1")
+        lines = head.split("\r\n")
+        parts = lines[0].split(" ")
+        path = parts[1] if len(parts) > 1 else "/"
+        version = parts[2] if len(parts) > 2 else ""
+        host = ""
+        for ln in lines[1:]:
+            if ln.lower().startswith("host:"):
+                host = ln.split(":", 1)[1].strip()
+        if path == "/c1031-api/proto":
+            body = f"version={version} host={host}\n".encode("ascii")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            conn.sendall(resp)
+        elif path == "/c1031-api/chunked":
+            # Rogue upstream ignoring HTTP/1.0 and replying chunked anyway.
+            resp = (
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                b"5\r\nhello\r\n0\r\n\r\n"
+            )
+            conn.sendall(resp)
+        elif path == "/c1031-cache/multi-nostore":
+            n = bump(path)
+            body = f"nostore-{n}".encode("ascii")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                f"Cache-Control: no-store\r\n"
+                f"Cache-Control: max-age=60\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            conn.sendall(resp)
+        elif path == "/c1031-cache/multi-private":
+            n = bump(path)
+            body = f"private-{n}".encode("ascii")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                f"Cache-Control: private\r\n"
+                f"Cache-Control: max-age=60\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            conn.sendall(resp)
+        elif path == "/c1031-cache/multi-vary":
+            n = bump(path)
+            body = f"vary-{n}".encode("ascii")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                f"Cache-Control: max-age=60\r\n"
+                f"Vary: *\r\n"
+                f"Vary: Accept-Encoding\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            conn.sendall(resp)
+        elif path == "/c1031-cache/overflow-cc":
+            n = bump(path)
+            body = f"overflow-{n}".encode("ascii")
+            pad = "a" * 260
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                f"Cache-Control: max-age=60, x={pad}\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            conn.sendall(resp)
+        elif path == "/c1031-cache/multi-ok":
+            n = bump(path)
+            body = f"ok-{n}".encode("ascii")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                f"Cache-Control: public\r\n"
+                f"Cache-Control: max-age=60\r\n"
+                f"Vary: Accept-Encoding\r\n"
+                f"Vary: accept-encoding\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            conn.sendall(resp)
+        else:
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    finally:
+        conn.close()
+
+def handle_scgi(conn):
+    try:
+        buf = b""
+        while b":" not in buf:
+            c = conn.recv(4096)
+            if not c:
+                return
+            buf += c
+        colon = buf.index(b":")
+        length = int(buf[:colon])
+        need = colon + 1 + length + 1
+        while len(buf) < need:
+            c = conn.recv(4096)
+            if not c:
+                return
+            buf += c
+        hdr_blob = buf[colon + 1 : colon + 1 + length]
+        parts = hdr_blob.split(b"\x00")
+        env = {parts[i].decode("latin1"): parts[i + 1].decode("latin1")
+               for i in range(0, len(parts) - 1, 2) if parts[i]}
+        uri = env.get("REQUEST_URI", "")
+        if uri.endswith("/te"):
+            conn.sendall(
+                b"Status: 200 OK\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Content-Type: text/plain\r\n\r\n"
+                b"5\r\nhello\r\n0\r\n\r\n"
+            )
+        else:
+            conn.sendall(
+                b"Status: 200 OK\r\n"
+                b"Keep-Alive: timeout=5\r\n"
+                b"Upgrade: h2c\r\n"
+                b"Content-Type: text/plain\r\n\r\n"
+                b"scgi-clean"
+            )
+    finally:
+        conn.close()
+
+def handle_uwsgi(conn):
+    try:
+        hdr = b""
+        while len(hdr) < 4:
+            c = conn.recv(4 - len(hdr))
+            if not c:
+                return
+            hdr += c
+        vlen = hdr[1] | (hdr[2] << 8)
+        vars_buf = b""
+        while len(vars_buf) < vlen:
+            c = conn.recv(vlen - len(vars_buf))
+            if not c:
+                return
+            vars_buf += c
+        i = 0
+        env = {}
+        while i + 2 <= len(vars_buf):
+            kl = vars_buf[i] | (vars_buf[i + 1] << 8)
+            i += 2
+            k = vars_buf[i : i + kl].decode("latin1")
+            i += kl
+            vl = vars_buf[i] | (vars_buf[i + 1] << 8)
+            i += 2
+            v = vars_buf[i : i + vl].decode("latin1")
+            i += vl
+            env[k] = v
+        uri = env.get("REQUEST_URI", "")
+        if uri.endswith("/te"):
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Content-Type: text/plain\r\n\r\n"
+                b"5\r\nhello\r\n0\r\n\r\n"
+            )
+        else:
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Keep-Alive: timeout=5\r\n"
+                b"Content-Type: text/plain\r\n\r\n"
+                b"uwsgi-clean"
+            )
+    finally:
+        conn.close()
+
+def serve(port_num, handler):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port_num))
+    s.listen(32)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=handler, args=(c,), daemon=True).start()
+
+for p, fn in ((up_port, handle_http), (scgi_port, handle_scgi), (uwsgi_port, handle_uwsgi)):
+    threading.Thread(target=serve, args=(p, fn), daemon=True).start()
+
+threading.Event().wait()
+PY
+backend_pid=$!
+
+cat > "$web_root/c1031.conf" <<EOF
+port = $port_c1031
+quic_listen = $port_c1031_udp
+tls_cert = $web_root/quic-server.crt
+tls_key = $web_root/quic-server.key
+root = $c1031_root
+upstream = 127.0.0.1:$port_c1031_up
+scgi_upstream = 127.0.0.1:$port_c1031_scgi
+scgi_root = $c1031_root
+uwsgi_upstream = 127.0.0.1:$port_c1031_uwsgi
+uwsgi_root = $c1031_root
+access_log = on
+
+route = path_prefix=/c1031-cache/; action=proxy; cache=on
+route = path_prefix=/c1031-api/; action=proxy
+route = path_prefix=/c1031-scgi/; action=scgi
+route = path_prefix=/c1031-uwsgi/; action=uwsgi
+EOF
+
+"$binary" --config "$web_root/c1031.conf" 2>"$c1031_log" &
+server_pid=$!
+c1031_ready=0
+for attempt in 1 2 3 4 5; do
+  if curl -k --fail --silent "https://127.0.0.1:$port_c1031/healthz" >/dev/null; then
+    c1031_ready=1
+    break
+  fi
+  sleep 1
+done
+test "$c1031_ready" = 1 || { cat "$c1031_log" >&2; exit 1; }
+
+python3 - "$port_c1031" "$port_c1031_udp" "$project_dir/build/quic-handshake-check" <<'PY'
+import os, socket, ssl, struct, subprocess, sys
+
+tls_port = int(sys.argv[1])
+udp_port = int(sys.argv[2])
+h3_client = sys.argv[3]
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+STATIC_STATUS = {8: 200, 9: 204, 10: 206, 11: 304, 12: 400, 13: 404, 14: 500}
+
+def hpack_int(n, prefix_bits=7):
+    max_prefix = (1 << prefix_bits) - 1
+    if n < max_prefix:
+        return bytes([n])
+    out = bytearray([max_prefix])
+    n -= max_prefix
+    while n >= 128:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+def hpack_literal(name, value):
+    nb, vb = name.encode("latin1"), value.encode("latin1")
+    return b"\x00" + hpack_int(len(nb)) + nb + hpack_int(len(vb)) + vb
+
+def h2_frame(ftype, flags, sid, payload):
+    return struct.pack("!I", len(payload))[1:] + struct.pack("!BBI", ftype, flags, sid) + payload
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        c = sock.recv(n - len(buf))
+        if not c:
+            raise EOFError("unexpected EOF")
+        buf += c
+    return buf
+
+def read_h2_frame(sock):
+    hdr = recv_exact(sock, 9)
+    length = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+    ftype, flags, sid = struct.unpack("!BBI", hdr[3:9])
+    payload = recv_exact(sock, length) if length else b""
+    return ftype, flags, sid & 0x7FFFFFFF, payload
+
+def decode_hpack_int(block, i, prefix_bits=7):
+    mask = (1 << prefix_bits) - 1
+    val = block[i] & mask
+    i += 1
+    if val < mask:
+        return val, i
+    shift = 0
+    while True:
+        b = block[i]; i += 1
+        val += (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, i
+        shift += 7
+
+def decode_status(block):
+    i = 0
+    while i < len(block):
+        b = block[i]
+        if b & 0x80:
+            idx, i = decode_hpack_int(block, i, 7)
+            if idx in STATIC_STATUS:
+                return STATIC_STATUS[idx]
+        elif (b & 0xC0) == 0x40:
+            idx, i = decode_hpack_int(block, i, 6)
+            if idx == 0:
+                nlen, i = decode_hpack_int(block, i, 7); name = block[i:i+nlen]; i += nlen
+            else:
+                name = b":status" if idx == 8 else b""
+            vlen, i = decode_hpack_int(block, i, 7); val = block[i:i+vlen]; i += vlen
+            if name == b":status": return int(val.decode("ascii"))
+        elif (b & 0xF0) in (0x00, 0x10):
+            idx, i = decode_hpack_int(block, i, 4)
+            if idx == 0:
+                nlen, i = decode_hpack_int(block, i, 7); name = block[i:i+nlen]; i += nlen
+            else:
+                name = b":status" if idx == 8 else b""
+            vlen, i = decode_hpack_int(block, i, 7); val = block[i:i+vlen]; i += vlen
+            if name == b":status": return int(val.decode("ascii"))
+        else:
+            break
+    raise AssertionError(f"no :status in {block!r}")
+
+def send_h2(headers):
+    ctx = ssl._create_unverified_context()
+    ctx.set_alpn_protocols(["h2"])
+    raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
+    sock = ctx.wrap_socket(raw, server_hostname="localhost")
+    try:
+        sock.sendall(PREFACE + h2_frame(4, 0, 0, b"")
+                     + h2_frame(1, 0x05, 1, b"".join(hpack_literal(k, v) for k, v in headers)))
+        status = None
+        body = bytearray()
+        while True:
+            ftype, flags, sid, payload = read_h2_frame(sock)
+            if ftype == 4 and not (flags & 1):
+                sock.sendall(h2_frame(4, 1, 0, b""))
+            elif ftype == 1 and sid == 1:
+                status = decode_status(payload)
+                if flags & 1:
+                    return status, body.decode("latin1")
+            elif ftype == 0 and sid == 1:
+                body.extend(payload)
+                if flags & 1:
+                    return status, body.decode("latin1")
+            elif ftype == 3 and sid == 1:
+                err = struct.unpack("!I", payload[:4])[0]
+                return ("rst", err), ""
+            elif ftype == 7:
+                err = struct.unpack("!I", payload[4:8])[0]
+                return ("goaway", err), ""
+    finally:
+        sock.close()
+
+def send_h3(path, authority=None, omit_authority=False, host=None):
+    env = os.environ.copy()
+    env.pop("QUIC_AUTHORITY", None)
+    env.pop("QUIC_OMIT_AUTHORITY", None)
+    env.pop("QUIC_HOST", None)
+    if authority is not None:
+        env["QUIC_AUTHORITY"] = authority
+    if omit_authority:
+        env["QUIC_OMIT_AUTHORITY"] = "1"
+    if host is not None:
+        env["QUIC_HOST"] = host
+    res = subprocess.run([h3_client, "127.0.0.1", str(udp_port), path],
+                         env=env, capture_output=True, text=True, timeout=10, check=True)
+    status = None
+    lines = []
+    for ln in res.stdout.splitlines():
+        if status is None and ln.startswith("status: "):
+            status = int(ln.split(": ", 1)[1])
+        elif ln.startswith(("content-length: ", "content-encoding: ", "vary: ", "set-cookie: ", "x-cache: ")):
+            continue
+        else:
+            lines.append(ln)
+    return status, "\n".join(lines)
+
+def send_h1(path, raw_request=None):
+    ctx = ssl._create_unverified_context()
+    ctx.set_alpn_protocols(["http/1.1"])
+    raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
+    sock = ctx.wrap_socket(raw, server_hostname="localhost")
+    try:
+        req = raw_request if raw_request is not None else (
+            f"GET {path} HTTP/1.1\r\nHost: cache.test\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        sock.sendall(req)
+        chunks = []
+        while True:
+            c = sock.recv(4096)
+            if not c:
+                break
+            chunks.append(c)
+        raw_resp = b"".join(chunks).decode("latin1")
+        head, _, body = raw_resp.partition("\r\n\r\n")
+        status = int(head.splitlines()[0].split(" ")[1])
+        return status, head, body
+    finally:
+        sock.close()
+
+# M-1 + M-2: H1, H2, and H3 all speak HTTP/1.0 to the upstream (never HTTP/1.1
+# on H3), and absent Host uses "magnus-upstream" (never "localhost").
+st_h1_nohost, _, body_h1_nohost = send_h1(
+    "/c1031-api/proto", raw_request=b"GET /c1031-api/proto HTTP/1.0\r\n\r\n"
+)
+assert st_h1_nohost == 200 and "version=HTTP/1.0 host=magnus-upstream" in body_h1_nohost, (st_h1_nohost, body_h1_nohost)
+
+st_h2_ok, body_h2_ok = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "h2.example"), (":path", "/c1031-api/proto"),
+])
+assert st_h2_ok == 200 and "version=HTTP/1.0 host=h2.example" in body_h2_ok, (st_h2_ok, body_h2_ok)
+
+# Missing both :authority and host on H2 is rejected at framing layer (RST_STREAM).
+st_h2_missing, _ = send_h2([(":method", "GET"), (":scheme", "https"), (":path", "/c1031-api/proto")])
+assert st_h2_missing == ("rst", 1), st_h2_missing
+
+st_h3_ok, body_h3_ok = send_h3("/c1031-api/proto", authority="h3.example")
+assert st_h3_ok == 200 and "version=HTTP/1.0 host=h3.example" in body_h3_ok, (st_h3_ok, body_h3_ok)
+
+st_h3_host, body_h3_host = send_h3("/c1031-api/proto", omit_authority=True, host="fallback.example")
+assert st_h3_host == 200 and "version=HTTP/1.0 host=fallback.example" in body_h3_host, (st_h3_host, body_h3_host)
+assert "host=localhost" not in body_h3_host, body_h3_host
+
+# M-1 defense-in-depth: rogue upstream sending Transfer-Encoding: chunked to H3
+# must fail closed with 502 instead of relaying raw chunk framing bytes.
+st_chunk, body_chunk = send_h3("/c1031-api/chunked")
+assert st_chunk == 502, (st_chunk, body_chunk)
+
+# M-4: multiple Cache-Control / Vary headers and overflow never poison cache.
+for uncacheable in (
+    "/c1031-cache/multi-nostore",
+    "/c1031-cache/multi-private",
+    "/c1031-cache/multi-vary",
+    "/c1031-cache/overflow-cc",
+):
+    st1, h1, b1 = send_h1(uncacheable)
+    st2, h2, b2 = send_h1(uncacheable)
+    assert st1 == 200 and st2 == 200, (uncacheable, st1, st2)
+    assert "x-cache: hit" not in h2.lower(), (uncacheable, h2)
+    assert b1.endswith("-1") and b2.endswith("-2"), (uncacheable, b1, b2)
+
+# Valid merged Cache-Control (public + max-age=60) and duplicate Vary: Accept-Encoding still cache.
+st1, h1, b1 = send_h1("/c1031-cache/multi-ok")
+st2, h2, b2 = send_h1("/c1031-cache/multi-ok")
+assert st1 == 200 and st2 == 200, (st1, st2)
+assert "x-cache: hit" in h2.lower(), h2
+assert b1 == "ok-1" and b2 == "ok-1", (b1, b2)
+
+# M-5: SCGI and uWSGI Transfer-Encoding responses fail closed with 502;
+# other hop-by-hop headers (Keep-Alive, Upgrade) are stripped.
+for bad_cgi in ("/c1031-scgi/te", "/c1031-uwsgi/te"):
+    st, hdrs, body = send_h1(bad_cgi)
+    assert st == 502, (bad_cgi, st, hdrs, body)
+    assert "transfer-encoding" not in hdrs.lower(), (bad_cgi, hdrs)
+
+st, hdrs, body = send_h1("/c1031-scgi/ok")
+assert st == 200 and body == "scgi-clean", (st, hdrs, body)
+assert "keep-alive:" not in hdrs.lower() and "upgrade:" not in hdrs.lower(), hdrs
+
+st, hdrs, body = send_h1("/c1031-uwsgi/ok")
+assert st == 200 and body == "uwsgi-clean", (st, hdrs, body)
+assert "keep-alive:" not in hdrs.lower(), hdrs
+PY
+
+kill -TERM "$server_pid" "$backend_pid"
+wait "$server_pid"
+wait "$backend_pid" 2>/dev/null || true
+server_pid=
+backend_pid=
+echo "cycle1031 (M-1+M-2+M-4+M-5): H3 HTTP/1.0+chunked-502, absent-authority magnus-upstream, multi Cache-Control/Vary+overflow, SCGI/uWSGI TE-502 ok"

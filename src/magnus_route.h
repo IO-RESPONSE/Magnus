@@ -171,7 +171,27 @@ bool magnus_route_parse_cidr(const char *text, struct in_addr *network,
  * for MAGNUS_ROUTE_MATCH_SOURCE_CIDR. HOST/METHOD/HEADER/HEADER_PREFIX/
  * COOKIE values are compared case-insensitively (HTTP header/method
  * conventions); PATH_PREFIX and QUERY are compared case-sensitively (paths
- * and query values are conventionally case-sensitive). */
+ * and query values are conventionally case-sensitive).
+ *
+ * PATH_PREFIX compares the *normalized* request target against the
+ * normalized prefix -- percent-decoded, duplicate '/' merged, "."/".."
+ * resolved (magnus_http_normalize_target(), src/magnus_http.h) -- so a
+ * route (an `action=deny` above all) cannot be bypassed by sending an
+ * equivalent-but-differently-spelled path that the upstream or
+ * application framework resolves back to the protected one.
+ *
+ * HEADER/HEADER_PREFIX evaluate *every* occurrence of the named field
+ * (magnus_http_header_next()) and hold if any one of them satisfies the
+ * condition; COOKIE evaluates the request's combined cookie value, every
+ * `Cookie:` field joined at full length. Both are cycle1031 H-2: matching
+ * only the first occurrence's first 191 bytes made a condition --
+ * `header:x-admin=1; action=deny` being the shape that matters -- evadable
+ * by simply sending the field a second time, or splitting a cookie across
+ * two fields, since everything downstream of the matcher combines them.
+ * An exact HEADER comparison additionally refuses to match a value that
+ * had to be truncated into its 191-byte slot (magnus_http_header_t::
+ * value_truncated), so a 191-byte condition cannot be satisfied by the
+ * first 191 bytes of a longer value. */
 bool magnus_route_matches(const magnus_route_t *route,
                           const magnus_http_request_t *request,
                           struct in_addr client_ip);

@@ -42,6 +42,24 @@ magnus_uwsgi_encode_var(const char *name, const char *value,
     return total;
 }
 
+/* Cycle 1031 M-5: hop-by-hop headers a uWSGI application must never
+ * inject onto the gateway's HTTP/1.1 response (RFC 9110 7.6.1).
+ * Transfer-Encoding fails closed (-1 -> 502) below, matching
+ * magnus_fastcgi_translate_headers(). */
+static bool
+magnus_uwsgi_is_hop_by_hop(const char *name)
+{
+    static const char *const headers[] = {
+        "connection", "keep-alive", "proxy-authenticate",
+        "proxy-authorization", "proxy-connection", "te", "trailer",
+        "trailers", "upgrade", NULL
+    };
+    for (size_t i = 0; headers[i] != NULL; i++) {
+        if (strcasecmp(name, headers[i]) == 0) return true;
+    }
+    return false;
+}
+
 int
 magnus_uwsgi_translate_headers(const char *header_text,
                                size_t header_text_length,
@@ -51,7 +69,7 @@ magnus_uwsgi_translate_headers(const char *header_text,
                                unsigned *out_status)
 {
     char scratch[8192];
-    char *saveptr = NULL;
+    magnus_http_header_lines_t lines;
     char *line;
     unsigned status = 200;
     char reason[64] = "OK";
@@ -109,8 +127,16 @@ magnus_uwsgi_translate_headers(const char *header_text,
     if (written < 0 || (size_t) written >= out_capacity) return -1;
     total = (size_t) written;
 
-    for (line = strtok_r(scratch, "\r\n", &saveptr); line != NULL;
-         line = strtok_r(NULL, "\r\n", &saveptr)) {
+    /* Cycle 2040, vulnerability 1-3: the same strtok_r(scratch,
+     * "\r\n", ...) response-header-injection laundering
+     * magnus_fastcgi_translate_headers() documents in full -- a bare LF
+     * (or CR) inside an upstream value used to be promoted to a field
+     * boundary and re-emitted as a proper CRLF-terminated header. A
+     * bare LF remains a valid terminator for this CGI-family gateway,
+     * consumed exactly once; a bare CR fails the response closed. */
+    magnus_http_header_lines_init(&lines, scratch, header_text_length, true);
+    for (line = magnus_http_header_lines_next(&lines); line != NULL;
+         line = magnus_http_header_lines_next(&lines)) {
         char *colon;
         size_t name_length;
         char name[64];
@@ -126,14 +152,19 @@ magnus_uwsgi_translate_headers(const char *header_text,
         if (name_length == 0 || name_length >= sizeof(name)) continue;
         memcpy(name, line, name_length);
         name[name_length] = '\0';
+        for (size_t i = 0; i < name_length; i++) {
+            if (name[i] == ' ' || name[i] == '\t') return -1;
+        }
+        if (strcasecmp(name, "transfer-encoding") == 0) return -1;
         if (strcasecmp(name, "content-length") == 0
-            || strcasecmp(name, "connection") == 0
-            || strcasecmp(name, "status") == 0)
+            || strcasecmp(name, "status") == 0
+            || magnus_uwsgi_is_hop_by_hop(name))
             continue;
         written = snprintf(out + total, out_capacity - total, "%s\r\n", line);
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
+    if (magnus_http_header_lines_malformed(&lines)) return -1;
 
     written = snprintf(out + total, out_capacity - total,
                        "Content-Length: %zu\r\nConnection: %s\r\n"

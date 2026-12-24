@@ -232,6 +232,122 @@ main(void)
                                                  &status) == -1);
     }
 
+    /* Cycle 2040, vulnerability 1-3: this translator split its header
+     * block with strtok_r(scratch, "\r\n", ...) too, so CR and LF each
+     * acted as an independent delimiter and runs of them collapsed. A
+     * bare LF stays a legitimate terminator here -- RFC 3875 4.1 defines
+     * CGI response headers in terms of NL, and magnus_fastcgi_find_body()
+     * already honors an "\n\n" block terminator -- but it is consumed as
+     * the terminator exactly once, and a bare CR (never a line ending in
+     * any spec) now fails the response closed instead of being promoted
+     * to a field boundary and re-emitted as a properly CRLF-terminated
+     * header of its own. */
+    {
+        char out[1024];
+        unsigned status = 0;
+
+        /* An LF-only header block still translates, field for field. */
+        const char *lf_only = "Status: 200 OK\nContent-Type: text/html\n"
+                              "X-App: yes";
+        int n = magnus_fastcgi_translate_headers(lf_only, strlen(lf_only), 5,
+                                                  false, NULL,
+                                                  "magnus-fastcgi/0.1", out,
+                                                  sizeof(out), &status);
+        assert(n > 0);
+        assert(status == 200);
+        assert(strstr(out, "Content-Type: text/html\r\n") != NULL);
+        assert(strstr(out, "X-App: yes\r\n") != NULL);
+
+        /* A bare CR inside a value is rejected outright -- it must never
+         * become "Set-Cookie: session=attacker" on the wire. */
+        {
+            const char *cr_injected =
+                "Content-Type: text/html\nX-Echo: a\r"
+                "Set-Cookie: session=attacker\n";
+            out[0] = '\0';
+            assert(magnus_fastcgi_translate_headers(cr_injected,
+                strlen(cr_injected), 5, false, NULL, "magnus-fastcgi/0.1",
+                out, sizeof(out), &status) == -1);
+            assert(strstr(out, "session=attacker") == NULL);
+        }
+
+        /* Every line this translator emits is CRLF-terminated with no
+         * stray CR or LF left inside any value: scan the whole output for
+         * a CR that is not immediately followed by LF, and for an LF that
+         * is not immediately preceded by CR. */
+        {
+            const char *mixed = "Status: 200 OK\r\nContent-Type: text/html\n"
+                                "X-App: yes\n";
+            size_t index;
+            n = magnus_fastcgi_translate_headers(mixed, strlen(mixed), 5,
+                                                  false, NULL,
+                                                  "magnus-fastcgi/0.1", out,
+                                                  sizeof(out), &status);
+            assert(n > 0);
+            for (index = 0; index < (size_t) n; index++) {
+                if (out[index] == '\r')
+                    assert(index + 1 < (size_t) n && out[index + 1] == '\n');
+                if (out[index] == '\n')
+                    assert(index > 0 && out[index - 1] == '\r');
+            }
+        }
+    }
+
+    /* Cycle 1031 M-5: FastCGI/SCGI response translator must reject
+     * Transfer-Encoding (fail-closed -> 502) to prevent CL+TE response
+     * smuggling or silent chunked-body corruption, and strip other
+     * RFC 9110 7.6.1 hop-by-hop headers. */
+    {
+        char out[1024];
+        unsigned status = 0;
+        const char *te_hdrs[] = {
+            "Status: 200 OK\r\nTransfer-Encoding: chunked\r\n"
+            "Content-Type: text/plain\r\n",
+            "Content-Type: text/plain\n transfer-encoding: chunked\n",
+            "Content-Type: text/plain\r\nTransfer-Encoding : chunked\r\n",
+            "Content-Type: text/plain\r\ntransfer-encoding: gzip, chunked\r\n",
+            NULL
+        };
+        for (size_t i = 0; te_hdrs[i] != NULL; i++) {
+            out[0] = '\0';
+            assert(magnus_fastcgi_translate_headers(te_hdrs[i],
+                strlen(te_hdrs[i]), 5, false, NULL, "magnus-fastcgi/0.1",
+                out, sizeof(out), &status) == -1);
+            assert(strstr(out, "Transfer-Encoding") == NULL);
+            assert(strstr(out, "transfer-encoding") == NULL);
+            /* Same translator serves SCGI too. */
+            out[0] = '\0';
+            assert(magnus_fastcgi_translate_headers(te_hdrs[i],
+                strlen(te_hdrs[i]), 5, false, NULL, "magnus-scgi/0.1",
+                out, sizeof(out), &status) == -1);
+        }
+
+        /* Non-TE hop-by-hop headers are stripped without failing. */
+        {
+            const char *hop =
+                "Status: 200 OK\r\n"
+                "Content-Type: text/plain\r\n"
+                "Keep-Alive: timeout=5\r\n"
+                "Upgrade: websocket\r\n"
+                "TE: trailers\r\n"
+                "Trailer: X-Sum\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "X-App: preserved\r\n";
+            int n = magnus_fastcgi_translate_headers(hop, strlen(hop), 5,
+                                                     false, NULL,
+                                                     "magnus-fastcgi/0.1", out,
+                                                     sizeof(out), &status);
+            assert(n > 0);
+            assert(strstr(out, "Keep-Alive") == NULL);
+            assert(strstr(out, "Upgrade") == NULL);
+            assert(strstr(out, "TE:") == NULL);
+            assert(strstr(out, "Trailer:") == NULL);
+            assert(strstr(out, "Proxy-Connection") == NULL);
+            assert(strstr(out, "X-App: preserved\r\n") != NULL);
+            assert(strstr(out, "Content-Length: 5\r\n") != NULL);
+        }
+    }
+
     printf("test-fastcgi: ok\n");
     return 0;
 }

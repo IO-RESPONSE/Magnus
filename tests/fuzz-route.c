@@ -170,6 +170,11 @@ main(void)
             strcpy(request.headers[0].name, "Cookie");
             memcpy(request.headers[0].value, cookie_value, copy_length);
             request.headers[0].value[copy_length] = '\0';
+            /* Cycle1031 H-2: `cookie:` matching reads the combined
+             * buffer, so the fuzzed cookie has to reach it. */
+            (void) magnus_http_collect_field(&request, "cookie", 6,
+                                             request.headers[0].value,
+                                             copy_length);
             strcpy(request.headers[1].name, "X-Debug");
             strcpy(request.headers[1].value,
                   (magnus_fuzz_rand() % 2) == 0 ? "1" : "0");

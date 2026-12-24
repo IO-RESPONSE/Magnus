@@ -22,10 +22,14 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -41,23 +45,26 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Every Unix-domain endpoint magnusd binds or names must fit
+ * sockaddr_un.sun_path, which is far tighter (108 bytes on Linux) than
+ * the MAGNUS_CONFIG_PATH_MAX (256) buffers the operator-supplied paths
+ * live in. Derived from the struct itself so the bound is never a
+ * hardcoded 108 scattered across the file (cycle0431 H-1). */
+#define MAGNUSD_SUN_PATH_MAX (sizeof(((struct sockaddr_un *) 0)->sun_path))
+
 #define MAGNUSD_STARTUP_HEALTH_TIMEOUT_MS 5000
 #define MAGNUSD_RELOAD_HEALTH_TIMEOUT_MS 5000
 #define MAGNUSD_HEALTH_POLL_INTERVAL_MS 200
 #define MAGNUSD_POLL_TIMEOUT_MS 2000
+#define MAGNUSD_OLD_WORKER_HEALTH_RETRIES 3
+#define MAGNUSD_OLD_WORKER_HEALTH_TIMEOUT_MS 3000
+#define MAGNUSD_OLD_WORKER_HEALTH_RETRY_DELAY_MS 200
 
 static char magnusd_config_path[MAGNUS_CONFIG_PATH_MAX];
 static char magnusd_rollback_path[MAGNUS_CONFIG_PATH_MAX];
 static char magnusd_magnus_binary[MAGNUS_CONFIG_PATH_MAX];
 static char magnusd_socket_path[MAGNUS_CONFIG_PATH_MAX];
-/* Roadmap 5e-1 (zero-downtime binary upgrade): derived once, at
- * startup, from magnusd_socket_path -- passed to *every* child
- * magnusd_spawn_child() ever spawns (via --upgrade-socket) so a
- * running instance is always ready to hand its listener fd off to a
- * successor, and reused as the --inherit-fd source when
- * magnusd_upgrade() spawns that successor. See src/magnus.c's own
- * magnus_upgrade_listener/magnus_upgrade_receive_listener() doc
- * comments for the actual handoff mechanism this path is used for. */
+/* Each worker appends its PID so retries cannot overwrite the serving endpoint. */
 static char magnusd_upgrade_socket_path[MAGNUS_CONFIG_PATH_MAX];
 static char magnusd_audit_log_path[MAGNUS_CONFIG_PATH_MAX];
 static pid_t magnusd_child_pid = -1;
@@ -108,6 +115,8 @@ static char magnusd_self_path[MAGNUS_CONFIG_PATH_MAX];
 #define MAGNUSD_CELL_RSS_HARD_KB (14 * 1024)
 #define MAGNUSD_CELL_RSS_KILL_KB (16 * 1024)
 static unsigned magnusd_port;
+static enum { RUNNING, DRAINING, DRAINED } state;
+static magnus_config_t active;
 /* `--reuseport on|off` (default off): forwarded verbatim to every magnus
  * child this instance spawns, as that child's own `--reuseport` flag --
  * see src/magnus.c's magnus_reuseport doc comment for what it actually
@@ -208,7 +217,10 @@ magnusd_write_file_atomic(const char *path, const char *content)
         unlink(tmp_path);
         return false;
     }
-    fclose(file);
+    if (fclose(file)) {
+        unlink(tmp_path);
+        return false;
+    }
     if (rename(tmp_path, path) != 0) {
         unlink(tmp_path);
         return false;
@@ -216,37 +228,300 @@ magnusd_write_file_atomic(const char *path, const char *content)
     return true;
 }
 
-static bool
-magnusd_check_health(unsigned port, int timeout_ms)
-{
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in address = {0};
-    struct timeval timeout;
-    static const char request[] =
-        "GET /healthz HTTP/1.0\r\nHost: magnusd\r\nConnection: close\r\n\r\n";
-    char response[64];
-    ssize_t received;
-    bool ok = false;
+static long long magnusd_health_now_ms(void);
 
-    if (fd < 0) return false;
-    timeout.tv_sec = timeout_ms / 1000;
-    timeout.tv_usec = (timeout_ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    address.sin_family = AF_INET;
-    address.sin_port = htons((uint16_t) port);
-    inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
-    if (connect(fd, (struct sockaddr *) &address, sizeof(address)) == 0
-        && send(fd, request, strlen(request), MSG_NOSIGNAL) > 0) {
-        received = recv(fd, response, sizeof(response) - 1, 0);
-        if (received > 0) {
-            response[received] = '\0';
-            ok = strncmp(response, "HTTP/1.1 200", 12) == 0
-                || strncmp(response, "HTTP/1.0 200", 12) == 0;
+static bool
+wait_io(int fd, short events, long long deadline)
+{
+    struct pollfd p = { .fd = fd, .events = events };
+    for (;;) {
+        long long left = deadline - magnusd_health_now_ms();
+        if (left <= 0) return false;
+        int n = poll(&p, 1, (int)left);
+        if (n >= 0 || errno != EINTR) return n > 0;
+    }
+}
+
+static bool
+magnusd_check_health_on_fd(const magnus_config_t *cfg, int fd, long long end)
+{
+    static const char request[] =
+        "GET /healthz HTTP/1.1\r\nHost: magnusd\r\nConnection: close\r\n\r\n";
+    char line[512];
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = NULL;
+    X509 *leaf = NULL;
+    bool ok = false, handshake = cfg->has_tls;
+    size_t sent = 0, used = 0;
+
+    if (handshake) {
+        FILE *file = fopen(cfg->tls_cert, "r");
+        if (!file) goto done;
+        leaf = PEM_read_X509(file, NULL, NULL, NULL);
+        fclose(file);
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!leaf || !ctx || !(ssl = SSL_new(ctx)) || !SSL_set_fd(ssl, fd)
+            || SSL_set_alpn_protos(ssl, (const unsigned char *)"\x08http/1.1", 9))
+            goto done;
+    }
+    while (used < sizeof(line) && magnusd_health_now_ms() < end) {
+        bool writing = sent < sizeof(request)-1;
+        int n;
+        ERR_clear_error();
+        errno = 0;
+        if (handshake) n = SSL_connect(ssl);
+        else if (writing) {
+            int left = (int)(sizeof(request)-1-sent);
+            n = ssl ? SSL_write(ssl, request+sent, left)
+                    : (int)send(fd, request+sent, left, MSG_NOSIGNAL);
+        } else {
+            n = ssl ? SSL_read(ssl, line+used, 1) : (int)recv(fd, line+used, 1, 0);
+        }
+        if (n <= 0) {
+            short event = writing ? POLLOUT : POLLIN;
+            if (errno == EINTR) continue;
+            if (ssl) {
+                int e = SSL_get_error(ssl, n);
+                if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) break;
+                event = e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+            } else if (!n || errno != EAGAIN) break;
+            if (!wait_io(fd, event, end)) break;
+        } else if (handshake) {
+            X509 *peer = SSL_get_peer_certificate(ssl);
+            bool match = peer && X509_cmp(peer, leaf) == 0;
+            X509_free(peer);
+            if (!match) break;
+            handshake = false;
+        } else if (writing) sent += (size_t)n;
+        else if (line[used++] == '\n') {
+            ok = used >= 14 && line[used-2] == '\r' &&
+                (used == 14 || line[12] == ' ') &&
+                (!memcmp(line, "HTTP/1.1 200", 12) || !memcmp(line, "HTTP/1.0 200", 12));
+            break;
         }
     }
+done:
+    X509_free(leaf);
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
     close(fd);
     return ok;
+}
+
+static bool
+magnusd_check_health(const magnus_config_t *cfg, unsigned port, int timeout_ms)
+{
+    long long end = magnusd_health_now_ms() + timeout_ms;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port),
+                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int error;
+    socklen_t len = sizeof(error);
+    if (fd < 0) return false;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
+        ((errno != EINPROGRESS && errno != EINTR) || !wait_io(fd, POLLOUT, end)
+         || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)) {
+        close(fd);
+        return false;
+    }
+    return magnusd_check_health_on_fd(cfg, fd, end);
+}
+
+/* Health probe against a replacement candidate's 0700+SO_PEERCRED Unix
+ * gate socket (cycle2031 F-10): verifies server peer credentials match
+ * our own UID and the spawned candidate PID before running the HTTP/TLS
+ * /healthz probe. */
+static bool
+magnusd_check_health_unix(const magnus_config_t *cfg, const char *socket_path,
+                          pid_t expected_pid, int timeout_ms)
+{
+    long long end = magnusd_health_now_ms() + timeout_ms;
+    struct sockaddr_un addr = {0};
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
+    int error;
+    socklen_t len = sizeof(error);
+    int fd;
+
+    if (socket_path == NULL || strlen(socket_path) >= sizeof(addr.sun_path))
+        return false;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, socket_path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
+        ((errno != EINPROGRESS && errno != EINTR && errno != EAGAIN)
+         || !wait_io(fd, POLLOUT, end)
+         || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)) {
+        close(fd);
+        return false;
+    }
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
+        || cred_len != sizeof(cred)
+        || cred.uid != geteuid()
+        || (expected_pid > 0 && cred.pid != expected_pid)) {
+        close(fd);
+        return false;
+    }
+    return magnusd_check_health_on_fd(cfg, fd, end);
+}
+
+/* True when "<base><infix><pid>" still fits sun_path for *any* pid the
+ * "%d" conversion could produce. magnusd rejects an over-long --socket
+ * at startup (see main()), so a false here means a path changed under
+ * us; callers use it to fail before forking a doomed child rather than
+ * after (cycle0431 H-1). */
+static bool
+magnusd_pid_endpoint_fits(const char *base, const char *infix)
+{
+    char probe[MAGNUSD_SUN_PATH_MAX];
+    int n = snprintf(probe, sizeof(probe), "%s%s%d", base, infix, INT_MAX);
+    return n > 0 && n < (int) sizeof(probe);
+}
+
+static void
+remove_endpoint(pid_t pid)
+{
+    char path[MAGNUSD_SUN_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s.%d", magnusd_upgrade_socket_path, (int)pid);
+    if (n > 0 && n < (int)sizeof(path)) unlink(path);
+}
+
+static void
+remove_gate_endpoint(pid_t pid)
+{
+    char path[MAGNUSD_SUN_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s.gate.%d", magnusd_socket_path, (int)pid);
+    if (n > 0 && n < (int)sizeof(path)) unlink(path);
+}
+
+/* Basename of a path, without copying it and without the two mutually
+ * incompatible basename(3) prototypes. "a/b" -> "b", "b" -> "b",
+ * "a/" -> "" (never a path magnusd derives). */
+static const char *
+magnusd_path_basename(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash != NULL ? slash + 1 : path;
+}
+
+/* Parses the "<pid>" tail of a pid-suffixed endpoint name. Deliberately
+ * stricter than strtol(): only a non-empty run of ASCII digits naming a
+ * positive pid that fits an int is accepted, so ".gate.old",
+ * ".gate.1.bak", ".gate.-1", ".gate. 7" and ".gate." itself are all
+ * rejected -- none of them is a name magnusd ever created, and the
+ * sweep must never guess at a file it did not write. */
+static bool
+magnusd_parse_pid_suffix(const char *suffix, pid_t *out_pid)
+{
+    long long value = 0;
+    if (suffix[0] == '\0') return false;
+    for (const char *c = suffix; *c != '\0'; c++) {
+        if (!isdigit((unsigned char) *c)) return false;
+        value = value * 10 + (*c - '0');
+        if (value > INT_MAX) return false;
+    }
+    if (value <= 0) return false;
+    *out_pid = (pid_t) value;
+    return true;
+}
+
+/* cycle0631 M-1: reclaim pid-suffixed endpoints left behind by a magnusd
+ * that died without unlinking them.
+ *
+ * remove_gate_endpoint()/remove_endpoint() each name exactly one pid, so
+ * they only ever run while this magnusd is alive and knows that pid. A
+ * magnusd killed with SIGKILL (OOM killer, `kill -9`, a container stop
+ * that skips SIGTERM, a power cut) runs neither, and the inodes it bound
+ * -- "<socket>.gate.<pid>" for a rolling replacement, "<upgrade>.<pid>"
+ * for a worker handoff -- survive forever: no later generation ever
+ * names them again, because every later generation has a different pid.
+ * Nothing swept them at startup either, so the control-socket directory
+ * accumulated dead sockets for the life of the machine.
+ *
+ * This sweeps them once, at startup, and unlinks an entry only when all
+ * four of these hold:
+ *   1. its name starts with one of the two pid-suffixed prefixes derived
+ *      from *this* instance's control socket -- never the control socket
+ *      itself, never "<socket>.log"/".dns"/".health", never an unrelated
+ *      operator file that merely shares the directory;
+ *   2. everything after that prefix is a plain decimal pid
+ *      (magnusd_parse_pid_suffix() above);
+ *   3. lstat() says the entry really is a socket owned by our own euid
+ *      -- a regular file at such a name, or another user's inode at a
+ *      shared/misconfigured path, is left strictly alone, matching the
+ *      rule magnusd_create_socket() and magnus_cell_listen() already
+ *      follow for the control socket itself;
+ *   4. kill(pid, 0) fails with ESRCH, i.e. that pid is provably gone. A
+ *      live pid is never touched -- that is a concurrently running
+ *      magnusd's child, whose endpoint is in active use -- and neither
+ *      is EPERM, which means the process exists but belongs to someone
+ *      else.
+ *
+ * Errors are silent by design: an unreadable or not-yet-created socket
+ * directory simply means there is nothing to sweep, and magnusd's own
+ * bind() later reports anything that actually blocks startup. Worth
+ * noting one case this deliberately does not handle: if the OS has
+ * recycled a dead generation's pid onto an unrelated live process, the
+ * stale socket survives this sweep (check 4 sees a live pid). That is
+ * the safe direction to err -- the alternative is unlinking an endpoint
+ * a running process owns. */
+static void
+magnusd_sweep_stale_pid_endpoints(void)
+{
+    char directory[MAGNUS_CONFIG_PATH_MAX];
+    char prefix[2][MAGNUS_CONFIG_PATH_MAX];
+    const char *slash;
+    DIR *handle;
+    struct dirent *entry;
+    uid_t self = geteuid();
+
+    if (magnusd_socket_path[0] == '\0') return;
+    slash = strrchr(magnusd_socket_path, '/');
+    if (slash == NULL) {
+        strcpy(directory, ".");
+    } else {
+        size_t length = (size_t) (slash - magnusd_socket_path);
+        if (length == 0) length = 1; /* "/magnusd.sock" lives in "/" */
+        if (length >= sizeof(directory)) return;
+        memcpy(directory, magnusd_socket_path, length);
+        directory[length] = '\0';
+    }
+    /* Both prefixes are basenames: magnusd_upgrade_socket_path is
+     * "<socket>.upgrade", so both endpoint families live in the one
+     * directory derived above. */
+    if (snprintf(prefix[0], sizeof(prefix[0]), "%s.gate.",
+                 magnusd_path_basename(magnusd_socket_path))
+            >= (int) sizeof(prefix[0])
+        || snprintf(prefix[1], sizeof(prefix[1]), "%s.",
+                    magnusd_path_basename(magnusd_upgrade_socket_path))
+            >= (int) sizeof(prefix[1]))
+        return;
+
+    handle = opendir(directory);
+    if (handle == NULL) return;
+    while ((entry = readdir(handle)) != NULL) {
+        for (size_t i = 0; i < sizeof(prefix) / sizeof(prefix[0]); i++) {
+            size_t length = strlen(prefix[i]);
+            char path[MAGNUS_CONFIG_PATH_MAX + 256];
+            struct stat info;
+            pid_t pid;
+            if (strncmp(entry->d_name, prefix[i], length) != 0) continue;
+            if (!magnusd_parse_pid_suffix(entry->d_name + length, &pid)) break;
+            if (snprintf(path, sizeof(path), "%s/%s", directory,
+                         entry->d_name) >= (int) sizeof(path))
+                break;
+            if (lstat(path, &info) != 0 || !S_ISSOCK(info.st_mode)
+                || info.st_uid != self)
+                break;
+            if (kill(pid, 0) == 0 || errno != ESRCH) break;
+            if (unlink(path) == 0)
+                fprintf(stderr, "magnusd: swept stale endpoint %s "
+                                "(pid %d is gone)\n", path, (int) pid);
+            break;
+        }
+    }
+    closedir(handle);
 }
 
 static bool
@@ -255,7 +530,8 @@ magnusd_child_alive(void)
     int status;
     pid_t result;
     if (magnusd_child_pid <= 0) return false;
-    result = waitpid(magnusd_child_pid, &status, WNOHANG);
+    do result = waitpid(magnusd_child_pid, &status, WNOHANG);
+    while (result < 0 && errno == EINTR);
     /* result == pid: reaped it just now, it exited. result < 0 (ECHILD in
      * particular): nothing to wait for -- most likely already reaped out
      * from under us, e.g. if SIGCHLD's disposition was inherited as
@@ -264,11 +540,53 @@ magnusd_child_alive(void)
      * status. Either way the child is gone; only a genuine "still
      * running" (result == 0) counts as alive. */
     if (result == magnusd_child_pid || result < 0) {
+        remove_endpoint(magnusd_child_pid);
+        remove_gate_endpoint(magnusd_child_pid);
+        if (state == DRAINING) state = DRAINED;
         magnusd_child_pid = -1;
         return false;
     }
     return true;
 }
+
+/* cycle0831 L-6: supervision used to stop dead for the whole of
+ * magnusd_wait_healthy() (up to MAGNUSD_STARTUP_HEALTH_TIMEOUT_MS) and
+ * the whole of magnusd_check_old_worker_health() (3 attempts x 3s plus
+ * 2 x 200ms of backoff, ~9.4s) -- precisely the windows in which a
+ * worker is being replaced or has just crashed, i.e. when a cell dying
+ * alongside it is most likely and least affordable: the log cell being
+ * down means dropped (counted) access-log bytes, the DNS cell being
+ * down freezes resolution, the health cell being down freezes active
+ * health. Both functions now run one supervision tick per sleep, which
+ * is what magnusd_supervise_cells_once() is for.
+ *
+ * Re-entrancy (why this is safe to call from inside those two):
+ *  - magnusd_supervise_cell() only ever waitpid()s *its own* cell pid
+ *    with WNOHANG; it never calls waitpid(-1), so it cannot consume
+ *    the magnus worker's exit status out from under
+ *    magnusd_child_alive(), which both callers depend on.
+ *  - It touches no state either caller reads: not magnusd_child_pid,
+ *    not `state`, not `active`, not the rollback/config snapshots --
+ *    only magnusd_{log,dns,health}_cell, which nothing in the
+ *    replacement path looks at.
+ *  - The fork() it may perform happens with no caller-owned transient
+ *    fd open: magnusd_check_health() closes its probe socket before
+ *    returning (magnusd_check_health_on_fd()'s `done:` label), and
+ *    replace_worker() has already run close(fd) at its `fail:` label
+ *    before magnusd_check_old_worker_health() is reached. Every
+ *    long-lived magnusd fd (control listener, upgrade listener, cell
+ *    heartbeat socketpairs) is O_CLOEXEC and the spawned cell exec()s
+ *    immediately, so nothing leaks into it either way.
+ *  - It is never called from a signal handler (magnusd's handler only
+ *    sets a sig_atomic_t flag), so there is no async re-entry at all.
+ *  - Respawns stay rate-limited to one per second per cell by the
+ *    existing last_spawn_ms backoff, so adding call sites cannot turn
+ *    a crash-looping cell into a fork storm however often these loops
+ *    iterate.
+ *  - It is a no-op before socket paths are assigned (the guard at the
+ *    top of magnusd_supervise_cell()), so a caller reached before
+ *    main() has derived them cannot spawn a cell on an empty path. */
+static void magnusd_supervise_cells_once(void);
 
 /* Polls magnusd_check_health() every MAGNUSD_HEALTH_POLL_INTERVAL_MS until
  * it succeeds or `total_timeout_ms` of *real* wall-clock time has elapsed.
@@ -287,37 +605,17 @@ magnusd_wait_healthy(int total_timeout_ms)
     clock_gettime(CLOCK_MONOTONIC, &started);
     for (;;) {
         if (!magnusd_child_alive()) return false;
-        if (magnusd_check_health(magnusd_port, MAGNUSD_HEALTH_POLL_INTERVAL_MS))
+        if (magnusd_check_health(&active, magnusd_port, MAGNUSD_HEALTH_POLL_INTERVAL_MS))
             return true;
         clock_gettime(CLOCK_MONOTONIC, &now);
         if ((now.tv_sec - started.tv_sec) * 1000
             + (now.tv_nsec - started.tv_nsec) / 1000000 >= total_timeout_ms)
             return false;
+        magnusd_supervise_cells_once(); /* cycle0831 L-6 */
         usleep((useconds_t) MAGNUSD_HEALTH_POLL_INTERVAL_MS * 1000);
     }
 }
 
-/* fd the child dup2()s its inherited ready-pipe write end to before
- * exec -- see magnus_ready_fd's own doc comment (src/magnus.c) for
- * what it signals and why. dup2()'s own POSIX guarantee that the
- * *resulting* descriptor never carries FD_CLOEXEC (regardless of
- * whether the source fd did) is what lets this survive the exec()
- * call right after it without any extra fcntl() dance. */
-#define MAGNUSD_CHILD_READY_FD 3
-
-/* Roadmap 5e-1: every spawned child always gets --upgrade-socket (see
- * that global's own doc comment) -- an ordinary reload/restart never
- * uses it for anything (nothing ever connects to it unless a real
- * UPGRADE later asks the child to hand its fd off), so this is a pure
- * capability grant with no behavior change for every other spawn
- * reason this function already serves. `binary` and `inherit_from`
- * let magnusd_upgrade() below reuse this same helper for its own,
- * different kind of spawn (a possibly-different binary path, and a
- * source to receive the listener fd from instead of binding fresh);
- * `ready_write_fd` (-1 for every ordinary caller) is the write end of
- * a pipe only magnusd_upgrade() creates -- see its own doc comment for
- * why an upgrade's own health confirmation needs this and plain
- * start/reload do not. */
 /* The log cell itself (magnusd --log-cell <path>): binds the Unix
  * SOCK_SEQPACKET socket magnus connects to, accepts up to a handful
  * of concurrent magnus generations (zero-downtime upgrade overlaps
@@ -383,8 +681,12 @@ magnusd_log_cell_main(const char *path)
             return 1;
         }
         if ((poll_fds[0].revents & POLLIN) != 0)
-            (void) magnus_cell_accept(listener, clients,
-                                      MAGNUSD_LOG_CELL_MAX_CLIENTS, false);
+            /* cycle0831 L-7: drain the whole round, past any peer that
+             * fails SO_PEERCRED or arrives with the table full, instead
+             * of stopping at the first one. */
+            (void) magnus_cell_accept_round("log-cell", listener, clients,
+                                            MAGNUSD_LOG_CELL_MAX_CLIENTS,
+                                            false);
         for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++) {
             ssize_t received;
             if (clients[i] < 0 || poll_fds[i + 1].revents == 0) continue;
@@ -464,8 +766,10 @@ magnusd_dns_cell_main(const char *path)
             return 1;
         }
         if ((poll_fds[0].revents & POLLIN) != 0)
-            (void) magnus_cell_accept(listener, clients,
-                                      MAGNUSD_DNS_CELL_MAX_CLIENTS, true);
+            /* cycle0831 L-7: see the log cell's own call above. */
+            (void) magnus_cell_accept_round("dns-cell", listener, clients,
+                                            MAGNUSD_DNS_CELL_MAX_CLIENTS,
+                                            true);
         for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) {
             ssize_t received;
             unsigned long long seq;
@@ -752,8 +1056,10 @@ magnusd_health_cell_main(const char *path)
         }
         now = magnusd_health_now_ms();
         if ((poll_fds[0].revents & POLLIN) != 0)
-            (void) magnus_cell_accept(listener, clients,
-                                      MAGNUSD_HEALTH_CELL_MAX_CLIENTS, true);
+            /* cycle0831 L-7: see the log cell's own call above. */
+            (void) magnus_cell_accept_round("health-cell", listener, clients,
+                                            MAGNUSD_HEALTH_CELL_MAX_CLIENTS,
+                                            true);
         for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
             ssize_t received;
             unsigned long long seq;
@@ -895,6 +1201,14 @@ magnusd_health_cell_main(const char *path)
     }
 }
 
+#if defined(__SANITIZE_ADDRESS__)
+#define MAGNUSD_ASAN_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MAGNUSD_ASAN_ENABLED 1
+#endif
+#endif
+
 static bool
 magnusd_spawn_cell(magnusd_cell_t *cell)
 {
@@ -913,6 +1227,7 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
         char fd_arg[32];
         if (fcntl(pair[1], F_SETFD, 0) < 0) _exit(127);
         snprintf(fd_arg, sizeof(fd_arg), "%d", pair[1]);
+#ifndef MAGNUSD_ASAN_ENABLED
         struct rlimit limit = { .rlim_cur = 64 * 1024 * 1024,
                                 .rlim_max = 64 * 1024 * 1024 };
         /* Backstop only: RLIMIT_AS counts mappings, not RSS, so it
@@ -920,6 +1235,7 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
          * itself enforces -- it exists to stop a runaway allocation
          * loop from taking the host down between RSS polls. */
         setrlimit(RLIMIT_AS, &limit);
+#endif
         execlp(magnusd_self_path, magnusd_self_path, cell->flag,
                cell->socket_path, fd_arg, (char *) NULL);
         _exit(127);
@@ -1035,6 +1351,13 @@ static void
 magnusd_supervise_cell(magnusd_cell_t *cell)
 {
     long rss;
+    /* cycle0831 L-6: a cell whose socket path has not been derived yet
+     * must never be spawned -- it would exec with an empty path, fail
+     * to bind, exit, and be respawned once a second forever. main()
+     * always derives the paths before the first supervision tick, so
+     * this only guards the new call sites inside the health-wait loops
+     * (and any future caller) from running earlier than that. */
+    if (cell->socket_path[0] == '\0') return;
     if (cell->pid > 0) {
         int status;
         pid_t result = waitpid(cell->pid, &status, WNOHANG);
@@ -1108,6 +1431,18 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
     }
 }
 
+/* One supervision tick for every cell, in the fixed order the main
+ * loop has always used. Single definition so the main loop and the
+ * two health-wait loops (cycle0831 L-6) cannot drift apart as cells
+ * are added. */
+static void
+magnusd_supervise_cells_once(void)
+{
+    magnusd_supervise_cell(&magnusd_log_cell);
+    magnusd_supervise_cell(&magnusd_dns_cell);
+    magnusd_supervise_cell(&magnusd_health_cell);
+}
+
 static void
 magnusd_stop_cell(magnusd_cell_t *cell)
 {
@@ -1131,25 +1466,29 @@ magnusd_stop_cell(magnusd_cell_t *cell)
 
 static bool
 magnusd_spawn_child_from(const char *binary, const char *inherit_from,
-                         int ready_write_fd)
+                         int gate_socket)
 {
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
         /* Built as an argv[] + execv() rather than a fixed execl() call
-         * so the reuseport-or-not/inherit-or-not/ready-fd-or-not
+         * so the reuseport-or-not/inherit-or-not/gate-fd-or-not
          * combinations do not multiply into separate execl() call
          * sites -- adding --reuseport here as a fourth independent
          * on/off axis would otherwise have doubled the three existing
          * execl() variants into six. */
-        const char *args[20];
+        const char *args[24];
         int argi = 0;
-        char ready_fd_text[16];
+        char endpoint[MAGNUSD_SUN_PATH_MAX];
+        char gate_endpoint[MAGNUSD_SUN_PATH_MAX];
+        if (snprintf(endpoint, sizeof(endpoint), "%s.%d",
+                     magnusd_upgrade_socket_path, (int)getpid()) >= (int)sizeof(endpoint))
+            _exit(127);
         args[argi++] = binary;
         args[argi++] = "--config";
         args[argi++] = magnusd_config_path;
         args[argi++] = "--upgrade-socket";
-        args[argi++] = magnusd_upgrade_socket_path;
+        args[argi++] = endpoint;
         if (magnusd_log_cell.socket_path[0] != '\0') {
             args[argi++] = "--log-socket";
             args[argi++] = magnusd_log_cell.socket_path;
@@ -1165,14 +1504,17 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
         if (inherit_from != NULL) {
             args[argi++] = "--inherit-fd";
             args[argi++] = inherit_from;
-            if (ready_write_fd >= 0) {
-                if (dup2(ready_write_fd, MAGNUSD_CHILD_READY_FD) < 0)
-                    _exit(127);
-                snprintf(ready_fd_text, sizeof(ready_fd_text), "%d",
-                        MAGNUSD_CHILD_READY_FD);
-                args[argi++] = "--ready-fd";
-                args[argi++] = ready_fd_text;
-            }
+        }
+        if (gate_socket >= 0) {
+            if (snprintf(gate_endpoint, sizeof(gate_endpoint), "%s.gate.%d",
+                         magnusd_socket_path, (int)getpid())
+                >= (int)sizeof(gate_endpoint))
+                _exit(127);
+            if (dup2(gate_socket, 3) < 0 || fcntl(3, F_SETFD, 0)) _exit(127);
+            args[argi++] = "--gate-fd";
+            args[argi++] = "3";
+            args[argi++] = "--gate-socket";
+            args[argi++] = gate_endpoint;
         }
         if (magnusd_reuseport) {
             args[argi++] = "--reuseport";
@@ -1195,274 +1537,239 @@ magnusd_spawn_child(void)
 static void
 magnusd_stop_child(void)
 {
-    if (magnusd_child_pid <= 0) return;
-    kill(magnusd_child_pid, SIGTERM);
+    pid_t pid = magnusd_child_pid;
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);
     for (int attempt = 0; attempt < 25; attempt++) {
         int status;
-        if (waitpid(magnusd_child_pid, &status, WNOHANG) == magnusd_child_pid) {
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            remove_endpoint(pid);
+            remove_gate_endpoint(pid);
             magnusd_child_pid = -1;
             return;
         }
         usleep(100000);
     }
-    kill(magnusd_child_pid, SIGKILL);
-    waitpid(magnusd_child_pid, NULL, 0);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    remove_endpoint(pid);
+    remove_gate_endpoint(pid);
     magnusd_child_pid = -1;
 }
 
-/* Re-validates whatever is currently at magnusd_config_path and, if valid,
- * applies it: SIGHUPs the running child (or spawns one if it is not
- * currently alive) and waits for the post-apply health check. On any
- * failure -- invalid config, health check timeout, or the child not
- * surviving -- reverts magnusd_config_path back to the last known good
- * content and, if the child died, restarts it from that reverted config.
- * Always logs the outcome to the audit log. Writes a short human-readable
- * result into `response` (protocol response line, without the trailing
- * newline). */
-static void
-magnusd_reload(char *response, size_t response_capacity)
-{
-    magnus_config_t config;
-    char error[192];
-    char *previous_content;
-
-    if (magnus_config_load(magnusd_config_path, &config, error, sizeof(error))
-        != MAGNUS_CONFIG_OK) {
-        magnusd_audit("reload", 0, "rejected", error);
-        snprintf(response, response_capacity, "REJECTED %s", error);
-        return;
-    }
-    if (config.port != magnusd_port) {
-        magnusd_audit("reload", magnus_config_hash(&config), "rejected",
-                      "port change requires magnusd restart");
-        snprintf(response, response_capacity, "REJECTED port change "
-                "requires a magnusd restart (running on %u)", magnusd_port);
-        return;
-    }
-
-    previous_content = magnusd_read_file(magnusd_rollback_path);
-    if (previous_content == NULL) previous_content = strdup("");
-
-    if (magnusd_child_alive()) {
-        kill(magnusd_child_pid, SIGHUP);
-    } else if (!magnusd_spawn_child()) {
-        magnusd_audit("reload", magnus_config_hash(&config), "rejected",
-                      "failed to spawn magnus");
-        snprintf(response, response_capacity, "REJECTED failed to spawn magnus");
-        free(previous_content);
-        return;
-    }
-
-    if (magnusd_wait_healthy(MAGNUSD_RELOAD_HEALTH_TIMEOUT_MS)) {
-        uint64_t hash = magnus_config_hash(&config);
-        magnusd_write_file_atomic(magnusd_rollback_path, "");
-        {
-            char *current = magnusd_read_file(magnusd_config_path);
-            if (current != NULL) {
-                magnusd_write_file_atomic(magnusd_rollback_path, current);
-                free(current);
-            }
-        }
-        magnusd_current_hash = hash;
-        magnusd_applied_at = time(NULL);
-        strcpy(magnusd_last_action, "reload");
-        strcpy(magnusd_last_result, "ok");
-        magnusd_audit("reload", hash, "ok", NULL);
-        snprintf(response, response_capacity, "OK %016llx",
-                (unsigned long long) hash);
-        free(previous_content);
-        return;
-    }
-
-    /* health check failed: revert the file, and if the child did not
-     * survive the attempt, restart it from the reverted (last-good)
-     * config so the data plane keeps serving. */
-    magnusd_write_file_atomic(magnusd_config_path, previous_content);
-    free(previous_content);
-    if (!magnusd_child_alive()) {
-        magnusd_spawn_child();
-        magnusd_wait_healthy(MAGNUSD_RELOAD_HEALTH_TIMEOUT_MS);
-    }
-    strcpy(magnusd_last_action, "reload");
-    strcpy(magnusd_last_result, "rolled_back");
-    magnusd_audit("reload", magnus_config_hash(&config), "rolled_back",
-                  "post-apply health check failed");
-    snprintf(response, response_capacity,
-            "ROLLED_BACK post-apply health check failed");
-}
-
-/* Roadmap 5d-1 (Runtime API expansion): tells the running magnus child
- * to stop accepting new client connections (SIGUSR1) while continuing
- * to serve every connection already in flight -- see magnusd_protocol.h's
- * own MAGNUSD_CMD_DRAIN doc comment for how this differs from RELOAD/
- * SHUTDOWN. Fire-and-forget from magnusd's own side: whether/how many
- * connections are still in flight is the data plane's own concern to
- * report (via /healthz turning 503 and the new magnus_draining /metrics
- * gauge, src/magnus.c), not anything magnusd itself tracks -- the same
- * "magnusd supervises the process, the process reports its own traffic
- * state" division magnusd_reload()'s own post-apply health check
- * already has. A no-op (still reports OK) if the child is not alive at
- * all -- draining a process that is not running is trivially already
- * true, the same reasoning magnusd_reload()'s own child-not-alive
- * branch spawns fresh rather than treating as an error. */
-/* Roadmap 5e-1: polls the read end of the readiness pipe magnusd_
- * upgrade() below creates for exactly this one spawn attempt, until
- * either the new child writes its one ready byte (true), the pipe
- * hits EOF because the child's own copy of the write end already
- * closed without ever writing -- crashed, exited, or exec() itself
- * failed, all indistinguishable here and all equally "not ready"
- * (false) -- or `timeout_ms` elapses with neither (false). This is
- * what actually solves the problem magnusd_wait_healthy()'s own
- * shared-port /healthz poll cannot during an upgrade specifically: a
- * pipe only one specific child ever holds the write end of is
- * unambiguous about *which* process answered, where the port is not
- * (see magnus_ready_fd's own doc comment, src/magnus.c, for the real
- * bug this codebase found and fixed by adding it). */
+/* Re-check the previous worker after a failed replacement with retries
+ * and a raised per-attempt timeout so transient load spikes do not
+ * falsely mark a healthy worker unavailable (cycle2031 F-11). */
 static bool
-magnusd_wait_ready_pipe(int read_fd, int timeout_ms)
+magnusd_check_old_worker_health(void)
 {
-    struct pollfd poll_fd = { .fd = read_fd, .events = POLLIN, .revents = 0 };
-    int ready = poll(&poll_fd, 1, timeout_ms);
-    char byte;
-    ssize_t n;
-    if (ready <= 0) return false;
-    n = read(read_fd, &byte, 1);
-    return n == 1;
+    for (int attempt = 0; attempt < MAGNUSD_OLD_WORKER_HEALTH_RETRIES;
+         attempt++) {
+        if (!magnusd_child_alive()) return false;
+        if (magnusd_check_health(&active, active.port,
+                                 MAGNUSD_OLD_WORKER_HEALTH_TIMEOUT_MS))
+            return true;
+        if (attempt + 1 < MAGNUSD_OLD_WORKER_HEALTH_RETRIES) {
+            if (!magnusd_child_alive()) return false;
+            magnusd_supervise_cells_once(); /* cycle0831 L-6 */
+            usleep((useconds_t) MAGNUSD_OLD_WORKER_HEALTH_RETRY_DELAY_MS
+                   * 1000);
+        }
+    }
+    return false;
 }
 
-/* Roadmap 5e-1 (zero-downtime binary upgrade): replaces the running
- * magnus child with a fresh process -- `binary_arg` (possibly a new
- * build at a different path; empty means "the currently configured
- * binary path, re-executed") inheriting the live listener fd from the
- * still-running old child via src/magnus.c's own --upgrade-socket/
- * --inherit-fd handoff, rather than binding a brand-new socket of its
- * own. Never touches the old child until the new one is *proven*
- * healthy -- via a dedicated readiness pipe (magnusd_wait_ready_pipe()
- * above) unique to this one spawn attempt, NOT magnusd_reload()'s own
- * shared-port magnusd_wait_healthy(), which cannot safely disambiguate
- * "the new process is up" from "the old process, deliberately still
- * alive and still serving throughout this whole window, is still
- * answering" -- the old child keeps serving every bit of live traffic
- * the entire time regardless, so a broken new binary (crashes on
- * start, fails its own startup validation, exec() itself failing,
- * whatever) is simply killed and discarded, leaving the old one
- * completely unaffected and never having stopped accepting connections
- * for even a moment. Only once ready does this send the old child the
- * exact same drain signal (SIGUSR1) `magnusctl drain` already does
- * (roadmap 5d-1) -- letting it finish its own in-flight work and exit
- * on its own (magnus.c's own "draining with zero active connections
- * exits" logic), rather than this function waiting around for that
- * itself. This is the "review of the existing SIGHUP-reload atomicity
- * guarantees" the roadmap's own Phase 5 intro asked for, applied here:
- * the same "never commit to the risky action until success is
- * confirmed" discipline magnusd_reload()'s own rollback logic already
- * has, adapted for "swap the whole process" instead of "swap the
- * config a running process reads" -- and, as it turned out, needing a
- * strictly *stronger* confirmation mechanism than reload ever did,
- * for a reason genuinely specific to swapping the whole process while
- * the old one stays alive throughout. */
-static void
-magnusd_upgrade(const char *binary_arg, char *response,
-                size_t response_capacity)
+static bool
+matches(const char *path, uint64_t hash)
 {
-    const char *binary = (binary_arg != NULL && binary_arg[0] != '\0')
-        ? binary_arg : magnusd_magnus_binary;
-    pid_t old_pid;
-    int ready_pipe[2];
-    bool ready;
+    static magnus_config_t parsed;
+    char error[192];
+    return magnus_config_load(path, &parsed, error, sizeof(error)) == MAGNUS_CONFIG_OK
+        && magnus_config_hash(&parsed) == hash;
+}
 
-    if (!magnusd_child_alive()) {
-        magnusd_audit("upgrade", magnusd_current_hash, "rejected",
-                      "no running child to upgrade from");
-        snprintf(response, response_capacity,
-                "REJECTED no running child to upgrade from");
+/* Per-spawn SOCK_SEQPACKET binds both acknowledgements to this candidate.
+ * The old worker retains its listener until activation is acknowledged. */
+static void
+replace_worker(const char *binary, bool reload, char *response, size_t cap)
+{
+    static magnus_config_t cfg;
+    const char *action = reload ? "reload" : "upgrade";
+    char error[192], source[MAGNUSD_SUN_PATH_MAX];
+    char gate_path[MAGNUSD_SUN_PATH_MAX], detail[96], ack;
+    int pair[2];
+    uint64_t hello = 0;
+    bool alive = magnusd_child_alive();
+    pid_t old = magnusd_child_pid;
+    if (!binary || !*binary) binary = magnusd_magnus_binary;
+    if (state == DRAINING || (!alive && (!reload || state != DRAINED))
+        || strlen(binary) >= sizeof(magnusd_magnus_binary)) {
+        snprintf(response, cap, "REJECTED worker unavailable or invalid path");
         return;
     }
-    old_pid = magnusd_child_pid;
-
-    if (pipe(ready_pipe) < 0) {
-        magnusd_audit("upgrade", magnusd_current_hash, "rejected",
-                      "failed to create readiness pipe");
-        snprintf(response, response_capacity,
-                "REJECTED failed to create readiness pipe");
+    if (magnus_config_load(magnusd_config_path, &cfg, error, sizeof(error))
+        != MAGNUS_CONFIG_OK) {
+        magnusd_audit(action, 0, "rejected", error);
+        snprintf(response, cap, "REJECTED %s", error);
         return;
     }
-
-    if (!magnusd_spawn_child_from(binary, magnusd_upgrade_socket_path,
-                                  ready_pipe[1])) {
-        close(ready_pipe[0]);
-        close(ready_pipe[1]);
-        magnusd_audit("upgrade", magnusd_current_hash, "rejected",
-                      "failed to spawn new binary");
-        snprintf(response, response_capacity,
-                "REJECTED failed to spawn new binary");
-        magnusd_child_pid = old_pid; /* spawn_child_from() only ever
-            * overwrites this on a successful fork(); a failed one
-            * leaves it at whatever fork() itself did not touch, but
-            * setting it back explicitly here is cheap insurance
-            * against ever silently losing track of the still-healthy
-            * old child over a plain fork() failure. */
+    uint64_t hash = magnus_config_hash(&cfg);
+    if (cfg.port != magnusd_port || (!reload && hash != magnusd_current_hash)
+        || cfg.has_admin_socket || cfg.has_stream_listen || cfg.has_udp_listen
+        || cfg.has_quic_listen || active.has_admin_socket || active.has_stream_listen
+        || active.has_udp_listen || active.has_quic_listen) {
+        const char *why = cfg.port != magnusd_port ? "port change requires magnusd restart"
+            : "additional listeners or pending config require separate restart";
+        magnusd_audit(action, hash, "rejected", why);
+        snprintf(response, cap, "REJECTED %s", why);
         return;
     }
-    /* The write end now lives on in the child's own fd table (dup2()'d
-     * there before exec, magnusd_spawn_child_from()'s own doc comment)
-     * -- this parent-side copy must close immediately, not just once
-     * ready_pipe reading is done, or magnusd_wait_ready_pipe() below
-     * would never see EOF for a child that dies without ever writing
-     * (this process's own lingering copy would keep the pipe's write
-     * end alive regardless of the child's own fate). */
-    close(ready_pipe[1]);
-
-    ready = magnusd_wait_ready_pipe(ready_pipe[0], MAGNUSD_RELOAD_HEALTH_TIMEOUT_MS);
-    close(ready_pipe[0]);
-
-    if (!ready) {
-        pid_t failed_pid = magnusd_child_pid;
-        if (failed_pid > 0) {
-            kill(failed_pid, SIGKILL);
-            waitpid(failed_pid, NULL, 0);
-        }
-        magnusd_child_pid = old_pid; /* the old child was never asked
-            * to do anything and is still the one actually serving
-            * traffic -- restore supervision to it. */
-        strcpy(magnusd_last_action, "upgrade");
-        strcpy(magnusd_last_result, "rejected");
-        magnusd_audit("upgrade", magnusd_current_hash, "rejected",
-                      "new binary did not become ready");
-        snprintf(response, response_capacity,
-                "REJECTED new binary did not become ready "
-                "(old pid=%d still serving)", (int) old_pid);
+    /* cycle0431 H-1: derive (or at least bound) every pid-suffixed
+     * endpoint path *before* forking. magnusd refuses an over-long
+     * --socket at startup, so reaching this is a belt-and-braces guard
+     * -- but it is the guard that keeps a path problem from being
+     * reported as "candidate startup/hash failed" after a child that
+     * was guaranteed to _exit(127) before exec. The gate path itself
+     * needs the candidate's pid, so only its worst case can be checked
+     * here; the exact snprintf below can no longer overflow once this
+     * passes. */
+    if (!magnusd_pid_endpoint_fits(magnusd_socket_path, ".gate.")
+        || !magnusd_pid_endpoint_fits(magnusd_upgrade_socket_path, ".")
+        || snprintf(source, sizeof(source), "%s.%d", magnusd_upgrade_socket_path,
+                    (int)old) >= (int)sizeof(source)) {
+        magnusd_audit(action, hash, "rejected", "gate socket path too long");
+        snprintf(response, cap, "REJECTED gate socket path too long");
         return;
     }
-
-    /* The new child is healthy and already sharing the listener fd --
-     * only now is it safe to tell the old one to stop taking new work. */
-    kill(old_pid, SIGUSR1);
+    char *previous = magnusd_read_file(magnusd_rollback_path);
+    char *current = magnusd_read_file(magnusd_config_path);
+    if (!previous || !current || !matches(magnusd_rollback_path, magnusd_current_hash)
+        || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
+        magnusd_audit(action, hash, "rejected", "snapshot or channel unavailable");
+        snprintf(response, cap, "REJECTED snapshot or channel unavailable");
+        goto done;
+    }
+    bool spawned = magnusd_spawn_child_from(binary, alive ? source : NULL, pair[1]);
+    close(pair[1]);
+    int fd = pair[0];
+    long long deadline = magnusd_health_now_ms() + MAGNUSD_RELOAD_HEALTH_TIMEOUT_MS;
+    bool saved = false;
+    const char *stage = "candidate startup/hash";
+    if (!spawned) goto fail;
+    /* Distinct stage so a truncated gate path is never reported as a
+     * startup/hash failure (cycle0431 H-1). */
+    stage = "gate socket path";
+    if (snprintf(gate_path, sizeof(gate_path), "%s.gate.%d",
+                 magnusd_socket_path, (int)magnusd_child_pid)
+        >= (int)sizeof(gate_path)) goto fail;
+    stage = "candidate startup/hash";
+    if (!wait_io(fd, POLLIN, deadline)
+        || recv(fd, &hello, sizeof(hello), MSG_TRUNC) != sizeof(hello)
+        || hello != hash) goto fail;
+    stage = "candidate health";
+    if (!magnusd_check_health_unix(&cfg, gate_path, magnusd_child_pid, 2000)
+        || !matches(magnusd_config_path, hash)) goto fail;
+    if (reload) {
+        stage = "snapshot";
+        saved = magnusd_write_file_atomic(magnusd_rollback_path, current);
+        if (!saved || !matches(magnusd_rollback_path, hash)) goto fail;
+    }
+    stage = "activation";
+    if (send(fd, "C", 1, MSG_NOSIGNAL) != 1 || !wait_io(fd, POLLIN, deadline)
+        || recv(fd, &ack, 1, 0) != 1 || ack != 'A' || !magnusd_child_alive())
+        goto fail;
+    remove_gate_endpoint(magnusd_child_pid);
+    if (alive && kill(old, SIGUSR1) && errno != ESRCH) {
+        stage = "old worker drain";
+        goto fail;
+    }
+    close(fd);
+    if (binary != magnusd_magnus_binary) strcpy(magnusd_magnus_binary, binary);
+    state = RUNNING;
+    active = cfg;
+    magnusd_current_hash = hash;
     magnusd_applied_at = time(NULL);
-    strcpy(magnusd_last_action, "upgrade");
+    strcpy(magnusd_last_action, action);
     strcpy(magnusd_last_result, "ok");
-    {
-        char detail[64];
-        snprintf(detail, sizeof(detail), "old_pid=%d new_pid=%d",
-                (int) old_pid, (int) magnusd_child_pid);
-        magnusd_audit("upgrade", magnusd_current_hash, "ok", detail);
+    snprintf(detail, sizeof(detail), "old_pid=%d new_pid=%d", (int)old,
+             (int)magnusd_child_pid);
+    magnusd_audit(action, hash, "ok", reload ? NULL : detail);
+    if (reload) snprintf(response, cap, "OK %016llx", (unsigned long long)hash);
+    else snprintf(response, cap, "OK %s", detail);
+    goto done;
+
+fail:
+    close(fd);
+    if (spawned && magnusd_child_pid > 0) {
+        pid_t failed_pid = magnusd_child_pid;
+        kill(failed_pid, SIGKILL);
+        while (waitpid(failed_pid, NULL, 0) < 0 && errno == EINTR) {}
+        remove_endpoint(failed_pid);
+        remove_gate_endpoint(failed_pid);
     }
-    snprintf(response, response_capacity,
-            "OK old_pid=%d new_pid=%d draining old",
-            (int) old_pid, (int) magnusd_child_pid);
+    magnusd_child_pid = old;
+    bool snapshot_ok = !saved || magnusd_write_file_atomic(magnusd_rollback_path, previous);
+    if (reload && (!magnusd_write_file_atomic(magnusd_config_path, previous)
+                   || !matches(magnusd_config_path, magnusd_current_hash)))
+        snapshot_ok = false;
+    if (!snapshot_ok) magnusd_audit(action, hash, "error", "snapshot restore failed");
+    bool restored = snapshot_ok;
+    bool recovered_by_restart = false;
+    bool transitioned_drained = false;
+    if (alive && !magnusd_check_old_worker_health()) {
+        magnusd_audit(action, hash, "error", "previous worker unavailable");
+        magnusd_stop_child();
+        if (snapshot_ok && matches(magnusd_config_path, magnusd_current_hash)
+            && magnusd_spawn_child()
+            && magnusd_wait_healthy(MAGNUSD_STARTUP_HEALTH_TIMEOUT_MS)) {
+            state = RUNNING;
+            recovered_by_restart = true;
+            magnusd_audit(action, hash, "ok",
+                          "previous worker restarted after rollback");
+        } else {
+            magnusd_stop_child();
+            state = DRAINED;
+            restored = false;
+            transitioned_drained = true;
+            magnusd_audit(action, hash, "error",
+                          "previous worker recovery failed; state=DRAINED");
+        }
+    }
+    strcpy(magnusd_last_action, action);
+    strcpy(magnusd_last_result, !restored ? "error" :
+           reload && alive ? "rolled_back" : "rejected");
+    magnusd_audit(action, hash, magnusd_last_result, stage);
+    if (transitioned_drained) {
+        snprintf(response, cap, "ERROR %s failed; worker drained", stage);
+    } else if (recovered_by_restart) {
+        snprintf(response, cap, "%s %s failed; previous worker restarted",
+                 reload && alive ? "ROLLED_BACK" : "REJECTED", stage);
+    } else {
+        snprintf(response, cap, "%s %s failed", !restored ? "ERROR" :
+                 reload && alive ? "ROLLED_BACK" : "REJECTED", stage);
+    }
+done:
+    free(current);
+    free(previous);
 }
 
 static void
 magnusd_drain(char *response, size_t response_capacity)
 {
     if (!magnusd_child_alive()) {
+        state = DRAINED;
         strcpy(magnusd_last_action, "drain");
         strcpy(magnusd_last_result, "ok");
         magnusd_audit("drain", magnusd_current_hash, "ok", "child not running");
         snprintf(response, response_capacity, "OK not running");
         return;
     }
-    kill(magnusd_child_pid, SIGUSR1);
+    if (state == RUNNING && kill(magnusd_child_pid, SIGUSR1)) {
+        magnusd_audit("drain", magnusd_current_hash, "error", strerror(errno));
+        snprintf(response, response_capacity, "ERROR signal failed");
+        return;
+    }
+    state = DRAINING;
     strcpy(magnusd_last_action, "drain");
     strcpy(magnusd_last_result, "ok");
     magnusd_audit("drain", magnusd_current_hash, "ok", NULL);
@@ -1474,18 +1781,84 @@ magnusd_create_socket(const char *path)
 {
     int fd;
     struct sockaddr_un address = {0};
-    if (strlen(path) >= sizeof(address.sun_path)) return -1;
-    unlink(path);
+    struct stat existing;
+    if (strlen(path) >= sizeof(address.sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    /* Remove only a stale socket file owned by this UID, matching
+     * magnus_cell_listen(): never unlink a regular file or another
+     * user's socket at a misconfigured path. */
+    if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode)
+        && existing.st_uid == geteuid())
+        unlink(path);
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     address.sun_family = AF_UNIX;
     strcpy(address.sun_path, path);
-    if (bind(fd, (struct sockaddr *) &address, sizeof(address)) < 0
-        || listen(fd, 16) < 0) {
+    /* Tighten umask around bind() so the control socket inode is
+     * created 0700 from birth (closing the bind->chmod exposure
+     * window), then still enforce chmod(0700) before listen() as
+     * defense in depth.
+     *
+     * cycle0831 L-4: umask() is a *process-wide* attribute, not a
+     * per-call or per-thread one, so it is shared with every thread
+     * this process happens to have. magnusd's own supervision loop is
+     * single-threaded, but it links OpenSSL (the /healthz probe's TLS
+     * path) and resolves through NSS, either of which may start
+     * threads of its own. So for the handful of microseconds bind()
+     * takes, every other thread in this process creates files/
+     * directories under 0077 too. That is deliberately accepted here
+     * rather than worked around, on one explicit contract: **no code may create a
+     * filesystem object inside this window.** The window spans exactly
+     * the umask()/bind()/umask() triple below -- no allocation, no
+     * logging, no callback, nothing but the one bind() syscall -- and
+     * nothing magnusd runs concurrently with it (it has started no
+     * thread of its own at this point; its children are separate
+     * processes with their own umask copies) creates a file here.
+     * Should that ever stop being true, the fix is not a wider umask: it is to stop sharing the
+     * attribute at all (bind to an abstract socket, or bind under a
+     * private 0700 directory and rename into place). Both were
+     * considered and deliberately not taken here -- an abstract socket
+     * has no filesystem permissions to enforce at all, and AF_UNIX
+     * sockets cannot be rename()d into place while bound.
+     * The 0077 tightening is also not the only defence: chmod(0700)
+     * below runs before listen(), so the socket is unreachable until
+     * its mode is right regardless of what umask did, and every peer is
+     * additionally authenticated by SO_PEERCRED. */
+    {
+        mode_t previous_umask = umask(0077);
+        int bound = bind(fd, (struct sockaddr *) &address, sizeof(address));
+        int saved_errno = errno;
+        umask(previous_umask);
+        if (bound < 0) {
+            close(fd);
+            errno = saved_errno;
+            return -1;
+        }
+    }
+    if (chmod(path, 0700) < 0 || listen(fd, 16) < 0) {
+        int saved_errno = errno;
         close(fd);
+        unlink(path);
+        errno = saved_errno;
         return -1;
     }
     return fd;
+}
+
+static bool
+magnusd_peer_allowed(int client, uid_t *out_uid)
+{
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
+        || cred_len != sizeof(cred) || cred.pid <= 0) {
+        if (out_uid != NULL) *out_uid = (uid_t) -1;
+        return false;
+    }
+    if (out_uid != NULL) *out_uid = cred.uid;
+    return cred.uid == geteuid();
 }
 
 static ssize_t
@@ -1529,18 +1902,19 @@ magnusd_handle_client(int client)
         snprintf(response, sizeof(response),
                 "OK pid=%d config_hash=%016llx applied_at=%lld "
                 "last_action=%s last_result=%s port=%u log_cell=%d "
-                "dns_cell=%d health_cell=%d",
+                "dns_cell=%d health_cell=%d state=%s",
                 (int) magnusd_child_pid, (unsigned long long) magnusd_current_hash,
                 (long long) magnusd_applied_at, magnusd_last_action,
                 magnusd_last_result, magnusd_port,
                 (int) magnusd_log_cell.pid, (int) magnusd_dns_cell.pid,
-                (int) magnusd_health_cell.pid);
+                (int) magnusd_health_cell.pid, state == RUNNING ? "RUNNING" :
+                state == DRAINING ? "DRAINING" : "DRAINED");
     } else if (strcmp(command, MAGNUSD_CMD_RELOAD) == 0) {
-        magnusd_reload(response, sizeof(response));
+        replace_worker(NULL, true, response, sizeof(response));
     } else if (strcmp(command, MAGNUSD_CMD_DRAIN) == 0) {
         magnusd_drain(response, sizeof(response));
     } else if (strcmp(command, MAGNUSD_CMD_UPGRADE) == 0) {
-        magnusd_upgrade(argument, response, sizeof(response));
+        replace_worker(argument, false, response, sizeof(response));
     } else if (strcmp(command, MAGNUSD_CMD_SHUTDOWN) == 0) {
         strcpy(response, "OK shutting down");
         stop = true;
@@ -1622,56 +1996,91 @@ magnusd_ensure_standard_fds(void)
  * a clean shutdown (SIGINT/SIGTERM) to the whole group, letting each
  * sub-instance drain and tear down its own magnus child and control
  * socket exactly as it already does today. */
+/* Cycle 1031 H-4: per-worker launcher supervision backoff parameters,
+ * following the cell supervision floor (1s minimum) with exponential
+ * growth up to 30s and immediate-exit(2) storm protection. */
+#define MAGNUSD_WORKER_BACKOFF_MIN_MS 1000
+#define MAGNUSD_WORKER_BACKOFF_MAX_MS 30000
+#define MAGNUSD_WORKER_STABLE_MS 30000
+#define MAGNUSD_WORKER_FAST_EXIT_MS 5000
+
+typedef struct {
+    pid_t pid;
+    bool active;
+    bool running;
+    long long last_spawn_ms;
+    long long next_spawn_ms;
+    long long backoff_ms;
+} magnusd_worker_slot_t;
+
+/* Spawns worker slot `i`. Returns 1 on success, 0 on transient fork()
+ * failure (caller backs off), or -1 on permanent path overflow. */
+static int
+magnusd_launcher_spawn_worker(const char *self_path, int i,
+                              magnusd_worker_slot_t *slot, long long now_ms)
+{
+    char socket_path[MAGNUS_CONFIG_PATH_MAX];
+    char audit_path[MAGNUS_CONFIG_PATH_MAX];
+    char rollback_path[MAGNUS_CONFIG_PATH_MAX];
+    if (snprintf(socket_path, sizeof(socket_path), "%s.w%d",
+                magnusd_socket_path, i) >= (int) sizeof(socket_path)
+        || snprintf(audit_path, sizeof(audit_path), "%s.w%d",
+                magnusd_audit_log_path, i) >= (int) sizeof(audit_path)
+        /* Derived from magnusd_rollback_path (the launcher's own
+         * already-resolved rollback base -- either an explicit
+         * --rollback-path or the "<config>.last-good" default), not
+         * magnusd_config_path directly: a --rollback-path the user
+         * gave the launcher must actually take effect for every
+         * worker, the same as it does for the single-instance
+         * (--workers 1) path below. This also matters whenever the
+         * config file itself lives somewhere unwritable (e.g. a
+         * read-only container image root) -- --rollback-path is
+         * exactly how that gets pointed at a writable directory
+         * instead, and silently ignoring it here would leave every
+         * worker unable to persist its rollback snapshot at all. */
+        || snprintf(rollback_path, sizeof(rollback_path),
+                "%s.w%d", magnusd_rollback_path, i)
+                >= (int) sizeof(rollback_path)) {
+        fprintf(stderr, "magnusd: worker %d: path too long\n", i);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "magnusd: worker %d: fork: %s\n", i,
+                strerror(errno));
+        return 0;
+    }
+    if (pid == 0) {
+        execlp(self_path, self_path, "--config", magnusd_config_path,
+              "--magnus-binary", magnusd_magnus_binary, "--socket",
+              socket_path, "--audit-log", audit_path, "--rollback-path",
+              rollback_path, "--reuseport", "on", (char *) NULL);
+        _exit(127);
+    }
+    slot->pid = pid;
+    slot->running = true;
+    slot->last_spawn_ms = now_ms;
+    slot->next_spawn_ms = 0;
+    return 1;
+}
+
 static int
 magnusd_launcher_main(const char *self_path)
 {
-    pid_t pids[MAGNUSD_MAX_WORKERS];
-    bool live[MAGNUSD_MAX_WORKERS] = { 0 };
-    int alive_count = 0;
+    magnusd_worker_slot_t slots[MAGNUSD_MAX_WORKERS];
+    int active_count = 0;
+    bool had_fatal_exit = false;
 
-    for (int i = 0; i < MAGNUSD_MAX_WORKERS; i++) pids[i] = -1;
+    memset(slots, 0, sizeof(slots));
+    for (int i = 0; i < MAGNUSD_MAX_WORKERS; i++) slots[i].pid = -1;
     for (int i = 0; i < magnusd_workers; i++) {
-        char socket_path[MAGNUS_CONFIG_PATH_MAX];
-        char audit_path[MAGNUS_CONFIG_PATH_MAX];
-        char rollback_path[MAGNUS_CONFIG_PATH_MAX];
-        if (snprintf(socket_path, sizeof(socket_path), "%s.w%d",
-                    magnusd_socket_path, i) >= (int) sizeof(socket_path)
-            || snprintf(audit_path, sizeof(audit_path), "%s.w%d",
-                    magnusd_audit_log_path, i) >= (int) sizeof(audit_path)
-            /* Derived from magnusd_rollback_path (the launcher's own
-             * already-resolved rollback base -- either an explicit
-             * --rollback-path or the "<config>.last-good" default), not
-             * magnusd_config_path directly: a --rollback-path the user
-             * gave the launcher must actually take effect for every
-             * worker, the same as it does for the single-instance
-             * (--workers 1) path below. This also matters whenever the
-             * config file itself lives somewhere unwritable (e.g. a
-             * read-only container image root) -- --rollback-path is
-             * exactly how that gets pointed at a writable directory
-             * instead, and silently ignoring it here would leave every
-             * worker unable to persist its rollback snapshot at all. */
-            || snprintf(rollback_path, sizeof(rollback_path),
-                    "%s.w%d", magnusd_rollback_path, i)
-                    >= (int) sizeof(rollback_path)) {
-            fprintf(stderr, "magnusd: worker %d: path too long\n", i);
+        long long now_ms = magnusd_watch_ms();
+        if (magnusd_launcher_spawn_worker(self_path, i, &slots[i], now_ms)
+            <= 0) {
             goto fail;
         }
-        pid_t pid = fork();
-        if (pid < 0) {
-            fprintf(stderr, "magnusd: worker %d: fork: %s\n", i,
-                    strerror(errno));
-            goto fail;
-        }
-        if (pid == 0) {
-            execlp(self_path, self_path, "--config", magnusd_config_path,
-                  "--magnus-binary", magnusd_magnus_binary, "--socket",
-                  socket_path, "--audit-log", audit_path, "--rollback-path",
-                  rollback_path, "--reuseport", "on", (char *) NULL);
-            _exit(127);
-        }
-        pids[i] = pid;
-        live[i] = true;
-        alive_count++;
+        slots[i].active = true;
+        active_count++;
     }
     fprintf(stderr, "magnusd: launcher supervising %d workers "
                     "(reuseport pool on port %u)\n", magnusd_workers,
@@ -1681,103 +2090,152 @@ magnusd_launcher_main(const char *self_path)
     signal(SIGTERM, magnusd_signal_handler);
     signal(SIGCHLD, magnusd_signal_handler);
     signal(SIGPIPE, SIG_IGN);
+    magnusd_child_reaped = 1; /* cover exits before handler installation */
 
-    while (magnusd_running && alive_count > 0) {
-        struct timespec remaining = { .tv_sec = 2, .tv_nsec = 0 };
-        nanosleep(&remaining, NULL);
+    while (magnusd_running && active_count > 0) {
         if (magnusd_child_reaped) {
             magnusd_child_reaped = 0;
             for (;;) {
                 int status;
                 pid_t exited = waitpid(-1, &status, WNOHANG);
                 if (exited <= 0) break;
+                long long now = magnusd_watch_ms();
                 for (int i = 0; i < magnusd_workers; i++) {
-                    if (!live[i] || pids[i] != exited) continue;
-                    alive_count--;
+                    if (!slots[i].running || slots[i].pid != exited) continue;
+                    slots[i].running = false;
+                    slots[i].pid = -1;
                     if (!magnusd_running) {
-                        live[i] = false;
+                        slots[i].active = false;
+                        active_count--;
                         break;
                     }
-                    fprintf(stderr, "magnusd: worker %d (pid=%d) exited "
-                                    "unexpectedly; restarting\n", i,
-                            (int) exited);
-                    char socket_path[MAGNUS_CONFIG_PATH_MAX];
-                    char audit_path[MAGNUS_CONFIG_PATH_MAX];
-                    char rollback_path[MAGNUS_CONFIG_PATH_MAX];
-                    /* Same derivation as the initial spawn loop above
-                     * (magnusd_rollback_path, not magnusd_config_path) --
-                     * see that call site's comment. Truncation is
-                     * checked here too (unlike a bare snprintf(), which
-                     * both risks a silently-corrupted path *and* is
-                     * what -Wformat-truncation flags as a build
-                     * warning): on overflow this worker is left dead
-                     * rather than restarted against a mangled path --
-                     * the other workers are unaffected. */
-                    if (snprintf(socket_path, sizeof(socket_path), "%s.w%d",
-                                magnusd_socket_path, i) >= (int) sizeof(socket_path)
-                        || snprintf(audit_path, sizeof(audit_path), "%s.w%d",
-                                magnusd_audit_log_path, i) >= (int) sizeof(audit_path)
-                        || snprintf(rollback_path, sizeof(rollback_path),
-                                "%s.w%d", magnusd_rollback_path, i)
-                                >= (int) sizeof(rollback_path)) {
-                        fprintf(stderr, "magnusd: worker %d: path too "
-                                        "long; not restarting\n", i);
-                        live[i] = false;
+                    long long uptime_ms = (now >= 0
+                                           && slots[i].last_spawn_ms >= 0
+                                           && now >= slots[i].last_spawn_ms)
+                        ? (now - slots[i].last_spawn_ms) : 0;
+                    /* Cycle 1031 H-4: exit(2) (invalid CLI/config/socket
+                     * path) or _exit(127) (exec failure) immediately after
+                     * launch is a permanent startup error, never a
+                     * transient crash -- stop restarting this slot so the
+                     * launcher cannot spin in a fork storm. */
+                    if (WIFEXITED(status)
+                        && (WEXITSTATUS(status) == 2
+                            || WEXITSTATUS(status) == 127)
+                        && uptime_ms < MAGNUSD_WORKER_FAST_EXIT_MS) {
+                        fprintf(stderr, "magnusd: worker %d (pid=%d) exited "
+                                        "with fatal startup code %d after "
+                                        "%lldms; not restarting\n",
+                                i, (int) exited, WEXITSTATUS(status),
+                                uptime_ms);
+                        slots[i].active = false;
+                        active_count--;
+                        had_fatal_exit = true;
                         break;
                     }
-                    pid_t pid = fork();
-                    if (pid == 0) {
-                        execlp(self_path, self_path, "--config",
-                              magnusd_config_path, "--magnus-binary",
-                              magnusd_magnus_binary, "--socket", socket_path,
-                              "--audit-log", audit_path, "--rollback-path",
-                              rollback_path, "--reuseport", "on",
-                              (char *) NULL);
-                        _exit(127);
-                    } else if (pid > 0) {
-                        pids[i] = pid;
-                        live[i] = true;
-                        alive_count++;
+                    if (uptime_ms >= MAGNUSD_WORKER_STABLE_MS
+                        || slots[i].backoff_ms == 0) {
+                        slots[i].backoff_ms = MAGNUSD_WORKER_BACKOFF_MIN_MS;
                     } else {
-                        fprintf(stderr, "magnusd: worker %d: restart "
-                                        "fork failed: %s\n", i,
-                                strerror(errno));
-                        live[i] = false;
+                        slots[i].backoff_ms *= 2;
+                        if (slots[i].backoff_ms > MAGNUSD_WORKER_BACKOFF_MAX_MS)
+                            slots[i].backoff_ms = MAGNUSD_WORKER_BACKOFF_MAX_MS;
                     }
+                    slots[i].next_spawn_ms = (now >= 0 ? now : 0)
+                        + slots[i].backoff_ms;
+                    fprintf(stderr, "magnusd: worker %d (pid=%d) exited "
+                                    "unexpectedly; restarting in %lldms\n",
+                            i, (int) exited, slots[i].backoff_ms);
                     break;
                 }
+            }
+        }
+        if (!magnusd_running || active_count == 0) break;
+
+        long long now = magnusd_watch_ms();
+        long long wait_ms = 2000;
+        for (int i = 0; i < magnusd_workers; i++) {
+            if (!slots[i].active || slots[i].running) continue;
+            if (now < 0 || now >= slots[i].next_spawn_ms) {
+                int rc = magnusd_launcher_spawn_worker(self_path, i, &slots[i],
+                                                       now);
+                if (rc < 0) {
+                    fprintf(stderr, "magnusd: worker %d: path too long; "
+                                    "not restarting\n", i);
+                    slots[i].active = false;
+                    active_count--;
+                } else if (rc == 0) {
+                    if (slots[i].backoff_ms == 0)
+                        slots[i].backoff_ms = MAGNUSD_WORKER_BACKOFF_MIN_MS;
+                    else {
+                        slots[i].backoff_ms *= 2;
+                        if (slots[i].backoff_ms > MAGNUSD_WORKER_BACKOFF_MAX_MS)
+                            slots[i].backoff_ms = MAGNUSD_WORKER_BACKOFF_MAX_MS;
+                    }
+                    slots[i].next_spawn_ms = (now >= 0 ? now : 0)
+                        + slots[i].backoff_ms;
+                    if (slots[i].backoff_ms < wait_ms)
+                        wait_ms = slots[i].backoff_ms;
+                }
+            } else {
+                long long left = slots[i].next_spawn_ms - now;
+                if (left < wait_ms) wait_ms = left;
+            }
+        }
+        if (!magnusd_running || active_count == 0) break;
+
+        /* Sleep up to wait_ms without spinning on unrelated EINTRs:
+         * wake early only for shutdown or SIGCHLD (and even then a
+         * worker is never respawned before its monotonic next_spawn_ms
+         * deadline). */
+        if (wait_ms > 0) {
+            struct timespec req = {
+                .tv_sec = wait_ms / 1000,
+                .tv_nsec = (wait_ms % 1000) * 1000000L
+            };
+            struct timespec rem = { 0, 0 };
+            while (magnusd_running && !magnusd_child_reaped) {
+                if (nanosleep(&req, &rem) == 0) break;
+                if (errno != EINTR) break;
+                req = rem;
             }
         }
     }
 
     for (int i = 0; i < magnusd_workers; i++) {
-        if (live[i]) kill(pids[i], SIGTERM);
+        if (slots[i].running && slots[i].pid > 0) kill(slots[i].pid, SIGTERM);
     }
     for (int attempt = 0; attempt < 150; attempt++) {
         bool any_live = false;
         for (int i = 0; i < magnusd_workers; i++) {
-            if (!live[i]) continue;
+            if (!slots[i].running || slots[i].pid <= 0) continue;
             int status;
-            pid_t result = waitpid(pids[i], &status, WNOHANG);
-            if (result == pids[i] || result < 0) live[i] = false;
-            else any_live = true;
+            pid_t result = waitpid(slots[i].pid, &status, WNOHANG);
+            if (result == slots[i].pid || result < 0) {
+                slots[i].running = false;
+                slots[i].pid = -1;
+            } else {
+                any_live = true;
+            }
         }
         if (!any_live) break;
         usleep(100000);
     }
     for (int i = 0; i < magnusd_workers; i++) {
-        if (!live[i]) continue;
-        kill(pids[i], SIGKILL);
-        waitpid(pids[i], NULL, 0);
+        if (!slots[i].running || slots[i].pid <= 0) continue;
+        kill(slots[i].pid, SIGKILL);
+        waitpid(slots[i].pid, NULL, 0);
+        slots[i].running = false;
+        slots[i].pid = -1;
     }
     fprintf(stderr, "magnusd: launcher stopped\n");
-    return 0;
+    if (!magnusd_running) return 0;
+    return had_fatal_exit ? 2 : 1;
 
 fail:
     for (int i = 0; i < MAGNUSD_MAX_WORKERS; i++) {
-        if (pids[i] > 0) {
-            kill(pids[i], SIGTERM);
-            waitpid(pids[i], NULL, 0);
+        if (slots[i].pid > 0) {
+            kill(slots[i].pid, SIGTERM);
+            waitpid(slots[i].pid, NULL, 0);
         }
     }
     return 1;
@@ -1897,17 +2355,100 @@ main(int argc, char **argv)
         fprintf(stderr, "magnusd: socket path too long\n");
         return 2;
     }
-    /* The derived cell paths must also fit sockaddr_un.sun_path
-     * (108 bytes), a much tighter bound than the 256-byte buffers
-     * above: a control socket path of 101+ chars binds fine itself
-     * but its ".health" cell could never bind, and the cell would
-     * exit instantly on every respawn. Refuse at startup instead. */
-    if (strlen(magnusd_log_cell.socket_path) >= 108
-        || strlen(magnusd_dns_cell.socket_path) >= 108
-        || strlen(magnusd_health_cell.socket_path) >= 108) {
-        fprintf(stderr, "magnusd: socket path too long for cell "
-                        "sockets (keep --socket under 101 chars)\n");
-        return 2;
+    /* cycle0431 H-1 + cycle1031 H-4: the endpoints magnusd derives *later*
+     * by appending a pid -- the rolling-replacement gate "<socket>.gate.<pid>"
+     * and the worker handoff endpoint "<upgrade>.<pid>" -- must fit
+     * sockaddr_un.sun_path too, and they are the tightest bound of all
+     * because the pid eats up to 10 more characters. When --workers > 1,
+     * each sub-instance also appends ".w<i>" (widest: ".w<workers-1>") to
+     * --socket/--audit-log/--rollback-path before deriving its own
+     * .gate.<pid>/.upgrade.<pid>/.log/.dns/.health endpoints, so that
+     * suffix MUST be included here; otherwise the launcher accepts an
+     * 86..88-byte --socket and every sub-worker immediately exits(2). */
+    {
+        const struct {
+            const char *base;
+            const char *infix;
+            const char *what;
+        } derived[] = {
+            { magnusd_socket_path, ".gate.",
+              "rolling-replacement gate socket \"<socket>.gate.<pid>\"" },
+            { magnusd_upgrade_socket_path, ".",
+              "worker handoff endpoint \"<socket>.upgrade.<pid>\"" },
+        };
+        char widest[16];
+        char worker_widest[16] = "";
+        int pid_width = snprintf(widest, sizeof(widest), "%d", INT_MAX);
+        long long worker_suffix_len = 0;
+        const char *offender = NULL;
+        long long socket_len = (long long) strlen(magnusd_socket_path);
+        long long budget = socket_len;
+        if (magnusd_workers > 1) {
+            worker_suffix_len = snprintf(worker_widest, sizeof(worker_widest),
+                                         ".w%d", magnusd_workers - 1);
+            if (strlen(magnusd_audit_log_path) + (size_t) worker_suffix_len
+                    >= sizeof(magnusd_audit_log_path)
+                || strlen(magnusd_rollback_path) + (size_t) worker_suffix_len
+                    >= sizeof(magnusd_rollback_path)) {
+                fprintf(stderr, "magnusd: --workers %d: --audit-log or "
+                                "--rollback-path too long once the \"%s\" "
+                                "worker suffix is appended\n",
+                        magnusd_workers, worker_widest);
+                return 2;
+            }
+        }
+        for (size_t i = 0; i < sizeof(derived) / sizeof(derived[0]); i++) {
+            /* Longest --socket that would still let this endpoint fit:
+             * sun_path, minus the NUL, minus the pid, minus whatever
+             * this form appends to the control socket path, minus the
+             * widest ".w<N>" worker suffix when --workers > 1. */
+            long long fits = (long long) MAGNUSD_SUN_PATH_MAX - 1 - pid_width
+                - (long long) strlen(derived[i].infix)
+                - ((long long) strlen(derived[i].base) - socket_len)
+                - worker_suffix_len;
+            if (fits < budget) budget = fits;
+            if (socket_len > fits && offender == NULL)
+                offender = derived[i].what;
+        }
+        if (offender != NULL) {
+            if (budget < 0) budget = 0;
+            if (magnusd_workers > 1) {
+                fprintf(stderr, "magnusd: --socket path too long (%lld bytes) "
+                        "for --workers %d (widest worker suffix \"%s\"): the "
+                        "derived %s does not fit the %zu-byte "
+                        "sockaddr_un.sun_path limit; keep --socket at most "
+                        "%lld characters\n",
+                        socket_len, magnusd_workers, worker_widest, offender,
+                        (size_t) MAGNUSD_SUN_PATH_MAX, budget);
+            } else {
+                fprintf(stderr, "magnusd: --socket path too long (%lld bytes): "
+                        "the derived %s does not fit the %zu-byte "
+                        "sockaddr_un.sun_path limit, so every reload/upgrade "
+                        "would fail permanently; keep --socket at most %lld "
+                        "characters\n",
+                        socket_len, offender, (size_t) MAGNUSD_SUN_PATH_MAX,
+                        budget);
+            }
+            return 2;
+        }
+        /* The derived cell paths must also fit sockaddr_un.sun_path, a much
+         * tighter bound than the 256-byte buffers above: a control socket
+         * path of 101+ chars binds fine itself but its ".health" cell could
+         * never bind, and the cell would exit instantly on every respawn.
+         * Refuse at startup instead. (Strictly subsumed by the pid-suffixed
+         * check above today, since ".health" is shorter than ".gate.<pid>";
+         * kept as an independent assertion so changing one derivation
+         * cannot silently remove the other's guard.) */
+        if (strlen(magnusd_log_cell.socket_path) + (size_t) worker_suffix_len
+                >= MAGNUSD_SUN_PATH_MAX
+            || strlen(magnusd_dns_cell.socket_path) + (size_t) worker_suffix_len
+                >= MAGNUSD_SUN_PATH_MAX
+            || strlen(magnusd_health_cell.socket_path)
+                + (size_t) worker_suffix_len >= MAGNUSD_SUN_PATH_MAX) {
+            fprintf(stderr, "magnusd: --socket path too long for the derived "
+                            "log/dns/health cell sockets\n");
+            return 2;
+        }
     }
 
     if (magnus_config_load(magnusd_config_path, &config, error, sizeof(error))
@@ -1916,6 +2457,8 @@ main(int argc, char **argv)
         return 2;
     }
     magnusd_port = config.port;
+    active = config;
+    signal(SIGPIPE, SIG_IGN);
 
     if (magnusd_workers > 1) {
         /* Scope cut for this increment (documented, not silently
@@ -1939,12 +2482,21 @@ main(int argc, char **argv)
         return magnusd_launcher_main(argv[0]);
     }
 
+    /* cycle0631 M-1: before anything binds or forks, reclaim the
+     * pid-suffixed endpoints a SIGKILLed predecessor left behind. Run
+     * after the --workers branch above on purpose: each sub-instance
+     * gets its own "<socket>.wN" control socket and so sweeps only its
+     * own prefixes, while the launcher parent -- which binds nothing --
+     * sweeps nothing. */
+    magnusd_sweep_stale_pid_endpoints();
+
     {
         char *initial_content = magnusd_read_file(magnusd_config_path);
-        if (initial_content != NULL) {
-            magnusd_write_file_atomic(magnusd_rollback_path, initial_content);
+        if (!initial_content || !magnusd_write_file_atomic(magnusd_rollback_path, initial_content)) {
             free(initial_content);
+            return 1;
         }
+        free(initial_content);
     }
 
     if (!magnusd_spawn_cell(&magnusd_log_cell)) {
@@ -2002,7 +2554,7 @@ main(int argc, char **argv)
     signal(SIGINT, magnusd_signal_handler);
     signal(SIGTERM, magnusd_signal_handler);
     signal(SIGCHLD, magnusd_signal_handler);
-    signal(SIGPIPE, SIG_IGN);
+    magnusd_child_reaped = 1; /* cover startup before handler installation */
     fprintf(stderr, "magnusd: supervising pid=%d socket=%s\n",
             (int) magnusd_child_pid, magnusd_socket_path);
 
@@ -2012,6 +2564,15 @@ main(int argc, char **argv)
         if (ready > 0 && (poll_fd.revents & POLLIN) != 0) {
             int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
             if (client >= 0) {
+                uid_t peer_uid = (uid_t) -1;
+                if (!magnusd_peer_allowed(client, &peer_uid)) {
+                    fprintf(stderr,
+                            "magnusd: rejected control client uid=%ld "
+                            "(expected %ld)\n",
+                            (long) peer_uid, (long) geteuid());
+                    close(client);
+                    continue;
+                }
                 /* A control client that connects and never sends a
                  * newline must not freeze supervision forever. */
                 struct timeval timeout = { .tv_sec = 2, .tv_usec = 0 };
@@ -2020,9 +2581,7 @@ main(int argc, char **argv)
                 if (magnusd_handle_client(client)) break;
             }
         }
-        magnusd_supervise_cell(&magnusd_log_cell);
-        magnusd_supervise_cell(&magnusd_dns_cell);
-        magnusd_supervise_cell(&magnusd_health_cell);
+        magnusd_supervise_cells_once();
         if (magnusd_child_reaped) {
             magnusd_child_reaped = 0;
             /* Roadmap 5e-1: SIGCHLD fires for *any* of our children
@@ -2046,19 +2605,21 @@ main(int argc, char **argv)
                 while ((reaped = waitpid(-1, NULL, WNOHANG)) > 0)
                     magnusd_note_reaped(reaped);
             }
-            if (!magnusd_child_alive()) {
+            if (!magnusd_child_alive() && state == RUNNING) {
                 char *last_good = magnusd_read_file(magnusd_rollback_path);
                 magnusd_audit("supervise", magnusd_current_hash, "crashed",
                               "child exited unexpectedly; restarting");
-                if (last_good != NULL) {
-                    magnusd_write_file_atomic(magnusd_config_path, last_good);
-                    free(last_good);
-                }
-                if (magnusd_spawn_child()
+                bool valid = last_good && matches(magnusd_rollback_path, magnusd_current_hash)
+                    && magnusd_write_file_atomic(magnusd_config_path, last_good)
+                    && matches(magnusd_config_path, magnusd_current_hash);
+                free(last_good);
+                if (valid && magnusd_spawn_child()
                     && magnusd_wait_healthy(MAGNUSD_STARTUP_HEALTH_TIMEOUT_MS)) {
                     magnusd_audit("supervise", magnusd_current_hash, "ok",
                                   "restarted after crash");
                 } else {
+                    state = DRAINED;
+                    magnusd_stop_child();
                     magnusd_audit("supervise", magnusd_current_hash, "failed",
                                   "restart after crash did not become healthy");
                 }

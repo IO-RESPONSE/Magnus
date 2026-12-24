@@ -188,15 +188,26 @@ magnus_realip_resolve_headers(const magnus_http_request_t *request,
                               const magnus_cidr_t *trusted, size_t count,
                               struct in_addr *out_real_ip)
 {
-    const char *fwd = magnus_http_header_find(request, "forwarded");
-    if (fwd != NULL && magnus_realip_resolve_forwarded(fwd, trusted, count, out_real_ip)) {
+    /* Cycle1031 H-2: both chains are read from the request's own combined
+     * buffers (magnus_http_collect_field()), never from
+     * magnus_http_header_find(). That lookup answered with the *first*
+     * occurrence's first 191 bytes, which got this exactly backwards for
+     * a hop chain: the trustworthy end of X-Forwarded-For is its
+     * right-hand side (each proxy appends), so truncating from the right
+     * and ignoring later occurrences left the client-controlled left-hand
+     * end as the only thing the right-to-left walk below could ever
+     * reach. A second `X-Forwarded-For:` field -- which any client may
+     * simply send, and which every proxy and framework downstream
+     * combines with the first -- was invisible outright. */
+    if (request->forwarded[0] != '\0'
+        && magnus_realip_resolve_forwarded(request->forwarded, trusted, count,
+                                           out_real_ip))
         return true;
-    }
 
-    const char *xff = magnus_http_header_find(request, "x-forwarded-for");
-    if (xff != NULL && magnus_realip_resolve_xff(xff, trusted, count, out_real_ip)) {
+    if (request->x_forwarded_for[0] != '\0'
+        && magnus_realip_resolve_xff(request->x_forwarded_for, trusted, count,
+                                     out_real_ip))
         return true;
-    }
 
     return false;
 }

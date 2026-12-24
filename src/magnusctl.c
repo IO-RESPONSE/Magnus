@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -37,17 +38,36 @@ magnusctl_usage(const char *program)
 static int
 magnusctl_connect(const char *socket_path)
 {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_un address = {0};
+    struct ucred cred = { .pid = 0, .uid = (uid_t) -1, .gid = (gid_t) -1 };
+    socklen_t cred_len = sizeof(cred);
     if (fd < 0) return -1;
     if (strlen(socket_path) >= sizeof(address.sun_path)) {
         close(fd);
+        errno = ENAMETOOLONG;
         return -1;
     }
     address.sun_family = AF_UNIX;
     strcpy(address.sun_path, socket_path);
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
+        int saved_errno = errno;
         close(fd);
+        errno = saved_errno;
+        return -1;
+    }
+    /* Mutual authentication (cycle2031 F-14): verify the control-socket
+     * server runs as the same effective UID so a socket planted by
+     * another local user cannot spoof STATUS/RELOAD/UPGRADE responses. */
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0) {
+        int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+        return -1;
+    }
+    if (cred_len != sizeof(cred) || cred.pid <= 0 || cred.uid != geteuid()) {
+        close(fd);
+        errno = EACCES;
         return -1;
     }
     return fd;
@@ -120,6 +140,70 @@ magnusctl_find_flag(int argc, char **argv, const char *name)
     return NULL;
 }
 
+#define MAGNUSCTL_SNAPSHOT_MAX 65536
+
+/* Mirrors magnusd_write_file_atomic() (src/magnusd.c): write to a unique
+ * sibling temporary file, flush and fsync, close cleanly, then rename()
+ * over `path`. On any error the temporary file is unlinked and `path` is
+ * left untouched (never truncated in place). */
+static bool
+magnusctl_write_file_atomic(const char *path, const char *content,
+                            size_t length)
+{
+    char tmp_path[4096];
+    struct stat st;
+    bool has_mode = stat(path, &st) == 0;
+    int written_path;
+    int fd;
+    FILE *file;
+
+    written_path = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp-XXXXXX", path);
+    if (written_path < 0 || (size_t) written_path >= sizeof(tmp_path))
+        return false;
+    fd = mkstemp(tmp_path);
+    if (fd < 0) return false;
+    if (has_mode) (void) fchmod(fd, st.st_mode & 0777);
+    file = fdopen(fd, "wb");
+    if (file == NULL) {
+        close(fd);
+        unlink(tmp_path);
+        return false;
+    }
+    if ((length > 0 && fwrite(content, 1, length, file) != length)
+        || fflush(file) != 0) {
+        fclose(file);
+        unlink(tmp_path);
+        return false;
+    }
+    while (fsync(fileno(file)) != 0) {
+        if (errno != EINTR) {
+            fclose(file);
+            unlink(tmp_path);
+            return false;
+        }
+    }
+    if (fclose(file) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+static bool
+magnusctl_restore_config(const char *config_path, bool has_previous,
+                         const char *previous_content, size_t previous_length)
+{
+    if (!has_previous) {
+        return unlink(config_path) == 0 || errno == ENOENT;
+    }
+    return magnusctl_write_file_atomic(config_path, previous_content,
+                                       previous_length);
+}
+
 static int
 magnusctl_reload(int argc, char **argv)
 {
@@ -127,8 +211,12 @@ magnusctl_reload(int argc, char **argv)
     const char *config_path = magnusctl_find_flag(argc, argv, "--config");
     const char *stage_path = NULL;
     char response[256];
-    static char previous_content[65536];
+    static char previous_content[MAGNUSCTL_SNAPSHOT_MAX];
+    size_t previous_length = 0;
+    bool has_previous = false;
     bool staged_over_config = false;
+    bool is_ok;
+    bool is_rolled_back;
 
     /* skip "reload" (argv[1]) and every --flag/value pair; whatever single
      * argument is left over is the optional staged-content path. */
@@ -157,20 +245,42 @@ magnusctl_reload(int argc, char **argv)
             return 1;
         }
         /* Snapshot whatever is live at config_path *before* overwriting it,
-         * so a REJECTED/ROLLED_BACK response below can put it back --
+         * so a non-OK/non-ROLLED_BACK response below can put it back --
          * otherwise the on-disk file would claim a config magnusd never
          * actually applied, out of step with what magnus is really
-         * running. */
+         * running. Refuse to stage if the existing config reaches or
+         * exceeds the 64 KiB snapshot limit rather than silently saving a
+         * truncated rollback copy (cycle2031 F-11). */
         previous_content[0] = '\0';
-        previous = fopen(config_path, "r");
+        errno = 0;
+        previous = fopen(config_path, "rb");
         if (previous != NULL) {
             size_t read_length = fread(previous_content, 1,
-                                       sizeof(previous_content) - 1, previous);
-            previous_content[read_length] = '\0';
+                                       sizeof(previous_content), previous);
+            int read_error = ferror(previous);
             fclose(previous);
+            if (read_error) {
+                fprintf(stderr, "magnusctl: reload: failed to read '%s' for "
+                                "rollback snapshot\n", config_path);
+                return 1;
+            }
+            if (read_length >= sizeof(previous_content)) {
+                fprintf(stderr, "magnusctl: reload: existing config '%s' "
+                                "reaches or exceeds %zu-byte rollback "
+                                "snapshot limit\n",
+                        config_path, sizeof(previous_content));
+                return 1;
+            }
+            previous_content[read_length] = '\0';
+            previous_length = read_length;
+            has_previous = true;
+        } else if (errno != ENOENT) {
+            fprintf(stderr, "magnusctl: reload: cannot snapshot '%s': %s\n",
+                    config_path, strerror(errno));
+            return 1;
         }
-        source = fopen(stage_path, "r");
-        dest = source != NULL ? fopen(config_path, "w") : NULL;
+        source = fopen(stage_path, "rb");
+        dest = source != NULL ? fopen(config_path, "wb") : NULL;
         if (source == NULL || dest == NULL) {
             fprintf(stderr, "magnusctl: reload: cannot stage '%s' into "
                             "'%s': %s\n", stage_path, config_path,
@@ -178,37 +288,53 @@ magnusctl_reload(int argc, char **argv)
             if (source != NULL) fclose(source);
             return 1;
         }
-        while ((byte = fgetc(source)) != EOF) fputc(byte, dest);
-        fclose(source);
-        fclose(dest);
+        while ((byte = fgetc(source)) != EOF) {
+            if (fputc(byte, dest) == EOF) break;
+        }
+        {
+            bool io_ok = !ferror(source) && !ferror(dest);
+            bool close_ok = fclose(dest) == 0;
+            fclose(source);
+            if (!io_ok || !close_ok) {
+                fprintf(stderr, "magnusctl: reload: failed staging '%s' into "
+                                "'%s'\n", stage_path, config_path);
+                (void) magnusctl_restore_config(config_path, has_previous,
+                                                previous_content,
+                                                previous_length);
+                return 1;
+            }
+        }
         staged_over_config = true;
     }
 
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_RELOAD, response,
                            sizeof(response))) {
         fprintf(stderr, "magnusctl: reload: no response from magnusd\n");
-        if (staged_over_config) {
-            FILE *restore = fopen(config_path, "w");
-            if (restore != NULL) {
-                fputs(previous_content, restore);
-                fclose(restore);
-            }
+        if (staged_over_config
+            && !magnusctl_restore_config(config_path, has_previous,
+                                         previous_content, previous_length)) {
+            fprintf(stderr, "magnusctl: reload: warning: could not restore "
+                            "'%s' after lost connection\n", config_path);
         }
         return 1;
     }
     printf("%s\n", response);
-    if (staged_over_config && strncmp(response, "OK", 2) != 0) {
-        FILE *restore = fopen(config_path, "w");
-        if (restore != NULL) {
-            fputs(previous_content, restore);
-            fclose(restore);
-        } else {
+    is_ok = strncmp(response, "OK", 2) == 0
+        && (response[2] == '\0' || response[2] == ' ');
+    is_rolled_back = strncmp(response, "ROLLED_BACK", 11) == 0
+        && (response[11] == '\0' || response[11] == ' ');
+    /* ROLLED_BACK already restored the verified snapshot atomically. Any
+     * other non-OK reply (REJECTED, ERROR, or unexpected output) must
+     * restore the local pre-stage snapshot (cycle2031 F-11). */
+    if (staged_over_config && !is_ok && !is_rolled_back) {
+        if (!magnusctl_restore_config(config_path, has_previous,
+                                      previous_content, previous_length)) {
             fprintf(stderr, "magnusctl: reload: warning: could not restore "
                             "'%s' after a %s response\n", config_path,
                     response);
         }
     }
-    return strncmp(response, "OK", 2) == 0 ? 0 : 1;
+    return is_ok ? 0 : 1;
 }
 
 static int

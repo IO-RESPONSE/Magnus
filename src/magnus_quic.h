@@ -31,10 +31,11 @@
  * deadlocked outright for both encoders on any file needing more than
  * one packet's worth of compressed output, since nghttp3's own resume
  * mechanism has nothing to trigger it without a chunk ever having been
- * offered; fixed by looping internally until real progress happens
- * (and applied to HTTP/2's own equivalent callback too, which never
+ * offered. H3 now requeues output-free steps on the shared budget
+ * instead of relying on ACKs. The original internal loop was also used
+ * for HTTP/2's equivalent callback, which never
  * reproduced a hang in testing but relied on nghttp2's own eager retry
- * timing rather than on any real guarantee to avoid it). 2a-11 found a
+ * timing rather than on any real guarantee to avoid it. 2a-11 found a
  * third, real but self-inflicted this time: its own first draft of
  * struct magnus_h2_stream's teardown freed proxy_stream_compress_inbuf
  * directly, then unconditionally again inside magnus_h2_stream_
@@ -129,6 +130,12 @@
 #include <stdint.h>
 #include <time.h>
 
+bool magnus_quic_work_pending(void);
+void magnus_quic_run_ready(bool single);
+size_t magnus_turn_compress_used(void);
+bool magnus_turn_compress_available(void);
+void magnus_turn_compress_charge(size_t bytes);
+
 /* Single source of truth for the version string every protocol's own
  * Server/version-report surface uses -- magnus.c no longer defines its
  * own copy (see the .c file's own history), just includes this header,
@@ -138,7 +145,7 @@
  * shared string constant and this was the simplest way to give magnus.c
  * and magnus_quic.c one shared definition instead of two that could
  * drift. */
-#define MAGNUS_VERSION "2.15.0"
+#define MAGNUS_VERSION "2.25.0"
 
 /* One-time global setup: builds the QUIC-specific SSL_CTX (TLS 1.3
  * only, ALPN "h3", the same server certificate/key the HTTPS listener
@@ -224,5 +231,16 @@ unsigned long long magnus_quic_retry_total(void);
  * magnus_build_metrics() (magnus.c) publishes this as
  * magnus_quic_migration_total. Always callable, QUIC enabled or not. */
 unsigned long long magnus_quic_migration_total(void);
+
+/* Current number of live QUIC connections (magnus_quic_connections[]
+ * slots with in_use == true). Always callable, QUIC enabled or not
+ * (returns 0 when QUIC is disabled or idle). Used by both drain
+ * completion accounting and /metrics (magnus_quic_connections_active). */
+size_t magnus_quic_active_connections(void);
+
+/* Clears the cached QUIC listener fd after main() removes and closes
+ * magnus_quic_listener (e.g., once draining with zero active QUIC
+ * connections). */
+void magnus_quic_set_listener_closed(void);
 
 #endif

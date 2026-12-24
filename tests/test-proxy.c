@@ -1,4 +1,5 @@
 #include "magnus_proxy.h"
+#include "magnus_static.h"
 
 #include <assert.h>
 #include <string.h>
@@ -35,6 +36,8 @@ main(void)
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
     assert(info.status == 200);
+    assert(info.has_transfer_encoding);
+    assert(!info.cache_header_overflow);
     assert(!info.has_content_length);
     assert(!info.upstream_poolable);
     assert(!info.keep_client_alive);
@@ -79,6 +82,8 @@ main(void)
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
+    assert(!info.has_transfer_encoding);
+    assert(!info.cache_header_overflow);
     assert(info.has_content_length);
     assert(info.content_length == 42);
     assert(info.upstream_poolable);
@@ -264,6 +269,216 @@ main(void)
     assert(strstr(out, "Content-Length: 42\r\n") != NULL);
     assert(strstr(out, "Content-Encoding: br\r\n") != NULL);
     assert(strstr(out, "Vary: Accept-Encoding\r\n") != NULL);
+
+    /* Cycle 2040, vulnerability 1-3: response header injection via a bare
+     * LF in an upstream header value. strtok_r(raw, "\r\n", ...) split on
+     * CR and LF *individually*, so an upstream that reflected user input
+     * into a header value while filtering only the two-byte "\r\n"
+     * sequence (a common application-framework shape) had its
+     * non-compliant bare LF laundered into a complete, properly
+     * CRLF-terminated extra header field on the way to the client --
+     * session fixation via Set-Cookie, X-Frame-Options/CSP
+     * neutralization, Content-Type overwrite. The whole response is now
+     * failed closed (-1 -> 502 Bad Gateway at every call site) rather
+     * than relayed in any form. */
+    strcpy(raw,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "X-Echo: a\nSet-Cookie: session=attacker\n"
+        "X-Frame-Options: ALLOWALL\r\n"
+        "\r\n");
+    out[0] = '\0';
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+    /* Nothing of the injected fields is in the output buffer either, not
+     * merely unreturned: no caller may relay a partial block. */
+    assert(strstr(out, "session=attacker") == NULL);
+    assert(strstr(out, "ALLOWALL") == NULL);
+
+    /* A bare CR is rejected the same way (strtok_r accepted it as an
+     * independent delimiter too). */
+    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                "X-Echo: a\rSet-Cookie: session=attacker\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    /* A stray LF directly after a well-formed CRLF line -- what a run of
+     * collapsed delimiters used to hide -- is rejected, not treated as an
+     * early end of the header block. */
+    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\n"
+                "Set-Cookie: session=attacker\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    /* A bare LF in the status line itself is no different. */
+    strcpy(raw, "HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    /* header_length, not a NUL scan, is the boundary: bytes past it (a
+     * response body, which shares the upstream read buffer) are never
+     * parsed as header fields even when a NUL does not separate them. */
+    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+                "Set-Cookie: session=attacker\r\n");
+    written = magnus_proxy_sanitize_response_headers(raw,
+        strlen("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+    assert(written > 0);
+    assert(strstr(out, "session=attacker") == NULL);
+
+    /* Cycle 2040, vulnerability 1-3 (the same item's "additional
+     * observation"): a status line must actually look like one. Without
+     * an "HTTP/<digit>" prefix check, any non-HTTP service reachable via
+     * SSRF whose greeting happened to carry a space and three digits was
+     * promoted to a 200 OK and relayed. */
+    strcpy(raw, "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+    strcpy(raw, "* OK 200 IMAP4rev1 ready\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+    strcpy(raw, "HTTP/ 200 OK\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    /* A header value may still legitimately contain anything else,
+     * including characters a naive CR/LF filter might over-reject. */
+    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+                "X-Echo: a b\tc;d=\"e\"\r\n\r\n");
+    written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+    assert(written > 0);
+    assert(strstr(out, "X-Echo: a b\tc;d=\"e\"\r\n") != NULL);
+
+    /* Cycle 2031 F-9: upstream epoll event fatality helper parity --
+     * EPOLLERR is always fatal, while EPOLLHUP is fatal only when
+     * EPOLLIN is absent so buffered bytes are drained before close. */
+    assert(!magnus_upstream_event_fatal(0));
+    assert(!magnus_upstream_event_fatal(EPOLLIN));
+    assert(!magnus_upstream_event_fatal(EPOLLOUT));
+    assert(!magnus_upstream_event_fatal(EPOLLRDHUP));
+    assert(!magnus_upstream_event_fatal(EPOLLIN | EPOLLRDHUP));
+    assert(!magnus_upstream_event_fatal(EPOLLIN | EPOLLHUP));
+    assert(!magnus_upstream_event_fatal(EPOLLIN | EPOLLHUP | EPOLLRDHUP));
+    assert(!magnus_upstream_event_fatal(EPOLLIN | EPOLLHUP | EPOLLOUT));
+    assert(magnus_upstream_event_fatal(EPOLLHUP));
+    assert(magnus_upstream_event_fatal(EPOLLHUP | EPOLLRDHUP));
+    assert(magnus_upstream_event_fatal(EPOLLHUP | EPOLLOUT));
+    assert(magnus_upstream_event_fatal(EPOLLERR));
+    assert(magnus_upstream_event_fatal(EPOLLERR | EPOLLIN));
+    assert(magnus_upstream_event_fatal(EPOLLERR | EPOLLHUP));
+    assert(magnus_upstream_event_fatal(EPOLLERR | EPOLLHUP | EPOLLIN));
+
+    /* Cycle 1031 M-4: multiple Cache-Control and Vary headers must be
+     * comma-merged (never last-wins overwrite), and any capture buffer
+     * overflow must latch cache_header_overflow=true plus fail-closed
+     * sentinel values ("no-store" / "*") so caching is always declined. */
+    {
+        char big_raw[1024];
+        char big_out[1024];
+
+        strcpy(big_raw,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 5\r\n"
+            "Cache-Control: no-store\r\n"
+            "Cache-Control: max-age=60\r\n"
+            "\r\n");
+        written = magnus_proxy_sanitize_response_headers(big_raw,
+            strlen(big_raw), big_out, sizeof(big_out), NULL, false,
+            (size_t) -1, NULL, &info, NULL);
+        assert(written > 0);
+        assert(!info.cache_header_overflow);
+        assert(strcmp(info.cache_control, "no-store, max-age=60") == 0);
+
+        strcpy(big_raw,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 5\r\n"
+            "Cache-Control: private\r\n"
+            "Cache-Control: public, max-age=300\r\n"
+            "\r\n");
+        written = magnus_proxy_sanitize_response_headers(big_raw,
+            strlen(big_raw), big_out, sizeof(big_out), NULL, false,
+            (size_t) -1, NULL, &info, NULL);
+        assert(written > 0);
+        assert(!info.cache_header_overflow);
+        assert(strcmp(info.cache_control, "private, public, max-age=300") == 0);
+
+        strcpy(big_raw,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 5\r\n"
+            "Vary: *\r\n"
+            "Vary: Accept-Encoding\r\n"
+            "\r\n");
+        written = magnus_proxy_sanitize_response_headers(big_raw,
+            strlen(big_raw), big_out, sizeof(big_out), NULL, false,
+            (size_t) -1, NULL, &info, NULL);
+        assert(written > 0);
+        assert(!info.cache_header_overflow);
+        assert(strcmp(info.vary, "*, Accept-Encoding") == 0);
+
+        strcpy(big_raw,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 5\r\n"
+            "Vary: Cookie\r\n"
+            "Vary: Accept-Encoding\r\n"
+            "\r\n");
+        written = magnus_proxy_sanitize_response_headers(big_raw,
+            strlen(big_raw), big_out, sizeof(big_out), NULL, false,
+            (size_t) -1, NULL, &info, NULL);
+        assert(written > 0);
+        assert(!info.cache_header_overflow);
+        assert(strcmp(info.vary, "Cookie, Accept-Encoding") == 0);
+
+        /* Overflowing Cache-Control across multiple lines: fails closed. */
+        {
+            char pad[160];
+            memset(pad, 'a', sizeof(pad) - 1);
+            pad[sizeof(pad) - 1] = '\0';
+            snprintf(big_raw, sizeof(big_raw),
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                "Cache-Control: x-pad1=%s\r\n"
+                "Cache-Control: x-pad2=%s, max-age=60\r\n\r\n", pad, pad);
+            written = magnus_proxy_sanitize_response_headers(big_raw,
+                strlen(big_raw), big_out, sizeof(big_out), NULL, false,
+                (size_t) -1, NULL, &info, NULL);
+            assert(written > 0);
+            assert(info.cache_header_overflow);
+            assert(strcmp(info.cache_control, "no-store") == 0);
+        }
+
+        /* Single oversized Cache-Control (>255 bytes): fails closed. */
+        {
+            char pad[270];
+            memset(pad, 'b', sizeof(pad) - 1);
+            pad[sizeof(pad) - 1] = '\0';
+            snprintf(big_raw, sizeof(big_raw),
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                "Cache-Control: max-age=60, x=%s\r\n\r\n", pad);
+            written = magnus_proxy_sanitize_response_headers(big_raw,
+                strlen(big_raw), big_out, sizeof(big_out), NULL, false,
+                (size_t) -1, NULL, &info, NULL);
+            assert(written > 0);
+            assert(info.cache_header_overflow);
+            assert(strcmp(info.cache_control, "no-store") == 0);
+        }
+
+        /* Overflowing Vary (>127 bytes): fails closed to "*". */
+        {
+            char pad[140];
+            memset(pad, 'v', sizeof(pad) - 1);
+            pad[sizeof(pad) - 1] = '\0';
+            snprintf(big_raw, sizeof(big_raw),
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                "Vary: X-%s\r\n"
+                "Vary: Accept-Encoding\r\n\r\n", pad);
+            written = magnus_proxy_sanitize_response_headers(big_raw,
+                strlen(big_raw), big_out, sizeof(big_out), NULL, false,
+                (size_t) -1, NULL, &info, NULL);
+            assert(written > 0);
+            assert(info.cache_header_overflow);
+            assert(strcmp(info.vary, "*") == 0);
+        }
+    }
 
     return 0;
 }

@@ -13,6 +13,13 @@
  * 277 ms worst-case other-request delay at the old 8 MiB ceiling;
  * ~10 ms at 256 KiB). The streaming paths (static/proxy, h1/h2/h3)
  * already existed for >8 MiB; this only moves where they take over. */
+/* The ceiling alone was never the whole story: C concurrent responses
+ * just under it still added up (measured 301 ms worst-case at 250 KiB
+ * x C=32, unchanged by the streaming yield budget, which the one-shot
+ * paths did not participate in at all). Every one-shot call site now
+ * also gates on, and charges against, magnus.c's own per-turn
+ * compression budget (MAGNUS_TURN_COMPRESS_INPUT_BYTES) -- a body
+ * within this ceiling may be deferred (H3), streamed or sent raw. */
 #define MAGNUS_COMPRESSION_MAX_SIZE (256 * 1024)
 
 /* Roadmap 2a-7: both the raw-file-chunk read size and the compressed-

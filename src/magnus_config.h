@@ -312,6 +312,10 @@ typedef struct {
     size_t quic_max_connections;
     unsigned pool_max_idle_per_endpoint;
     unsigned grpc_pool_max_conns_per_endpoint;
+    /* Maximum seconds a draining process waits for active HTTP/1.1,
+     * HTTP/2, HTTP/3 (QUIC), L4 stream, and UDP sessions to conclude
+     * before forcing shutdown (cycle2031 F-4). Defaults to 30. */
+    unsigned drain_timeout_seconds;
 } magnus_config_t;
 
 typedef enum {
@@ -399,5 +403,15 @@ uint64_t magnus_config_hash(const magnus_config_t *config);
  * magnus_config_load()'s `upstream` key does, rather than duplicating or
  * drifting from it. */
 bool magnus_config_looks_like_hostname(const char *text);
+
+/* cycle2031 F-3/F-7: true if `path` can serve as a fastcgi/scgi/uwsgi
+ * document root -- absolute *and* naming at least one segment, so the
+ * filesystem root "/" (which makes every containment check downstream
+ * vacuously true) is refused. Exposed so magnus.c's --fastcgi-root/
+ * --scgi-root/--uwsgi-root startup gate and magnus_config_load()'s
+ * fastcgi_root/scgi_root/uwsgi_root keys -- the latter being what
+ * `magnusctl check` and magnusd's own spawn path run -- reach the same
+ * verdict from one implementation instead of two that can drift. */
+bool magnus_config_cgi_root_acceptable(const char *path);
 
 #endif

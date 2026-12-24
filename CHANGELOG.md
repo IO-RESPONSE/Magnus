@@ -1,5 +1,358 @@
 # Changelog
 
+## 2.25.0
+
+### Fixed
+
+- **Header-count overflow is rejected with 431** on HTTP/1.1, HTTP/2
+  and HTTP/3 instead of silently dropping fields past the 32-header
+  cap, which could hide a trusted proxy's `X-Forwarded-For` or a
+  route-matching header behind client padding.
+- **Real-IP resolution reads the full combined `Forwarded` /
+  `X-Forwarded-For` value** (all field occurrences, no 191-byte
+  truncation; overlong chains fail closed with 431), and route
+  `header:`/`cookie:` matching evaluates every occurrence.
+- **`:authority`/`host` parity**: duplicate or mismatched
+  `:authority` and `host` are rejected with 400 on HTTP/2 and
+  HTTP/3, and whitespace/control bytes in `Host` are rejected on all
+  protocols.
+- **`magnusd --workers N` launcher** validates socket-path length
+  including the per-worker suffix, restarts crashed workers with
+  per-worker exponential backoff, and stops respawning a worker that
+  exits with a configuration error immediately after spawn.
+- **HTTP/3 proxy parity**: upstream requests use HTTP/1.0 like
+  HTTP/1.1/2, a chunked upstream response fails closed with 502, and
+  an absent authority forwards `Host: magnus-upstream` instead of
+  `localhost`.
+- **Multiple `Cache-Control`/`Vary` response headers are merged**
+  instead of overwritten, with capture overflow failing closed as
+  uncacheable; FastCGI/SCGI/uWSGI responses carrying
+  `Transfer-Encoding` fail closed with 502.
+
+## 2.24.0
+
+### Fixed
+
+- **Gate peer authentication uses a supervisor pid snapshot taken at
+  startup**, so a dying supervisor can no longer flip the gate to
+  silently rejecting everyone (or, as root, admitting pid 1), and
+  rejections now log the peer and expected uid/pid.
+- **Cell accept rounds skip rejected or overflow peers** instead of
+  ending the round, with throttled cumulative rejection logging.
+- **Cells stay supervised while magnusd waits** during rolling
+  replacement health checks and old-worker re-checks, instead of
+  pausing supervision for up to ~9.4 seconds.
+- The process-global nature of the pre-bind `umask(0077)` window is
+  now documented at all three bind sites.
+
+## 2.23.0
+
+### Fixed
+
+- **Stale gate/upgrade sockets are swept at magnusd startup.** Entries
+  left behind by a killed supervisor are removed only when they are
+  sockets owned by the same uid whose pid suffix is dead; live pids,
+  other uids, and regular files are never touched.
+- **Gate commit failures now run the full cleanup path.** A failed
+  rolling-replacement commit flushes the access log and unlinks the
+  admin/upgrade sockets instead of exiting the dispatch loop early.
+- **Epoll dispatch is fail-safe against caller misuse.** Oversized
+  event batches are clamped, and closing a registered fd without
+  detach can no longer leave a stale generation that a reused fd
+  could match.
+- **Cell listeners are nonblocking**, and epoll generation exhaustion
+  drains in-flight work before the worker exits with status 1.
+
+## 2.22.0
+
+### Fixed
+
+- **Cache keys now match routing normalization.** Equivalent spellings
+  of the same resource (`/a/../a/x`, `/%61/x`, `//a/x`, trailing
+  dot-segments) share one cache entry across HTTP/1.1, HTTP/2, and
+  HTTP/3, Host keys are case-folded, and percent-decoding is applied
+  exactly once, so double-encoded forms stay distinct instead of
+  collapsing into a parent path. Targets that cannot be normalized,
+  or whose normalized key exceeds the key buffer, bypass the cache
+  instead of truncating into a colliding key.
+- **Oversized authority is rejected identically on every protocol.**
+  A `Host`/`:authority` of 256 bytes or more is now a 400 on
+  HTTP/1.1, HTTP/2, and HTTP/3 alike (HTTP/2 previously substituted a
+  placeholder Host), and HTTP/3 honors a `host` header when
+  `:authority` is absent, matching HTTP/2.
+- **Rolling replacement can no longer fail silently on long socket
+  paths.** `magnusd` validates at startup that the derived gate and
+  handoff endpoint paths fit `sun_path` for any pid and refuses to
+  start with a clear diagnostic instead of serving traffic while
+  every reload fails as a candidate startup error.
+- **A cell client whose peer check fails reconnects instead of
+  wedging.** The stale transport is recycled so DNS/health cells
+  recover on the next attempt.
+- **`magnusctl` configuration restore is atomic.** The restored file
+  is written to a temporary file, fsynced, and renamed, so a failed
+  restore never truncates the live configuration.
+
+## 2.21.0
+
+### Security
+
+- **Rolling-replacement gate is no longer reachable by other local
+  users.** The candidate worker's verification listener moved from a
+  loopback TCP port to a 0700 Unix socket with peer-UID verification,
+  so the new route table and `/metrics` stay private during the gate
+  window.
+- **Control channels authenticate both directions.** Cell clients,
+  `magnusctl`, and the upgrade handoff now verify the server's peer
+  UID, and control sockets are created 0700 from the first instant.
+- **Pseudo-header validation is uniform.** HTTP/2 and HTTP/3 reject
+  the same control/space bytes in `:method`, `:path`, `:authority`,
+  and `:scheme`.
+
+### Fixed
+
+- **Stale epoll events can no longer close a reused fd.** Every
+  registration carries a generation tag; events from a previous
+  registration of the same fd number are dropped in both dispatch
+  passes.
+- **Failed reloads always restore the staged configuration.**
+  `magnusctl` restores on any non-OK, non-ROLLED_BACK response,
+  oversized snapshots are refused instead of truncated, and an
+  unresponsive previous worker is restarted or explicitly drained
+  instead of being left running.
+
+## 2.20.0
+
+### Security
+
+- **CGI root validation parity.** `fastcgi_root`/`scgi_root`/`uwsgi_root`
+  set to `/` (or a relative path) is now refused at startup in both
+  `--config` and CLI modes, including `magnusctl check`; the
+  within-root check no longer short-circuits for a slash root.
+  Configurations using a relative CGI root must switch to an absolute
+  path before upgrading.
+
+### Fixed
+
+- **A silent upgrade-socket peer can no longer stall the worker.** The
+  rolling-replacement handoff is nonblocking with a bounded pending
+  window, so an idle same-UID connection cannot freeze every protocol.
+- **Upstream hangup handling is uniform.** HTTP/1.1, HTTP/2, gRPC,
+  FastCGI/SCGI/uWSGI, WebSocket, and HTTP/3 all drain buffered upstream
+  bytes before treating a hangup as fatal.
+- **HTTP/3 compression shares the global turn budget.** H3 one-shot and
+  streaming compression now draw on the same 128 KiB per-turn budget as
+  HTTP/1.1 and HTTP/2, with a readiness queue that keeps control frames
+  flowing and avoids starving other protocols.
+
+## 2.19.0
+
+### Security
+
+- **Literal `/proxy` mount can no longer escape its prefix.** The
+  forwarded path is now derived from the same normalized form the route
+  decision judged: a `..` pop across the mount point
+  (`/proxy/../admin/...`, encoded spellings included) is refused with
+  400 on HTTP/1.1, HTTP/2, and HTTP/3 instead of being forwarded raw
+  for the upstream to resolve outside the mount, and a bare `/proxy`
+  (with or without a query string) forwards `/` rather than an empty
+  request-target. Trailing dot-segments keep their slash under
+  normalization (`/admin/.` canonicalizes to `/admin/`), so a
+  `path_prefix=/admin/` deny cannot be slipped by spelling.
+
+### Fixed
+
+- **Drain now covers HTTP/3, L4 streams, and UDP.** Drain stops new
+  QUIC connections, L4 accepts, and UDP sessions, waits for in-flight
+  work on every protocol, and is bounded by the new
+  `drain_timeout_seconds` setting (default 30). A
+  `magnus_quic_connections_active` gauge exposes the QUIC count.
+- **HTTP/2 observability parity.** H2 responses now emit access-log
+  lines, request/4xx/5xx counters, latency samples, and
+  `x-magnus-request-id` exactly once per stream, like HTTP/1.1 and
+  HTTP/3.
+- **Admission-gate 400s are observable and rate-limited.** A malformed
+  target on any protocol now consumes the shared per-IP rate-limit
+  bucket (429 when exhausted) and still records counters, latency,
+  request ID, and an access-log line instead of bypassing all four.
+
+## 2.18.0
+
+### Security
+
+- **Upstream response header injection via bare LF/CR closed.** Proxy,
+  FastCGI/SCGI, and uWSGI response header translation now split lines
+  only on real terminators (CRLF for HTTP, CRLF or single LF for CGI
+  family) through a shared strict iterator; a bare CR or LF inside a
+  header value fails closed with 502 instead of being laundered into
+  a genuine CRLF field boundary. The proxy also validates the
+  `HTTP/<digit>` status-line prefix and honors the header-length
+  boundary.
+- **Keep-alive slowloris guard restored.** The header receive deadline
+  is now armed per request phase instead of only on the first request
+  of a connection, so trickling a second request on a kept-alive
+  connection is cut off the same way. Idle keep-alive and idle h2
+  sessions are unaffected.
+
+### Testing
+
+- **ASan/UBSan/TSan full suite passes end to end** (unit, fuzz,
+  test-core, test-control-plane; 74M multi-seed fuzz iterations, zero
+  findings). `make sanitize`/`make tsan` now use -O1 with
+  `-fno-sanitize-recover=all` and halt-on-error options, test/fuzz
+  link rules honor `$(LDFLAGS)`, ASan builds skip the cell
+  `RLIMIT_AS` backstop that collided with shadow-memory reservation,
+  and the h2 stream-flood test drains to EOF before judging cutoff.
+
+## 2.17.0
+
+### Security
+
+- **FastCGI/SCGI/uWSGI path traversal closed.** The traversal rules
+  static serving always had (`%`, `//`, `.`/`..` segments) are now a
+  shared gate on every CGI-family dispatch path, checked before any
+  upstream connect and again when the request block is built.
+  `SCRIPT_FILENAME` is re-verified to stay under `fastcgi_root`, and a
+  CGI-family route without an absolute root is refused at startup.
+- **`action=deny` can no longer be bypassed by respelling the path.**
+  `path_prefix` matching compares normalized target against normalized
+  prefix (`//`, `/./`, in-root `/x/../`, `%XX`/`%2F` all resolve the
+  way the upstream would), while targets with no canonical meaning
+  (malformed escapes, escapes decoding to control bytes, `..` above
+  the root) are refused with 400 at the head of dispatch on
+  HTTP/1.1, HTTP/2, and HTTP/3 alike. The forwarded path itself is
+  unchanged.
+- **HTTP/2 and HTTP/3 no longer leak CGI script source.** A matched
+  `fastcgi`/`scgi`/`uwsgi` route on h2/h3 previously fell through to
+  static serving and returned the script's plaintext; it now answers
+  an explicit 505, mirroring the existing gRPC convention.
+- **Control-plane Unix sockets are peer-authenticated.** The magnusd
+  control socket, cell sockets, admin socket, and upgrade handoff
+  socket are created `chmod 0700` and verify `SO_PEERCRED` same-UID
+  on accept, closing the local privilege-escalation path through
+  `UPGRADE`.
+
+### Added
+
+- **Rolling worker replacement as the online-patch primitive.**
+  Reload/upgrade now starts a candidate worker, gates it on a real
+  health check (TLS handshake with leaf-certificate identity for
+  HTTPS listeners, never a plaintext probe), hands over the service
+  listener only after the gate passes, then drains the old worker.
+  A failed candidate is killed and reaped, the previous configuration
+  is restored atomically, and `ROLLED_BACK` is only reported once the
+  old worker is confirmed serving. Drain is a supervisor state:
+  drained workers do not revive, and repeat drain is idempotent.
+  Listener handover currently covers the main HTTP(S) listener;
+  configurations with admin/stream/UDP/QUIC listeners refuse online
+  replacement instead of half-applying it.
+- **HTTP/3 operational parity.** HTTP/3 now shares the HTTP/1.1/2
+  rate-limit bucket, evaluates `action=deny` before `/healthz` and
+  `/metrics`, answers draining `/healthz` with 503, records access
+  logs and request counters, bypasses the shared cache for
+  `Authorization`/`Cookie` requests, and speaks real TLS to
+  `https://` upstreams with no plaintext fallback. A proxy race where
+  an upstream FIN (`EPOLLIN|EPOLLHUP`) could abort a response with
+  bytes still buffered is fixed.
+
+## 2.16.1
+
+### Fixed
+
+- **Concurrent large HTTP/2 streaming-compression downloads no
+  longer truncate mid-response.** Root cause: the single-threaded
+  process never drained OpenSSL's per-thread error queue, and
+  `SSL_get_error()` is only reliable when that queue was empty
+  before the I/O operation. A stale entry left by one connection's
+  `SSL_shutdown()` (peer already gone) made another connection's
+  ordinary `SSL_ERROR_WANT_READ` classify as `SSL_ERROR_SSL`, so a
+  healthy connection was closed with DATA frames still queued
+  behind the per-turn compression budget / flow-control window
+  (reproduced deterministically with 4-8 concurrent 12 MiB gzip
+  downloads plus a `/healthz` probe: exactly the connections still
+  running when the first one closed lost everything past the
+  initial window plus one refill). Every `SSL_read`/`SSL_write`/
+  `SSL_accept`/`SSL_connect` wrapper now calls `ERR_clear_error()`
+  first, and connection teardown clears the queue after
+  `SSL_shutdown()`. Defense in depth on the same path: an HTTP/2
+  read EOF now only marks the connection read-closed and queued
+  output drains before the connection closes, a turn whose
+  compression budget is spent no longer reads more client frames
+  while data is queued, and TLS contexts set
+  `SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`,
+  matching the write loops' advance-and-retry shape.
+
+### Added
+
+- **Permanent regression tests for the compression yield budget and
+  dispatch fairness.** `tests/test-core.sh` now drives raw HTTP/2
+  with a 4 MiB stream+connection flow-control window (plain curl's
+  small default window masks unbounded single-turn compression) and
+  asserts, against the existing compression fixtures: concurrent
+  `/healthz` p95 latency stays bounded relative to total transfer
+  time for H2 static (C=1 and C=4), H2 proxy, and H1 static (C=4)
+  gzip streaming, with SHA-256 integrity of every stream; and eight
+  independent H2 connections downloading Brotli progress fairly
+  (completion spread and first-DATA convoy bounds), which catches
+  removal of the event-cursor rotation. The raw-H2 frame builder and
+  HPACK decoder are shared with the gRPC trailer check. Both shell
+  test scripts are now executable in git, so `make test` works from
+  a fresh clone.
+
+## 2.16.0
+
+### Fixed
+
+- **One-shot compression now participates in the per-turn yield
+  budget (HTTP/1.1 and HTTP/2).** The 2.15.0 budget bounded streaming
+  compression only, so C concurrent responses just under the 256 KiB
+  one-shot ceiling still added up in a single turn (measured 301 ms
+  worst-case other-request delay at 250 KiB x C=32, unchanged by
+  2.15.0). The budget unit changed from steps to input bytes
+  (`MAGNUS_TURN_COMPRESS_INPUT_BYTES` = 128 KiB per turn, charging
+  consumed + produced so flush work is accounted too). Static
+  one-shot responses degrade to the streaming path when the budget
+  is spent; buffered proxy responses (h1/h2) defer completion to a
+  later turn with their captured state intact, the h2 path forcing
+  `EPOLLOUT` via a per-connection deferred flag so a deferred stream
+  cannot deadlock waiting for an event that will never come. The
+  guaranteed per-turn compression input is now bounded by a constant
+  (256 KiB + 128 KiB) independent of concurrency. HTTP/3 compression
+  is not yet accounted and remains outside this budget.
+- **Dispatch pass 1 no longer re-scans singleton slots.** The 2.15.1
+  two-pass dispatch re-evaluated `singleton` against live globals in
+  pass 1, but the DNS/health cell and upgrade-handoff handlers close
+  their own fd and reset the global to -1 during pass 0, so an
+  already-dispatched singleton slot could be reclassified as a
+  connection slot and its stale `EPOLLHUP`/`EPOLLERR` delivered to
+  whatever `accept4()`/`socket()` reused that fd number for later in
+  the same batch. Pass 0 now collects the non-singleton slots and
+  pass 1 rotates over exactly those, which also keeps singleton
+  slots out of the rotation modulus.
+
+## 2.15.1
+
+### Fixed
+
+- **Event dispatch rotation no longer reorders singleton fds.**
+  The 2.15.0 rotation covered every fd in an `epoll_wait()` batch,
+  including listeners and the DNS/health cell sockets. On turns
+  where a listener landed after connection events, a connection
+  closed earlier in the batch could have its fd number reused by
+  `accept4()` while a stale `EPOLLERR`/`EPOLLHUP` event for the old
+  connection was still queued later in the same batch; with no
+  generation tag on dispatch, that stale event would close the
+  freshly accepted connection. Singleton fds are now dispatched
+  first, in batch order, and only connection fds rotate. The
+  graceful GOAWAY loop after reactor exit also resets the
+  compression yield budget, which no epoll turn would reset again.
+  Scope note for 2.15.0: the budget bounds *streaming* compression
+  only. One-shot compression of responses up to
+  `MAGNUS_COMPRESSION_MAX_SIZE` (256 KiB) and HTTP/3 streaming
+  compression are not yet accounted, so a burst of concurrent
+  one-shot responses can still stall a turn; gating that path is
+  the next increment, and honeycomb phase 4 (compression cell)
+  must be judged on measurements that include it.
+
 ## 2.15.0
 
 ### Fixed

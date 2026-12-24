@@ -47,6 +47,12 @@
 #include <unistd.h>
 
 #define QUIC_HANDSHAKE_CHECK_DEADLINE_SECONDS 5
+
+/* Upper bound on QUIC_FILL_HEADERS' synthetic request fields (cycle1031
+ * H-2). Comfortably past MAGNUS_HTTP_MAX_HEADERS so a test can ask for
+ * "the limit plus a few" without this tool being the thing that caps
+ * it. */
+#define MAGNUS_FILL_HEADERS_MAX 96
 /* Roadmap 2a-9: bumped from 1 MiB to comfortably exceed MAGNUS_
  * COMPRESSION_MAX_SIZE (8 MiB, src/magnus_compression.h) -- this tool
  * is the only way to exercise HTTP/3 at all (no HTTP/3 support in this
@@ -78,6 +84,7 @@ static bool g_migrate;
  * -- the same "final positional arg, '-' sentinel means absent" shape
  * every other optional request header this tool sends already uses. */
 static const char *g_request_xff;
+static const char *g_request_auth;
 static char g_response_status[8];
 static char g_response_content_encoding[32]; /* roadmap 4e */
 static char g_response_vary[32]; /* roadmap 4e */
@@ -219,6 +226,10 @@ http_recv_data_cb(nghttp3_conn *conn, int64_t stream_id, const uint8_t *data,
     if (g_response_body_len + copy_len > QUIC_HANDSHAKE_CHECK_MAX_BODY)
         copy_len = QUIC_HANDSHAKE_CHECK_MAX_BODY - g_response_body_len;
     if (copy_len > 0) {
+        if (g_response_body_len == 0 && getenv("QUIC_REPORT_FIRST_DATA")) {
+            puts("first-data");
+            fflush(stdout);
+        }
         memcpy(g_response_body + g_response_body_len, data, copy_len);
         g_response_body_len += copy_len;
     }
@@ -350,22 +361,42 @@ static int
 submit_request(void)
 {
     int64_t request_stream_id;
-    nghttp3_nv headers[7];
-    size_t header_count = 4;
+    /* 10 fixed slots + QUIC_FILL_HEADERS' synthetic padding (cycle1031
+     * H-2: exercising the server's MAGNUS_HTTP_MAX_HEADERS fail-closed
+     * 431 needs more request fields than the limit). */
+    nghttp3_nv headers[10 + MAGNUS_FILL_HEADERS_MAX];
+    static char fill_names[MAGNUS_FILL_HEADERS_MAX][24];
+    size_t header_count = 0;
 
     if (ngtcp2_conn_open_bidi_stream(g_conn, &request_stream_id, NULL) != 0) {
         fprintf(stderr, "quic-handshake-check: open_bidi_stream failed\n");
         return -1;
     }
-    headers[0] = (nghttp3_nv) { .name = (const uint8_t *) ":method",
+    const char *authority = getenv("QUIC_AUTHORITY");
+    const char *omit_authority = getenv("QUIC_OMIT_AUTHORITY");
+    const char *host_header = getenv("QUIC_HOST");
+    bool send_authority = omit_authority == NULL || omit_authority[0] == '\0'
+        || strcmp(omit_authority, "0") == 0;
+    if (authority == NULL || authority[0] == '\0') authority = "localhost";
+    headers[header_count++] = (nghttp3_nv) { .name = (const uint8_t *) ":method",
         .value = (const uint8_t *) "GET", .namelen = 7, .valuelen = 3 };
-    headers[1] = (nghttp3_nv) { .name = (const uint8_t *) ":scheme",
+    headers[header_count++] = (nghttp3_nv) { .name = (const uint8_t *) ":scheme",
         .value = (const uint8_t *) "https", .namelen = 7, .valuelen = 5 };
-    headers[2] = (nghttp3_nv) { .name = (const uint8_t *) ":authority",
-        .value = (const uint8_t *) "localhost", .namelen = 10, .valuelen = 9 };
-    headers[3] = (nghttp3_nv) { .name = (const uint8_t *) ":path",
+    if (send_authority) {
+        headers[header_count++] = (nghttp3_nv) {
+            .name = (const uint8_t *) ":authority",
+            .value = (const uint8_t *) authority, .namelen = 10,
+            .valuelen = strlen(authority) };
+    }
+    headers[header_count++] = (nghttp3_nv) { .name = (const uint8_t *) ":path",
         .value = (const uint8_t *) g_request_path, .namelen = 5,
         .valuelen = strlen(g_request_path) };
+    if (host_header != NULL) {
+        headers[header_count++] = (nghttp3_nv) {
+            .name = (const uint8_t *) "host",
+            .value = (const uint8_t *) host_header, .namelen = 4,
+            .valuelen = strlen(host_header) };
+    }
     if (g_request_accept_encoding != NULL) {
         headers[header_count] = (nghttp3_nv) {
             .name = (const uint8_t *) "accept-encoding",
@@ -385,6 +416,33 @@ submit_request(void)
             .value = (const uint8_t *) g_request_xff, .namelen = 15,
             .valuelen = strlen(g_request_xff) };
         header_count++;
+    }
+    if (g_request_auth != NULL) {
+        headers[header_count] = (nghttp3_nv) {
+            .name = (const uint8_t *) "authorization",
+            .value = (const uint8_t *) g_request_auth, .namelen = 13,
+            .valuelen = strlen(g_request_auth) };
+        header_count++;
+    }
+    /* Cycle1031 H-2: `QUIC_FILL_HEADERS=<n>` appends n synthetic
+     * `x-fill-<i>: v` fields, so test-core.sh can drive an HTTP/3 request
+     * past the server's own retained-field limit and assert the 431 that
+     * every protocol now answers there. */
+    {
+        const char *fill = getenv("QUIC_FILL_HEADERS");
+        unsigned long want = fill != NULL ? strtoul(fill, NULL, 10) : 0;
+        if (want > MAGNUS_FILL_HEADERS_MAX) want = MAGNUS_FILL_HEADERS_MAX;
+        for (unsigned long i = 0; i < want; i++) {
+            int written = snprintf(fill_names[i], sizeof(fill_names[i]),
+                                   "x-fill-%lu", i);
+            if (written <= 0 || (size_t) written >= sizeof(fill_names[i]))
+                return -1;
+            headers[header_count] = (nghttp3_nv) {
+                .name = (const uint8_t *) fill_names[i],
+                .value = (const uint8_t *) "v",
+                .namelen = (size_t) written, .valuelen = 1 };
+            header_count++;
+        }
     }
     if (nghttp3_conn_submit_request(g_httpconn, request_stream_id, headers,
                                     header_count, NULL, NULL) != 0) {
@@ -590,11 +648,32 @@ run_event_loop(int fd, ngtcp2_path *path, ngtcp2_tstamp deadline,
                 * itself, same as before this was factored out */
 }
 
+static void
+send_connection_close(int fd, ngtcp2_path *path)
+{
+    uint8_t buffer[1280];
+    ngtcp2_pkt_info pi;
+    ngtcp2_ccerr ccerr;
+    ngtcp2_ssize written;
+
+    if (g_conn == NULL) return;
+    memset(&pi, 0, sizeof(pi));
+    ngtcp2_ccerr_default(&ccerr);
+    written = ngtcp2_conn_write_connection_close(
+        g_conn, path, &pi, buffer, sizeof(buffer), &ccerr, now_ns());
+    if (written > 0) {
+        (void) send(fd, buffer, (size_t) written, 0);
+    }
+}
+
 int
 main(int argc, char **argv)
 {
     const char *host;
     unsigned long port;
+    int deadline_seconds = QUIC_HANDSHAKE_CHECK_DEADLINE_SECONDS;
+    const char *deadline_env = getenv("QUIC_DEADLINE_SECONDS");
+    const char *recheck_path = getenv("QUIC_RECHECK_WAIT_STDIN");
     int fd;
     struct sockaddr_in address;
     SSL_CTX *ssl_ctx;
@@ -613,10 +692,15 @@ main(int argc, char **argv)
     ngtcp2_tstamp deadline;
     static const unsigned char alpn_h3[] = { 2, 'h', '3' };
 
-    if (argc < 3 || argc > 8) {
+    if (deadline_env != NULL && deadline_env[0] != '\0') {
+        long parsed = strtol(deadline_env, NULL, 10);
+        if (parsed >= 1 && parsed <= 60) deadline_seconds = (int) parsed;
+    }
+
+    if (argc < 3 || argc > 9) {
         fprintf(stderr,
             "usage: %s <host> <port> [request-path] [gzip|zstd|br|-] "
-            "[cookie|-] [migrate|-] [xff]\n", argv[0]);
+            "[cookie|-] [migrate|-] [xff|-] [authorization|-]\n", argv[0]);
         return 2;
     }
     host = argv[1];
@@ -633,7 +717,8 @@ main(int argc, char **argv)
      * cookie slot's position. */
     if (argc >= 6 && strcmp(argv[5], "-") != 0) g_request_cookie = argv[5];
     if (argc >= 7) g_migrate = strcmp(argv[6], "migrate") == 0;
-    if (argc == 8 && strcmp(argv[7], "-") != 0) g_request_xff = argv[7];
+    if (argc >= 8 && strcmp(argv[7], "-") != 0) g_request_xff = argv[7];
+    if (argc == 9 && strcmp(argv[8], "-") != 0) g_request_auth = argv[8];
 
     g_response_body = malloc(QUIC_HANDSHAKE_CHECK_MAX_BODY);
     if (!g_response_body) {
@@ -760,17 +845,18 @@ main(int argc, char **argv)
 
     flush(fd);
 
-    deadline = now_ns() + (ngtcp2_tstamp) QUIC_HANDSHAKE_CHECK_DEADLINE_SECONDS
+    deadline = now_ns() + (ngtcp2_tstamp) deadline_seconds
         * NGTCP2_SECONDS;
     if (run_event_loop(fd, &path, deadline, phase1_done) != 0) return 1;
 
     if (!g_handshake_confirmed) {
         fprintf(stderr, "quic-handshake-check: handshake not confirmed within "
-                        "%d seconds\n", QUIC_HANDSHAKE_CHECK_DEADLINE_SECONDS);
+                        "%d seconds\n", deadline_seconds);
         return 1;
     }
 
     if (!g_request_path) {
+        send_connection_close(fd, &path);
         printf("quic-handshake-check: ok\n");
         return 0;
     }
@@ -778,8 +864,74 @@ main(int argc, char **argv)
     if (!g_response_done) {
         fprintf(stderr, "quic-handshake-check: request to '%s' did not "
                         "complete within %d seconds\n", g_request_path,
-               QUIC_HANDSHAKE_CHECK_DEADLINE_SECONDS);
+               deadline_seconds);
         return 1;
+    }
+
+    if (recheck_path != NULL && recheck_path[0] != '\0') {
+        /* Hold the already-established QUIC connection open while
+         * signaling readiness on stdout, wait for a trigger on stdin
+         * (keeping QUIC packets serviced in the meantime), then issue a
+         * second request on the SAME connection -- used to test
+         * persistent-connection behavior across SIGUSR1 drain. */
+        bool triggered = false;
+        ngtcp2_tstamp hold_deadline = now_ns() + (ngtcp2_tstamp) 15 * NGTCP2_SECONDS;
+        printf("ready: %s\n", g_response_status);
+        fflush(stdout);
+        while (!triggered && now_ns() < hold_deadline) {
+            struct pollfd pfds[2];
+            int timeout_ms = 100;
+            ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(g_conn);
+            ngtcp2_tstamp ts = now_ns();
+            if (expiry != UINT64_MAX && expiry <= ts) {
+                if (ngtcp2_conn_handle_expiry(g_conn, ts) != 0) return 1;
+                flush(fd);
+                continue;
+            }
+            pfds[0].fd = fd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = STDIN_FILENO;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            if (poll(pfds, 2, timeout_ms) > 0) {
+                if (pfds[0].revents & POLLIN) {
+                    uint8_t buffer[65536];
+                    ssize_t received = recv(fd, buffer, sizeof(buffer), 0);
+                    if (received > 0) {
+                        int rv = ngtcp2_conn_read_pkt(g_conn, &path, NULL,
+                                                      buffer, (size_t) received,
+                                                      now_ns());
+                        if (rv != 0 && rv != NGTCP2_ERR_DRAINING) return 1;
+                        flush(fd);
+                    }
+                }
+                if (pfds[1].revents & (POLLIN | POLLHUP)) {
+                    char sink[64];
+                    ssize_t n = read(STDIN_FILENO, sink, sizeof(sink));
+                    (void) n;
+                    triggered = true;
+                }
+            }
+        }
+        g_request_path = recheck_path;
+        g_response_done = false;
+        g_response_body_len = 0;
+        g_response_status[0] = '\0';
+        g_response_content_encoding[0] = '\0';
+        g_response_vary[0] = '\0';
+        g_response_set_cookie[0] = '\0';
+        g_response_x_cache[0] = '\0';
+        if (submit_request() != 0) return 1;
+        flush(fd);
+        deadline = now_ns() + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
+        if (run_event_loop(fd, &path, deadline, phase2_done) != 0) return 1;
+        if (!g_response_done) {
+            fprintf(stderr, "quic-handshake-check: recheck request to '%s' "
+                            "did not complete within %d seconds\n",
+                   g_request_path, deadline_seconds);
+            return 1;
+        }
     }
 
     if (g_migrate) {
@@ -863,6 +1015,8 @@ main(int argc, char **argv)
             return 1;
         }
     }
+
+    send_connection_close(fd, &path);
 
     printf("status: %s\n", g_response_status);
     printf("content-length: %zu\n", g_response_body_len);
