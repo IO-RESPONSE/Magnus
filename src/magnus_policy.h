@@ -131,6 +131,14 @@ void magnus_cluster_result(magnus_cluster_t *cluster, size_t endpoint,
  * given attempt's own begin() ever actually ran. */
 void magnus_cluster_endpoint_begin(magnus_cluster_t *cluster, size_t endpoint);
 void magnus_cluster_endpoint_end(magnus_cluster_t *cluster, size_t endpoint);
+/* Token bucket admission. `now_ms` must come from a *monotonic* clock
+ * (magnus.c's magnus_steady_seconds() x 1000 since cycle0831): the
+ * refill is a duration, and a wall-clock reading an NTP step moves
+ * either grants a whole burst at once (step forward) or, because the
+ * subtraction is unsigned, grants one on every single call (step back).
+ * magnus_rate_allow() floors the elapsed term at 0 defensively, but it
+ * cannot recover the lost time of a forward step -- pass it a steady
+ * clock. */
 void magnus_rate_init(magnus_rate_limit_t *limit, double rate, double burst,
                       uint64_t now_ms);
 bool magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms);

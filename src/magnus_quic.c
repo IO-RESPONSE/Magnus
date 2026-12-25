@@ -1,4 +1,5 @@
 #include "magnus_epoll.h"
+#include "magnus_phase.h"
 #include "magnus_quic.h"
 #include "magnus_static.h"
 #include "magnus_cache.h"
@@ -83,6 +84,17 @@
  * cap is set on the nghttp2 side either -- both protocols size their
  * concurrency the same informal way for now). */
 #define MAGNUS_QUIC_MAX_BIDI_STREAMS 100
+/* Rapid-Reset-class abuse hardening (M-3, parity with HTTP/2's
+ * MAGNUS_H2_MAX_NEW_STREAMS_PER_SECOND / MAGNUS_H2_MAX_RESETS_PER_SECOND
+ * in src/magnus.c): now that normally completed bidi streams replenish
+ * peer stream credits via ngtcp2_conn_extend_max_streams_bidi(), a single
+ * QUIC connection could otherwise open and immediately reset/cancel an
+ * unbounded number of streams per second (CVE-2023-44487 over HTTP/3).
+ * Both caps are per connection, per 1-second monotonic window; breaching
+ * either closes the connection with an RFC 9114 H3_EXCESSIVE_LOAD (0x0107)
+ * application-level CONNECTION_CLOSE (0x1D) frame. */
+#define MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND 100
+#define MAGNUS_H3_MAX_RESETS_PER_SECOND 50
 
 /* Proxy dispatch (roadmap 4d) -- deliberately independent of magnus.c's
  * own MAGNUS_PROXY_BUFFER/MAGNUS_PROXY_CONNECT_TIMEOUT_SECONDS/
@@ -142,6 +154,18 @@ typedef struct quic_connection {
      * from needing one (a plain L4-only future stream_listen-style
      * connection has no reason to ever get one). */
     nghttp3_conn *http3_conn;
+    /* M-3: per-connection Rapid-Reset / stream-rate abuse window and
+     * client-initiated bidi stream credit accounting. */
+    uint64_t h3_abuse_window_sec;
+    bool h3_abuse_window_active;
+    unsigned h3_streams_opened_this_second;
+    unsigned h3_resets_received_this_second;
+    uint64_t highest_remote_bidi_stream_seq;
+    uint64_t bidi_streams_credited_total;
+    uint64_t max_bidi_streams;
+    int64_t last_counted_reset_stream_id;
+    uint64_t pending_app_close_error;
+    const char *pending_app_close_reason;
 } magnus_quic_connection_t;
 
 /* One HTTP/3 request stream. Deliberately not pooled/bounded the way
@@ -158,6 +182,7 @@ typedef struct quic_stream {
     enum compress_job job;
     struct stat metadata;
     bool paused, capture_slot, stopped;
+    bool credit_extended, reset_counted, server_reset;
     int64_t stream_id;
     /* :method/:path/:authority captured into .method/.target/.host,
      * every ordinary header into .headers[] -- exactly the shape
@@ -194,6 +219,25 @@ typedef struct quic_stream {
      * mechanism at all, only wiring the existing one in. */
     struct in_addr effective_client_address;
     bool head_only;
+    bool request_body_received;
+    /* Cycle0431 (17-round risk 4): a `content-length` request field with a
+     * strictly positive value was present in this stream's own field
+     * section -- enough, on GET/HEAD, to reject at the *header* stage
+     * (magnus_quic_http_end_headers()) without waiting for a single DATA
+     * byte, exactly the way HTTP/1.1's magnus_http_parse() already does.
+     * Captured in magnus_quic_http_recv_header(). */
+    bool content_length_declared;
+    /* Cycle0431 (17-round risk 2): this stream's REQUEST read side was
+     * aborted by the server itself (RFC 9114 4.1 "abort reading the
+     * request", i.e. QUIC STOP_SENDING with H3_NO_ERROR) after its final
+     * response was already submitted. Distinct from `server_reset`, which
+     * additionally means "no credit may ever be replenished for this
+     * stream": a read abort is the server's own deliberate end to a
+     * request/response exchange it DID answer, so the peer's RESET_STREAM
+     * answering our STOP_SENDING must neither be charged to the client's
+     * Rapid-Reset budget nor cost it a bidi stream credit. See
+     * magnus_quic_abort_request_read() and magnus_quic_stream_close(). */
+    bool request_read_aborted;
     bool method_overflow;
     bool path_overflow;
     bool bad_request;
@@ -204,7 +248,18 @@ typedef struct quic_stream {
      * no equivalent of HTTP/1.1's MAGNUS_INPUT_LIMIT to bound field count
      * for it. */
     bool headers_overflow;
+    bool dispatched;
     bool logged;
+    /* Cycle1631: MAGNUS_PHASE_RESPONSE has already been attempted for
+     * this stream (`_done`), and whether it blocked (`_blocked`).
+     * HTTP/3 rebuilds the protocol-independent magnus_request_t view
+     * per call exactly like HTTP/2 does, so the latch
+     * magnus_phase_admit_once() keeps inside that struct cannot survive
+     * between calls -- these two flags are the per-stream latch
+     * instead, read and written only by magnus_quic_submit_response().
+     * See struct magnus_h2_stream's identical pair in src/magnus.c. */
+    bool phase_response_done;
+    bool phase_response_blocked;
     uint64_t started_ms;
     char request_id[33];
     /* The whole file, mmap()ed once at dispatch and handed to nghttp3
@@ -847,8 +902,9 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
             connection->http3_conn, stream_id, data, datalen,
             (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
         if (consumed < 0) {
-            fprintf(stderr, "magnus: quic nghttp3_conn_read_stream: %s\n",
-                   nghttp3_strerror((int) consumed));
+            if (connection->pending_app_close_error == 0)
+                fprintf(stderr, "magnus: quic nghttp3_conn_read_stream: %s\n",
+                       nghttp3_strerror((int) consumed));
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         /* Flow-control credit for exactly `consumed`, not `datalen` --
@@ -918,16 +974,157 @@ magnus_quic_extend_max_stream_data(ngtcp2_conn *conn, int64_t stream_id,
     return 0;
 }
 
+/* M-3: rolls `connection`'s per-second Rapid-Reset / stream-rate abuse window
+ * on monotonic seconds (cannot jump backwards on wall-clock step). Both
+ * counters share one window, mirroring HTTP/2's magnus_h2_abuse_window_refresh(). */
+static void
+magnus_quic_abuse_window_refresh(magnus_quic_connection_t *connection,
+                                 uint64_t now_sec)
+{
+    if (connection->h3_abuse_window_active
+        && now_sec == connection->h3_abuse_window_sec)
+        return;
+    connection->h3_abuse_window_active = true;
+    connection->h3_abuse_window_sec = now_sec;
+    connection->h3_streams_opened_this_second = 0;
+    connection->h3_resets_received_this_second = 0;
+}
+
+/* Accounts for a client-initiated bidirectional stream opening (including
+ * any lower-numbered streams implicitly opened by skipping stream IDs per
+ * RFC 9000 Section 2.1). Idempotent for already-seen stream IDs so
+ * out-of-order UDP delivery or repeated hooks (stream_open/begin_headers/
+ * stream_reset) never double-count. Returns -1 and arms H3_EXCESSIVE_LOAD
+ * CONNECTION_CLOSE when MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND is exceeded. */
+static int
+magnus_quic_note_bidi_open(magnus_quic_connection_t *connection,
+                           int64_t stream_id)
+{
+    uint64_t seq;
+    uint64_t delta;
+
+    if (stream_id < 0) return 0;
+    seq = ((uint64_t) stream_id >> 2) + 1;
+    if (seq <= connection->highest_remote_bidi_stream_seq) return 0;
+    delta = seq - connection->highest_remote_bidi_stream_seq;
+    connection->highest_remote_bidi_stream_seq = seq;
+
+    magnus_quic_abuse_window_refresh(connection,
+                                     magnus_quic_timestamp() / NGTCP2_SECONDS);
+    if (delta > MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND
+        || connection->h3_streams_opened_this_second + (unsigned) delta
+               > MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND) {
+        connection->pending_app_close_error = NGHTTP3_H3_EXCESSIVE_LOAD;
+        connection->pending_app_close_reason = "excessive stream rate";
+        return -1;
+    }
+    connection->h3_streams_opened_this_second += (unsigned) delta;
+    return 0;
+}
+
+/* Accounts for a peer-initiated stream reset/cancellation (RESET_STREAM or
+ * STOP_SENDING). Returns -1 and arms H3_EXCESSIVE_LOAD CONNECTION_CLOSE when
+ * MAGNUS_H3_MAX_RESETS_PER_SECOND is exceeded. */
+static int
+magnus_quic_note_bidi_reset(magnus_quic_connection_t *connection)
+{
+    magnus_quic_abuse_window_refresh(connection,
+                                     magnus_quic_timestamp() / NGTCP2_SECONDS);
+    connection->h3_resets_received_this_second++;
+    if (connection->h3_resets_received_this_second
+        > MAGNUS_H3_MAX_RESETS_PER_SECOND) {
+        connection->pending_app_close_error = NGHTTP3_H3_EXCESSIVE_LOAD;
+        connection->pending_app_close_reason = "excessive stream reset rate";
+        return -1;
+    }
+    return 0;
+}
+
+static int
+magnus_quic_stream_open(ngtcp2_conn *conn, int64_t stream_id, void *user_data)
+{
+    magnus_quic_connection_t *connection = user_data;
+    if (!ngtcp2_conn_is_local_stream(conn, stream_id)
+        && ngtcp2_is_bidi_stream(stream_id)) {
+        if (magnus_quic_note_bidi_open(connection, stream_id) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+static int
+magnus_quic_stream_reset(ngtcp2_conn *conn, int64_t stream_id,
+                         uint64_t final_size, uint64_t app_error_code,
+                         void *user_data, void *stream_user_data)
+{
+    magnus_quic_connection_t *connection = user_data;
+    magnus_quic_stream_t *stream = stream_user_data;
+    (void) final_size;
+    (void) app_error_code;
+
+    if (connection->http3_conn) {
+        int rv = nghttp3_conn_shutdown_stream_read(connection->http3_conn,
+                                                   stream_id);
+        if (rv != 0)
+            fprintf(stderr,
+                   "magnus: quic nghttp3_conn_shutdown_stream_read: %s\n",
+                   nghttp3_strerror(rv));
+    }
+
+    if (!ngtcp2_conn_is_local_stream(conn, stream_id)
+        && ngtcp2_is_bidi_stream(stream_id)) {
+        if (magnus_quic_note_bidi_open(connection, stream_id) != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        if (stream != NULL) {
+            /* Cycle0431 + Cycle0631: a RESET_STREAM that is merely the peer
+             * obeying our own STOP_SENDING (magnus_quic_abort_request_read()
+             * or server_reset via magnus_quic_http_stop_sending()) is not
+             * client-initiated abuse and must not be charged to the
+             * Rapid-Reset budget -- matching magnus_quic_stream_close(). */
+            if (!stream->reset_counted && !stream->server_reset
+                && !stream->request_read_aborted) {
+                stream->reset_counted = true;
+                if (magnus_quic_note_bidi_reset(connection) != 0)
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+        } else if (stream_id != connection->last_counted_reset_stream_id) {
+            connection->last_counted_reset_stream_id = stream_id;
+            if (magnus_quic_note_bidi_reset(connection) != 0)
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+    return 0;
+}
+
+static int
+magnus_quic_extend_max_remote_streams_bidi(ngtcp2_conn *conn,
+                                           uint64_t max_streams,
+                                           void *user_data)
+{
+    magnus_quic_connection_t *connection = user_data;
+    (void) conn;
+    if (max_streams > connection->max_bidi_streams)
+        connection->max_bidi_streams = max_streams;
+    if (connection->http3_conn)
+        nghttp3_conn_set_max_client_streams_bidi(connection->http3_conn,
+                                                 connection->max_bidi_streams);
+    return 0;
+}
+
 static int
 magnus_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
                          uint64_t app_error_code, void *user_data,
                          void *stream_user_data)
 {
     magnus_quic_connection_t *connection = user_data;
-    (void) conn;
+    magnus_quic_stream_t *stream = stream_user_data;
+    bool client_bidi = !ngtcp2_conn_is_local_stream(conn, stream_id)
+        && ngtcp2_is_bidi_stream(stream_id);
+    bool clean_close = (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) == 0;
+
     if (connection->http3_conn) {
         int rv;
-        if ((flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) == 0)
+        if (clean_close)
             app_error_code = NGHTTP3_H3_NO_ERROR;
         rv = nghttp3_conn_close_stream(connection->http3_conn, stream_id,
                                        app_error_code);
@@ -939,20 +1136,83 @@ magnus_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
         if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND)
             fprintf(stderr, "magnus: quic nghttp3_conn_close_stream: %s\n",
                    nghttp3_strerror(rv));
-        /* `stream_user_data` here is the *ngtcp2*-level association
-         * (see magnus_quic_http_begin_headers()'s own comment on why
-         * that, not nghttp3's own per-stream user data, is what this
-         * callback receives) -- populated the moment a request stream's
-         * headers begin, so this is non-NULL for exactly the streams
-         * magnus_quic_http_dispatch_static() (or an early 400/404/500)
-         * ever allocated a magnus_quic_stream_t for. Control/QPACK
-         * streams (unidirectional, never registered this way) and a
-         * request stream nghttp3 never got far enough into to call
-         * begin_headers for both correctly leave this NULL. */
-        if (stream_user_data)
-            magnus_quic_http_stream_free(stream_user_data);
     }
-    return 0;
+
+    /* Count peer-initiated abrupt cancellations that arrived via
+     * STOP_SENDING without a prior RESET_STREAM (the standard RFC 9114
+     * 4.1.1 way a client cancels a bodyless GET whose HEADERS already
+     * carried FIN). Server-initiated aborts (server_reset) and streams
+     * already counted in magnus_quic_stream_reset() are excluded so no
+     * stream is ever double-counted. */
+    if (client_bidi && !clean_close) {
+        if (stream != NULL) {
+            if (!stream->reset_counted && !stream->server_reset
+                && !stream->request_read_aborted) {
+                stream->reset_counted = true;
+                (void) magnus_quic_note_bidi_reset(connection);
+            }
+        } else if (stream_id != connection->last_counted_reset_stream_id) {
+            connection->last_counted_reset_stream_id = stream_id;
+            (void) magnus_quic_note_bidi_reset(connection);
+        }
+    }
+
+    /* M-3: replenish one bidirectional stream credit on normal completion
+     * of a client-initiated HTTP/3 request stream. Guarded at three layers
+     * against double replenishment and credit inflation:
+     *   1. Per-stream one-shot flag (`stream->credit_extended`), plus
+     *      clearing ngtcp2 stream user data immediately below.
+     *   2. Only cleanly closed, response-logged, non-aborted client bidi
+     *      streams qualify (peer resets, STOP_SENDING cancellations,
+     *      server-aborted streams, and unparsed/empty streams never
+     *      replenish credit).
+     *   3. Connection-level invariant (`bidi_streams_credited_total <
+     *      highest_remote_bidi_stream_seq`): total replenished credits can
+     *      never exceed the number of opened client bidi streams, so peer
+     *      concurrency stays strictly bounded by MAGNUS_QUIC_MAX_BIDI_STREAMS. */
+    /* Cycle0431 adds one more way a stream qualifies as "normally
+     * completed" for layer 2: the server answered it in full and then
+     * aborted only its REQUEST read side itself
+     * (magnus_quic_abort_request_read()). Such a stream can never close
+     * cleanly -- our own STOP_SENDING is an application error code by
+     * QUIC's own accounting, and the peer answers it with RESET_STREAM --
+     * yet the exchange did complete, so withholding the credit would let
+     * a client that merely sent a GET body exhaust its own concurrency
+     * window for the rest of the connection. `stream->logged` still gates
+     * it (a response really was recorded), and layer 3's
+     * bidi_streams_credited_total < highest_remote_bidi_stream_seq
+     * invariant is untouched, so total credits remain strictly bounded by
+     * the number of client bidi streams actually opened. */
+    if (connection->http3_conn && connection->pending_app_close_error == 0
+        && client_bidi && (clean_close || (stream != NULL
+                                           && stream->request_read_aborted))
+        && stream != NULL
+        && !stream->credit_extended && !stream->stopped
+        && !stream->server_reset && !stream->reset_counted && stream->logged
+        && connection->bidi_streams_credited_total
+               < connection->highest_remote_bidi_stream_seq) {
+        uint64_t next_max = connection->max_bidi_streams + 1;
+        stream->credit_extended = true;
+        connection->bidi_streams_credited_total++;
+        ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+        if (connection->max_bidi_streams < next_max) {
+            connection->max_bidi_streams = next_max;
+            nghttp3_conn_set_max_client_streams_bidi(connection->http3_conn,
+                                                     next_max);
+        }
+    }
+
+    /* `stream_user_data` here is the *ngtcp2*-level association
+     * (see magnus_quic_http_begin_headers()'s own comment on why
+     * that, not nghttp3's own per-stream user data, is what this
+     * callback receives). Clear it before freeing so a duplicate
+     * close path could never observe a stale pointer. */
+    if (stream != NULL) {
+        (void) ngtcp2_conn_set_stream_user_data(conn, stream_id, NULL);
+        magnus_quic_http_stream_free(stream);
+    }
+    return connection->pending_app_close_error != 0
+        ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
 }
 
 static int
@@ -1035,12 +1295,137 @@ magnus_quic_record_response(magnus_quic_stream_t *stream, unsigned status)
     const char *target;
     if (stream == NULL || stream->logged) return;
     stream->logged = true;
+    if (stream->request_id[0] == '\0')
+        magnus_generate_request_id(stream->request_id);
     latency_ms = (double) (magnus_now_ms_local() - stream->started_ms);
     method = stream->parsed.method[0] != '\0' ? stream->parsed.method : "-";
     target = stream->parsed.target[0] != '\0' ? stream->parsed.target : "-";
     magnus_record_request_result(stream->request_id,
                                  stream->effective_client_address,
                                  method, target, status, latency_ms);
+    /* MAGNUS_PHASE_LOG (cross-review H-1): HTTP/3's exact analogue of
+     * HTTP/1.1's `log_and_return:` tail -- the one funnel every HTTP/3
+     * response of every kind passes through (status-only, text, static,
+     * streamed static, proxy, cache hit), latched idempotent by
+     * `stream->logged` above, with the final status in hand. Same
+     * meaning as on HTTP/1.1: the request is finished and its status is
+     * final, so the hook's return value is irrelevant.
+     *
+     * MAGNUS_PHASE_RESPONSE is deliberately NOT run here, and never
+     * was: this funnel is strictly *post*-submit. Through 2.27.0 that
+     * was also why RESPONSE stayed HTTP/1.1-only -- HTTP/3 had no
+     * single *pre*-submit point, nghttp3_conn_submit_response() being
+     * called from ten places. Cycle1631 built one
+     * (magnus_quic_submit_response(), just below) and runs RESPONSE
+     * there, with HTTP/1.1's own pre-submit meaning. */
+    {
+        magnus_request_t phase_request;
+        magnus_phase_request_begin(&phase_request, MAGNUS_PROTOCOL_HTTP3,
+                                   method, target, stream->request_id);
+        phase_request.status = status;
+        magnus_phase_notify(MAGNUS_PHASE_LOG, &phase_request);
+    }
+}
+
+/* The ONE place an HTTP/3 response head is ever handed to nghttp3
+ * (cycle1631) -- the h3 analogue of magnus_h2_submit_response() in
+ * src/magnus.c, with the identical contract, and deliberately a
+ * near-verbatim twin of it so the two protocols cannot drift. Every h3
+ * response of every kind (status-only, text, static, streamed static,
+ * proxy, cache hit) goes through here, which is what gives HTTP/3 a
+ * single pre-submit point for MAGNUS_PHASE_RESPONSE.
+ *
+ * A blocked response is replaced by a status-only 500 "phase error",
+ * submitted here directly (re-entering would hit the `_blocked` latch
+ * forever) and with no data reader -- several callers have already
+ * mmap()ed or malloc()ed their body into stream->mmap_base by this
+ * point, and framing the blocked response with that body is exactly
+ * what must not happen; magnus_quic_http_stream_free() releases it.
+ *
+ * `record` is false only for magnus_quic_proxy_submit_response(), which
+ * records on its own after deciding the submission succeeded.
+ *
+ * Returns 0 if the caller's response was submitted, 1 if RESPONSE
+ * blocked it (a 500 was submitted and recorded in its place), -1 if
+ * nghttp3 itself refused the submission (nothing submitted, nothing
+ * recorded). */
+static const uint8_t magnus_quic_phase_error_body[] = "phase error\n";
+
+static nghttp3_ssize
+magnus_quic_read_phase_error(nghttp3_conn *conn, int64_t stream_id,
+                             nghttp3_vec *vec, size_t veccnt, uint32_t *pflags,
+                             void *conn_user_data, void *stream_user_data)
+{
+    (void) conn;
+    (void) stream_id;
+    (void) veccnt;
+    (void) conn_user_data;
+    (void) stream_user_data;
+    vec[0].base = (uint8_t *) magnus_quic_phase_error_body;
+    vec[0].len = sizeof(magnus_quic_phase_error_body) - 1;
+    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+    return 1;
+}
+
+static int
+magnus_quic_submit_response(magnus_quic_connection_t *connection,
+                            magnus_quic_stream_t *stream, unsigned status,
+                            const nghttp3_nv *headers, size_t count,
+                            const nghttp3_data_reader *reader, bool record)
+{
+    if (stream == NULL) return -1;
+    if (!stream->phase_response_done) {
+        magnus_request_t phase_request;
+        const char *method = stream->parsed.method[0] != '\0'
+            ? stream->parsed.method : "-";
+        const char *target = stream->parsed.target[0] != '\0'
+            ? stream->parsed.target : "-";
+        stream->phase_response_done = true;
+        magnus_phase_request_begin(&phase_request, MAGNUS_PROTOCOL_HTTP3,
+                                   method, target,
+                                   stream->request_id[0] != '\0'
+                                       ? stream->request_id : NULL);
+        phase_request.status = status;
+        if (!magnus_phase_admit_once(MAGNUS_PHASE_RESPONSE, &phase_request))
+            stream->phase_response_blocked = true;
+        if (phase_request.request_id[0] != '\0') {
+            memcpy(stream->request_id, phase_request.request_id,
+                   sizeof(stream->request_id));
+        }
+    }
+    if (stream->phase_response_blocked) {
+        bool head_only = stream->head_only
+            || strcmp(stream->parsed.method, "HEAD") == 0;
+        nghttp3_nv blocked[5];
+        nghttp3_data_reader blocked_reader = {
+            .read_data = magnus_quic_read_phase_error,
+        };
+        if (stream->request_id[0] == '\0')
+            magnus_generate_request_id(stream->request_id);
+        blocked[0] = magnus_quic_nv(":status", "500");
+        blocked[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+        blocked[2] = magnus_quic_nv("content-type", "text/plain");
+        blocked[3] = magnus_quic_nv("content-length", "12");
+        blocked[4] = magnus_quic_nv("x-magnus-request-id", stream->request_id);
+        (void) nghttp3_conn_submit_response(connection->http3_conn,
+                                            stream->stream_id, blocked, 5,
+                                            head_only ? NULL : &blocked_reader);
+        magnus_quic_record_response(stream, 500);
+        return 1;
+    }
+    {
+        /* Recorded whether or not nghttp3 accepted the submission --
+         * exactly what every `(void) nghttp3_conn_submit_response()`
+         * call site this funnel replaced already did, preserved rather
+         * than quietly tightened. magnus_quic_proxy_submit_response()
+         * is the one caller that cares about the difference, and it
+         * passes record=false and records itself. */
+        int rv = nghttp3_conn_submit_response(connection->http3_conn,
+                                              stream->stream_id, headers,
+                                              count, reader);
+        if (record) magnus_quic_record_response(stream, status);
+        return rv != 0 ? -1 : 0;
+    }
 }
 
 static void
@@ -1049,15 +1434,17 @@ magnus_quic_http_submit_status(magnus_quic_connection_t *connection,
 {
     nghttp3_nv headers[3];
     size_t count = 2;
+    if (stream != NULL && stream->request_id[0] == '\0')
+        magnus_generate_request_id(stream->request_id);
     headers[0] = magnus_quic_nv(":status", status);
     headers[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
     if (stream != NULL && stream->request_id[0] != '\0') {
         headers[count++] = magnus_quic_nv("x-magnus-request-id",
                                           stream->request_id);
     }
-    (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                        stream->stream_id, headers, count, NULL);
-    magnus_quic_record_response(stream, (unsigned) strtoul(status, NULL, 10));
+    (void) magnus_quic_submit_response(connection, stream,
+                                       (unsigned) strtoul(status, NULL, 10),
+                                       headers, count, NULL, true);
 }
 
 static nghttp3_ssize
@@ -1170,11 +1557,9 @@ magnus_quic_http_submit_text(magnus_quic_connection_t *connection,
                                           stream->request_id);
     }
     if (stream->head_only) {
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers, count,
-                                            NULL);
-        magnus_quic_record_response(stream,
-                                    (unsigned) strtoul(status, NULL, 10));
+        (void) magnus_quic_submit_response(connection, stream,
+                                           (unsigned) strtoul(status, NULL, 10),
+                                           headers, count, NULL, true);
         return;
     }
     if (length > 0) {
@@ -1189,11 +1574,10 @@ magnus_quic_http_submit_text(magnus_quic_connection_t *connection,
     }
     {
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers, count,
-                                            &reader);
+        (void) magnus_quic_submit_response(connection, stream,
+                                           (unsigned) strtoul(status, NULL, 10),
+                                           headers, count, &reader, true);
     }
-    magnus_quic_record_response(stream, (unsigned) strtoul(status, NULL, 10));
 }
 
 /* --- HTTP/3 proxy dispatch (roadmap Phase 4d) --------------------------
@@ -1408,6 +1792,7 @@ magnus_quic_proxy_abort(magnus_quic_connection_t *connection,
 {
     dequeue(stream);
     stream->stopped = true;
+    stream->server_reset = true;
     magnus_quic_proxy_teardown_upstream(stream);
     (void) ngtcp2_conn_shutdown_stream_write(connection->conn, 0,
                                              stream->stream_id,
@@ -1602,11 +1987,21 @@ magnus_quic_proxy_submit_response(magnus_quic_connection_t *connection,
         count++;
     }
 
-    if (nghttp3_conn_submit_response(connection->http3_conn, stream->stream_id,
-                                     headers, count, &reader) != 0)
-        return -1;
-    stream->response_headers_submitted = true;
-    magnus_quic_record_response(stream, status);
+    {
+        /* record=false: this caller, unlike the others, distinguishes
+         * "nghttp3 refused" from "submitted" and records only in the
+         * latter case -- preserved exactly. A *blocked* RESPONSE is
+         * recorded (as the 500 it became) inside the funnel, and the
+         * stream still counts as having had a response head submitted,
+         * which is what response_headers_submitted gates. */
+        int rv = magnus_quic_submit_response(connection, stream, status,
+                                             headers, count,
+                                             stream->head_only ? NULL : &reader,
+                                             false);
+        if (rv < 0) return -1;
+        stream->response_headers_submitted = true;
+        if (rv == 0) magnus_quic_record_response(stream, status);
+    }
     return 0;
 }
 
@@ -1720,7 +2115,10 @@ magnus_quic_proxy_maybe_complete(magnus_quic_connection_t *connection,
         return;
     }
     stream->response_complete = true;
-    if (stream->cache_this_response_cacheable
+    /* Never commit a MAGNUS_PHASE_RESPONSE-blocked response to the shared
+     * cache, matching HTTP/1.1's pre-capture gate. */
+    if (!stream->phase_response_blocked
+        && stream->cache_this_response_cacheable
         && !stream->cache_capture_overflowed) {
         magnus_cache_store_normalized(stream->cache_host, stream->cache_target,
             200, stream->cache_pending_headers,
@@ -1830,12 +2228,12 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
                                        * comment in magnus_proxy.h for
                                        * exactly what it excludes and
                                        * why. */);
-        if (sanitized_length < 0 || info.has_transfer_encoding) {
-            /* cycle1031 M-1: fail closed on Transfer-Encoding in an
-             * upstream response (outbound requests use HTTP/1.0 so
-             * compliant upstreams never emit chunked; a non-compliant
-             * upstream that does anyway cannot be de-chunked here and
-             * must not have raw chunk framing relayed as H3 DATA). */
+        if (sanitized_length < 0 || info.has_transfer_encoding
+            || info.status < 200) {
+            /* cycle1031 M-1 + cycle0631: fail closed on Transfer-Encoding or
+             * interim 1xx status in an upstream response (outbound requests
+             * use HTTP/1.0 so compliant upstreams never emit chunked, and an
+             * HTTP/3 proxy never relays 1xx interim/101 upgrade responses). */
             magnus_quic_proxy_fail(connection, stream, "502");
             return true;
         }
@@ -1930,9 +2328,24 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
         magnus_quic_proxy_cache_capture(stream, body_start, leftover);
 
     /* Preserve bytes read with headers for the first scheduled step. */
-    stream->has_response_length = info.has_content_length;
-    stream->response_length = info.content_length;
-    stream->response_received = leftover;
+    if (stream->head_only) {
+        /* RFC 9110 6.3 rule 1: any response to HEAD is terminated by the
+         * end of the header section regardless of its Content-Length.
+         * Completing on headers prevents stalling on compliant keep-alive
+         * upstreams that emit Content-Length > 0 with zero body bytes, while
+         * forcing upstream_poolable = false tears down the upstream socket
+         * so rogue HEAD body bytes can never poison the pool for a later
+         * client (matching HTTP/1.1 and HTTP/2). */
+        stream->upstream_poolable = false;
+        stream->has_response_length = true;
+        stream->response_length = 0;
+        stream->response_received = 0;
+    } else {
+        stream->upstream_poolable = info.upstream_poolable;
+        stream->has_response_length = info.has_content_length;
+        stream->response_length = info.content_length;
+        stream->response_received = leftover;
+    }
 
     /* Roadmap 2a-4: decided once, right here, the moment headers
      * (status/content-type/content-length/an existing Content-Encoding,
@@ -2053,6 +2466,16 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
                 magnus_quic_proxy_abort(connection, stream);
                 return true;
             }
+            if (stream->phase_response_blocked) {
+                magnus_stream_compress_end(stream->proxy_stream_compress);
+                stream->proxy_stream_compress = NULL;
+                free(stream->proxy_stream_compress_inbuf);
+                stream->proxy_stream_compress_inbuf = NULL;
+                stream->proxy_stream_compressing = false;
+                stream->response_complete = true;
+                magnus_quic_proxy_teardown_upstream(stream);
+                return true;
+            }
             if (leftover > 0) {
                 memcpy(stream->proxy_stream_compress_inbuf, body_start,
                       leftover);
@@ -2060,11 +2483,24 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
                 stream->proxy_stream_compress_inbuf_sent = 0;
             }
             magnus_quic_schedule_proxy_step(connection, stream);
-        } else if (!try_compress && leftover > 0) {
+        } else if (!try_compress && leftover > 0 && !stream->head_only) {
             /* stream->body_chunk is necessarily NULL here (this is the
              * very first body data this stream has ever seen) -- see
              * magnus_quic_stream_t's own comment on why a fresh
-             * allocation per chunk, not a reused buffer. */
+             * allocation per chunk, not a reused buffer.
+             *
+             * Cycle2231 R-5: `!stream->head_only` -- a HEAD response
+             * relays no body bytes while the Content-Length in
+             * `sanitized` stays exactly what the same resource's GET
+             * would report (RFC 9110 9.3.2). An upstream application
+             * server behind the reverse proxy is no more obliged to
+             * suppress its body for HEAD than a FastCGI script is, and
+             * relaying it anyway made nghttp3 on the client side reject
+             * the whole response with ERR_MALFORMED_HTTP_MESSAGING --
+             * content after a HEAD is a protocol violation on H3/H2 and
+             * a keep-alive desync on HTTP/1.1. response_received above
+             * still counts these bytes, so completion and pool-checkin
+             * are reached exactly as before. */
             stream->body_chunk = malloc(leftover);
             if (stream->body_chunk == NULL) {
                 magnus_quic_proxy_fail(connection, stream, "502");
@@ -2075,12 +2511,16 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
         }
     }
     stream->headers_received = true;
-    stream->upstream_poolable = info.upstream_poolable;
 
     if (!stream->compress_pending && !stream->proxy_stream_compressing &&
         magnus_quic_proxy_submit_response(connection, stream, info.status,
                                           sanitized) != 0) {
         magnus_quic_proxy_abort(connection, stream);
+        return true;
+    }
+    if (stream->phase_response_blocked) {
+        stream->response_complete = true;
+        magnus_quic_proxy_teardown_upstream(stream);
         return true;
     }
     if (!stream->proxy_stream_compressing)
@@ -2141,6 +2581,17 @@ magnus_quic_proxy_stream_response(magnus_quic_connection_t *connection,
                 magnus_quic_proxy_abort(connection, stream);
                 return;
             }
+            magnus_quic_proxy_maybe_complete(connection, stream);
+            return;
+        }
+        /* Cycle2231 R-5: every later body chunk of a HEAD response is
+         * dropped the same way the first one is in
+         * magnus_quic_proxy_receive_headers() -- see that site's own
+         * comment. body_chunk stays NULL, so the backpressure gate above
+         * keeps letting the rest of the upstream body be read and
+         * accounted for (and therefore the upstream connection stay
+         * poolable) without any of it reaching nghttp3. */
+        if (stream->head_only) {
             magnus_quic_proxy_maybe_complete(connection, stream);
             return;
         }
@@ -2576,15 +3027,22 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
         count++;
     }
 
-    if (stream->head_only) {
-        free(copy);
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers,
-                                            count, NULL);
-        magnus_quic_record_response(stream, magnus_cache_entry_status(entry));
-        return;
-    }
-    if (entry_body_length > 0) {
+    /* Cycle0031 item 1: ONE submit call, ONE free(copy), in that order,
+     * for both the HEAD and the body-bearing shape. The former HEAD
+     * branch free()d `copy` and *then* passed `headers` -- whose every
+     * .value still points into `copy` (see the lifetime comment above)
+     * -- to nghttp3_conn_submit_response(), a read of freed heap. It
+     * was unreachable at the time only because both call sites
+     * (magnus_quic_proxy_start(), magnus_quic_proxy_receive_headers())
+     * gate the reverse-proxy cache on `method == "GET"`, so
+     * stream->head_only was always false here; an H3 HEAD cache lookup
+     * would have made it live. Structuring it as a single tail removes
+     * the ordering question entirely rather than relying on that gate
+     * to keep holding. A HEAD still gets the full header set including
+     * the GET's own Content-Length, with no DATA frames at all (RFC
+     * 9110 9.3.2) -- that is what a NULL data reader means to
+     * magnus_quic_submit_response(). */
+    if (!stream->head_only && entry_body_length > 0) {
         stream->mmap_base = malloc(entry_body_length);
         if (stream->mmap_base == NULL) {
             free(copy);
@@ -2597,11 +3055,10 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
     }
     {
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers,
-                                            count, &reader);
+        (void) magnus_quic_submit_response(connection, stream,
+            (unsigned) magnus_cache_entry_status(entry), headers, count,
+            stream->head_only ? NULL : &reader, true);
     }
-    magnus_quic_record_response(stream, magnus_cache_entry_status(entry));
     free(copy);
 }
 
@@ -2937,11 +3394,13 @@ magnus_quic_http_dispatch_static_streaming(magnus_quic_connection_t *connection,
     {
         nghttp3_data_reader reader
             = { .read_data = magnus_quic_http_read_stream_compressed };
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers, 5,
-                                            &reader);
+        /* Still returns true on a blocked RESPONSE: the caller must not
+         * fall through to its own one-shot/uncompressed handling for a
+         * response already answered (with the 500) and whose fd this
+         * stream now owns -- see magnus_quic_http_stream_free(). */
+        (void) magnus_quic_submit_response(connection, stream, 200, headers, 5,
+                                           &reader, true);
     }
-    magnus_quic_record_response(stream, 200);
     return true;
 }
 
@@ -3024,10 +3483,8 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
     if (stream->head_only) {
         close(fd);
         free(compressed);
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers,
-                                            header_count, NULL);
-        magnus_quic_record_response(stream, 200);
+        (void) magnus_quic_submit_response(connection, stream, 200, headers,
+                                           header_count, NULL, true);
         return;
     }
     if (use_gzip) {
@@ -3041,10 +3498,8 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
         stream->mmap_length = compressed_length;
         stream->body_is_malloc = true;
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers,
-                                            header_count, &reader);
-        magnus_quic_record_response(stream, 200);
+        (void) magnus_quic_submit_response(connection, stream, 200, headers,
+                                           header_count, &reader, true);
         return;
     }
     if (metadata.st_size > 0) {
@@ -3071,11 +3526,9 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
     close(fd);
     {
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, headers,
-                                            header_count, &reader);
+        (void) magnus_quic_submit_response(connection, stream, 200, headers,
+                                           header_count, &reader, true);
     }
-    magnus_quic_record_response(stream, 200);
 }
 
 /* Entry point from the end_stream nghttp3 callback below, once a
@@ -3089,34 +3542,85 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
  * still leaves /healthz alone). No request body is ever read for GET/
  * HEAD, so in practice this fires as soon as headers finish for the
  * only two methods this increment accepts. */
+/* Common stream-level rate-limit + observability tail for HTTP/3 early
+ * rejections (cycle1431: 405 method overflow, 414 path overflow, 431 header
+ * overflow, 400 malformed/authority/pseudo-header/admission-gate/literal-
+ * proxy mount escape).
+ *
+ * Stream-level rejection vs. connection-level termination:
+ *   - Like HTTP/2's magnus_h2_reject_early() (and unlike HTTP/1.1's
+ *     magnus_h1_reject_early(), which closes the TCP connection), HTTP/3
+ *     multiplexes streams over a QUIC connection, so these rejections answer
+ *     ONLY the offending stream with its preserved HTTP status code (or 429
+ *     when rate-limited) plus x-magnus-request-id, leaving the QUIC
+ *     connection and sibling streams alive.
+ *   - Connection-level abuse/transport terminations (Rapid Reset >
+ *     MAGNUS_H3_MAX_RESETS_PER_SECOND, new-stream flood >
+ *     MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND with H3_EXCESSIVE_LOAD
+ *     CONNECTION_CLOSE, ngtcp2/nghttp3 framing/QPACK errors) remain separate
+ *     connection-level teardowns outside this HTTP-status path.
+ *
+ * Precondition: MAGNUS_PHASE_INGRESS has already run at the top of
+ * magnus_quic_http_dispatch() (so `stream->request_id` is set and any
+ * blocking INGRESS hook has already answered 500 before reaching here).
+ *
+ * Rate limiting is enforced unconditionally (no /healthz or /metrics
+ * exemption on malformed/overflowing requests, matching HTTP/1.1 and HTTP/2).
+ * `stream->dispatched` prevents re-entry from end_stream after an
+ * end_headers early rejection, and magnus_quic_http_submit_status() ->
+ * magnus_quic_record_response() is latched idempotent by `stream->logged` so
+ * counters, latency, access log, and MAGNUS_PHASE_LOG fire exactly once. */
+static void
+magnus_quic_reject_early(magnus_quic_connection_t *connection,
+                         magnus_quic_stream_t *stream,
+                         const char *status)
+{
+    stream->dispatched = true;
+    if (!magnus_rate_allow_client(stream->effective_client_address,
+                                  time(NULL))) {
+        magnus_quic_http_submit_status(connection, stream, "429");
+        return;
+    }
+    magnus_quic_http_submit_status(connection, stream, status);
+}
+
 static void
 magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
                           magnus_quic_stream_t *stream)
 {
+    if (stream->dispatched) return;
+    stream->dispatched = true;
     dispatches++;
-    char literal_target[MAGNUS_HTTP_NORMALIZED_MAX];
-    bool literal_proxy_prefix;
-    bool is_proxy_route;
-    bool route_denied = false;
-    bool is_grpc_route = false;
-    bool is_cgi_family_route = false;
-    bool cache_route_enabled = false;
+    /* One shared routing decision for every protocol (cross-review M-7):
+     * this function used to carry its own hand-copied third copy of
+     * magnus.c's magnus_routes[] loop. See src/magnus_static.h for the
+     * struct and why magnus_route_decide() is declared there. */
+    magnus_route_decision_t decision;
+    /* The shared, protocol-independent request view every phase hook
+     * sees -- the exact same magnus_request_t HTTP/1.1's
+     * magnus_dispatch_request() and HTTP/2's magnus_h2_dispatch() build
+     * (cross-review H-1). */
+    magnus_request_t phase_request;
+    bool is_cgi_family_route;
     bool is_healthz_path;
     bool is_metrics_path;
     const char *forward_path;
-    const char *static_route_root = NULL;
     struct in_addr client_ip;
 
     if (stream->started_ms == 0) stream->started_ms = magnus_now_ms_local();
-    magnus_generate_request_id(stream->request_id);
+    if (stream->request_id[0] == '\0')
+        magnus_generate_request_id(stream->request_id);
+    stream->head_only = strcmp(stream->parsed.method, "HEAD") == 0;
     client_ip = magnus_quic_client_ip(connection);
     stream->effective_client_address = client_ip;
 
     /* Real IP (roadmap 2b, extended to HTTP/3 here): resolved once, into
      * this stream's own effective_client_address before admission rate-
      * limiting and route matching so both see the trusted-proxy-resolved
-     * client IP. */
-    if (magnus_trusted_proxy_count > 0
+     * client IP. Skipped when `stream->headers_overflow` is latched so a
+     * truncated X-Forwarded-For/Forwarded block is never trusted (matches
+     * HTTP/1.1 parse-stage 431 and HTTP/2). */
+    if (!stream->headers_overflow && magnus_trusted_proxy_count > 0
         && magnus_realip_is_trusted(magnus_trusted_proxies,
                                     magnus_trusted_proxy_count, client_ip)) {
         struct in_addr resolved;
@@ -3128,29 +3632,80 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
         }
     }
 
+    /* Phase INGRESS vs. early-rejection ordering (cross-review H-1 +
+     * cycle1431), unified across HTTP/1.1, HTTP/2 (ALPN h2 / h2c), and HTTP/3:
+     *
+     *   1. MAGNUS_PHASE_INGRESS runs FIRST -- ahead of all stream-level early
+     *      rejections (405/414/431/400) and ahead of rate limiting, matching
+     *      HTTP/1.1 (magnus_h1_reject_early() / magnus_dispatch_request()) and
+     *      HTTP/2 (magnus_h2_dispatch()). (HTTP/3 has no gate_only or
+     *      admin_only channel -- neither is ever a QUIC listener.)
+     *      - If an INGRESS hook blocks, this stream is answered 500
+     *        "phase error\n" immediately (no rate-limit token consumed, no
+     *        early-reject status override) and logged once via
+     *        magnus_quic_http_submit_text() -> magnus_quic_record_response()
+     *        (counters, latency, access log, MAGNUS_PHASE_LOG).
+     *      - Otherwise, INGRESS (`request-trace`) ensures/preserves a valid
+     *        request_id before any early rejection or normal dispatch runs.
+     *   2. Stream-level header/parse early rejections run SECOND via
+     *      magnus_quic_reject_early():
+     *      method_overflow (405) -> path_overflow (414) ->
+     *      headers_overflow (431) -> bad_request / missing :path (400) ->
+     *      path admission gate (400) -> literal /proxy mount escape (400).
+     *      Each consumes the shared per-IP rate-limit bucket (returning 429
+     *      and incrementing magnus_rate_limited_total when exhausted) and
+     *      returns immediately with `stream->dispatched = true` and
+     *      `stream->logged = true`, guaranteeing zero double counting with
+     *      the normal dispatch / LOG path below.
+     *   3. Normal dispatch runs THIRD: rate limit (/healthz and /metrics
+     *      exempt) -> MAGNUS_PHASE_ROUTE -> route/method/proxy_invalid (400)/
+     *      static.
+     *
+     * `stream->dispatched` at function entry guarantees at-most-once
+     * execution per stream even when magnus_quic_http_end_headers() triggers
+     * early rejection before magnus_quic_http_end_stream(). */
+    {
+        const char *phase_method = stream->parsed.method[0] != '\0'
+            ? stream->parsed.method : "-";
+        const char *phase_target = stream->parsed.target[0] != '\0'
+            ? stream->parsed.target : "-";
+        magnus_phase_request_begin(&phase_request, MAGNUS_PROTOCOL_HTTP3,
+                                   phase_method, phase_target,
+                                   stream->request_id);
+        if (!magnus_phase_admit(MAGNUS_PHASE_INGRESS, &phase_request)) {
+            if (phase_request.request_id[0] != '\0') {
+                memcpy(stream->request_id, phase_request.request_id,
+                       sizeof(stream->request_id));
+            }
+            magnus_quic_http_submit_text(connection, stream, "500",
+                                         "text/plain", "phase error\n");
+            return;
+        }
+        if (phase_request.request_id[0] != '\0') {
+            memcpy(stream->request_id, phase_request.request_id,
+                   sizeof(stream->request_id));
+        }
+    }
+
     if (stream->method_overflow) {
-        magnus_quic_http_submit_status(connection, stream, "405");
+        magnus_quic_reject_early(connection, stream, "405");
         return;
     }
     if (stream->path_overflow) {
-        magnus_quic_http_submit_status(connection, stream, "414");
+        magnus_quic_reject_early(connection, stream, "414");
         return;
     }
-    /* Cycle1031 H-2 -- same 431 as HTTP/1.1's magnus_process_request()
-     * and HTTP/2's magnus_h2_dispatch(). */
+    /* Cycle1031 H-2 + cycle1431: 431 routed through the common rate-limit +
+     * observability tail, matching HTTP/1.1 and HTTP/2. */
     if (stream->headers_overflow) {
-        magnus_quic_http_submit_status(connection, stream, "431");
+        magnus_quic_reject_early(connection, stream, "431");
         return;
     }
     if (stream->bad_request || stream->parsed.target[0] == '\0') {
-        if (!magnus_rate_allow_client(stream->effective_client_address,
-                                      time(NULL))) {
-            magnus_quic_http_submit_status(connection, stream, "429");
-            return;
-        }
-        magnus_quic_http_submit_status(connection, stream, "400");
+        magnus_quic_reject_early(connection, stream, "400");
         return;
     }
+
     /* Same path-admission check HTTP/1.1's magnus_dispatch_request() and
      * HTTP/2's magnus_h2_dispatch() both run (cycle1906 finding 1-2,
      * cycle2031 F-6): enforce rate limiting before returning 400 so
@@ -3161,83 +3716,92 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
         char normalized[MAGNUS_HTTP_NORMALIZED_MAX];
         if (!magnus_http_normalize_target(stream->parsed.target, normalized,
                                           sizeof(normalized))) {
-            if (!magnus_rate_allow_client(stream->effective_client_address,
-                                          time(NULL))) {
-                magnus_quic_http_submit_status(connection, stream, "429");
-                return;
-            }
-            magnus_quic_http_submit_status(connection, stream, "400");
+            magnus_quic_reject_early(connection, stream, "400");
             return;
         }
     }
 
-    literal_proxy_prefix = magnus_upstream_enabled
-        && strncmp(stream->parsed.target, "/proxy", 6) == 0
-        && (stream->parsed.target[6] == '/' || stream->parsed.target[6] == '\0'
-            || stream->parsed.target[6] == '?');
-    is_proxy_route = literal_proxy_prefix;
-    forward_path = literal_proxy_prefix ? literal_target : stream->parsed.target;
-
-    /* Evaluate the shared route table BEFORE rate-limiting / /healthz /
-     * /metrics, matching HTTP/1.1 (magnus_dispatch_request) and HTTP/2
-     * (magnus_h2_dispatch) so action=deny always precedes /metrics and
-     * /healthz. */
-    for (size_t r = 0; r < magnus_route_count; r++) {
-        if (!magnus_route_matches(&magnus_routes[r], &stream->parsed,
-                                  client_ip))
-            continue;
-        if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_PROXY) {
-            is_proxy_route = true;
-            forward_path = stream->parsed.target;
-            cache_route_enabled = magnus_routes[r].cache_enabled;
-        } else if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_DENY) {
-            route_denied = true;
-        } else if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_GRPC) {
-            is_grpc_route = true;
-        } else if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_FASTCGI
-                  || magnus_routes[r].action == MAGNUS_ROUTE_ACTION_SCGI
-                  || magnus_routes[r].action == MAGNUS_ROUTE_ACTION_UWSGI) {
-            /* cycle1906 checklist P0 #2 / PT-04: captured here purely so
-             * the branch below can answer 505 -- what must never happen
-             * is this action falling through to
-             * magnus_quic_http_dispatch_static() as if the route were
-             * not there, which returned a matched script's own plaintext
-             * source over HTTP/3 while HTTP/1.1 executed it. */
-            is_cgi_family_route = true;
-        } else if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_STATIC
-                  && magnus_routes[r].root_set) {
-            static_route_root = magnus_routes[r].root;
-        }
-        break;
-    }
-
-    if (forward_path == literal_target
-        && !magnus_http_literal_proxy_target(stream->parsed.target, literal_target,
-                                              sizeof(literal_target))) {
+    /* The shared route decision (literal "/proxy" prefix first, then the
+     * `route` table in file order, first match wins) is evaluated BEFORE
+     * rate-limiting / /healthz / /metrics, matching HTTP/1.1
+     * (magnus_dispatch_request) and HTTP/2 (magnus_h2_dispatch) so
+     * action=deny always precedes /metrics and /healthz. `false` for
+     * skip_routing: a QUIC listener is never the admin channel. */
+    if (!magnus_route_decide(&stream->parsed, client_ip, false, &decision)) {
         /* Literal /proxy mount escape (cycle2124 F-1): same F-6
          * rate-limit treatment as the admission gate above. */
-        if (!magnus_rate_allow_client(stream->effective_client_address,
-                                      time(NULL))) {
-            magnus_quic_http_submit_status(connection, stream, "429");
-            return;
-        }
-        magnus_quic_http_submit_status(connection, stream, "400");
+        magnus_quic_reject_early(connection, stream, "400");
         return;
     }
+    forward_path = decision.proxy_forward_path;
+    /* cycle1906 checklist P0 #2 / PT-04: these three actions are
+     * HTTP/1.1-only dispatch paths, captured here purely so the branch
+     * below can answer 505 -- what must never happen is one of them
+     * falling through to magnus_quic_http_dispatch_static() as if the
+     * route were not there, which returned a matched script's own
+     * plaintext source over HTTP/3 while HTTP/1.1 executed it. */
+    is_cgi_family_route = decision.is_fastcgi_route || decision.is_scgi_route
+        || decision.is_uwsgi_route;
 
     is_healthz_path = strcmp(stream->parsed.target, "/healthz") == 0;
     is_metrics_path = strcmp(stream->parsed.target, "/metrics") == 0;
     /* Shared per-client-IP rate-limit bucket (same table as H1/H2);
-     * /healthz and /metrics stay exempt, matching H1/H2. */
-    if (!is_healthz_path && !is_metrics_path
-        && !magnus_rate_allow_client(stream->effective_client_address,
-                                     time(NULL))) {
-        magnus_quic_http_submit_status(connection, stream, "429");
+     * /healthz and /metrics stay exempt ONLY for clean bodyless GET/HEAD
+     * probes: non-GET/HEAD methods (POST/PUT/DELETE/TRACE) and body/CL>0
+     * GET/HEAD requests are never exempt. */
+    {
+        bool healthz_metrics_exempt = (is_healthz_path || is_metrics_path)
+            && (strcmp(stream->parsed.method, "GET") == 0
+                || strcmp(stream->parsed.method, "HEAD") == 0)
+            && !stream->request_body_received
+            && !stream->content_length_declared;
+        if (!healthz_metrics_exempt
+            && !magnus_rate_allow_client(stream->effective_client_address,
+                                         time(NULL))) {
+            magnus_quic_http_submit_status(connection, stream, "429");
+            return;
+        }
+    }
+
+    /* ROUTE (cross-review H-1): after the routing decision is known,
+     * before any dispatch branch acts on it -- the same position
+     * HTTP/1.1's magnus_dispatch_request() and HTTP/2's
+     * magnus_h2_dispatch() run it. The future AUTH phase slots in
+     * immediately after this call (src/magnus_phase.h). */
+    magnus_phase_request_begin(&phase_request, MAGNUS_PROTOCOL_HTTP3,
+                               stream->parsed.method, stream->parsed.target,
+                               stream->request_id);
+    if (!magnus_phase_admit(MAGNUS_PHASE_ROUTE, &phase_request)) {
+        magnus_quic_http_submit_text(connection, stream, "500", "text/plain",
+                                     "phase error\n");
         return;
     }
 
-    if (route_denied) {
+    if (decision.route_denied) {
         magnus_quic_http_submit_status(connection, stream, "403");
+        return;
+    }
+    if (!magnus_http_method_allowed(stream->parsed.method)) {
+        magnus_quic_http_submit_status(connection, stream, "405");
+        return;
+    }
+    /* RFC 9110 9.3.1/9.3.2 parity with HTTP/1.1 (magnus_http_parse) and
+     * HTTP/2 (magnus_h2_dispatch): a GET or HEAD carrying non-zero DATA
+     * frames has no defined semantics and is rejected with 400 Bad Request
+     * rather than silently discarding the payload and dispatching the
+     * request. Zero-length DATA frames (datalen == 0) remain allowed, and
+     * non-GET/HEAD methods (e.g. POST) continue through normal dispatch.
+     *
+     * Cycle0431 reaches this branch from three callers instead of one, with
+     * the same status out of all three: END_STREAM (as before),
+     * magnus_quic_http_recv_data() at the first non-empty DATA byte, and
+     * magnus_quic_http_end_headers() for a declared `content-length: > 0`
+     * (`content_length_declared`) -- the last of which, exactly like
+     * HTTP/1.1's own header-stage rejection, needs no body at all. */
+    if ((strcmp(stream->parsed.method, "GET") == 0
+         || strcmp(stream->parsed.method, "HEAD") == 0)
+        && (stream->request_body_received || stream->content_length_declared)) {
+        magnus_quic_http_submit_status(connection, stream, "400");
         return;
     }
     stream->head_only = strcmp(stream->parsed.method, "HEAD") == 0;
@@ -3276,18 +3840,19 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
             "FastCGI/SCGI/uwsgi routes require HTTP/1.1\n");
         return;
     }
-    if (is_grpc_route) {
+    if (decision.is_grpc_route) {
         magnus_quic_http_submit_text(connection, stream, "505", "text/plain",
             "gRPC requires HTTP/2 (TLS ALPN \"h2\" or h2c)\n");
         return;
     }
-    if (is_proxy_route) {
+    if (decision.is_proxy_route) {
         stream->is_proxy = true;
         magnus_quic_proxy_start(connection, stream, forward_path,
-                                cache_route_enabled);
+                                decision.cache_route_enabled);
         return;
     }
-    magnus_quic_http_dispatch_static(connection, stream, static_route_root);
+    magnus_quic_http_dispatch_static(connection, stream,
+                                     decision.static_route_root);
 }
 
 /* Each offered allocation belongs to nghttp3 until fully acknowledged.
@@ -3324,15 +3889,103 @@ magnus_quic_http_acked_stream_data(nghttp3_conn *conn, int64_t stream_id,
     return 0;
 }
 
+/* Cycle0431 (17-round risk 2): stop reading this stream's request body,
+ * for good, once its final response has been submitted -- RFC 9114 4.1's
+ * "abort reading the request" (STOP_SENDING, with H3_NO_ERROR as 4.1
+ * prescribes for "the remainder of the request is not needed"), not a
+ * response-side reset: the write side stays open, so the status already
+ * handed to nghttp3 is still framed and delivered in full.
+ *
+ * Why this exists at all: through 2.33.0 an HTTP/3 GET/HEAD carrying DATA
+ * was answered 400 only at END_STREAM, so a client that kept sending DATA
+ * and never sent FIN was never answered and held its stream slot (and kept
+ * being granted fresh flow-control credit for a body that could only ever
+ * be discarded) until the QUIC idle timeout. Measured before this change:
+ * 16 MiB of un-FINed GET DATA accepted, zero responses, stream held for the
+ * client's whole 10 s deadline.
+ *
+ * Both halves are called straight from inside the nghttp3 callback that
+ * decided to reject -- deliberately, not deferred:
+ *   - nghttp3_conn_shutdown_stream_read() must take effect BEFORE nghttp3
+ *     finishes processing the current chunk, because a FIN sitting in that
+ *     same chunk would otherwise still reach nghttp3's own
+ *     content-length-vs-body check and fail the whole QUIC connection with
+ *     NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING (observed, not theorised: that
+ *     is exactly what `GET` + `content-length: 5` + FIN did before this).
+ *   - ngtcp2_conn_shutdown_stream_read() from inside an nghttp3 callback
+ *     nested in ngtcp2's own recv_stream_data is already this module's
+ *     established pattern -- magnus_quic_http_stop_sending() does the same
+ *     thing from the same place, and ngtcp2 documents this call as safe
+ *     even in its most restricted states.
+ *
+ * Nothing is buffered: the bytes already delivered to this callback are
+ * discarded, and after the shutdown ngtcp2 no longer forwards any. */
+static void
+magnus_quic_abort_request_read(magnus_quic_connection_t *connection,
+                               magnus_quic_stream_t *stream)
+{
+    if (stream == NULL || stream->request_read_aborted) return;
+    stream->request_read_aborted = true;
+    if (connection->http3_conn != NULL) {
+        int rv = nghttp3_conn_shutdown_stream_read(connection->http3_conn,
+                                                   stream->stream_id);
+        if (rv != 0)
+            fprintf(stderr,
+                   "magnus: quic nghttp3_conn_shutdown_stream_read: %s\n",
+                   nghttp3_strerror(rv));
+    }
+    (void) ngtcp2_conn_shutdown_stream_read(connection->conn, 0,
+                                            stream->stream_id,
+                                            NGHTTP3_H3_NO_ERROR);
+}
+
 static int
 magnus_quic_http_recv_data(nghttp3_conn *conn, int64_t stream_id,
                            const uint8_t *data, size_t datalen,
                            void *conn_user_data, void *stream_user_data)
 {
     magnus_quic_connection_t *connection = conn_user_data;
+    magnus_quic_stream_t *stream = stream_user_data;
     (void) conn;
     (void) data;
-    (void) stream_user_data;
+    /* Record arrival of non-empty DATA so magnus_quic_http_dispatch()
+     * rejects GET/HEAD with a body as 400 (H1/H2 parity) while still
+     * extending QUIC stream/connection flow-control credits cleanly for
+     * all streams (including POST/PUT and rejected streams) without
+     * perturbing bidi stream credit replenishment or reset accounting.
+     *
+     * Cycle0431: that 400 is now submitted HERE, at the first non-empty
+     * DATA byte, instead of waiting for END_STREAM -- RFC 9110 9.3.1/9.3.2
+     * make a GET/HEAD payload meaningless, so nothing about the rest of the
+     * body can change the answer, and waiting for a FIN that a hostile or
+     * broken client may simply never send is what let such a stream sit
+     * open until the idle timeout. Dispatch order is unchanged (this calls
+     * the same magnus_quic_http_dispatch(), so a denied route still answers
+     * 403, an overflowing one 405/414/431, a rate-limited one 429, ahead of
+     * the body 400), and `stream->dispatched` keeps END_STREAM from
+     * answering or logging a second time.
+     *
+     * Zero-length DATA frames stay legal and are not touched here. POST and
+     * every other method keep their existing behaviour exactly: they are
+     * still only dispatched at END_STREAM (405/505), because unlike
+     * GET/HEAD a body is meaningful for them and refusing one mid-flight
+     * would be a protocol decision this increment does not make. */
+    /* Cycle0431 + Cycle0631: no HTTP/3 dispatch path in this server accepts
+     * a request body (GET/HEAD reject bodies with 400; non-GET/HEAD methods
+     * always answer 405, or 505 on HTTP/1.1-only CGI routes, or 403/429/500
+     * on deny/rate-limit/phase hooks). Dispatching at the first non-empty
+     * DATA byte and aborting the request read side (STOP_SENDING,
+     * H3_NO_ERROR) closes un-FINed body stream-occupancy and flow-control
+     * credit abuse uniformly across GET, HEAD, POST, PUT, DELETE, OPTIONS,
+     * TRACE, and unknown methods alike. Zero-length DATA frames stay legal
+     * and are not touched here; dispatch order is unchanged. */
+    if (stream != NULL && datalen > 0) {
+        stream->request_body_received = true;
+        if (!stream->dispatched) {
+            magnus_quic_http_dispatch(connection, stream);
+        }
+        magnus_quic_abort_request_read(connection, stream);
+    }
     ngtcp2_conn_extend_max_stream_offset(connection->conn, stream_id, datalen);
     ngtcp2_conn_extend_max_offset(connection->conn, datalen);
     return 0;
@@ -3359,6 +4012,10 @@ magnus_quic_http_begin_headers(nghttp3_conn *conn, int64_t stream_id,
     magnus_quic_connection_t *connection = conn_user_data;
     magnus_quic_stream_t *stream;
     (void) stream_user_data;
+    if (!ngtcp2_conn_is_local_stream(connection->conn, stream_id)
+        && ngtcp2_is_bidi_stream(stream_id)
+        && magnus_quic_note_bidi_open(connection, stream_id) != 0)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
     stream = calloc(1, sizeof(*stream));
     if (stream == NULL) return NGHTTP3_ERR_CALLBACK_FAILURE;
     stream->owner = connection;
@@ -3470,6 +4127,29 @@ magnus_quic_http_recv_header(nghttp3_conn *conn, int64_t stream_id,
         if (!magnus_http_set_authority(&stream->parsed, v.base, v.len, false))
             stream->bad_request = true;
     }
+    /* Cycle0431 (17-round risk 4): note a strictly positive content-length,
+     * so magnus_quic_http_end_headers() can reject a GET/HEAD that declares
+     * a body at the header stage -- the same point HTTP/1.1's
+     * magnus_http_parse() rejects `Content-Length: > 0` on GET/HEAD, and
+     * well before any DATA has to arrive (or, for a client that declares a
+     * body and then never sends it, before nghttp3's own
+     * content-length-vs-body-length check would fail the entire QUIC
+     * connection). Matched by token *and* by name, like `host` above:
+     * nghttp3 assigns the token by name lookup, but matching the literal
+     * name too keeps this independent of that. Only all-digit values with a
+     * non-zero magnitude count -- `0` stays legal (H1/H2 parity), and a
+     * syntactically invalid value is left to nghttp3's own validation
+     * rather than silently reinterpreted here. */
+    if (token == NGHTTP3_QPACK_TOKEN_CONTENT_LENGTH
+        || (n.len == 14 && memcmp(n.base, "content-length", 14) == 0)) {
+        bool all_digits = v.len > 0;
+        bool non_zero = false;
+        for (size_t i = 0; i < v.len; i++) {
+            if (v.base[i] < '0' || v.base[i] > '9') { all_digits = false; break; }
+            if (v.base[i] != '0') non_zero = true;
+        }
+        if (all_digits && non_zero) stream->content_length_declared = true;
+    }
     magnus_proxy_field(&stream->parsed, (const char *) n.base, n.len,
                        (const char *) v.base, v.len);
     /* Cycle1031 H-2: identical to HTTP/1.1's and HTTP/2's own handling --
@@ -3506,11 +4186,61 @@ static int
 magnus_quic_http_end_headers(nghttp3_conn *conn, int64_t stream_id, int fin,
                              void *conn_user_data, void *stream_user_data)
 {
+    magnus_quic_connection_t *connection = conn_user_data;
+    magnus_quic_stream_t *stream = stream_user_data;
     (void) conn;
     (void) stream_id;
-    (void) fin;
-    (void) conn_user_data;
-    (void) stream_user_data;
+    /* Cycle1431: reject header-stage defects as soon as the field section
+     * ends (even if fin == 0, matching HTTP/2's magnus_h2_on_frame_recv()
+     * behavior on HEADERS without END_STREAM). `stream->dispatched` prevents
+     * magnus_quic_http_end_stream() from dispatching or logging a second time.
+     *
+     * Cycle0431 adds one more header-stage rejection to the same list: a
+     * GET/HEAD that declares `content-length: > 0`. HTTP/1.1 has always
+     * rejected that in magnus_http_parse() without reading a byte of body;
+     * on HTTP/3 it additionally replaces a connection-fatal outcome with a
+     * clean per-stream 400, because nghttp3's own content-length-vs-body
+     * check would otherwise return NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING for
+     * the declared-but-never-sent body and take the whole QUIC connection
+     * (and every sibling stream on it) down with it. */
+    if (stream != NULL && !stream->dispatched) {
+        /* `!fin` is part of the condition, not merely of the abort below:
+         * when the field section itself carries FIN there is no body to
+         * come and no stream left open, so the only thing a header-stage
+         * 400 could add is a *logged* response the client never receives
+         * -- nghttp3 runs its own content-length-vs-body-length check on
+         * that same FIN, inside the very nghttp3_conn_read_stream() call
+         * this callback runs under, and its failure
+         * (NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING) is documented as a
+         * CONNECTION error, so the connection goes down before anything
+         * submitted here can be written. That shape is therefore left
+         * exactly as 2.33.0 handled it (measured: identical before and
+         * after this patch); see the cycle0431 report for the full
+         * reasoning. Every shape that *can* hold a stream open --
+         * `content-length: > 0` with DATA still to come, with or without a
+         * FIN ever arriving -- is caught here. */
+        /* Cycle0631: extend header-stage content-length > 0 (!fin) rejection
+         * from GET/HEAD to all methods, because no HTTP/3 path in this server
+         * consumes a request body -- an un-FINed POST/PUT/DELETE/OPTIONS/TRACE
+         * declaring content-length > 0 would otherwise sit open until the idle
+         * timeout just like GET/HEAD did. */
+        bool declared_body = !fin && stream->content_length_declared;
+        if (stream->method_overflow || stream->path_overflow
+            || stream->headers_overflow || stream->bad_request
+            || stream->parsed.target[0] == '\0' || declared_body) {
+            magnus_quic_http_dispatch(connection, stream);
+            /* The response above is final, so nothing this client might
+             * still send on this stream can matter any more: stop reading
+             * it instead of letting an un-FINed stream sit open until the
+             * idle timeout. A complete, FIN-carrying request rejected for
+             * one of the pre-existing header defects is left exactly as it
+             * was through 2.33.0 -- there is no read side left to abort,
+             * and a needless STOP_SENDING on it would be pure protocol
+             * noise (and would turn an otherwise clean stream close into an
+             * error-coded one). */
+            if (!fin) magnus_quic_abort_request_read(connection, stream);
+        }
+    }
     return 0;
 }
 
@@ -3533,8 +4263,9 @@ magnus_quic_http_stop_sending(nghttp3_conn *conn, int64_t stream_id,
                               void *stream_user_data)
 {
     magnus_quic_connection_t *connection = conn_user_data;
+    magnus_quic_stream_t *stream = stream_user_data;
     (void) conn;
-    (void) stream_user_data;
+    if (stream != NULL) stream->server_reset = true;
     (void) ngtcp2_conn_shutdown_stream_read(connection->conn, 0, stream_id,
                                             app_error_code);
     return 0;
@@ -3546,8 +4277,9 @@ magnus_quic_http_reset_stream(nghttp3_conn *conn, int64_t stream_id,
                               void *stream_user_data)
 {
     magnus_quic_connection_t *connection = conn_user_data;
+    magnus_quic_stream_t *stream = stream_user_data;
     (void) conn;
-    (void) stream_user_data;
+    if (stream != NULL) stream->server_reset = true;
     (void) ngtcp2_conn_shutdown_stream_write(connection->conn, 0, stream_id,
                                              app_error_code);
     return 0;
@@ -4040,6 +4772,42 @@ magnus_quic_set_listener_closed(void)
     magnus_quic_listener_fd = -1;
 }
 
+/* Sends an RFC 9000 / RFC 9114 application-level CONNECTION_CLOSE (0x1D)
+ * packet (must be invoked outside ngtcp2 callbacks, per ngtcp2's contract). */
+static void
+magnus_quic_send_connection_close(int listener_fd,
+                                  magnus_quic_connection_t *connection,
+                                  uint64_t app_error_code, const char *reason)
+{
+    uint8_t buffer[MAGNUS_QUIC_SEND_BUFFER];
+    ngtcp2_path path;
+    ngtcp2_pkt_info pi;
+    ngtcp2_ccerr ccerr;
+    ngtcp2_ssize written;
+
+    if (listener_fd < 0 || connection->conn == NULL) return;
+    memset(&pi, 0, sizeof(pi));
+    path.local.addr = (ngtcp2_sockaddr *) &connection->local_addr;
+    path.local.addrlen = connection->local_addrlen;
+    path.remote.addr = (ngtcp2_sockaddr *) &connection->remote_addr;
+    path.remote.addrlen = connection->remote_addrlen;
+    path.user_data = NULL;
+
+    ngtcp2_ccerr_default(&ccerr);
+    ngtcp2_ccerr_set_application_error(&ccerr, app_error_code,
+                                       (const uint8_t *) reason,
+                                       reason != NULL ? strlen(reason) : 0);
+    written = ngtcp2_conn_write_connection_close(connection->conn, &path, &pi,
+                                                 buffer, sizeof(buffer),
+                                                 &ccerr,
+                                                 magnus_quic_timestamp());
+    if (written > 0) {
+        (void) sendto(listener_fd, buffer, (size_t) written, 0,
+                      (struct sockaddr *) &connection->remote_addr,
+                      connection->remote_addrlen);
+    }
+}
+
 static int
 magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
                        socklen_t local_addrlen,
@@ -4104,6 +4872,8 @@ magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
     connection = &magnus_quic_connections[slot];
     memset(connection, 0, sizeof(*connection));
     connection->in_use = true;
+    connection->max_bidi_streams = MAGNUS_QUIC_MAX_BIDI_STREAMS;
+    connection->last_counted_reset_stream_id = -1;
     memcpy(&connection->local_addr, local_addr, (size_t) local_addrlen);
     connection->local_addrlen = local_addrlen;
     memcpy(&connection->remote_addr, remote_addr, (size_t) remote_addrlen);
@@ -4124,7 +4894,11 @@ magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
     callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
     callbacks.recv_stream_data = magnus_quic_recv_stream_data;
     callbacks.acked_stream_data_offset = magnus_quic_acked_stream_data_offset;
+    callbacks.stream_open = magnus_quic_stream_open;
     callbacks.stream_close = magnus_quic_stream_close;
+    callbacks.stream_reset = magnus_quic_stream_reset;
+    callbacks.extend_max_remote_streams_bidi =
+        magnus_quic_extend_max_remote_streams_bidi;
     callbacks.extend_max_stream_data = magnus_quic_extend_max_stream_data;
     callbacks.recv_tx_key = magnus_quic_recv_tx_key;
     callbacks.rand = magnus_quic_rand;
@@ -4385,9 +5159,22 @@ magnus_quic_listener_service(int listener_fd)
                                      magnus_quic_timestamp());
             connection->last_activity = time(NULL);
             if (rv != 0) {
-                if (rv != NGTCP2_ERR_DRAINING)
+                if (connection->pending_app_close_error != 0) {
+                    magnus_quic_send_connection_close(
+                        listener_fd, connection,
+                        connection->pending_app_close_error,
+                        connection->pending_app_close_reason);
+                    fprintf(stderr, "magnus: quic closing connection: %s "
+                                    "(0x%llx)\n",
+                            connection->pending_app_close_reason
+                                ? connection->pending_app_close_reason
+                                : "application error",
+                            (unsigned long long)
+                                connection->pending_app_close_error);
+                } else if (rv != NGTCP2_ERR_DRAINING) {
                     fprintf(stderr, "magnus: quic read_pkt: %s\n",
                            ngtcp2_strerror(rv));
+                }
                 magnus_quic_slot_free(slot);
                 continue;
             }

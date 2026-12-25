@@ -1,6 +1,8 @@
 #include "magnus_route.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,8 +65,11 @@ magnus_route_parse_cidr(const char *text, struct in_addr *network,
     memcpy(address, text, address_length);
     address[address_length] = '\0';
     if (inet_pton(AF_INET, address, network) != 1) return false;
+    if (slash[1] < '0' || slash[1] > '9') return false;
+    errno = 0;
     prefix = strtoul(slash + 1, &end, 10);
-    if (end == slash + 1 || *end != '\0' || prefix > 32) return false;
+    if (errno != 0 || end == slash + 1 || *end != '\0' || prefix > 32)
+        return false;
     *prefix_length = (unsigned) prefix;
     return true;
 }
@@ -291,6 +296,139 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
     return true;
 }
 
+/* Splits one authority into the length of its host part and its port,
+ * with every trailing DNS root dot removed and the port reduced to a
+ * number: `admin.internal.:8080`, `admin.internal..:08080` and
+ * `admin.internal:8080` all come out as host "admin.internal" + port
+ * 8080. *port_out is -1 when the authority names no port at all.
+ *
+ * Returns false for a port that is not a plain 0..65535 number. On the
+ * request side magnus_http_authority_syntax_valid() has already
+ * guaranteed that (anything else was answered 400 long before routing);
+ * a *pattern* comes straight from the config file and reaches here
+ * unvalidated, so a nonsense one simply matches nothing rather than
+ * being compared against by some other reading. */
+static bool
+magnus_route_split_authority(const char *authority, size_t *host_length,
+                             long *port_out)
+{
+    size_t host_end = strlen(authority);
+    const char *port_text = NULL;
+
+    *port_out = -1;
+    if (host_end > 0 && authority[0] == '[') {
+        const char *close_bracket = strchr(authority, ']');
+        if (close_bracket == NULL) return false;
+        host_end = (size_t) (close_bracket - authority) + 1;
+        if (authority[host_end] == ':')
+            port_text = authority + host_end + 1;
+        else if (authority[host_end] != '\0')
+            return false;
+    } else {
+        const char *colon = strchr(authority, ':');
+        if (colon != NULL) {
+            host_end = (size_t) (colon - authority);
+            port_text = colon + 1;
+        }
+    }
+    /* *Every* trailing root dot, not just the first (cycle2231 R-2):
+     * stripping exactly one left `Host: admin.internal..` walking past a
+     * `route = host=admin.internal; action=deny` rule the same way
+     * `Host: admin.internal.` did before 2.30.0 stripped that one. Never
+     * strips the whole label away, so an all-dots authority stays a
+     * non-empty string that matches nothing real. */
+    while (host_end > 1 && authority[host_end - 1] == '.') host_end--;
+    *host_length = host_end;
+    if (port_text != NULL) {
+        long port = 0;
+        if (*port_text == '\0') return false;
+        for (const char *scan = port_text; *scan != '\0'; scan++) {
+            if (!isdigit((unsigned char) *scan)) return false;
+            port = port * 10 + (*scan - '0');
+            if (port > 65535) return false;
+        }
+        *port_out = port;
+    }
+    return true;
+}
+
+/* True when `host_length` bytes of `authority` are a bracketed IPv6
+ * literal this build can parse, with the 16 address bytes written to
+ * `out`. magnus_http_authority_syntax_valid() already restricts the
+ * inside of a bracket pair to hex digits, ':' and '.' (no zone id), so
+ * anything bracketed is a candidate literal and inet_pton() is the whole
+ * normalization. A *pattern* is unvalidated config text, so a
+ * nonsense literal simply fails to parse and falls back to the textual
+ * comparison, matching only its own spelling. */
+static bool
+magnus_route_parse_ipv6_literal(const char *authority, size_t host_length,
+                                struct in6_addr *out)
+{
+    char text[46];
+
+    if (host_length < 3 || authority[0] != '['
+        || authority[host_length - 1] != ']')
+        return false;
+    if (host_length - 2 >= sizeof(text)) return false;
+    memcpy(text, authority + 1, host_length - 2);
+    text[host_length - 2] = '\0';
+    return inet_pton(AF_INET6, text, out) == 1;
+}
+
+static bool
+magnus_route_host_matches(const char *request_host, const char *pattern)
+{
+    size_t req_len;
+    size_t pat_len;
+    long req_port;
+    long pat_port;
+    struct in6_addr req_v6;
+    struct in6_addr pat_v6;
+    bool pat_is_v6;
+
+    if (request_host == NULL || pattern == NULL) return false;
+    if (!magnus_route_split_authority(pattern, &pat_len, &pat_port))
+        return false;
+    if (!magnus_route_split_authority(request_host, &req_len, &req_port))
+        return false;
+
+    /* An IPv6 literal is compared as an *address*, not as text
+     * (cycle2231 R-2): one address has many equally valid spellings, and
+     * a purely textual match let `route = host=[2001:db8::1];
+     * action=deny` be bypassed by `Host: [2001:0db8:0000:0000:0000:0000:
+     * 0000:0001]` or `[2001:db8:0:0:0:0:0:1]` -- the very same address,
+     * and the form a client library or an upstream is as likely to emit
+     * as the short one. Both sides must parse; a pattern that is not a
+     * literal at all falls through to the textual path below unchanged. */
+    pat_is_v6 = magnus_route_parse_ipv6_literal(pattern, pat_len, &pat_v6);
+    if (pat_is_v6) {
+        if (!magnus_route_parse_ipv6_literal(request_host, req_len, &req_v6))
+            return false;
+        if (memcmp(&req_v6, &pat_v6, sizeof(req_v6)) != 0) return false;
+        if (pat_port < 0) return true;
+        return req_port == pat_port;
+    }
+
+    /* Host part: compared in one canonical form -- case-insensitive, no
+     * port, no trailing root dots -- on both sides at once, so neither
+     * side can be rewritten out from under the other. */
+    if (req_len != pat_len
+        || strncasecmp(request_host, pattern, req_len) != 0)
+        return false;
+
+    /* A pattern with no explicit port matches the host whatever port the
+     * request claims, which is what keeps `host=admin.internal;
+     * action=deny` from being bypassed by naming any port at all. A
+     * pattern *with* a port matches that port numerically (cycle2231
+     * R-2), so `:8080` and `:08080` are one rule rather than two -- this
+     * branch used to be a single strcasecmp() of the raw strings, which
+     * both `Host: port.internal.:8080` and `Host: port.internal:08080`
+     * slipped past while every upstream and application framework read
+     * them as the denied authority. */
+    if (pat_port < 0) return true;
+    return req_port == pat_port;
+}
+
 static bool
 magnus_route_condition_matches(const magnus_route_condition_t *condition,
                                const magnus_http_request_t *request,
@@ -298,7 +436,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
 {
     switch (condition->kind) {
     case MAGNUS_ROUTE_MATCH_HOST:
-        return strcasecmp(request->host, condition->value) == 0;
+        return magnus_route_host_matches(request->host, condition->value);
     case MAGNUS_ROUTE_MATCH_PATH_PREFIX: {
         /* Matched against the *normalized* target, not the raw bytes
          * the client sent (cycle1906 finding 1-2): `/%61dmin`,

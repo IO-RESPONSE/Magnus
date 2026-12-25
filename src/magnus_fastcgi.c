@@ -195,6 +195,7 @@ magnus_fastcgi_translate_headers(const char *header_text,
         char probe[8192];
         magnus_http_header_lines_t probe_lines;
         char *probe_line;
+        bool status_seen = false;
         memcpy(probe, scratch, header_text_length + 1);
         magnus_http_header_lines_init(&probe_lines, probe, header_text_length,
                                       true);
@@ -204,24 +205,40 @@ magnus_fastcgi_translate_headers(const char *header_text,
             if (strncasecmp(probe_line, "status:", 7) == 0) {
                 char *value = probe_line + 7;
                 char *end;
-                unsigned long parsed;
+                unsigned parsed;
+                /* RFC 3875 6.3.3: at most one Status header field; a second
+                 * Status line (conflicting or malformed) fails closed. */
+                if (status_seen) return -1;
+                status_seen = true;
                 while (*value == ' ' || *value == '\t') value++;
-                errno = 0;
-                parsed = strtoul(value, &end, 10);
-                if (errno != 0 || end == value || parsed < 100
-                    || parsed > 599)
+                if (value[0] < '0' || value[0] > '9'
+                    || value[1] < '0' || value[1] > '9'
+                    || value[2] < '0' || value[2] > '9')
                     return -1;
-                status = (unsigned) parsed;
+                end = value + 3;
+                if (*end != '\0' && *end != ' ') return -1;
+                parsed = (unsigned) ((value[0] - '0') * 100
+                                     + (value[1] - '0') * 10
+                                     + (value[2] - '0'));
+                /* CGI/FastCGI/SCGI always emits a final HTTP response with
+                 * Content-Length; interim 1xx / 101 status codes would
+                 * desynchronize HTTP/1.1 framing. */
+                if (parsed < 200 || parsed > 599) return -1;
+                status = parsed;
                 while (*end == ' ' || *end == '\t') end++;
+                for (const char *scan = end; *scan != '\0'; scan++) {
+                    unsigned char c = (unsigned char) *scan;
+                    if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
+                }
                 if (*end != '\0') {
                     strncpy(reason, end, sizeof(reason) - 1);
                     reason[sizeof(reason) - 1] = '\0';
                 } else {
                     strcpy(reason, "OK");
                 }
-                break;
             }
         }
+        if (magnus_http_header_lines_malformed(&probe_lines)) return -1;
     }
 
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
@@ -242,18 +259,26 @@ magnus_fastcgi_translate_headers(const char *header_text,
     magnus_http_header_lines_init(&lines, scratch, header_text_length, true);
     for (line = magnus_http_header_lines_next(&lines); line != NULL;
          line = magnus_http_header_lines_next(&lines)) {
-        char *colon = strchr(line, ':');
+        char *colon;
         size_t name_length;
         char name[64];
-        if (colon == NULL) continue;
+        if (line[0] == '\0') continue;
+        colon = strchr(line, ':');
+        if (colon == NULL) return -1;
         name_length = (size_t) (colon - line);
-        if (name_length == 0 || name_length >= sizeof(name)) continue;
+        if (name_length == 0 || name_length >= sizeof(name)) return -1;
         memcpy(name, line, name_length);
         name[name_length] = '\0';
-        /* Reject whitespace inside/after field name (RFC 9112 5.1) so
-         * "Transfer-Encoding : chunked" cannot bypass the check below. */
+        /* Reject non-token bytes in field names (RFC 9110 5.6.2) so
+         * "Transfer-Encoding : chunked" or "Transfer-Encoding\x0b: chunked"
+         * cannot bypass the hop-by-hop/TE check below, and reject C0/DEL
+         * control bytes inside field values. */
         for (size_t i = 0; i < name_length; i++) {
-            if (name[i] == ' ' || name[i] == '\t') return -1;
+            if (!magnus_http_token_char((unsigned char) name[i])) return -1;
+        }
+        for (const char *scan = colon + 1; *scan != '\0'; scan++) {
+            unsigned char c = (unsigned char) *scan;
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
         }
         if (strcasecmp(name, "transfer-encoding") == 0) return -1;
         if (strcasecmp(name, "status") == 0

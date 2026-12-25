@@ -13,12 +13,37 @@
 #include <time.h>
 #include <unistd.h>
 
-static int64_t
+/* See magnus_cell.h for why every cell-IPC interval in this tree --
+ * and nothing that prints a date -- reads these two and only these
+ * two. clock_gettime(CLOCK_MONOTONIC) cannot fail for a clock the
+ * kernel is required to support, so an unchecked call is deliberate;
+ * the struct is zeroed first so even a hypothetical failure yields 0
+ * rather than a stack value. */
+int64_t
 magnus_cell_now_ms(void)
 {
-    struct timespec now;
+    struct timespec now = { 0, 0 };
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int64_t
+magnus_cell_now_seconds(void)
+{
+    struct timespec now = { 0, 0 };
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t) now.tv_sec;
+}
+
+bool
+magnus_cell_steady_elapsed(int64_t now, int64_t since, int64_t seconds)
+{
+    if (since == MAGNUS_CELL_STEADY_NEVER) return true;
+    /* Guard signed 64-bit subtraction against overflow/underflow for any
+     * combination of monotonic `now` and `since`. */
+    if (since < 0 && now > INT64_MAX + since) return true;
+    if (since > 0 && now < INT64_MIN + since) return false;
+    return now - since >= seconds;
 }
 
 bool
@@ -87,8 +112,13 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
     }
     /* Monotonic, not wall clock: an NTP step must not stretch or
      * collapse the throttle, and the old whole-second comparison
-     * made the real interval anywhere from 1ms to 1000ms. */
-    if (now - client->last_connect_ms < 1000) return false;
+     * made the real interval anywhere from 1ms to 1000ms. Guard
+     * MAGNUS_CELL_STEADY_NEVER so the very first connect succeeds
+     * even when monotonic uptime is below 1000ms (and never triggers
+     * signed overflow on `now - INT64_MIN`). */
+    if (client->last_connect_ms != MAGNUS_CELL_STEADY_NEVER
+        && now - client->last_connect_ms < 1000)
+        return false;
     client->last_connect_ms = now;
     if (strlen(client->path) >= sizeof(address.sun_path)) {
         errno = ENAMETOOLONG;
@@ -292,7 +322,13 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
     static unsigned long long full_total;
     static unsigned long long pending_rejected;
     static unsigned long long pending_full;
-    static time_t last_report;
+    /* Monotonic, like every other interval here: on the wall clock a
+     * backward step silenced this diagnostic for the length of the
+     * step (now == last_report compares equal only by accident, but
+     * now < last_report held for the whole window), and a forward step
+     * let one burst print twice. MAGNUS_CELL_STEADY_NEVER so the very
+     * first turned-away peer always reports, whatever the uptime. */
+    static int64_t last_report_ms = MAGNUS_CELL_STEADY_NEVER;
     unsigned rounds;
     int placed = 0;
 
@@ -316,8 +352,9 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
         break; /* MAGNUS_CELL_ACCEPT_NONE: backlog drained. */
     }
     if (pending_rejected > 0 || pending_full > 0) {
-        time_t now = time(NULL);
-        if (now != last_report) {
+        int64_t now = magnus_cell_now_ms();
+        if (last_report_ms == MAGNUS_CELL_STEADY_NEVER
+            || now - last_report_ms >= 1000) {
             fprintf(stderr,
                     "magnus: %s accept: turned away %llu peer(s) on bad "
                     "credentials and %llu with the client table full "
@@ -326,7 +363,7 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
                     rejected_total, full_total, placed);
             pending_rejected = 0;
             pending_full = 0;
-            last_report = now;
+            last_report_ms = now;
         }
     }
     return placed;

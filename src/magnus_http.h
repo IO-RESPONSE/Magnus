@@ -346,7 +346,11 @@ bool magnus_http_set_authority(magnus_http_request_t *request,
  * `block` is split in place (the terminator's first byte is overwritten
  * with NUL), so the caller needs its own scratch copy if it still needs
  * the original bytes -- exactly what every caller already did for
- * strtok_r. `block[length]` must already be '\0': a final line with no
+ * strtok_r. An embedded NUL byte anywhere inside `block[0..length)` also
+ * marks the block malformed and stops iteration, because every downstream
+ * consumer treats returned lines as C strings and would otherwise silently
+ * truncate headers (e.g. Cache-Control/Content-Length) at the NUL.
+ * `block[length]` must already be '\0': a final line with no
  * terminator at all (how magnus_fastcgi_find_body() hands back its
  * header text, whose last field stops right at the blank-line
  * separator) is returned as that last line, relying on the caller's own
@@ -388,6 +392,20 @@ typedef enum {
      * fall back to a connection error. */
     MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE
 } magnus_http_result_t;
+
+/* True if `value` is an RFC 9110 5.6.2 ASCII token character (tchar):
+ * 0-9, A-Z, a-z, or one of !#$%&'*+-.^_`|~. Locale-independent and
+ * explicitly rejects NUL (0x00), all C0 controls, SP, DEL, and non-ASCII
+ * bytes. Shared across the HTTP/1.1 request parser and the proxy/FastCGI/
+ * SCGI/uwsgi response header translators so none can accept a non-token
+ * byte in a method or field name. */
+bool magnus_http_token_char(unsigned char value);
+
+/* True if `method` is an allowed uppercase standard HTTP method
+ * (GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS). Rejects dangerous
+ * methods (TRACE, TRACK, CONNECT), lowercase/mixed-case spellings, and
+ * unrecognized tokens so none can be relayed to an upstream. */
+bool magnus_http_method_allowed(const char *method);
 
 magnus_http_result_t magnus_http_parse(const char *data, size_t length,
                                        magnus_http_request_t *request);

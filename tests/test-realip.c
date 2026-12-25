@@ -176,26 +176,89 @@ main(void)
          * sits past byte 191, exactly where truncation used to drop it
          * and leave the spoofed left-most hop as the only candidate. */
         memset(&req, 0, sizeof(req));
-        at = (size_t) snprintf(chain, sizeof(chain), "1.1.1.1");
-        for (hop = 1; hop <= 24; hop++)
-            at += (size_t) snprintf(chain + at, sizeof(chain) - at,
-                                    ", 10.0.0.%d", hop);
-        snprintf(chain + at, sizeof(chain) - at, ", 203.0.113.251, 10.0.0.99");
-        assert(strlen(chain) > sizeof(req.headers[0].value));
+        {
+            int n = snprintf(chain, sizeof(chain), "1.1.1.1");
+            assert(n > 0 && (size_t) n < sizeof(chain));
+            at = (size_t) n;
+            for (hop = 1; hop <= 24; hop++) {
+                n = snprintf(chain + at, sizeof(chain) - at,
+                             ", 10.0.0.%d", hop);
+                assert(n > 0 && (size_t) n < sizeof(chain) - at);
+                at += (size_t) n;
+            }
+            n = snprintf(chain + at, sizeof(chain) - at,
+                         ", 203.0.113.251, 10.0.0.99");
+            assert(n > 0 && (size_t) n < sizeof(chain) - at);
+            at += (size_t) n;
+        }
+        assert(at > sizeof(req.headers[0].value));
+        assert(at < MAGNUS_HTTP_FORWARDED_MAX);
         assert(collect_header(&req, "X-Forwarded-For", chain));
         assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
         inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
         assert(strcmp(ip_str, "203.0.113.251") == 0);
 
         /* The combined buffer's own ceiling is fail-closed, not
-         * truncating: collection refuses, and the protocols answer 431. */
+         * truncating: collection refuses, and the protocols answer 431.
+         * Guard every snprintf() write against remaining capacity so the
+         * test itself cannot underflow `sizeof(chain) - at` when building
+         * an over-ceiling chain. */
         memset(&req, 0, sizeof(req));
-        at = (size_t) snprintf(chain, sizeof(chain), "203.0.113.1");
-        for (hop = 0; hop < 80; hop++)
-            at += (size_t) snprintf(chain + at, sizeof(chain) - at,
-                                    ", 203.0.113.%d", 2 + (hop % 250));
-        assert(strlen(chain) >= MAGNUS_HTTP_FORWARDED_MAX);
+        {
+            int n = snprintf(chain, sizeof(chain), "203.0.113.1");
+            assert(n > 0 && (size_t) n < sizeof(chain));
+            at = (size_t) n;
+            for (hop = 0; hop < 80; hop++) {
+                n = snprintf(chain + at, sizeof(chain) - at,
+                             ", 203.0.113.%d", 2 + (hop % 250));
+                assert(n > 0);
+                if ((size_t) n >= sizeof(chain) - at) {
+                    /* Stop before advancing past sizeof(chain); chain is
+                     * already well past MAGNUS_HTTP_FORWARDED_MAX. */
+                    chain[at] = '\0';
+                    break;
+                }
+                at += (size_t) n;
+            }
+        }
+        assert(at >= MAGNUS_HTTP_FORWARDED_MAX);
+        assert(at < sizeof(chain));
         assert(!collect_header(&req, "X-Forwarded-For", chain));
+        assert(req.x_forwarded_for[0] == '\0');
+        assert(!collect_header(&req, "Forwarded", chain));
+        assert(req.forwarded[0] == '\0');
+
+        /* Exact ceiling regression (MAGNUS_HTTP_FORWARDED_MAX - 1 fits;
+         * one byte more fails closed without mutating the prior chain). */
+        {
+            const char *tail = ", 198.51.100.77";
+            size_t tail_len = strlen(tail);
+            size_t pad_len = (MAGNUS_HTTP_FORWARDED_MAX - 1) - tail_len;
+            char exact[MAGNUS_HTTP_FORWARDED_MAX + 1];
+
+            memset(&req, 0, sizeof(req));
+            memset(exact, ' ', pad_len);
+            memcpy(exact + pad_len, tail, tail_len);
+            exact[MAGNUS_HTTP_FORWARDED_MAX - 1] = '\0';
+            assert(strlen(exact) == MAGNUS_HTTP_FORWARDED_MAX - 1);
+            assert(collect_header(&req, "X-Forwarded-For", exact));
+            assert(magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
+            inet_ntop(AF_INET, &resolved, ip_str, sizeof(ip_str));
+            assert(strcmp(ip_str, "198.51.100.77") == 0);
+            /* Appending a second occurrence crosses the ceiling -> refused,
+             * leaving the previously collected chain intact. */
+            assert(!collect_header(&req, "X-Forwarded-For", "10.0.0.1"));
+            assert(strlen(req.x_forwarded_for) == MAGNUS_HTTP_FORWARDED_MAX - 1);
+
+            /* Single occurrence of exact length MAGNUS_HTTP_FORWARDED_MAX
+             * (no room for NUL) must be rejected fail-closed. */
+            memset(&req, 0, sizeof(req));
+            exact[MAGNUS_HTTP_FORWARDED_MAX - 1] = ' ';
+            exact[MAGNUS_HTTP_FORWARDED_MAX] = '\0';
+            assert(strlen(exact) == MAGNUS_HTTP_FORWARDED_MAX);
+            assert(!collect_header(&req, "X-Forwarded-For", exact));
+            assert(req.x_forwarded_for[0] == '\0');
+        }
 
         /* Coexistence policy (explicit): Forwarded wins outright whenever
          * it yields a hop, even when X-Forwarded-For disagrees -- a
@@ -285,6 +348,20 @@ main(void)
         /* Malformed v1: missing fields */
         const char *v1_missing = "PROXY TCP4 10.0.0.1 10.0.0.2\r\n";
         res = magnus_proxy_proto_parse(v1_missing, strlen(v1_missing), &consumed, &src_ip);
+        assert(res == MAGNUS_PROXY_PROTO_ERROR);
+
+        /* Cycle 2310 cross-review hardening: reject negative-wrap and signed
+         * port tokens in PROXY v1 headers. */
+        const char *v1_neg_port =
+            "PROXY TCP4 1.2.3.4 5.6.7.8 -18446744073709551536 80\r\n";
+        res = magnus_proxy_proto_parse(v1_neg_port, strlen(v1_neg_port),
+                                       &consumed, &src_ip);
+        assert(res == MAGNUS_PROXY_PROTO_ERROR);
+
+        const char *v1_plus_port =
+            "PROXY TCP4 1.2.3.4 5.6.7.8 54321 +80\r\n";
+        res = magnus_proxy_proto_parse(v1_plus_port, strlen(v1_plus_port),
+                                       &consumed, &src_ip);
         assert(res == MAGNUS_PROXY_PROTO_ERROR);
     }
 
@@ -418,6 +495,439 @@ main(void)
         length = magnus_proxy_proto_build(MAGNUS_PROXY_PROTOCOL_V2, src_ip,
                                           54321, dst_ip, 443, out, 27);
         assert(length == 0);
+    }
+
+    /* Cycle 2320 red-team: PROXY v1 must reject embedded NUL and bare LF/CR
+     * inside the line before the terminating CRLF. */
+    {
+        size_t consumed = 0;
+        struct in_addr src = {0};
+        const char v1_nul_tcp4[] = "PROXY TCP4 1.2.3.4 5.6.7.8 80 80\0junk\r\n";
+        const char v1_nul_unk[] = "PROXY UNKNOWN\0junk\r\n";
+        const char v1_barelf[] = "PROXY TCP4 1.2.3.4 5.6.7.8\n80 80\r\n";
+        const char v1_barecr[] = "PROXY TCP4 1.2.3.4 5.6.7.8\r80 80\r\n";
+        assert(magnus_proxy_proto_parse(v1_nul_tcp4, sizeof(v1_nul_tcp4) - 1,
+                                        &consumed, &src)
+               == MAGNUS_PROXY_PROTO_ERROR);
+        assert(magnus_proxy_proto_parse(v1_nul_unk, sizeof(v1_nul_unk) - 1,
+                                        &consumed, &src)
+               == MAGNUS_PROXY_PROTO_ERROR);
+        assert(magnus_proxy_proto_parse(v1_barelf, sizeof(v1_barelf) - 1,
+                                        &consumed, &src)
+               == MAGNUS_PROXY_PROTO_ERROR);
+        assert(magnus_proxy_proto_parse(v1_barecr, sizeof(v1_barecr) - 1,
+                                        &consumed, &src)
+               == MAGNUS_PROXY_PROTO_ERROR);
+    }
+
+    /* Cycle 0431 cross red-team: PROXY v1 single-SP, no leading-zero ports,
+     * TCP6 field validation, UNKNOWN optional opaque text, 107-byte boundary;
+     * PROXY v2 transport nibble and per-family minimum addr_len bounds. */
+    {
+        size_t consumed = 0;
+        struct in_addr src = {0};
+
+        /* Reject double SP, trailing SP, leading-zero ports, malformed TCP6. */
+        const char *bad_v1[] = {
+            "PROXY  TCP4 1.2.3.4 5.6.7.8 80 80\r\n",
+            "PROXY TCP4  1.2.3.4 5.6.7.8 80 80\r\n",
+            "PROXY TCP4 1.2.3.4  5.6.7.8 80 80\r\n",
+            "PROXY TCP4 1.2.3.4 5.6.7.8 80 80 \r\n",
+            "PROXY TCP4 1.2.3.4 5.6.7.8 080 80\r\n",
+            "PROXY TCP4 1.2.3.4 5.6.7.8 80 00080\r\n",
+            "PROXY TCP4 1.2.3.4 5.6.7.8 0 80\r\n",
+            "PROXY TCP4 1.2.3.4 5.6.7.8 65536 80\r\n",
+            "PROXY TCP6 GARBAGE\r\n",
+            "PROXY TCP6\r\n",
+            "PROXY TCP6 2001:db8::1 not-v6 1234 443\r\n",
+            "PROXY TCP6 2001:db8::1 2001:db8::2 01234 443\r\n",
+            "PROXY TCP6 2001:db8::1 2001:db8::2 1234 443 extra\r\n",
+            "PROXY  UNKNOWN\r\n",
+            "PROXY UNKNOWNX\r\n",
+            NULL
+        };
+        for (size_t i = 0; bad_v1[i] != NULL; i++) {
+            assert(magnus_proxy_proto_parse(bad_v1[i], strlen(bad_v1[i]),
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+        }
+
+        /* Valid TCP6 and UNKNOWN with trailing text stay accepted. */
+        {
+            const char *v1_tcp6 =
+                "PROXY TCP6 2001:db8::1 2001:db8::2 12345 443\r\n";
+            src.s_addr = 0x11223344;
+            assert(magnus_proxy_proto_parse(v1_tcp6, strlen(v1_tcp6),
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == strlen(v1_tcp6));
+            assert(src.s_addr == 0x11223344);
+
+            const char *v1_unk_extra = "PROXY UNKNOWN 1.2.3.4 5.6.7.8 1 2\r\n";
+            assert(magnus_proxy_proto_parse(v1_unk_extra, strlen(v1_unk_extra),
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == strlen(v1_unk_extra));
+        }
+
+        /* Exact 107-byte v1 line fits; 108-byte line is rejected. */
+        {
+            char line107[108];
+            char line108[109];
+            memcpy(line107, "PROXY UNKNOWN ", 14);
+            memset(line107 + 14, 'x', 91);
+            line107[105] = '\r';
+            line107[106] = '\n';
+            line107[107] = '\0';
+            assert(magnus_proxy_proto_parse(line107, 107, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == 107);
+
+            memcpy(line108, "PROXY UNKNOWN ", 14);
+            memset(line108 + 14, 'x', 92);
+            line108[106] = '\r';
+            line108[107] = '\n';
+            line108[108] = '\0';
+            assert(magnus_proxy_proto_parse(line108, 108, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+        }
+
+        /* PROXY v2: bad transport nibbles, short addr_len for AF_INET6/AF_UNIX,
+         * valid AF_INET6 (36B) and AF_UNIX (216B), and 1024 vs 1025 cap. */
+        {
+            static const unsigned char v2_sig[12] = {
+                0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51,
+                0x55, 0x49, 0x54, 0x0A
+            };
+            unsigned char pkt[16 + 1025];
+            memset(pkt, 0, sizeof(pkt));
+            memcpy(pkt, v2_sig, 12);
+
+            /* AF_INET with invalid transport nibble 0x0F -> ERROR */
+            pkt[12] = 0x21; pkt[13] = 0x1F; pkt[14] = 0x00; pkt[15] = 12;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 28,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* AF_UNSPEC with non-zero proto 0x01 -> ERROR */
+            pkt[12] = 0x21; pkt[13] = 0x01; pkt[14] = 0x00; pkt[15] = 0;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* AF_INET6 with addr_len 35 (< 36) -> ERROR; 36 -> OK */
+            pkt[12] = 0x21; pkt[13] = 0x21; pkt[14] = 0x00; pkt[15] = 35;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 35,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+            pkt[15] = 36;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 36,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == 52);
+
+            /* AF_UNIX with addr_len 215 (< 216) -> ERROR; 216 -> OK */
+            pkt[12] = 0x21; pkt[13] = 0x31; pkt[14] = 0x00; pkt[15] = 215;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 215,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+            pkt[15] = 216;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 216,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == 232);
+
+            /* addr_len 1024 with valid PP2_TYPE_NOOP TLV (3 + 1021 = 1024) -> OK;
+             * addr_len 1023 with valid NOOP TLV (3 + 1020 = 1023) -> OK;
+             * addr_len 1025 -> ERROR. */
+            memset(pkt + 16, 0, 1025);
+            pkt[12] = 0x20; pkt[13] = 0x00; pkt[14] = 0x03; pkt[15] = 0xFF; /* 1023 */
+            pkt[16] = 0x04; pkt[17] = 0x03; pkt[18] = 0xFC; /* NOOP len 1020 */
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 1023,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == 1039);
+
+            pkt[14] = 0x04; pkt[15] = 0x00; /* 1024 */
+            pkt[16] = 0x04; pkt[17] = 0x03; pkt[18] = 0xFD; /* NOOP len 1021 */
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 1024,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == 1040);
+
+            pkt[14] = 0x04; pkt[15] = 0x01; /* 1025 */
+            pkt[16] = 0x04; pkt[17] = 0x03; pkt[18] = 0xFE; /* NOOP len 1022 */
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 1025,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+        }
+
+        /* Cycle 0631 cross red-team: PROXY v2 TLV framing boundaries, unknown
+         * TLVs, SSL TLV subfields, address/TLV total-length mismatches,
+         * v1/v2 mixing, and byte-by-byte partial reception. */
+        {
+            static const unsigned char v2_sig[12] = {
+                0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51,
+                0x55, 0x49, 0x54, 0x0A
+            };
+            unsigned char pkt[512];
+
+            /* Truncated TLV headers (1B and 2B trailing) across families -> ERROR */
+            memset(pkt, 0, sizeof(pkt));
+            memcpy(pkt, v2_sig, 12);
+            pkt[12] = 0x21; pkt[13] = 0x11; pkt[14] = 0x00; pkt[15] = 13;
+            pkt[28] = 0x04;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 29, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+            pkt[15] = 14;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 30, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* AF_UNSPEC (0B addr) with 1B/2B truncated TLV -> ERROR */
+            pkt[13] = 0x00; pkt[15] = 1;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 17, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+            pkt[15] = 2;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 18, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* AF_INET6 (36B addr) + 1B trailing -> ERROR; + 3B zero-len TLV -> OK */
+            pkt[13] = 0x21; pkt[15] = 37;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 37, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+            pkt[15] = 39; pkt[52] = 0x04; pkt[53] = 0x00; pkt[54] = 0x00;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 39, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == 55);
+
+            /* AF_UNIX (216B addr) + 1B trailing -> ERROR */
+            pkt[13] = 0x31; pkt[15] = 217;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 217, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* LOCAL with AF_INET family and addr_len < 12 -> ERROR */
+            pkt[12] = 0x20; pkt[13] = 0x11; pkt[15] = 8;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 24, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* TLV length overflow (declared len > remaining, and 0xFFFF) -> ERROR */
+            memset(pkt + 16, 0, 64);
+            pkt[12] = 0x21; pkt[13] = 0x11; pkt[14] = 0x00; pkt[15] = 16;
+            pkt[28] = 0x01; pkt[29] = 0x00; pkt[30] = 2; pkt[31] = 'h'; /* needs 5B, only 4B */
+            assert(magnus_proxy_proto_parse((const char *) pkt, 32, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+            pkt[29] = 0xFF; pkt[30] = 0xFF;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 32, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* Trailing 1B garbage after a valid TLV -> ERROR */
+            pkt[15] = 16;
+            pkt[28] = 0x04; pkt[29] = 0x00; pkt[30] = 0x00; pkt[31] = 0x99;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 32, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* Unknown TLV types (AWS 0xEA, custom 0xE0) with valid framing -> OK */
+            memset(pkt + 16, 0, 64);
+            pkt[12] = 0x21; pkt[13] = 0x11; pkt[14] = 0x00; pkt[15] = 12 + 7;
+            pkt[16] = 203; pkt[17] = 0; pkt[18] = 113; pkt[19] = 9;
+            pkt[28] = 0xEA; pkt[29] = 0x00; pkt[30] = 4; /* 4-byte unknown payload */
+            pkt[31] = 'v'; pkt[32] = 'p'; pkt[33] = 'c'; pkt[34] = '1';
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 19, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            assert(consumed == 35);
+            assert(ntohl(src.s_addr) == 0xCB007109u);
+
+            /* PP2_TYPE_CRC32C (0x03): len==4 with valid Castagnoli CRC-32C
+             * over [0..total_len) with the 4-byte checksum zeroed -> OK;
+             * bad checksum, 1-bit flip in header/addr/TLV, duplicate CRC32C
+             * TLV, and len==3/5 -> ERROR. */
+            {
+                /* Independent reference CRC-32C helper (RFC 3720 check value
+                 * for "123456789" == 0xE3069283). */
+                const unsigned char check_vec[9] = "123456789";
+                uint32_t check_crc = 0xFFFFFFFFu;
+                for (size_t i = 0; i < 9; i++) {
+                    check_crc ^= check_vec[i];
+                    for (int b = 0; b < 8; b++)
+                        check_crc = (check_crc >> 1)
+                            ^ (0x82F63B78u & (0u - (check_crc & 1u)));
+                }
+                assert((check_crc ^ 0xFFFFFFFFu) == 0xE3069283u);
+
+                /* Build AF_INET + unknown TLV (0xEA "vpc1") + PP2_TYPE_CRC32C. */
+                memset(pkt + 16, 0, 64);
+                pkt[12] = 0x21; pkt[13] = 0x11;
+                pkt[14] = 0x00; pkt[15] = 12 + 7 + 7;
+                pkt[16] = 203; pkt[17] = 0; pkt[18] = 113; pkt[19] = 9;
+                pkt[28] = 0xEA; pkt[29] = 0x00; pkt[30] = 4;
+                pkt[31] = 'v'; pkt[32] = 'p'; pkt[33] = 'c'; pkt[34] = '1';
+                pkt[35] = 0x03; pkt[36] = 0x00; pkt[37] = 4;
+                pkt[38] = 0; pkt[39] = 0; pkt[40] = 0; pkt[41] = 0;
+                size_t total = 16 + 12 + 7 + 7;
+                uint32_t crc = 0xFFFFFFFFu;
+                for (size_t i = 0; i < total; i++) {
+                    crc ^= pkt[i];
+                    for (int b = 0; b < 8; b++)
+                        crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
+                }
+                crc ^= 0xFFFFFFFFu;
+                pkt[38] = (unsigned char) ((crc >> 24) & 0xFF);
+                pkt[39] = (unsigned char) ((crc >> 16) & 0xFF);
+                pkt[40] = (unsigned char) ((crc >> 8) & 0xFF);
+                pkt[41] = (unsigned char) (crc & 0xFF);
+                assert(magnus_proxy_proto_parse((const char *) pkt, total,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_OK);
+                assert(consumed == total);
+                assert(ntohl(src.s_addr) == 0xCB007109u);
+
+                /* Single-bit flip in checksum -> ERROR */
+                pkt[41] ^= 0x01;
+                assert(magnus_proxy_proto_parse((const char *) pkt, total,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+                pkt[41] ^= 0x01;
+
+                /* Single-bit flip in source IP -> ERROR */
+                pkt[19] ^= 0x01;
+                assert(magnus_proxy_proto_parse((const char *) pkt, total,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+                pkt[19] ^= 0x01;
+
+                /* Single-bit flip in sibling TLV payload -> ERROR */
+                pkt[31] ^= 0x01;
+                assert(magnus_proxy_proto_parse((const char *) pkt, total,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+                pkt[31] ^= 0x01;
+
+                /* Duplicate PP2_TYPE_CRC32C TLV -> ERROR */
+                pkt[15] = 12 + 7 + 7;
+                pkt[28] = 0x03; pkt[29] = 0x00; pkt[30] = 4;
+                pkt[31] = 0; pkt[32] = 0; pkt[33] = 0; pkt[34] = 0;
+                assert(magnus_proxy_proto_parse((const char *) pkt, total,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+
+                /* Wrong CRC32C TLV lengths (3 and 5) -> ERROR */
+                pkt[15] = 12 + 6;
+                pkt[28] = 0x03; pkt[29] = 0x00; pkt[30] = 3;
+                assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 18,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+                pkt[15] = 12 + 8;
+                pkt[28] = 0x03; pkt[29] = 0x00; pkt[30] = 5;
+                assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 20,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+            }
+
+            /* PP2_TYPE_UNIQUE_ID (0x05): len==128 OK; len==129 ERROR */
+            memset(pkt + 28, 0, 200);
+            pkt[15] = (unsigned char) (12 + 3 + 128);
+            pkt[28] = 0x05; pkt[29] = 0x00; pkt[30] = 128;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 12 + 3 + 128,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+            pkt[15] = (unsigned char) (12 + 3 + 129);
+            pkt[28] = 0x05; pkt[29] = 0x00; pkt[30] = 129;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 12 + 3 + 129,
+                                            &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* PP2_TYPE_SSL (0x20): len < 5 -> ERROR; len == 5 -> OK */
+            for (unsigned ssl_len = 0; ssl_len < 5; ssl_len++) {
+                memset(pkt + 28, 0, 32);
+                pkt[15] = (unsigned char) (12 + 3 + ssl_len);
+                pkt[28] = 0x20; pkt[29] = 0x00; pkt[30] = (unsigned char) ssl_len;
+                assert(magnus_proxy_proto_parse((const char *) pkt,
+                                                16 + 12 + 3 + ssl_len,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+            }
+            memset(pkt + 28, 0, 32);
+            pkt[15] = 12 + 3 + 5;
+            pkt[28] = 0x20; pkt[29] = 0x00; pkt[30] = 5; pkt[31] = 0x01;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 20, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_OK);
+
+            /* PP2_TYPE_SSL with valid nested sub-TLVs (VERSION + CN) -> OK,
+             * plus byte-by-byte partial reception with coalesced HTTP. */
+            memset(pkt + 28, 0, 64);
+            {
+                /* SSL TLV: 5B header + VERSION(3+7="TLSv1.3") + CN(3+4="test") = 22B */
+                unsigned char *t = pkt + 28;
+                size_t ssl_body_len = 5 + (3 + 7) + (3 + 4);
+                size_t hdr_len = 16 + 12 + 3 + ssl_body_len;
+                pkt[14] = 0; pkt[15] = (unsigned char) (12 + 3 + ssl_body_len);
+                t[0] = 0x20; t[1] = 0; t[2] = (unsigned char) ssl_body_len;
+                t[3] = 0x07; /* client flags */
+                /* verify = 0 */
+                t[8] = 0x21; t[9] = 0; t[10] = 7; memcpy(t + 11, "TLSv1.3", 7);
+                t[18] = 0x22; t[19] = 0; t[20] = 4; memcpy(t + 21, "test", 4);
+                memcpy(pkt + hdr_len, "GET / HTTP/1.1\r\n", 16);
+
+                for (size_t part = 0; part < hdr_len; part++) {
+                    assert(magnus_proxy_proto_parse((const char *) pkt, part,
+                                                    &consumed, &src)
+                           == MAGNUS_PROXY_PROTO_INCOMPLETE);
+                }
+                assert(magnus_proxy_proto_parse((const char *) pkt, hdr_len + 16,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_OK);
+                assert(consumed == hdr_len);
+            }
+
+            /* PP2_TYPE_SSL: truncated sub-TLV, sub-TLV overflow, nested 0x20 -> ERROR */
+            memset(pkt + 28, 0, 32);
+            pkt[15] = 12 + 3 + 6; /* 5B SSL + 1B truncated sub-TLV */
+            pkt[28] = 0x20; pkt[29] = 0; pkt[30] = 6; pkt[31] = 0x01; pkt[36] = 0x21;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 21, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            pkt[15] = 12 + 3 + 9; /* sub-TLV declares len=50 inside 4B left */
+            pkt[30] = 9; pkt[36] = 0x21; pkt[37] = 0; pkt[38] = 50;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 24, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            pkt[15] = 12 + 3 + 13; /* nested PP2_TYPE_SSL (0x20) inside SSL */
+            pkt[30] = 13; pkt[36] = 0x20; pkt[37] = 0; pkt[38] = 5;
+            assert(magnus_proxy_proto_parse((const char *) pkt, 16 + 28, &consumed, &src)
+                   == MAGNUS_PROXY_PROTO_ERROR);
+
+            /* v1/v2 mixing -> ERROR */
+            {
+                unsigned char mix1[32];
+                memcpy(mix1, "PROXY ", 6);
+                memcpy(mix1 + 6, v2_sig, 12);
+                assert(magnus_proxy_proto_parse((const char *) mix1, 18,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+
+                unsigned char mix2[64];
+                memcpy(mix2, v2_sig, 12);
+                memcpy(mix2 + 12, "TCP4 1.2.3.4 5.6.7.8 80 80\r\n", 28);
+                assert(magnus_proxy_proto_parse((const char *) mix2, 40,
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_ERROR);
+            }
+
+            /* Byte-by-byte partial reception of v1 + coalesced HTTP */
+            {
+                const char *v1_full =
+                    "PROXY TCP4 198.51.100.7 10.0.0.1 12345 443\r\nGET / HTTP/1.1\r\n";
+                size_t v1_hdr = strlen("PROXY TCP4 198.51.100.7 10.0.0.1 12345 443\r\n");
+                for (size_t part = 0; part < v1_hdr; part++) {
+                    assert(magnus_proxy_proto_parse(v1_full, part, &consumed, &src)
+                           == MAGNUS_PROXY_PROTO_INCOMPLETE);
+                }
+                assert(magnus_proxy_proto_parse(v1_full, strlen(v1_full),
+                                                &consumed, &src)
+                       == MAGNUS_PROXY_PROTO_OK);
+                assert(consumed == v1_hdr);
+            }
+        }
     }
 
     printf("test-realip: ok\n");

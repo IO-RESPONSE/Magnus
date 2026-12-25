@@ -6,11 +6,14 @@
  * throttle when its cell dies, a sequence number that lets the
  * client discard late replies, and a failure counter exported as a
  * metric. This module owns exactly that shared transport -- and
- * nothing else. What a packet means, what pending state a dead cell
- * clears, and whether a failure freezes state or drops bytes stay
- * with each cell's own code in magnus.c / magnusd.c: those policies
- * differ per cell on purpose (log drops and counts, DNS keeps the
- * last address, health freezes endpoint state).
+ * nothing else. Turning a received packet into fields is
+ * magnus_cell_proto.h's job (pure functions of buffer+length, fuzzed
+ * by tests/fuzz-cell-proto.c); what a packet *means*, what pending
+ * state a dead cell clears, and whether a failure freezes state or
+ * drops bytes stay with each cell's own code in magnus.c /
+ * magnusd.c: those policies differ per cell on purpose (log drops
+ * and counts, DNS keeps the last address, health freezes endpoint
+ * state).
  *
  * Both binaries link this: magnus uses the client half, magnusd's
  * cell mains use the listen/accept half. No allocation anywhere;
@@ -38,7 +41,56 @@ typedef struct {
     uint64_t failures;               /* connect/send/recv failures */
 } magnus_cell_client_t;
 
-#define MAGNUS_CELL_CLIENT_INIT { "", -1, 0, 0, 0 }
+#define MAGNUS_CELL_CLIENT_INIT { "", -1, MAGNUS_CELL_STEADY_NEVER, 0, 0 }
+
+/* --- the one clock every cell-IPC timeout in this tree reads --------
+ *
+ * cycle0631: every timeout, deadline and retry interval on a cell-IPC
+ * path must be measured on CLOCK_MONOTONIC, never on the wall clock.
+ * A wall-clock interval is not an interval at all: settimeofday(),
+ * an NTP step, a VM snapshot restore or a manual `date -s` moves it
+ * arbitrarily in either direction, and the two failure modes are both
+ * silent.
+ *
+ *   - A forward step expires every in-flight deadline at once. The
+ *     DNS cell's 10 s request timeout and the health cell's
+ *     timeout+2 s reply window both fire immediately, counting a
+ *     cell failure and abandoning a request that was issued
+ *     microseconds ago -- a step of a few seconds is enough, and a
+ *     routine ntpd correction after a long clock drift is exactly
+ *     that shape.
+ *   - A backward step extends them without bound. A -1 h step leaves
+ *     a wedged DNS cell's request "pending" for an hour: because
+ *     magnus_dns_tick() refuses to re-issue while pending is set,
+ *     that endpoint's address stops being refreshed entirely, and the
+ *     health cell equivalent freezes active-health state for the
+ *     same hour while the stall is invisible in the failure counter.
+ *
+ * Both are reachable without any privilege on the gateway itself --
+ * the clock belongs to the host, not to magnus -- so they are a
+ * correctness and availability property of the gateway, not an
+ * operator error. These two helpers are the only clock a cell
+ * deadline may read; `make test` greps src/magnus_cell.c for
+ * time(NULL) to keep it that way.
+ *
+ * Human-readable wall-clock output (access-log timestamps, the
+ * magnusd audit log's ts= field, magnusd_applied_at) deliberately
+ * stays on the wall clock: those are dates, not durations. */
+int64_t magnus_cell_now_ms(void);
+int64_t magnus_cell_now_seconds(void);
+
+/* True when `seconds` have elapsed since the monotonic reading
+ * `since`. Signed throughout on purpose: callers legitimately store a
+ * `since` that is negative (a "retry in 1 s" marker computed as
+ * now - interval + 1 on a host whose uptime is still below the
+ * interval), and the pre-cycle0631 code cast the difference to
+ * `unsigned` -- which turned any such value, and any backwards clock
+ * reading, into a huge positive elapsed time and so into an instant
+ * timeout. MAGNUS_CELL_STEADY_NEVER is "no reading yet / due now" and
+ * is answered true without arithmetic, since INT64_MIN cannot be
+ * subtracted from safely. */
+#define MAGNUS_CELL_STEADY_NEVER INT64_MIN
+bool magnus_cell_steady_elapsed(int64_t now, int64_t since, int64_t seconds);
 
 /* Records the cell socket path. Returns false (and leaves the
  * previous path untouched) when `path` does not fit. */
@@ -163,7 +215,8 @@ int magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
  * stopping at the first of them (cycle0831 L-7). Returns the number of
  * connections actually placed. `cell_name` prefixes the throttled
  * stderr diagnostic this emits whenever peers were turned away -- at
- * most one line per wall-clock second, carrying both this round's
+ * most one line per monotonic second (cycle0631: a wall-clock step
+ * could previously silence or double it), carrying both this round's
  * counts and the process-cumulative totals, so a rejection burst is
  * visible without a hostile peer being able to turn the log into its
  * own amplifier. */

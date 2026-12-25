@@ -480,5 +480,115 @@ main(void)
         }
     }
 
+    /* Cycle 2031 pentest hardening: reject upstream response header names
+     * containing whitespace/non-token chars, control bytes in values, and
+     * non-empty lines lacking a colon. */
+    strcpy(raw, "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n"
+                "Content-Length: 2\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    strcpy(raw, "HTTP/1.1 200 OK\r\nX-Bad Name: evil\r\n"
+                "Content-Length: 2\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    strcpy(raw, "HTTP/1.1 200 OK\r\nX-Ctl: a\x0b" "b\r\n"
+                "Content-Length: 2\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                "GarbageNoColon\r\n\r\n");
+    assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
+
+    /* Cycle 2310 cross-review hardening: embedded NUL in response header
+     * block must fail closed (-1) rather than truncating Cache-Control /
+     * Content-Length, and status lines must carry strictly 3 ASCII digits
+     * with no control bytes in the reason phrase. */
+    {
+        char nul_raw[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\099\r\n"
+                         "Cache-Control: max-age=60\0, no-store\r\n\r\n";
+        assert(magnus_proxy_sanitize_response_headers(nul_raw,
+            sizeof(nul_raw) - 1, out, sizeof(out), NULL, false, (size_t) -1,
+            NULL, &info, NULL) == -1);
+
+        char nul_status[] = "HTTP/1.1 200 OK\0evil\r\nContent-Length: 0\r\n\r\n";
+        assert(magnus_proxy_sanitize_response_headers(nul_status,
+            sizeof(nul_status) - 1, out, sizeof(out), NULL, false, (size_t) -1,
+            NULL, &info, NULL) == -1);
+    }
+    {
+        const char *bad_status[] = {
+            "HTTP/1.1 +200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 -18446744073709551416 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1  200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200abc OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\x07" "bell\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\x7f\r\nContent-Length: 0\r\n\r\n",
+            /* Cycle 2320 red-team: version token control bytes / junk */
+            "HTTP/1\x01 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1\x7f 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1\t 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1evil 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            NULL
+        };
+        for (size_t i = 0; bad_status[i] != NULL; i++) {
+            strcpy(raw, bad_status[i]);
+            assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw),
+                out, sizeof(out), NULL, false, (size_t) -1, NULL, &info,
+                NULL) == -1);
+        }
+        /* NUL position variants: header name start/middle/end, before CRLF */
+        {
+            char n1[] = "HTTP/1.1 200 OK\r\n\0X-A: 1\r\n\r\n";
+            char n2[] = "HTTP/1.1 200 OK\r\nX-\0A: 1\r\n\r\n";
+            char n3[] = "HTTP/1.1 200 OK\r\nX-A\0: 1\r\n\r\n";
+            char n4[] = "HTTP/1.1 200 OK\r\nX-A: 1\0\r\n\r\n";
+            assert(magnus_proxy_sanitize_response_headers(n1, sizeof(n1) - 1,
+                out, sizeof(out), NULL, false, (size_t) -1, NULL, &info,
+                NULL) == -1);
+            assert(magnus_proxy_sanitize_response_headers(n2, sizeof(n2) - 1,
+                out, sizeof(out), NULL, false, (size_t) -1, NULL, &info,
+                NULL) == -1);
+            assert(magnus_proxy_sanitize_response_headers(n3, sizeof(n3) - 1,
+                out, sizeof(out), NULL, false, (size_t) -1, NULL, &info,
+                NULL) == -1);
+            assert(magnus_proxy_sanitize_response_headers(n4, sizeof(n4) - 1,
+                out, sizeof(out), NULL, false, (size_t) -1, NULL, &info,
+                NULL) == -1);
+        }
+        /* Cycle 0431 cross red-team: split Cache-Control headers where the
+         * first leaves a quoted-string open and the second also has a '"'
+         * (e.g. `private, no-store, ext2="`) must fail closed per-header
+         * before comma-merging, so the second header cannot accidentally
+         * close the first header's quote and hide private/no-store. */
+        {
+            strcpy(raw,
+                "HTTP/1.1 200 OK\r\n"
+                "Cache-Control: max-age=3600, ext=\"a\r\n"
+                "Cache-Control: private, no-store, ext2=\"\r\n"
+                "Content-Length: 2\r\n\r\n");
+            int w = magnus_proxy_sanitize_response_headers(raw, strlen(raw),
+                out, sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+            assert(w > 0);
+            assert(info.cache_header_overflow);
+            assert(strcmp(info.cache_control, "no-store") == 0);
+
+            strcpy(raw,
+                "HTTP/1.1 200 OK\r\n"
+                "Cache-Control: max-age=3600, ext=\"foo\\\r\n"
+                "Cache-Control: private, no-store, x=\"\r\n"
+                "Content-Length: 2\r\n\r\n");
+            w = magnus_proxy_sanitize_response_headers(raw, strlen(raw),
+                out, sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+            assert(w > 0);
+            assert(info.cache_header_overflow);
+            assert(strcmp(info.cache_control, "no-store") == 0);
+        }
+    }
+
     return 0;
 }

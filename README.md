@@ -11,6 +11,14 @@ independently by IORESPONSE.
   server runtime
 - Strict HTTP/1.0/1.1 parser, keep-alive, 8KiB request cap
 - Safe document root, MIME/HEAD, zero-copy `sendfile` static delivery
+- A response to `HEAD` never carries content, on any dispatch path and at
+  any status (RFC 9110 9.3.2): static files, `/healthz`//`/metrics`, every
+  synthesized 4xx/5xx, the reverse proxy and its cache, and the
+  FastCGI/SCGI/uwsgi gateways -- including those gateways' own `502`/`504`
+  give-up responses and a `MAGNUS_PHASE_RESPONSE`-blocked `500`. The
+  declared `Content-Length` stays whatever the same resource's `GET`
+  would report; only the bytes are withheld, so a keep-alive connection
+  cannot desynchronize behind a `HEAD`
 - Negotiated gzip/zstd/Brotli compression for 256-byte through 8 MiB
   compressible static files over HTTP/1.1 and HTTP/2 (preference order
   zstd > Brotli > gzip when a client offers more than one); other
@@ -35,6 +43,14 @@ independently by IORESPONSE.
   first match wins) ahead of the built-in dispatch, actioned as
   proxy/deny/static/grpc; a `action=proxy` route may also opt into the
   reverse-proxy cache via `cache=on`
+- Strict upstream endpoint syntax: every upstream directive
+  (`upstream`, `grpc_upstream`, `fastcgi_upstream`, `scgi_upstream`,
+  `uwsgi_upstream`, `stream_upstream`, `udp_upstream`, and
+  `stream_sni_route`'s own endpoint) takes exactly
+  `<address>:<port>[:<weight>]` -- no fourth field, no empty field, no
+  repeated `:`. A typo'd line (`10.0.0.1:8080:5:garbage`,
+  `10.0.0.1:8080::5`, `10.0.0.1:8080:`) is a startup config error naming
+  the offending value, never silently accepted with the surplus ignored
 - DNS-resolved upstreams: an `upstream` entry may be a hostname,
   resolved asynchronously on a dedicated background thread (this
   codebase's first thread) so the event loop never blocks; fixed-interval

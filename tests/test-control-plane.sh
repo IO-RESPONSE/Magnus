@@ -41,6 +41,33 @@ cleanup() {
   # child, --inherit-fd) after --config <path>, so a leftover child from
   # a failed run mid-script no longer has this exact bare invocation.
   pkill -f "^$magnus_bin --config $config" >/dev/null 2>&1 || true
+  # cycle1431 W-1: the pattern above only ever matched the single-child
+  # fixture's own magnus. It never matched this script's other trees --
+  # the --workers launcher's worker magnusd instances, their magnus
+  # children (started against "$work/workers.conf", not "$config") or any
+  # of the log/dns/health cells, which are magnusd processes. Whichever
+  # path ends this script -- success, a failed assertion under `set -e`,
+  # or a signal -- nothing may be left referencing this tmpdir: a
+  # survivor keeps the test port and every fd it inherited (notably the
+  # flock(1) lock fd a serialized `make test` holds, which used to block
+  # the following run for as long as the survivor lived), and `rm -rf`
+  # below would otherwise unlink the tree out from under it.
+  #
+  # This is a backstop, not the fix: the launcher itself is what must not
+  # leak (src/magnusd.c's per-worker process group + subreaper sweep,
+  # asserted by tests/test-workers-lifecycle.sh). Anything killed here
+  # beyond the deliberately-abandoned fixtures above is a product bug
+  # that test fails on.
+  local stragglers
+  stragglers=$(ps -eo pid=,args= \
+                 | work="$work" awk 'index($0, ENVIRON["work"]) > 0 { print $1 }')
+  if [ -n "$stragglers" ]; then
+    kill -TERM $stragglers >/dev/null 2>&1 || true
+    sleep 0.3
+    stragglers=$(ps -eo pid=,args= \
+                   | work="$work" awk 'index($0, ENVIRON["work"]) > 0 { print $1 }')
+    [ -n "$stragglers" ] && { kill -KILL $stragglers >/dev/null 2>&1 || true; }
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -562,6 +589,102 @@ sleep 2
 grep -q 'access request_id' "$log"
 curl --fail --silent "http://127.0.0.1:$port/metrics" \
   | grep -Eq '^magnus_access_log_dropped_bytes_total [0-9]+'
+
+# Log cell C1 policy (cycle0631): the access log quotes the request
+# target verbatim, and magnus_http_parse() rejects only bytes < 0x20 and
+# 0x7f in one -- so before this cycle a raw 0x9B (8-bit CSI) in a request
+# target travelled through magnus, through the log-cell socket, and out
+# of the cell's stderr unchanged, where a terminal or log viewer acts on
+# it exactly as it acts on "ESC [". Measured end-to-end here, through the
+# real magnusd-supervised log cell rather than in isolation, because that
+# relay is the whole point: the formatter escapes (so magnus's own batch
+# stays acceptable) and the cell rejects (so a batch carrying a C1 came
+# from something that is not magnus). Hangul must survive byte for byte
+# in the same pass -- 0x80..0x9F is also UTF-8's continuation-byte range,
+# so a byte-range ban would have broken every non-ASCII target.
+log_before=$(wc -c < "$log")
+python3 - "$port" <<'PYINNER'
+import socket, sys, time
+port = int(sys.argv[1])
+# A raw 0x9B, its well-formed UTF-8 encoding C2 9B, and "/검색?q=한글".
+for target in (b"/\x9b2J", b"/\xc2\x9b2J",
+               "/검색?q=한글".encode("utf-8")):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(b"GET " + target + b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    while s.recv(65536):
+        pass
+    s.close()
+time.sleep(2)
+print("c1: three targets sent")
+PYINNER
+sleep 2
+python3 - "$log" "$log_before" <<'PYINNER'
+import sys
+path, before = sys.argv[1], int(sys.argv[2])
+with open(path, "rb") as handle:
+    handle.seek(before)
+    tail = handle.read()
+lines = [l for l in tail.split(b"\n") if l.startswith(b"access ")]
+assert lines, "no access lines relayed by the log cell"
+# 1. Nothing that decodes to a C1 control came out of the cell. Note
+#    that this is deliberately NOT "no byte in 0x80..0x9F": the Hangul
+#    line below legitimately contains 0x80 twice (검 = EA B2 80,
+#    글 = EA B8 80), which is exactly why the policy is a code-point
+#    rule and not a byte-range one. Decoded the same way
+#    magnus_cell_proto_check_log_batch() walks a batch -- a byte that
+#    starts no well-formed sequence stands on its own.
+def has_c1(data):
+    i = 0
+    while i < len(data):
+        b = data[i]
+        if b < 0x80:
+            i += 1
+            continue
+        if 0xC2 <= b <= 0xDF:
+            width, code = 2, b & 0x1F
+        elif 0xE0 <= b <= 0xEF:
+            width, code = 3, b & 0x0F
+        elif 0xF0 <= b <= 0xF4:
+            width, code = 4, b & 0x07
+        else:
+            if b <= 0x9F:
+                return True
+            i += 1
+            continue
+        ok = i + width <= len(data)
+        if ok:
+            for k in range(1, width):
+                if not 0x80 <= data[i + k] <= 0xBF:
+                    ok = False
+                    break
+                code = (code << 6) | (data[i + k] & 0x3F)
+            if ok and ((width == 3 and code < 0x800)
+                       or (width == 4 and code < 0x10000)
+                       or 0xD800 <= code <= 0xDFFF or code > 0x10FFFF):
+                ok = False
+        if not ok:
+            if b <= 0x9F:
+                return True
+            i += 1
+            continue
+        if 0x80 <= code <= 0x9F:
+            return True
+        i += width
+    return False
+
+for line in lines:
+    assert not has_c1(line), "C1 control relayed: %r" % (line,)
+# 2. The two hostile targets arrived percent-escaped, not dropped: one
+#    bad request must not cost a whole batch of other requests' lines.
+joined = b"\n".join(lines)
+assert b"target=/%9B2J" in joined, joined
+assert b"target=/%C2%9B2J" in joined, joined
+# 3. ...and the Hangul target is byte-for-byte intact.
+assert "target=/검색?q=한글".encode("utf-8") in joined, joined
+print("c1: 0x9B -> %9B, C2 9B -> %C2%9B, Hangul intact, nothing dropped")
+PYINNER
+# The cell never had to reject a batch, i.e. the sender-side escape held.
+! grep -q 'log cell: dropped' "$log"
 
 # DNS cell (honeycomb phase 2, first half): under magnusd, hostname
 # resolution runs in a supervised dns-cell process, not a thread in

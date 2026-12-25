@@ -672,5 +672,126 @@ main(void)
         assert(parse("GET / HTTP/1.1\r\nHost:   \r\n\r\n", &request)
                == MAGNUS_HTTP_BAD_REQUEST);
     }
+
+    /* --- M-6(3): combined cookie extraction with OWS/tabs and multiple
+     * Cookie headers --- */
+    {
+        char out[64] = "";
+        const char *joined = "first=1; \tMAGNUS_AFFINITY=01-abc123 \t; last=2";
+        assert(magnus_http_extract_cookie(joined, strlen(joined),
+                                          MAGNUS_AFFINITY_COOKIE_NAME,
+                                          out, sizeof(out)));
+        assert(strcmp(out, "01-abc123") == 0);
+    }
+
+    /* --- Cycle 2031 pentest hardening: strict Host/:authority syntax,
+     * GET with Content-Length>0 rejection, and method allowlist --- */
+    {
+        assert(parse("GET / HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n", &request)
+               == MAGNUS_HTTP_OK);
+        assert(parse("GET / HTTP/1.1\r\nHost: good.example@evil.com\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: evil.com/admin\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: evil.com?x=1\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: evil.com#f\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: evil.com:abc\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: evil.com:99999\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: evil.com:\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: :8080\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+
+        assert(parse("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(parse("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+
+        assert(magnus_http_method_allowed("GET"));
+        assert(magnus_http_method_allowed("HEAD"));
+        assert(magnus_http_method_allowed("POST"));
+        assert(magnus_http_method_allowed("PUT"));
+        assert(magnus_http_method_allowed("DELETE"));
+        assert(magnus_http_method_allowed("PATCH"));
+        assert(magnus_http_method_allowed("OPTIONS"));
+        assert(!magnus_http_method_allowed("TRACE"));
+        assert(!magnus_http_method_allowed("TRACK"));
+        assert(!magnus_http_method_allowed("CONNECT"));
+        assert(!magnus_http_method_allowed("get"));
+        assert(!magnus_http_method_allowed("HACK"));
+        assert(!magnus_http_method_allowed(NULL));
+    }
+
+    /* --- Cycle 2310 cross-review hardening: non-NUL control/whitespace token
+     * chars, malformed bracketed IPv6, embedded NUL in header-line iterator,
+     * and HEAD+body variants --- */
+    {
+        /* Control/whitespace/non-ASCII bytes rejected by magnus_http_token_char */
+        assert(!magnus_http_token_char(0x00));
+        assert(!magnus_http_token_char(0x09));
+        assert(!magnus_http_token_char(0x0b));
+        assert(!magnus_http_token_char(0x0c));
+        assert(!magnus_http_token_char(0x20));
+        assert(!magnus_http_token_char(0x7f));
+        assert(!magnus_http_token_char(0x80));
+        assert(!magnus_http_token_char(0xff));
+        assert(magnus_http_token_char('A'));
+        assert(magnus_http_token_char('!'));
+
+        /* Non-NUL control characters in method / field names rejected 400. */
+        assert(parse("GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\x0b: chunked\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: a\r\nContent-Length\x0c: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: a\r\nX-Foo\x7f: 1\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: a\r\nX-NonAscii\x80: 1\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+
+        /* Residual Host/:authority forms: percent-encoding, Unicode, zone-id
+         * IPv6, 6-digit leading-zero port, and syntactically invalid IPv6. */
+        assert(parse("GET / HTTP/1.1\r\nHost: %61dmin.internal\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: adm\xc4\xb1n.internal\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: [2001:db8::1%25eth0]\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: port.internal:008080\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: [:::1]\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: [1.2.3.4:5]\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("GET / HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+
+        /* HEAD+body variants: CL:0 ok, CL>0 / duplicate CL / TE rejected. */
+        assert(parse("HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(parse("HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 00000\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(parse("HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n"
+                     "Content-Length: 0\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+        assert(parse("HEAD / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+                     &request) == MAGNUS_HTTP_BAD_REQUEST);
+
+        /* Embedded NUL anywhere inside magnus_http_header_lines_next() marks
+         * the header block malformed instead of truncating at NUL. */
+        {
+            char blk[] = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\0, no-store\r\n\r\n";
+            magnus_http_header_lines_t lines;
+            magnus_http_header_lines_init(&lines, blk, sizeof(blk) - 1, false);
+            assert(magnus_http_header_lines_next(&lines) != NULL);
+            assert(magnus_http_header_lines_next(&lines) == NULL);
+            assert(magnus_http_header_lines_malformed(&lines));
+        }
+    }
     return 0;
 }

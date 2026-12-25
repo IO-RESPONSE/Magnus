@@ -74,4 +74,17 @@ magnus_ws_header_result_t magnus_ws_parse_header(const unsigned char *data,
 bool magnus_ws_mask_direction_ok(const magnus_ws_frame_header_t *header,
                                  bool from_client);
 
+/* RFC 6455 4.1 / 4.2.1 opening-handshake field validators.
+ *
+ * `magnus_ws_key_valid()` enforces a canonical standard-Base64 (RFC 4648
+ * section 4 + 3.5) encoding of a 16-byte nonce after trimming optional
+ * leading/trailing OWS: exact 24 characters, `[0..20]` in `[A-Za-z0-9+/]`,
+ * `[21]` in `{A, Q, g, w}` (the 4 unused trailing padding bits MUST be 0),
+ * and `[22..23]` == "==".
+ *
+ * `magnus_ws_version_valid()` enforces exact version "13" after trimming
+ * optional leading/trailing OWS. */
+bool magnus_ws_key_valid(const char *value, size_t length);
+bool magnus_ws_version_valid(const char *value, size_t length);
+
 #endif

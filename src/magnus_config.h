@@ -414,4 +414,15 @@ bool magnus_config_looks_like_hostname(const char *text);
  * verdict from one implementation instead of two that can drift. */
 bool magnus_config_cgi_root_acceptable(const char *path);
 
+/* Strict unsigned integer, positive decimal floating-point, and upstream
+ * specification parsers exposed so CLI flags in magnus.c share the exact
+ * same boundary and surplus-token checks as magnus_config_load() instead
+ * of drifting via ad-hoc strtok_r()/strtoul()/strtod() loops. */
+bool magnus_config_parse_uint(const char *text, unsigned long minimum,
+                              unsigned long maximum, unsigned long *out);
+bool magnus_config_parse_double(const char *text, double *out);
+bool magnus_config_parse_upstream(const char *value,
+                                  magnus_config_upstream_t *out,
+                                  bool allow_tls);
+
 #endif

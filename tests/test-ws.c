@@ -120,5 +120,42 @@ main(void)
     assert(header.opcode == MAGNUS_WS_OPCODE_CONTINUATION);
     assert(!header.fin);
 
+    /* RFC 6455 4.1 / 4.2.1 opening-handshake validators:
+     * Sec-WebSocket-Key must be canonical 24-char Base64 encoding of 16 bytes
+     * (22nd char in {A, Q, g, w} so the 4 unused trailing bits are zero,
+     * followed by "=="), with optional OWS trimming. */
+    assert(magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZQ==", 24));
+    assert(magnus_ws_key_valid("AAAAAAAAAAAAAAAAAAAAAA==", 24)); /* 'A' */
+    assert(magnus_ws_key_valid("/////////////////////w==", 24)); /* 'w' */
+    assert(magnus_ws_key_valid("0123456789+/abcdefghiQ==", 24)); /* 'Q' */
+    assert(magnus_ws_key_valid("0123456789+/abcdefghig==", 24)); /* 'g' */
+    assert(magnus_ws_key_valid("  dGhlIHNhbXBsZSBub25jZQ==\t", 27));
+
+    /* Reject wrong lengths, non-canonical pad bits, base64url, bad chars,
+     * missing padding, internal spaces, and NULL. */
+    assert(!magnus_ws_key_valid(NULL, 0));
+    assert(!magnus_ws_key_valid("", 0));
+    assert(!magnus_ws_key_valid("not-base64", 10));
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZQ", 22));    /* unpadded */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZQ=", 23));   /* 1 pad */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZQ===", 25)); /* 25 chars */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZR==", 24));  /* non-zero pad bits */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZz==", 24));  /* non-zero pad bits */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZA=A", 24));  /* bad pad */
+    assert(!magnus_ws_key_valid("0123456789-_abcdefghiQ==", 24));  /* base64url */
+    assert(!magnus_ws_key_valid("dGhlIHNhbX sZSBub25jZQ==", 24));  /* inner SP */
+
+    /* Sec-WebSocket-Version must be exact "13" (with optional OWS). */
+    assert(magnus_ws_version_valid("13", 2));
+    assert(magnus_ws_version_valid(" 13\t", 4));
+    assert(!magnus_ws_version_valid(NULL, 0));
+    assert(!magnus_ws_version_valid("", 0));
+    assert(!magnus_ws_version_valid("8", 1));
+    assert(!magnus_ws_version_valid("12", 2));
+    assert(!magnus_ws_version_valid("14", 2));
+    assert(!magnus_ws_version_valid("013", 3));
+    assert(!magnus_ws_version_valid("13, 8", 5));
+    assert(!magnus_ws_version_valid("13x", 3));
+
     return 0;
 }

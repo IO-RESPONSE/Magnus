@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,13 +42,13 @@ magnus_config_trim(char *text)
     return text;
 }
 
-static bool
+bool
 magnus_config_parse_uint(const char *text, unsigned long minimum,
                          unsigned long maximum, unsigned long *out)
 {
     char *end;
     unsigned long value;
-    if (text == NULL || *text == '\0') return false;
+    if (text == NULL || !isdigit((unsigned char) *text)) return false;
     errno = 0;
     value = strtoul(text, &end, 10);
     if (errno != 0 || *end != '\0' || value < minimum || value > maximum)
@@ -55,15 +57,36 @@ magnus_config_parse_uint(const char *text, unsigned long minimum,
     return true;
 }
 
-static bool
+bool
 magnus_config_parse_double(const char *text, double *out)
 {
     char *end;
     double value;
-    if (text == NULL || *text == '\0') return false;
+    bool seen_digit = false;
+    bool seen_dot = false;
+    bool seen_exp = false;
+    if (text == NULL || *text < '0' || *text > '9') return false;
+    /* Strict decimal floating-point syntax: rejects hexadecimal floats
+     * (0x1p4, 0x10), leading signs (+50, -50), leading non-space whitespace
+     * (\v, \f), inf/nan spellings, and unit suffixes before strtod(). */
+    for (const char *scan = text; *scan != '\0'; scan++) {
+        unsigned char c = (unsigned char) *scan;
+        if (c >= '0' && c <= '9') {
+            seen_digit = true;
+        } else if (c == '.' && !seen_dot && !seen_exp) {
+            seen_dot = true;
+        } else if ((c == 'e' || c == 'E') && seen_digit && !seen_exp) {
+            seen_exp = true;
+            if (scan[1] == '+' || scan[1] == '-') scan++;
+            if (scan[1] < '0' || scan[1] > '9') return false;
+        } else {
+            return false;
+        }
+    }
     errno = 0;
     value = strtod(text, &end);
-    if (errno != 0 || *end != '\0' || !(value > 0.0)) return false;
+    if (errno != 0 || *end != '\0' || !isfinite(value) || !(value > 0.0))
+        return false;
     *out = value;
     return true;
 }
@@ -104,10 +127,30 @@ magnus_config_file_exists(const char *path)
 bool
 magnus_config_cgi_root_acceptable(const char *path)
 {
+    size_t depth = 0;
+    const char *p;
     if (path == NULL || path[0] != '/') return false;
-    /* strspn() skips the leading run of slashes: anything left over is a
-     * real segment, nothing left over means the path was all slashes. */
-    return path[strspn(path, "/")] != '\0';
+    /* Lexically normalize '/' / '.' / '..' segments so '/.', '/..', '/tmp/..',
+     * and '/a/b/../..' cannot bypass the "must not resolve to '/'" rule
+     * (and any '..' attempting to escape above '/' fails closed too). */
+    p = path;
+    while (*p != '\0') {
+        const char *seg_start;
+        size_t seg_len;
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        seg_start = p;
+        while (*p != '\0' && *p != '/') p++;
+        seg_len = (size_t) (p - seg_start);
+        if (seg_len == 1 && seg_start[0] == '.') continue;
+        if (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.') {
+            if (depth == 0) return false;
+            depth--;
+            continue;
+        }
+        depth++;
+    }
+    return depth > 0;
 }
 
 /* Lenient on purpose: rejects what is clearly not hostname syntax at all
@@ -147,12 +190,11 @@ magnus_config_looks_like_hostname(const char *text)
  * failure on a scheme prefix rather than silently ignoring it, since
  * none of those proxy paths originate a TLS handshake to their own
  * upstream. */
-static bool
+bool
 magnus_config_parse_upstream(const char *value, magnus_config_upstream_t *out,
                              bool allow_tls)
 {
     char spec[96];
-    char *saveptr = NULL;
     char *address;
     char *port_text;
     char *weight_text;
@@ -162,6 +204,7 @@ magnus_config_parse_upstream(const char *value, magnus_config_upstream_t *out,
     bool is_hostname;
     bool tls = false;
 
+    memset(out, 0, sizeof(*out));
     if (strncmp(value, "https://", 8) == 0) {
         if (!allow_tls) return false;
         tls = true;
@@ -172,10 +215,37 @@ magnus_config_parse_upstream(const char *value, magnus_config_upstream_t *out,
     }
     if (strlen(value) >= sizeof(spec)) return false;
     strcpy(spec, value);
-    address = strtok_r(spec, ":", &saveptr);
-    port_text = strtok_r(NULL, ":", &saveptr);
-    weight_text = strtok_r(NULL, ":", &saveptr);
-    if (address == NULL || port_text == NULL) return false;
+    /* Cycle0031 item 3: split into *exactly* two or three colon-separated
+     * fields, every one of them non-empty -- never strtok_r(), which
+     * both collapses runs of ':' into one separator and silently drops
+     * everything past the third field. Before this,
+     * "10.0.0.1:8080:5:garbage", "10.0.0.1:8080::5" and
+     * "10.0.0.1:8080:" all loaded without a word of complaint (the junk
+     * ignored, the empty field invisible), on every directive that
+     * reaches this parser: upstream, grpc_upstream, fastcgi_upstream,
+     * scgi_upstream, uwsgi_upstream, stream_upstream, udp_upstream and
+     * stream_sni_route's own endpoint. A typo in an operator's upstream
+     * line is exactly the kind of thing a config parser exists to
+     * refuse -- and refusing extra tokens is already this file's own
+     * standard elsewhere (see `stream_sni_route`'s own
+     * "strtok_r(NULL, \" \\t\", &saveptr) != NULL" rejection of a third
+     * whitespace field). An IPv4 literal and a hostname both contain no
+     * ':' of their own, so the field count is unambiguous here.
+     *
+     * Returning false lands on each caller's own existing
+     * "must be ipv4:port[:weight], got '%s'" error, which already
+     * quotes the offending value back at the operator. */
+    address = spec;
+    port_text = strchr(address, ':');
+    if (port_text == NULL) return false;
+    *port_text++ = '\0';
+    weight_text = strchr(port_text, ':');
+    if (weight_text != NULL) {
+        *weight_text++ = '\0';
+        if (strchr(weight_text, ':') != NULL) return false;
+        if (*weight_text == '\0') return false;
+    }
+    if (*address == '\0' || *port_text == '\0') return false;
     is_hostname = inet_pton(AF_INET, address, &probe) != 1;
     if (is_hostname && !magnus_config_looks_like_hostname(address)) return false;
     if (!magnus_config_parse_uint(port_text, 1, 65535, &port)) return false;
@@ -440,6 +510,17 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
             }
+            {
+                char resolved[PATH_MAX];
+                if (realpath(value, resolved) == NULL
+                    || !magnus_config_cgi_root_acceptable(resolved)) {
+                    magnus_config_set_error(error, error_capacity, line_number,
+                                            "'fastcgi_root' resolves to "
+                                            "filesystem root: '%s'", value);
+                    fclose(file);
+                    return MAGNUS_CONFIG_ERROR;
+                }
+            }
             strcpy(config->fastcgi_root, value);
             config->has_fastcgi_root = true;
         } else if (strcmp(key, "scgi_upstream") == 0) {
@@ -494,6 +575,17 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
             }
+            {
+                char resolved[PATH_MAX];
+                if (realpath(value, resolved) == NULL
+                    || !magnus_config_cgi_root_acceptable(resolved)) {
+                    magnus_config_set_error(error, error_capacity, line_number,
+                                            "'scgi_root' resolves to "
+                                            "filesystem root: '%s'", value);
+                    fclose(file);
+                    return MAGNUS_CONFIG_ERROR;
+                }
+            }
             strcpy(config->scgi_root, value);
             config->has_scgi_root = true;
         } else if (strcmp(key, "uwsgi_upstream") == 0) {
@@ -547,6 +639,17 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                                         "'%s'", value);
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
+            }
+            {
+                char resolved[PATH_MAX];
+                if (realpath(value, resolved) == NULL
+                    || !magnus_config_cgi_root_acceptable(resolved)) {
+                    magnus_config_set_error(error, error_capacity, line_number,
+                                            "'uwsgi_root' resolves to "
+                                            "filesystem root: '%s'", value);
+                    fclose(file);
+                    return MAGNUS_CONFIG_ERROR;
+                }
             }
             strcpy(config->uwsgi_root, value);
             config->has_uwsgi_root = true;
@@ -940,11 +1043,24 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
         } else if (strcmp(key, "health_check_path") == 0) {
+            /* The C0/DEL half of this rule mirrors
+             * magnus_cell_proto_path_valid(), the health cell's own
+             * packet-parser rule (cycle0231): a path magnus accepts
+             * but the cell rejects freezes every HTTP-mode probe
+             * silently under magnusd, so the two ends must agree.
+             * Open-coded rather than calling the proto helper because
+             * magnusctl links this file and has no cell dependency. */
+            bool path_clean = true;
+            for (const char *scan = value; *scan != '\0'; scan++)
+                if ((unsigned char) *scan < 0x20
+                    || (unsigned char) *scan == 0x7f)
+                    path_clean = false;
             if (*value != '/' || strlen(value) >= sizeof(config->health_check_path)
-                || strpbrk(value, " \t\r\n") != NULL) {
+                || strpbrk(value, " \t\r\n") != NULL || !path_clean) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'health_check_path' must start "
-                                        "with '/' and contain no whitespace, "
+                                        "with '/' and contain no whitespace "
+                                        "or control characters, "
                                         "got '%s'", value);
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;

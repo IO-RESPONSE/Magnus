@@ -1,14 +1,53 @@
 #include "magnus_http.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
 static bool
+magnus_ascii_alnum(unsigned char value)
+{
+    return (value >= '0' && value <= '9')
+        || (value >= 'A' && value <= 'Z')
+        || (value >= 'a' && value <= 'z');
+}
+
+static bool
+magnus_ascii_digit(unsigned char value)
+{
+    return value >= '0' && value <= '9';
+}
+
+static bool
+magnus_ascii_xdigit(unsigned char value)
+{
+    return (value >= '0' && value <= '9')
+        || (value >= 'A' && value <= 'F')
+        || (value >= 'a' && value <= 'f');
+}
+
+bool
+magnus_http_token_char(unsigned char value)
+{
+    /* RFC 9110 5.6.2 tchar. The NUL byte has to be rejected *before* the
+     * strchr() below ever sees it (cycle2231 R-1): strchr(set, 0) finds
+     * the set's own terminating NUL and returns a non-NULL pointer, so
+     * this predicate used to answer "yes, a token character" for 0x00 --
+     * and it is the only check standing between a raw request byte and
+     * both the HTTP/1.1 request method and every header field name
+     * (magnus_http_parse() below). Pure ASCII checks also keep bytes
+     * >= 0x80 rejected regardless of LC_CTYPE. */
+    if (magnus_ascii_alnum(value)) return true;
+    if (value == 0) return false;
+    return strchr("!#$%&'*+-.^_`|~", value) != NULL;
+}
+
+static bool
 magnus_token_character(unsigned char value)
 {
-    return isalnum(value) || strchr("!#$%&'*+-.^_`|~", value) != NULL;
+    return magnus_http_token_char(value);
 }
 
 static bool
@@ -16,6 +55,28 @@ magnus_equal_ci(const char *left, size_t left_length, const char *right)
 {
     return left_length == strlen(right)
         && strncasecmp(left, right, left_length) == 0;
+}
+
+/* RFC 9110 5.6.1 comma-separated token check within a single header value. */
+static bool
+magnus_list_has_token(const char *value, size_t value_length, const char *token)
+{
+    const char *p = value;
+    const char *end = value + value_length;
+    while (p < end) {
+        const char *start;
+        const char *tok_end;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) p++;
+        if (p >= end) break;
+        start = p;
+        while (p < end && *p != ',') p++;
+        tok_end = p;
+        while (tok_end > start && (tok_end[-1] == ' ' || tok_end[-1] == '\t'))
+            tok_end--;
+        if (magnus_equal_ci(start, (size_t) (tok_end - start), token))
+            return true;
+    }
+    return false;
 }
 
 void
@@ -275,6 +336,74 @@ magnus_http_pseudo_value_valid(const uint8_t *value, size_t length)
     return true;
 }
 
+/* Strict RFC 9110 7.2 / RFC 3986 3.2.2-3.2.3 syntax validation for Host /
+ * :authority values: accepts an empty value (H2/H3 fallback; HTTP/1.1 rejects
+ * empty Host separately), an IPv6 bracketed literal "[...]" with optional
+ * ":port", or a hostname/IPv4 token ([A-Za-z0-9.-_]+) with optional ":port"
+ * (1..5 digits, 0..65535). Rejects userinfo '@', path '/', query '?',
+ * fragment '#', backslash '\', invalid ports, and non-ASCII/control bytes. */
+static bool
+magnus_http_authority_syntax_valid(const uint8_t *value, size_t length)
+{
+    size_t pos = 0;
+
+    if (length == 0) return true;
+
+    if (value[0] == '[') {
+        size_t close_pos = 1;
+        bool saw_colon = false;
+        char ipv6_text[46];
+        struct in6_addr parsed_v6;
+        while (close_pos < length && value[close_pos] != ']') {
+            unsigned char c = value[close_pos];
+            if (c == ':') saw_colon = true;
+            else if (!magnus_ascii_xdigit(c) && c != '.') return false;
+            close_pos++;
+        }
+        if (close_pos >= length || close_pos <= 1 || !saw_colon) return false;
+        if (close_pos - 1 >= sizeof(ipv6_text)) return false;
+        memcpy(ipv6_text, value + 1, close_pos - 1);
+        ipv6_text[close_pos - 1] = '\0';
+        if (inet_pton(AF_INET6, ipv6_text, &parsed_v6) != 1) return false;
+        pos = close_pos + 1;
+    } else {
+        while (pos < length && value[pos] != ':') {
+            unsigned char c = value[pos];
+            if (!(magnus_ascii_alnum(c) || c == '.' || c == '-' || c == '_'))
+                return false;
+            pos++;
+        }
+        if (pos == 0) return false;
+    }
+
+    if (pos == length) return true;
+    if (value[pos] != ':') return false;
+    pos++;
+    if (pos >= length || length - pos > 5) return false;
+    {
+        unsigned long port = 0;
+        for (; pos < length; pos++) {
+            if (!magnus_ascii_digit(value[pos])) return false;
+            port = port * 10 + (unsigned long) (value[pos] - '0');
+        }
+        if (port > 65535) return false;
+    }
+    return true;
+}
+
+bool
+magnus_http_method_allowed(const char *method)
+{
+    if (method == NULL) return false;
+    return strcmp(method, "GET") == 0
+        || strcmp(method, "HEAD") == 0
+        || strcmp(method, "POST") == 0
+        || strcmp(method, "PUT") == 0
+        || strcmp(method, "DELETE") == 0
+        || strcmp(method, "PATCH") == 0
+        || strcmp(method, "OPTIONS") == 0;
+}
+
 /* Cycle1031 H-3 -- see magnus_http_set_authority()'s own contract in
  * src/magnus_http.h for every rule enforced here and why each one has to
  * be shared by all three protocols rather than re-decided per parser. */
@@ -287,10 +416,11 @@ magnus_http_set_authority(magnus_http_request_t *request,
 
     if (request == NULL || (value == NULL && length > 0)) return false;
     if (length >= sizeof(request->host)) return false;
-    /* One byte-validity rule for `Host` and `:authority` alike: no SP,
-     * HTAB, CR, LF, NUL, other C0 control, or DEL anywhere in the
-     * value. */
+    /* One byte-validity and RFC 9110 7.2 syntax rule for `Host` and
+     * `:authority` alike: no SP, HTAB, CR, LF, NUL, C0 controls, DEL,
+     * userinfo '@', path '/', query '?', fragment '#', or invalid port. */
     if (!magnus_http_pseudo_value_valid(value, length)) return false;
+    if (!magnus_http_authority_syntax_valid(value, length)) return false;
     /* A repeat of either spelling is rejected before anything is stored,
      * so a duplicate can never overwrite the first occurrence either. */
     if (is_pseudo ? request->authority_seen : request->host_seen)
@@ -380,11 +510,15 @@ magnus_http_extract_cookie(const char *value, size_t value_length,
         const char *stop = pair_end != NULL ? pair_end : end;
         const char *scan = cursor;
         const char *eq;
-        while (scan < stop && *scan == ' ') scan++;
+        while (scan < stop && (*scan == ' ' || *scan == '\t')) scan++;
         eq = memchr(scan, '=', (size_t) (stop - scan));
         if (eq != NULL && (size_t) (eq - scan) == name_length
             && strncasecmp(scan, name, name_length) == 0) {
-            size_t token_length = (size_t) (stop - (eq + 1));
+            const char *val_end = stop;
+            while (val_end > eq + 1
+                   && (val_end[-1] == ' ' || val_end[-1] == '\t'))
+                val_end--;
+            size_t token_length = (size_t) (val_end - (eq + 1));
             if (token_length >= out_capacity) return false;
             memcpy(out, eq + 1, token_length);
             out[token_length] = '\0';
@@ -417,6 +551,14 @@ magnus_http_header_lines_next(magnus_http_header_lines_t *lines)
     if (lines->malformed || start >= lines->end) return NULL;
 
     for (scan = start; scan < lines->end; scan++) {
+        if (*scan == '\0') {
+            /* An embedded NUL inside a response header block would cause
+             * every C-string consumer downstream (strchr, strlen, snprintf)
+             * to silently truncate the line -- e.g. dropping ", no-store"
+             * from Cache-Control or trailing digits from Content-Length. */
+            lines->malformed = true;
+            return NULL;
+        }
         if (*scan == '\r') {
             /* Only a full CRLF ends a line. A CR that is not followed by
              * LF is a control byte inside a field, never a boundary. */
@@ -562,10 +704,11 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         }
         if (magnus_equal_ci(cursor, name_length, "connection")) {
             size_t value_length = (size_t) (line_end - value);
-            if (magnus_equal_ci(value, value_length, "close"))
+            if (magnus_list_has_token(value, value_length, "close"))
                 request->close_connection = true;
             else if (!request->http_11
-                     && magnus_equal_ci(value, value_length, "keep-alive"))
+                     && magnus_list_has_token(value, value_length,
+                                              "keep-alive"))
                 request->close_connection = false;
         }
         if (magnus_equal_ci(cursor, name_length, "content-length")) {
@@ -598,6 +741,29 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         cursor = line_end + 2;
     }
     if (request->http_11 && !request->host_seen) return MAGNUS_HTTP_BAD_REQUEST;
+    /* RFC 9110 9.3.1: a GET request carrying a non-zero Content-Length body
+     * has no defined semantics and is a request-smuggling vector against
+     * HTTP/1.0/keep-alive upstreams that ignore GET bodies and leave them
+     * queued on pooled connections. Reject outright.
+     *
+     * Cycle2231 R-3: HEAD is rejected on exactly the same grounds, which
+     * the GET-only form of this check left wide open. RFC 9110 9.3.2
+     * defines HEAD as "identical to GET except that the server MUST NOT
+     * send content", so content in a HEAD request has no defined
+     * semantics either -- and an upstream that skips a GET body skips a
+     * HEAD body for the very same reason. Demonstrated end to end before
+     * this line existed: `HEAD /api/x` with `Content-Length: 53` whose
+     * body was a complete second request left those bytes unread on the
+     * pooled upstream socket, and the *next, unrelated* client's request
+     * on that pooled connection reached the application server as the
+     * attacker's smuggled request line. Content-Length: 0 still passes
+     * (it frames no body at all), as do POST/PUT/PATCH/DELETE/OPTIONS,
+     * for which a conformant HTTP/1.1 upstream must consume the content
+     * it was given a length for. */
+    if ((strcmp(request->method, "GET") == 0
+         || strcmp(request->method, "HEAD") == 0)
+        && request->has_content_length && request->content_length > 0)
+        return MAGNUS_HTTP_BAD_REQUEST;
     /* Affinity key read from the *combined* cookie value (cycle1031
      * H-2), so a client whose MAGNUS_AFFINITY pair sits in a second
      * `Cookie:` field, or past byte 191 of a long one, still lands on the

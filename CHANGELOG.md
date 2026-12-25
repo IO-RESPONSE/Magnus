@@ -1,5 +1,331 @@
 # Changelog
 
+## 2.36.0
+
+### Fixed
+
+- **Data-plane timeouts now run on a monotonic clock.** Connection
+  idle, header/body slow-loris deadlines, the HTTP/2 Rapid-Reset
+  window, proxy/FastCGI/SCGI/uWSGI/gRPC connect/read budgets, L4
+  stream and UDP session expiry, upstream pool idle reaping, and the
+  per-client rate-limit table no longer read the wall clock, so an
+  NTP step can neither cut every live connection at once nor park
+  idle connections indefinitely. The rate-limit token bucket also
+  floors elapsed time at zero with a high-water mark: a backwards
+  step previously wrapped its unsigned millisecond difference and
+  refilled every client's bucket to full burst on every call,
+  disabling ingress rate limiting. Wall clock remains only where
+  the value is a date, not a duration (access/audit timestamps,
+  HTTP `Date`/`Expires`, the 1 Hz sweep gate, and HTTP/3 stream
+  bookkeeping pending its own conversion). Verified with an
+  `LD_PRELOAD` clock-step shim against the pre-change binary;
+  source guards in `make test` pin the remaining wall-clock calls.
+- **Cross red-team of 2.35.0 closed the held items.** HTTP/2 now
+  rejects a body on any non-consuming route/method at the first
+  DATA byte or positive `content-length`, without waiting for
+  END_STREAM, answering then closing the request stream with
+  `RST_STREAM(NO_ERROR)` (RFC 9113 §8.1) at H3 observability
+  parity; `/healthz`/`/metrics` rate-limit exemption is limited to
+  clean bodyless `GET`/`HEAD` on H1/H2/H3. PROXY v2
+  `PP2_TYPE_CRC32C` is really verified (Castagnoli, checksum field
+  zeroed, duplicates rejected), and a trusted proxy that stalls
+  mid-preamble no longer spins a core: the `MSG_PEEK` wait is
+  edge-triggered until the preamble completes. WebSocket upgrade
+  requires a single canonical 24-char Base64 `Sec-WebSocket-Key`
+  (16 bytes) and a single `Sec-WebSocket-Version: 13`.
+  Monotonic-clock sentinels now cover cell client/supervisor
+  timestamps with overflow-guarded elapsed checks. Pentest suite
+  grows to 59 scenarios (RT-30..RT-34).
+
+## 2.35.0
+
+### Fixed
+
+- **Cell IPC deadlines now run on a monotonic clock.** DNS/health cell
+  pending timeouts, retry and probe intervals, the in-core probe
+  deadline, and the cell accept-rejection diagnostic throttle no longer
+  read the wall clock, so an NTP step can neither freeze address
+  refresh / active health for up to the step size nor expire every
+  pending request at once. Elapsed checks are signed 64-bit with an
+  explicit never-scheduled sentinel (monotonic zero is boot time, not
+  "due immediately"), replacing the `(unsigned)(now - since)` form
+  that turned a backwards step into instant expiry. Human-readable
+  timestamps (access log, audit `ts=`, `applied_at`) stay wall clock.
+  Verified against the real binary with an `LD_PRELOAD` clock-step
+  shim and a wedged fake cell; a source-level guard in `make test`
+  keeps wall-clock reads out of the cell deadline paths.
+- **Log cell C1 control policy.** Bytes that would decode as C1
+  controls (0x80-0x9F, including the two-byte UTF-8 forms) in
+  attacker-influenced access-log fields are escaped before they reach
+  the log cell, while valid UTF-8 text (including Korean) passes
+  through unchanged.
+- **Cross red-team of 2.34.0 closed nine sibling defect groups.**
+  HTTP/3 immediate body rejection now covers every method (Magnus
+  consumes no request body on any route), and body-carrying
+  `GET`/`HEAD` on `/healthz`/`/metrics` no longer bypasses the
+  rate-limit bucket on H2/H3. PROXY v2 TLVs are framing-validated
+  (exact consumption, SSL sub-TLV single depth, CRC32C length,
+  UNIQUE_ID cap, per-family minimum address lengths for PROXY and
+  LOCAL). WebSocket upgrade requires HTTP/1.1, exact comma-token
+  `Connection: upgrade` across all header occurrences, and a
+  non-empty `Sec-WebSocket-Key`; non-101 responses keep the client's
+  close intent, and upstream `1xx` is rejected fail-closed on
+  H1/H2/H3. `Cache-Control` duplicate-`=` quote smuggling and
+  malformed `s-maxage`/`max-age` fail closed. FastCGI/SCGI/uWSGI
+  status lines are strict (single-SP separator, 200..599 only,
+  colon-less lines and empty header names rejected, uWSGI `Status:`
+  without an `HTTP/` line no longer downgrades to 200).
+  `--ready-fd` must be at least 3 and must not collide with
+  `--gate-fd`; CGI roots are rejected when dot-segments or a symlink
+  resolve to `/`. Pentest scenarios RT-24..RT-29 bring the suite
+  to 54.
+
+## 2.34.0
+
+### Fixed
+
+- **HTTP/3 GET/HEAD with a body is now rejected immediately.** The first
+  non-empty DATA byte (or a positive `content-length` at the end of the
+  field section) triggers the 400 response and aborts only the request
+  read side (`STOP_SENDING`, `H3_NO_ERROR`) instead of waiting for
+  END_STREAM, so a client that never sends FIN can no longer hold the
+  stream until the idle timeout while flow-control credit is
+  replenished for a body that will be discarded. Server-initiated
+  resets no longer count against the client's Rapid-Reset budget, and
+  finished streams still replenish bidi credit (100/s new-stream cap
+  and `H3_EXCESSIVE_LOAD` unchanged). Zero-byte DATA,
+  `content-length: 0`, and other methods (405/505 at END_STREAM) are
+  unchanged; bodies are never buffered.
+- **Cross red-team of 2.33.0 closed ten sibling defects.** Cell IPC
+  parsers now zero the output struct on every rejection and enforce the
+  health `mode`/`expected_status` cross-rule; cell receive buffers are
+  protocol-max-plus-one so oversized `SOCK_SEQPACKET` packets fail
+  closed instead of being silently truncated; cell response draining is
+  capped at 64 packets per epoll wakeup, rejected responses count as
+  failures, and pending state is cleared when a cell fd is recycled;
+  health-check status lines are strictly `HTTP/1.0|1.1 SP DDD`.
+  WebSocket upgrade is restricted to GET so HEAD can no longer leak a
+  body through the upgrade branch; `--ready-fd` and CLI
+  `--fastcgi/scgi/uwsgi-root` share the strict config validation;
+  uWSGI status-line tabs and duplicate FastCGI `Status:` headers are
+  rejected; `Cache-Control` quote-pair and split-header smuggling of
+  `no-store`/`private` fails closed; and PROXY v1/v2 parsing enforces
+  single-SP, no leading-zero ports, TCP6 addresses, v2 transport
+  nibbles, and per-family minimum address lengths. Pentest scenarios
+  RT-19..RT-23 bring the suite to 48.
+
+## 2.33.0
+
+### Fixed
+
+- **Cell IPC wire parsers extracted and hardened.** The five cell packet
+  surfaces (DNS/health requests and responses, log batches) now parse
+  through the pure `magnus_cell_proto` module instead of inline `sscanf`:
+  negative-wrap, leading `+`/space padding, tab separators, surplus
+  tokens, embedded NUL and overflow are rejected fail-closed, DNS
+  response addresses must pass `inet_pton`, health probe paths reject
+  C0/DEL controls, and `ok` fields accept only 0/1. A new
+  `fuzz-cell-proto` harness (200k iterations in `make test`) and expanded
+  `test-cell` unit tests pin the wire format; normal cell traffic is
+  unchanged (kill -9 control-plane tests still pass 200/200 per cell).
+- **Cross red-team of the 2.32.0 fixes closed six sibling defect
+  groups.** HEAD bodies no longer leak on HTTP/1.1 early-rejection paths
+  (400/414/431/505/429) or stall on compliant HTTP/3 keep-alive
+  upstreams; the eight CLI upstream flags and numeric flags now share
+  the config parser, so surplus tokens and `inf` rates exit(2) instead
+  of starting; upstream status-line version tokens and uWSGI `HTTP/`
+  status lines are strictly validated; an unterminated `Cache-Control`
+  quote fails closed instead of swallowing `no-store`/`private`; and
+  PROXY v1 lines with embedded NUL or bare CR/LF are rejected.
+- **Gateway failure paths now report the real request to phase hooks.**
+  FastCGI/SCGI/uwsgi `_fail()` 502/504 responses populate
+  `request.method`/`request.path` from the same source as the proxy
+  path, run the RESPONSE hook, and emit the LOG hook, so hook decisions
+  and access logs agree with the status actually sent.
+- **HTTP/3 GET/HEAD with a DATA frame is rejected 400**, matching
+  HTTP/1.1 and HTTP/2. Zero-byte DATA stays legal, other methods and
+  stream-credit accounting are untouched. Pentest scenarios RT-14..RT-18
+  bring the suite to 43.
+
+## 2.32.0
+
+### Fixed
+
+- **Held items from the 2.31.0 audit closed.** The HTTP/3 cached-response
+  path freed its header copy before submitting headers in the head-only
+  branch (ASan heap-use-after-free once the GET-only cache gate was
+  relaxed for the negative control); submission and free are now a single
+  ordered tail, and H1/H2 cached responses suppress HEAD bodies too.
+  Gateway (FastCGI/SCGI/uwsgi) RESPONSE-phase blocks and 502/504 give-up
+  responses no longer send a body on HEAD. Config upstream directives
+  reject surplus tokens instead of silently ignoring them (all eight
+  directives), so a mistyped field fails startup instead of passing.
+- **Cross red-team of the 2.31.0 fixes closed eight sibling defect
+  groups.** Embedded NUL in upstream response header blocks, non-token
+  control characters in gateway upstream header names (CL+TE relay),
+  malformed upstream status lines, invalid IPv6 authority literals and
+  route authority suffixes, a compliant keep-alive HEAD stall, and cache
+  freshness precedence (s-maxage over max-age, quoted-string max-age)
+  are now fail-closed or corrected, with pentest scenarios RT-09..RT-13
+  (38 total) and expanded unit tests pinning each.
+
+## 2.31.0
+
+### Fixed
+
+- **Red-team pass over the 2.30.0 pentest fixes closed five sibling
+  paths the first round missed.** A NUL byte counted as a token
+  character (`strchr` finds its own terminator), so `GET\0` and
+  `Content-Length\0:`/`Transfer-Encoding\0:` parsed as valid and
+  desynchronized framing against any peer that strips NULs; both are
+  now 400. Host deny rules normalized only one trailing dot and no
+  port/IPv6 forms, so `admin.internal..`, `port.internal.:8080`,
+  `port.internal:08080` and expanded IPv6 literals bypassed them;
+  matching now canonicalizes all three. A HEAD request carrying a
+  body poisoned the upstream pool for the next client, the H1/H2
+  reverse proxy relayed upstream `Transfer-Encoding` response heads
+  (CL+TE desync), and the reverse proxy leaked HEAD response bodies
+  on H1/H2/H3; all three now match the gateway behavior fixed in
+  2.30.0. The pentest suite grew regression scenarios for each.
+- **Cache and config hardening from a long ASan/UBSan fuzz campaign**
+  (13 harnesses, 5.36 billion executions, no crashes; new
+  `tests/fuzz-cache.c` and `tests/fuzz-config.c` join `make test`).
+  A past `Expires` date early after boot underflowed into a
+  ~584-million-year fresh verdict and huge `max-age` values overflowed
+  the freshness arithmetic. An OOM while storing a cache entry ran
+  LRU unlink on a never-linked entry, destroying the whole cache list
+  and underflowing the byte counter; replacing an entry also skipped
+  `max_bytes` eviction. The config parser hashed uninitialized stack
+  bytes from upstream entries, and accepted wrapping negative integers
+  (`port = -18446744073709551536` became 80) and non-finite doubles
+  (`rate_limit_rps = inf`); all are now rejected or zeroed.
+
+## 2.30.0
+
+### Fixed
+
+- **Gateway HEAD responses no longer leak the body, and gateway
+  status counters match every other path.** A FastCGI/SCGI/uwsgi
+  application server is not obliged to suppress its body for HEAD, and
+  the gateway relayed it behind a correct Content-Length, so a
+  conformant keep-alive client read those bytes as the next response
+  and desynchronized. The body bytes are now withheld while
+  Content-Length stays identical to the same resource's GET. The
+  gateway success path also bumped only the request total, so an
+  application server's own 404/500 never landed in the
+  responses_4xx/5xx buckets; it now pairs the buckets like the
+  static, proxy and h2/h3 funnels, pinned by a static wiring guard.
+- **Black-box pentest suite findings.** A new permanent
+  `tests/test-pentest.sh` (25 scenarios: request smuggling variants,
+  header/CRLF injection, Host/:authority syntax injection, path
+  traversal and symlink escape, cache poisoning, slowloris/header
+  limits, method variants) found and fixed real gaps, including
+  GET-with-body pool contamination, nonstandard upstream
+  Transfer-Encoding handling, host deny-rule port/trailing-dot
+  bypass, a missing header deadline on keep-alive proxy pipelined
+  requests, and no method whitelist (TRACE/TRACK/CONNECT/lowercase/
+  unknown tokens now answer 405 on H1/H2/H3; GET/HEAD/POST/PUT/
+  DELETE/PATCH/OPTIONS pass).
+
+## 2.29.0
+
+### Changed
+
+- **FastCGI/SCGI/uwsgi responses now pass the RESPONSE phase gate.**
+  The three gateway finish paths each serialized and installed the
+  response head directly, so no hook could stop a gateway response.
+  Head installation is now single-sourced through
+  `magnus_gateway_submit_response`, which runs the same
+  `magnus_h1_response_admit` gate (exactly once per request) before
+  any head byte is reachable by the client; a block answers
+  `500 phase error` and closes the client leg, with the upstream leg
+  already returned to its pool or torn down. Static wiring guards
+  pin the funnel callers and forbid direct head installation.
+  Shipped builds register no RESPONSE hook, so observable behavior
+  is unchanged.
+
+### Fixed
+
+- **RESPONSE-gate red-team findings (H1/H2/H3).** H2 delayed
+  compression recorded the upstream status before the gate ran, so a
+  blocked response logged `200` and never counted as 5xx; the H1
+  proxy pre-failure path seeded an empty method/path, letting
+  path-based hooks be bypassed on 502/504; blocked H2/H3 proxy
+  responses were stored in the shared cache and could be served to
+  later requests; a blocked gRPC response on a retiring upstream
+  connection could re-enter session teardown (use-after-free risk);
+  H1 hooks saw `status == 0` instead of the final status. Blocked
+  H2/H3 responses now also carry the same `phase error` body,
+  content type/length and request id as H1 instead of status-only.
+
+## 2.28.0
+
+### Changed
+
+- **RESPONSE phase is now a blocking gate on every protocol.** It was
+  HTTP/1.1-only and observational (hook return values were discarded),
+  so no hook could stop a response anywhere. HTTP/2 and HTTP/3
+  response submission now goes through a single funnel each
+  (`magnus_h2_submit_response` / `magnus_quic_submit_response`, the
+  only callers of `nghttp2_submit_response2` /
+  `nghttp3_conn_submit_response`), and HTTP/1.1 through
+  `magnus_h1_response_admit`. The gate runs before any response head
+  is serialized, exactly once per request (engine latch plus a
+  per-connection/stream latch), and a block ends the response as
+  `500 phase error` (status-only on h2/h3). Shipped builds register
+  no RESPONSE hook, so observable behavior is unchanged. FastCGI/SCGI/
+  uwsgi finish paths are not yet gated (HTTP/1.1-only, no protocol
+  parity risk).
+
+### Fixed
+
+- **Test-suite stack overflow found by ASan re-verification.**
+  `tests/test-realip.c` accumulated `snprintf` return values past the
+  buffer size, underflowing the remaining-size computation and
+  writing out of bounds; production code was audited for the same
+  pattern and is clean. ASan/UBSan/LSan unit + fuzz (79.2M runs) and
+  TSan re-verification pass with zero production findings.
+
+## 2.27.0
+
+### Fixed
+
+- **Workers launcher no longer leaks its process tree.** Each worker
+  runs in its own process group and the launcher registers as a child
+  subreaper, so when a worker dies abnormally (SIGKILL, crash, OOM)
+  its magnus child and log/dns/health cells are swept immediately
+  instead of being orphaned to init while holding the listen port and
+  cell sockets. Shutdown propagates SIGTERM to every worker tree and
+  reaps until no child remains. Inherited file descriptors above
+  stderr are marked CLOEXEC at magnusd startup, so harness locks no
+  longer propagate into workers and cells.
+- **HTTP/2 and HTTP/3 early rejects take the common tail.** Method,
+  path and header overflow (405/414/431) and authority/pseudo-header
+  validation failures (400) now run INGRESS admission first and then
+  the shared per-IP rate limit (429 when exhausted), request-id,
+  counters, access log and LOG phase, matching HTTP/1.1. Header
+  overflow no longer trusts a truncated `X-Forwarded-For`/`Forwarded`
+  for Real-IP resolution.
+
+## 2.26.0
+
+### Fixed
+
+- **Phase hooks now run on every protocol.** INGRESS and ROUTE
+  admission is wired into HTTP/1.1, HTTP/2/h2c and HTTP/3 through one
+  shared entry point, so a future Auth/Policy hook cannot be bypassed
+  by switching protocols. LOG notification is also unified; RESPONSE
+  remains HTTP/1.1-only (observational, documented).
+- **HTTP/3 stream credit is replenished** as bidirectional streams
+  complete, so a single QUIC connection is no longer capped at 100
+  lifetime requests. New-stream (100/s) and reset/stop-sending (50/s)
+  caps matching HTTP/2 close abusive connections with
+  `H3_EXCESSIVE_LOAD`.
+- **Error-response parity**: `proxy_invalid` is 400 on all protocols,
+  HTTP/1.1 parse-stage 400/414/505/413/431 responses take the common
+  rate-limit and access-log tail, and HTTP/2 session-affinity cookie
+  extraction reads the combined `Cookie` set.
+
 ## 2.25.0
 
 ### Fixed

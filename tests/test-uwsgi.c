@@ -233,6 +233,62 @@ main(void)
         }
     }
 
+    /* Cycle 2310 cross-review hardening: control/non-token bytes in header
+     * names (e.g. Transfer-Encoding\x0c: chunked), control bytes in header
+     * values or status reason, and embedded NUL fail closed (-1). */
+    {
+        char out[1024];
+        unsigned status = 0;
+        const char *bad_hdrs[] = {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding\x0b: chunked\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding\x0c: chunked\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding\x7f: chunked\r\n",
+            "HTTP/1.1 200 OK\r\nX-Ctl: a\x0b" "b\r\n",
+            "HTTP/1.1 200 OK\x07\r\nContent-Type: text/plain\r\n",
+            /* Cycle 2320 red-team: malformed HTTP/ status lines must fail
+             * closed (-1) rather than silently promoting to 200 OK. */
+            "HTTP/1.1 +200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1 200\tOK\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1 999 Bad\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1 200abc OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1\x01 200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/1 200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1 \r\nContent-Type: text/plain\r\n",
+            /* Cycle 0631 cross red-team: interim 1xx status codes, malformed
+             * non-"HTTP/" status lines (lowercase/leading space), colon-less
+             * header lines, empty header names, and CGI Status: without an
+             * HTTP/ status line must fail closed (-1). */
+            "HTTP/1.1 100 Continue\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1 103 Early Hints\r\nContent-Type: text/plain\r\n",
+            "http/1.1 500 Bad\r\nContent-Type: text/plain\r\n",
+            " HTTP/1.1 500 Bad\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.1 200 OK\r\nGarbageNoColon\r\n",
+            "HTTP/1.1 200 OK\r\n: empty-name\r\n",
+            "Status: 403 Forbidden\r\nContent-Type: text/plain\r\n",
+            NULL
+        };
+        for (size_t i = 0; bad_hdrs[i] != NULL; i++) {
+            assert(magnus_uwsgi_translate_headers(bad_hdrs[i],
+                strlen(bad_hdrs[i]), 5, false, NULL, out, sizeof(out),
+                &status) == -1);
+        }
+        {
+            const char nul_hdr[] = "HTTP/1.1 200 OK\r\nX-A: ok\0evil\r\n";
+            const char nul_st[] = "HTTP/1.1 200 OK\0evil\r\nContent-Type: text/plain\r\n";
+            const char nul_nm[] = "HTTP/1.1 200 OK\r\nX-A\0: ok\r\n";
+            assert(magnus_uwsgi_translate_headers(nul_hdr,
+                sizeof(nul_hdr) - 1, 5, false, NULL, out, sizeof(out),
+                &status) == -1);
+            assert(magnus_uwsgi_translate_headers(nul_st,
+                sizeof(nul_st) - 1, 5, false, NULL, out, sizeof(out),
+                &status) == -1);
+            assert(magnus_uwsgi_translate_headers(nul_nm,
+                sizeof(nul_nm) - 1, 5, false, NULL, out, sizeof(out),
+                &status) == -1);
+        }
+    }
+
     printf("test-uwsgi: ok\n");
     return 0;
 }

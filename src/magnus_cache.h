@@ -15,13 +15,15 @@
  * a missed optimization, so this stays an explicit choice per route
  * rather than a global default.
  *
- * Cacheability and freshness follow RFC 7234's core rules, narrowed for a
- * bounded first increment -- see magnus_cache_compute_freshness()'s own
- * comment in magnus_cache.c for the exact rule set and what is
+ * Cacheability and freshness follow RFC 9111's core shared-cache rules,
+ * narrowed for a bounded increment -- see magnus_cache_compute_freshness()'s
+ * own comment in magnus_cache.c for the exact rule set and what is
  * deliberately out of scope (heuristic freshness with no explicit
- * Cache-Control/Expires, a shared-cache-specific `s-maxage`, and
- * stale-while-revalidate all stay out). What *is* in scope: an explicit
- * freshness signal (`max-age` or `Expires`), `no-store`/`private`/a
+ * Cache-Control/Expires, and serving stale via stale-while-revalidate /
+ * stale-if-error stay out and fail closed). What *is* in scope: an explicit
+ * freshness signal (`s-maxage` taking precedence over `max-age` and
+ * `Expires` for this shared cache per RFC 9111 5.2.2.10, `max-age`, or
+ * `Expires`), `no-store`/`private`/a
  * response carrying `Set-Cookie` excluded outright (a shared cache must
  * never serve one client's own session state to another), a `Vary` other
  * than (absent or) `Accept-Encoding` excluded (supporting arbitrary Vary

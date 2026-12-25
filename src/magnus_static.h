@@ -102,6 +102,83 @@ extern bool magnus_upstream_enabled;
 extern magnus_route_t magnus_routes[];
 extern size_t magnus_route_count;
 
+/* Roadmap 1e-6+ (dispatch generalization): the route-matching decision
+ * magnus_dispatch_request() (HTTP/1.1) and magnus_h2_dispatch() (h2) each
+ * used to run as their own separate, hand-copied ~25-line loop over
+ * magnus_routes[] -- identical in every respect but syntax, since both
+ * always evaluate the exact same magnus_route_t[] against the exact same
+ * magnus_http_request_t shape (the "common internal request model" 1e-2's
+ * own comment already established for the request side; this is that
+ * same convergence applied to the routing *decision*). This struct plus
+ * magnus_route_decide() below is that loop, deduplicated: one routing
+ * decision both dispatch paths now call, so a future change to route-
+ * matching precedence, a new action type, or the literal "/proxy"
+ * prefix's own interaction with it never again needs to be kept in sync
+ * by hand across two copies.
+ *
+ * Every route action this project has ever added is decided here
+ * regardless of whether the calling protocol actually acts on it --
+ * magnus_h2_dispatch() has no branch for action=fastcgi/scgi/uwsgi
+ * (Phase 2 additions that arrived after 1e shipped, HTTP/1.1-only
+ * capabilities to date) -- it simply never reads is_fastcgi_route/
+ * is_scgi_route/is_uwsgi_route/their forward_path fields, exactly as if
+ * this function did not compute them at all: a pre-existing gap this
+ * refactor deliberately leaves exactly as it found it rather than
+ * silently growing h2's own capabilities as a side effect of a pure
+ * dispatch-decision extraction.
+ *
+ * Cross-review M-7 finished the job: magnus_quic_http_dispatch()
+ * (Phase 4, HTTP/3) carried this identical loop a third time, in
+ * magnus_quic.c, and 1e-6+ left it there because sharing the decision
+ * meant exporting it across the magnus.c/magnus_quic.c translation-unit
+ * boundary. That boundary is precisely what this header already is (see
+ * its own top-of-file comment), so the struct now lives here and the
+ * function is declared below -- HTTP/3 calls the same
+ * magnus_route_decide() HTTP/1.1 and HTTP/2 do, and the three copies
+ * are one. HTTP/3 reads is_grpc_route/is_fastcgi_route/is_scgi_route/
+ * is_uwsgi_route exactly as it read its own former flags (it collapsed
+ * the latter three into a single "CGI family" bool, which is just the
+ * `||` of them) and, like h2, simply never reads the forward_path
+ * fields of the actions it does not implement. */
+typedef struct {
+    bool is_proxy_route;
+    bool is_grpc_route;
+    bool is_fastcgi_route;
+    bool is_scgi_route;
+    bool is_uwsgi_route;
+    bool route_denied;
+    bool cache_route_enabled;
+    /* Always non-NULL: parsed->target itself when no proxy route (literal
+     * "/proxy" prefix or a matched action=proxy route) applies, so a
+     * caller that only ever reads this field when is_proxy_route is true
+     * never needs its own separate default. */
+    char literal_target[MAGNUS_HTTP_NORMALIZED_MAX];
+    const char *proxy_forward_path;
+    const char *fastcgi_forward_path;
+    const char *scgi_forward_path;
+    const char *uwsgi_forward_path;
+    /* NULL unless a matched action=static route also set `root=` --
+     * roadmap 1b's per-route document-root override. */
+    const char *static_route_root;
+} magnus_route_decision_t;
+
+/* `skip_routing` is the one caller-specific input: true only for
+ * HTTP/1.1's admin channel (a plain, non-TLS Unix socket whose own file
+ * permissions already gate access), which skips both the literal
+ * "/proxy" prefix and the magnus_routes[] loop entirely; HTTP/2 and
+ * HTTP/3 always pass false (neither protocol can ever be the admin
+ * channel). Returns false only when the request is a literal "/proxy"
+ * mount escape that magnus_http_literal_proxy_target() refuses
+ * (cycle2124 F-1) -- every caller answers that with 400.
+ *
+ * Defined in magnus.c, not magnus_route.c: it reads magnus.c's own
+ * magnus_routes[]/magnus_route_count/magnus_upstream_enabled globals,
+ * and magnus_route.c is also linked into magnusd/magnusctl and five
+ * unit/fuzz binaries that define none of them. */
+bool magnus_route_decide(const magnus_http_request_t *parsed,
+                         struct in_addr client_address, bool skip_routing,
+                         magnus_route_decision_t *out);
+
 /* Real IP (roadmap 2b), exposed here for the identical reason
  * magnus_routes[]/magnus_route_count just above are: config state
  * magnus.c owns and populates once at startup (magnus_apply_config()),
@@ -181,6 +258,19 @@ void magnus_pool_checkin(size_t endpoint_index, int fd,
  * HTTP/3 enforces the exact same admission, observability, and TLS-
  * upstream rules as HTTP/1.1 and HTTP/2 without duplicating state. */
 bool magnus_is_draining(void);
+/* Admission check against the shared per-client-IP bucket table. The
+ * clock is read *inside* (magnus_steady_seconds(), CLOCK_MONOTONIC) as
+ * of cycle0831, so no caller can feed this one table a second timeline:
+ * mixing a wall-clock second with a monotonic one here would make the
+ * token bucket see an arbitrary elapsed time and refill to full burst,
+ * i.e. switch rate limiting off. */
+bool magnus_rate_allow_client_steady(struct in_addr address);
+/* cycle0831 compatibility shim for src/magnus_quic.c's two remaining
+ * call sites, which still compute a time(NULL) argument: `now` is
+ * accepted and discarded, so HTTP/3 shares HTTP/1.1's and HTTP/2's
+ * timeline regardless. Drop this (and the argument) once HTTP/3's own
+ * data-plane clock survey -- deliberately out of scope for cycle0831,
+ * see the cycle report -- moves magnus_quic.c onto the steady clock. */
 bool magnus_rate_allow_client(struct in_addr address, time_t now);
 void magnus_generate_request_id(char out[33]);
 void magnus_record_request_result(const char *request_id,

@@ -17,6 +17,7 @@
  * control plane for one data-plane instance, not a distributed system. */
 
 #include "magnus_cell.h"
+#include "magnus_cell_proto.h"
 #include "magnus_config.h"
 #include "magnusd_protocol.h"
 
@@ -38,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -74,10 +76,12 @@ static pid_t magnusd_child_pid = -1;
  * re-executed with --log-cell), passes --log-socket to every magnus
  * child, respawns the cell if it dies, and enforces its memory
  * budget: warn at 12 MiB RSS, warn harder at 14, kill+respawn at 16.
- * The cell's whole job is recv() log batches and write() them to
- * stderr with a fixed buffer, so its RSS should never approach the
- * budget; the limits exist so a wedged/leaking cell is recycled
- * instead of growing into the data plane's memory. A dead cell never
+ * The cell's whole job is recv() log batches, check each one against
+ * magnus_cell_proto_check_log_batch() (a batch that magnus's own
+ * formatter could not have produced is dropped, never relayed), and
+ * write() the rest to stderr with a fixed buffer, so its RSS should
+ * never approach the budget; the limits exist so a wedged/leaking
+ * cell is recycled instead of growing into the data plane's memory. A dead cell never
  * takes magnus down: sends fail non-blocking, drops are counted in
  * magnus's own magnus_access_log_dropped_bytes_total, and magnus
  * reconnects once the respawned cell is listening again. */
@@ -97,19 +101,28 @@ typedef struct {
     char socket_path[MAGNUS_CONFIG_PATH_MAX];
     pid_t pid;
     int rss_warned;
-    long long last_spawn_ms; /* respawn backoff (monotonic ms) */
+    long long last_spawn_ms; /* respawn backoff (monotonic ms), MAGNUS_CELL_STEADY_NEVER = never */
     int beat_fd;
     long long progress_ms, checked_ms;
-    long long killing_since_ms; /* 0 = not killing; else SIGKILL time */
+    long long killing_since_ms; /* MAGNUS_CELL_STEADY_NEVER = not killing; else SIGKILL time */
 } magnusd_cell_t;
-static magnusd_cell_t magnusd_log_cell = { "log-cell", "--log-cell", "", -1, 0, 0, -1, 0, 0, 0 };
-static magnusd_cell_t magnusd_dns_cell = { "dns-cell", "--dns-cell", "", -1, 0, 0, -1, 0, 0, 0 };
+static magnusd_cell_t magnusd_log_cell = {
+    "log-cell", "--log-cell", "", -1, 0, MAGNUS_CELL_STEADY_NEVER, -1, 0, 0,
+    MAGNUS_CELL_STEADY_NEVER
+};
+static magnusd_cell_t magnusd_dns_cell = {
+    "dns-cell", "--dns-cell", "", -1, 0, MAGNUS_CELL_STEADY_NEVER, -1, 0, 0,
+    MAGNUS_CELL_STEADY_NEVER
+};
 /* Honeycomb phase 2 (second half): the health cell executes active
  * health probes (connect / HTTP GET) on magnus's behalf; scheduling
  * and endpoint state stay in magnus, which dispatches one packet per
  * probe and applies the reply. A dead cell freezes active-health
  * state -- no false unhealthy, no blanket healthy. */
-static magnusd_cell_t magnusd_health_cell = { "health-cell", "--health-cell", "", -1, 0, 0, -1, 0, 0, 0 };
+static magnusd_cell_t magnusd_health_cell = {
+    "health-cell", "--health-cell", "", -1, 0, MAGNUS_CELL_STEADY_NEVER, -1, 0, 0,
+    MAGNUS_CELL_STEADY_NEVER
+};
 static char magnusd_self_path[MAGNUS_CONFIG_PATH_MAX];
 #define MAGNUSD_CELL_RSS_WARN_KB (12 * 1024)
 #define MAGNUSD_CELL_RSS_HARD_KB (14 * 1024)
@@ -659,7 +672,12 @@ magnusd_log_cell_main(const char *path)
 {
     int listener;
     int clients[MAGNUSD_LOG_CELL_MAX_CLIENTS];
-    char buffer[MAGNUSD_LOG_CELL_BUFFER];
+    /* +1 byte past MAGNUS_CELL_PROTO_LOG_BATCH_MAX so an oversized
+     * SOCK_SEQPACKET datagram reads as MAX+1 and is rejected fail-closed
+     * by magnus_cell_proto_check_log_batch() instead of being silently
+     * truncated at 8192 bytes (which would hide forbidden trailing bytes
+     * and relay an unterminated line fragment). */
+    char buffer[MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1];
 
     magnusd_ensure_standard_fds();
     signal(SIGPIPE, SIG_IGN);
@@ -668,6 +686,11 @@ magnusd_log_cell_main(const char *path)
     for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++) clients[i] = -1;
     fprintf(stderr, "magnusd: log cell listening on %s\n", path);
     for (;;) {
+        /* Rejected-batch accounting (cycle0231): reported at most once
+         * per second so a flood of malformed batches cannot turn this
+         * cell's own stderr into the amplifier. */
+        static unsigned long long rejected;
+        static long long rejected_report_ms;
         struct pollfd poll_fds[MAGNUSD_LOG_CELL_MAX_CLIENTS + 1];
         int ready;
         poll_fds[0] = (struct pollfd) { .fd = listener, .events = POLLIN };
@@ -695,6 +718,27 @@ magnusd_log_cell_main(const char *path)
             if (received <= 0) {
                 close(clients[i]);
                 clients[i] = -1;
+                continue;
+            }
+            /* The fifth cell wire surface (cycle0231): this cell used
+             * to write whatever arrived straight to stderr, so any
+             * peer with filesystem access to the socket could inject
+             * NUL bytes and terminal escape sequences into whatever
+             * reads this process's output. magnus's own access-log
+             * formatter cannot produce a batch this rejects (the HTTP
+             * parser refuses C0/DEL in a target long before it is
+             * logged), so a rejection means a peer that is not
+             * magnus. Drop the whole packet, as the log cell has no
+             * way to answer one. */
+            if (!magnus_cell_proto_check_log_batch(buffer,
+                                                   (size_t) received)) {
+                long long now_ms = magnusd_watch_ms();
+                rejected++;
+                if (now_ms < 0 || now_ms >= rejected_report_ms) {
+                    fprintf(stderr, "magnusd: log cell: dropped %llu "
+                                    "malformed batch(es)\n", rejected);
+                    rejected_report_ms = now_ms < 0 ? 0 : now_ms + 1000;
+                }
                 continue;
             }
             {
@@ -734,9 +778,11 @@ magnusd_log_cell_main(const char *path)
  * only this cell while magnus keeps the last known address and times
  * its pending request out. Wire format is one text packet each way:
  * request "<seq> <token> <hostname>", reply "<seq> <token> <ok>
- * <address|->". The seq lets magnus discard a late reply to a request
- * it already timed out and retried. Fixed buffers, no allocation in
- * the loop, same 12/14/16 MiB budget as the log cell. */
+ * <address|->", parsed by magnus_cell_proto.h (both directions; see
+ * there for the exact field rules). The seq lets magnus discard a
+ * late reply to a request it already timed out and retried. Fixed
+ * buffers, no allocation in the loop, same 12/14/16 MiB budget as the
+ * log cell. */
 #define MAGNUSD_DNS_CELL_MAX_CLIENTS 8
 
 static int
@@ -744,7 +790,10 @@ magnusd_dns_cell_main(const char *path)
 {
     int listener;
     int clients[MAGNUSD_DNS_CELL_MAX_CLIENTS];
-    char buffer[512];
+    /* +1 byte past MAGNUS_CELL_PROTO_PACKET_MAX so valid packets up to
+     * exact MAX arrive untruncated and oversized packets read as MAX+1
+     * for fail-closed rejection by magnus_cell_proto_parse_dns_request(). */
+    char buffer[MAGNUS_CELL_PROTO_PACKET_MAX + 1];
 
     magnusd_ensure_standard_fds();
     signal(SIGPIPE, SIG_IGN);
@@ -772,16 +821,14 @@ magnusd_dns_cell_main(const char *path)
                                             true);
         for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) {
             ssize_t received;
-            unsigned long long seq;
-            size_t token;
-            char hostname[256];
+            magnus_cell_proto_dns_request_t request;
             char reply[128];
             char resolved[16] = "-";
             int ok = 0;
             int reply_length;
             if (clients[i] < 0 || poll_fds[i + 1].revents == 0) continue;
             magnusd_beat();
-            received = recv(clients[i], buffer, sizeof(buffer) - 1, 0);
+            received = recv(clients[i], buffer, sizeof(buffer), 0);
             if (received <= 0) {
                 if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
                     continue;
@@ -789,25 +836,27 @@ magnusd_dns_cell_main(const char *path)
                 clients[i] = -1;
                 continue;
             }
-            buffer[received] = '\0';
-            if (sscanf(buffer, "%llu %zu %255s", &seq, &token, hostname) != 3)
+            /* Packet parsing (field split, strict unsigned seq/token,
+             * hostname charset) lives in magnus_cell_proto.c so it can
+             * be fuzzed and unit tested without a socket or a resolver;
+             * only the side effect below stays here. A rejected packet
+             * is dropped without a reply -- there is no trustworthy seq
+             * to answer with -- and magnus's own pending timeout retries
+             * it, keeping the last known address meanwhile. Only ever
+             * hand getaddrinfo() a plain hostname: the sole legitimate
+             * sender is magnus itself, but a socket file is reachable
+             * by anything with filesystem access to it. */
+            if (!magnus_cell_proto_parse_dns_request(buffer,
+                                                     (size_t) received,
+                                                     &request))
                 continue;
-            /* Only ever hand getaddrinfo() a plain hostname: the sole
-             * legitimate sender is magnus itself, but a socket file is
-             * reachable by anything with filesystem access to it. */
-            bool valid = hostname[0] != '\0';
-            for (const char *c = hostname; *c != '\0'; c++) {
-                if (!isalnum((unsigned char) *c) && *c != '-' && *c != '.'
-                    && *c != '_')
-                    valid = false;
-            }
-            if (valid) {
+            {
                 struct addrinfo hints;
                 struct addrinfo *result = NULL;
                 memset(&hints, 0, sizeof(hints));
                 hints.ai_family = AF_INET;
                 hints.ai_socktype = SOCK_STREAM;
-                if (getaddrinfo(hostname, NULL, &hints, &result) == 0
+                if (getaddrinfo(request.hostname, NULL, &hints, &result) == 0
                     && result != NULL) {
                     const struct sockaddr_in *sin =
                         (const struct sockaddr_in *)
@@ -819,7 +868,8 @@ magnusd_dns_cell_main(const char *path)
                 }
             }
             reply_length = snprintf(reply, sizeof(reply), "%llu %zu %d %s",
-                                    seq, token, ok, ok ? resolved : "-");
+                                    request.seq, request.token, ok,
+                                    ok ? resolved : "-");
             if (reply_length > 0)
                 (void) send(clients[i], reply, (size_t) reply_length,
                             MSG_NOSIGNAL);
@@ -838,11 +888,13 @@ magnusd_dns_cell_main(const char *path)
  *     mode 0 = TCP-connect only (gRPC/stream clusters), 1 = HTTP/1.1
  *     GET <path>, success iff status == expected_status.
  *   reply   "<seq> <cluster> <index> <ok> <status>"
- * The seq lets magnus discard a late reply to a probe it already gave
- * up on. Probes run concurrently (non-blocking, one poll loop) up to a
- * fixed table; a full table drops the request silently (the
- * caller freezes state) rather than answering a false ok=0. Fixed buffers, no
- * allocation in the loop, same 12/14/16 MiB budget as the other cells.
+ * Both directions are parsed by magnus_cell_proto.h (see there for the
+ * exact field rules). The seq lets magnus discard a late reply to a
+ * probe it already gave up on. Probes run concurrently (non-blocking,
+ * one poll loop) up to a fixed table; a full table drops the request
+ * silently (the caller freezes state) rather than answering a false
+ * ok=0. Fixed buffers, no allocation in the loop, same 12/14/16 MiB
+ * budget as the other cells.
  * TLS-marked endpoints are never sent here (magnus probes those
  * in-core; this binary links no OpenSSL). */
 #define MAGNUSD_HEALTH_CELL_MAX_CLIENTS 8
@@ -901,27 +953,26 @@ magnusd_health_finish(magnusd_health_probe_t *probe, int ok, unsigned status)
     probe->fd = -1;
 }
 
-/* Same status-line rule as magnus.c's magnus_health_parse_status():
- * success is knowable once one byte past a well-formed 3-digit code
- * has arrived. Returns 1 parsed, 0 need more, -1 malformed. */
+/* Same strict HTTP/1.x status-line rule as magnus.c's
+ * magnus_health_parse_status(): exact "HTTP/1." ('0'|'1') ' ' followed by
+ * 3 ASCII digits and SP/CR/LF. Returns 1 parsed, 0 need more, -1 malformed. */
 static int
 magnusd_health_parse_status(const char *response, size_t length,
                             unsigned *out_status)
 {
-    const char *limit = response + length;
-    const char *space;
-    const char *digits;
-    const char *cursor;
-    if (length < 12) return 0;
-    if (strncmp(response, "HTTP/1.", 7) != 0) return -1;
-    space = memchr(response, ' ', length);
-    if (space == NULL) return -1;
-    digits = space + 1;
-    cursor = digits;
-    while (cursor < limit && isdigit((unsigned char) *cursor)) cursor++;
-    if (cursor >= limit) return 0;
-    if ((size_t) (cursor - digits) != 3) return -1;
-    *out_status = (unsigned) strtoul(digits, NULL, 10);
+    if (length >= 7 && strncmp(response, "HTTP/1.", 7) != 0) return -1;
+    if (length >= 8 && response[7] != '0' && response[7] != '1') return -1;
+    if (length >= 9 && response[8] != ' ') return -1;
+    if (length < 13) return 0;
+    if (response[9] < '0' || response[9] > '9'
+        || response[10] < '0' || response[10] > '9'
+        || response[11] < '0' || response[11] > '9')
+        return -1;
+    if (response[12] != ' ' && response[12] != '\r' && response[12] != '\n')
+        return -1;
+    *out_status = (unsigned) ((response[9] - '0') * 100
+                              + (response[10] - '0') * 10
+                              + (response[11] - '0'));
     return 1;
 }
 
@@ -1011,7 +1062,9 @@ magnusd_health_cell_main(const char *path)
      * advancing a still-connecting probe -- fd equality alone
      * cannot, because the fd number is exactly what gets reused. */
     static unsigned long long probe_generation[MAGNUSD_HEALTH_CELL_MAX_PROBES];
-    char buffer[768];
+    /* +1 byte past MAGNUS_CELL_PROTO_PACKET_MAX: exact-MAX packets arrive
+     * untruncated and oversized packets fail closed inside the parser. */
+    char buffer[MAGNUS_CELL_PROTO_PACKET_MAX + 1];
 
     magnusd_ensure_standard_fds();
     signal(SIGPIPE, SIG_IGN);
@@ -1062,19 +1115,15 @@ magnusd_health_cell_main(const char *path)
                                             true);
         for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
             ssize_t received;
-            unsigned long long seq;
-            int cluster, mode;
-            size_t index;
-            char target[64];
-            char probe_path[256];
-            unsigned port, timeout, expected;
+            magnus_cell_proto_health_request_t request;
+            unsigned timeout;
             magnusd_health_probe_t *probe = NULL;
             struct sockaddr_in target_address;
             int fd, result, request_length;
             if (clients[i] < 0
                 || poll_fds[1 + i].revents == 0) continue;
             magnusd_beat();
-            received = recv(clients[i], buffer, sizeof(buffer) - 1, 0);
+            received = recv(clients[i], buffer, sizeof(buffer), 0);
             if (received <= 0) {
                 if (received < 0
                     && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -1092,42 +1141,43 @@ magnusd_health_cell_main(const char *path)
                 clients[i] = -1;
                 continue;
             }
-            buffer[received] = '\0';
-            if (sscanf(buffer, "%llu %d %zu %d %63s %u %u %u %255s",
-                       &seq, &cluster, &index, &mode, target, &port,
-                       &timeout, &expected, probe_path) != 9)
+            /* Packet parsing lives in magnus_cell_proto.c (cycle0231):
+             * strict unsigned fields, mode/ok restricted to 0|1, port
+             * 1..65535, timeout <= MAGNUS_CELL_PROTO_TIMEOUT_MS_MAX
+             * (3600000, the config/CLI range of 1..3600 s -- clamping
+             * it to 30 s once made this cell answer ok=0 inside
+             * magnus's own timeout+2 s grace for any slower-but-
+             * healthy backend, a false unhealthy standalone mode never
+             * produced), an IPv4 literal target checked with
+             * inet_pton(), and a probe path that must be absolute and
+             * free of SP, C0 controls and DEL for mode 1 and exactly
+             * "-" for mode 0. Only ever probe a plain IPv4 literal
+             * with a plain path: the sole legitimate sender is magnus
+             * itself, but a socket file is reachable by anything with
+             * filesystem access to it, and this cell must not become a
+             * generic connect/GET oracle.
+             *
+             * The mode split matters: mode 0 (TCP connect,
+             * gRPC/stream clusters) legitimately sends "-" as its path
+             * field, and rejecting that once answered a well-formed
+             * ok=0 that magnus applied as a real probe failure --
+             * every gRPC/stream endpoint under magnusd was permanently
+             * false-unhealthy. A rejected packet still drops silently
+             * (freeze), like the full-table and socket() paths below:
+             * it can only mean a version or expectation mismatch
+             * between magnus and this cell, never that the endpoint is
+             * down, so it must not be reported as ok=0. */
+            if (!magnus_cell_proto_parse_health_request(buffer,
+                                                        (size_t) received,
+                                                        &request))
                 continue;
-            /* Only ever probe a plain IPv4 literal with a plain path:
-             * the sole legitimate sender is magnus itself, but a
-             * socket file is reachable by anything with filesystem
-             * access to it, and this cell must not become a generic
-             * connect/GET oracle. */
             memset(&target_address, 0, sizeof(target_address));
             target_address.sin_family = AF_INET;
-            /* The path rule applies to mode 1 only: mode 0 (TCP
-             * connect, gRPC/stream clusters) legitimately sends "-"
-             * as its path field, and rejecting it here answered a
-             * well-formed ok=0 that magnus applied as a real probe
-             * failure -- every gRPC/stream endpoint under magnusd
-             * was permanently false-unhealthy. A validation failure
-             * now drops silently (freeze), like the full-table and
-             * socket() paths below: it can only mean a version or
-             * expectation mismatch between magnus and this cell,
-             * never that the endpoint is down, so it must not be
-             * reported as ok=0. */
-            if ((mode != 0 && mode != 1) || port == 0 || port > 65535
-                || inet_pton(AF_INET, target,
-                             &target_address.sin_addr) != 1
-                || (mode == 1 && (probe_path[0] != '/'
-                                  || strchr(probe_path, ' ') != NULL)))
-                continue;
+            if (inet_pton(AF_INET, request.address,
+                          &target_address.sin_addr) != 1)
+                continue; /* unreachable: the parser already proved it */
+            timeout = request.timeout_ms;
             if (timeout < 100) timeout = 100;
-            /* Match the config range (1..3600 s): clamping to 30 s
-             * made the cell answer ok=0 inside magnus's own
-             * timeout+2 s grace for any slower-but-healthy backend
-             * configured above 30 s, a false unhealthy standalone
-             * mode never produced. */
-            if (timeout > 3600000) timeout = 3600000;
             for (int p = 0; p < MAGNUSD_HEALTH_CELL_MAX_PROBES; p++) {
                 if (probes[p].fd < 0) { probe = &probes[p]; break; }
             }
@@ -1141,25 +1191,26 @@ magnusd_health_cell_main(const char *path)
             fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
                         0);
             if (fd < 0) continue; /* transient: freeze, as above */
-            target_address.sin_port = htons((uint16_t) port);
+            target_address.sin_port = htons((uint16_t) request.port);
             probe_generation[probe - probes]++;
             memset(probe, 0, sizeof(*probe));
             probe->fd = fd;
             probe->client_fd = clients[i];
-            probe->seq = seq;
-            probe->cluster = cluster;
-            probe->index = index;
-            probe->mode = mode;
+            probe->seq = request.seq;
+            probe->cluster = (int) request.cluster;
+            probe->index = request.index;
+            probe->mode = (int) request.mode;
             probe->stage = 0;
-            probe->expected_status = expected;
+            probe->expected_status = request.expected_status;
             probe->deadline_ms = now + timeout;
-            strcpy(probe->address, target);
-            if (mode == 1) {
+            strcpy(probe->address, request.address);
+            if (request.mode == 1) {
                 request_length = snprintf(probe->request,
                     sizeof(probe->request),
                     "GET %s HTTP/1.1\r\nHost: %s\r\n"
                     "User-Agent: magnus-health-check/1\r\n"
-                    "Connection: close\r\n\r\n", probe_path, target);
+                    "Connection: close\r\n\r\n", request.path,
+                    request.address);
                 if (request_length <= 0
                     || (size_t) request_length >= sizeof(probe->request)) {
                     /* Truncated request: never send a partial probe
@@ -1243,7 +1294,7 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
     close(pair[1]);
     cell->beat_fd = pair[0];
     cell->progress_ms = cell->checked_ms = magnusd_watch_ms();
-    cell->killing_since_ms = 0;
+    cell->killing_since_ms = MAGNUS_CELL_STEADY_NEVER;
     cell->pid = pid;
     cell->rss_warned = 0;
     cell->last_spawn_ms = magnusd_watch_ms();
@@ -1318,7 +1369,7 @@ magnusd_kill_cell(magnusd_cell_t *cell, const char *reason)
         fprintf(stderr, "magnusd: %s pid=%d killed: %s\n",
                 cell->name, (int) cell->pid, reason);
         magnusd_audit(cell->name, magnusd_current_hash, "killed", reason);
-        if (cell->killing_since_ms == 0)
+        if (cell->killing_since_ms == MAGNUS_CELL_STEADY_NEVER)
             cell->killing_since_ms = magnusd_watch_ms();
     } else {
         fprintf(stderr, "magnusd: %s pid=%d kill failed: %s (%s)\n",
@@ -1340,7 +1391,7 @@ magnusd_note_reaped(pid_t pid)
         if (cells[i]->pid == pid) {
             magnusd_close_beat(cells[i]);
             cells[i]->pid = -1;
-            cells[i]->killing_since_ms = 0;
+            cells[i]->killing_since_ms = MAGNUS_CELL_STEADY_NEVER;
         }
     }
 }
@@ -1374,7 +1425,12 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
          * is unbounded and the audit log floods with it. One
          * respawn attempt per second per cell is plenty: magnus
          * reconnects on the same 1-second throttle. */
-        if (magnusd_watch_ms() - cell->last_spawn_ms < 1000) return;
+        {
+            long long now = magnusd_watch_ms();
+            if (cell->last_spawn_ms != MAGNUS_CELL_STEADY_NEVER
+                && now >= 0 && now - cell->last_spawn_ms < 1000)
+                return;
+        }
         if (magnusd_spawn_cell(cell)) {
             fprintf(stderr, "magnusd: %s (re)spawned pid=%d\n",
                     cell->name, (int) cell->pid);
@@ -1386,12 +1442,12 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
         }
         return;
     }
-    if (cell->killing_since_ms != 0) {
+    if (cell->killing_since_ms != MAGNUS_CELL_STEADY_NEVER) {
         /* SIGKILL sent but not yet reaped (e.g. D state): do not
          * latch forever -- re-kill and re-report every 10s so the
          * cell is never silently abandoned. */
         long long now = magnusd_watch_ms();
-        if (now - cell->killing_since_ms >= 10000) {
+        if (now >= 0 && now - cell->killing_since_ms >= 10000) {
             cell->killing_since_ms = now;
             magnusd_kill_cell(cell, "watchdog: kill not reaped, retrying");
             cell->killing_since_ms = now;
@@ -1969,6 +2025,49 @@ magnusd_ensure_standard_fds(void)
     }
 }
 
+/* cycle1431 W-1: nothing above fd 2 is ever *meant* to be inherited into
+ * magnusd -- the only numeric fd it is ever handed is a cell's heartbeat
+ * socketpair end (`--log-cell <path> <fd>`, re-marked CLOEXEC by the
+ * dispatch in main() anyway), and every fd magnusd deliberately passes
+ * down is created by magnusd itself after startup (the magnus child's
+ * --gate-fd 3, which magnusd_spawn_child_from() dup2()s into place with
+ * CLOEXEC explicitly cleared). Whatever else arrives on an inherited
+ * descriptor belongs to whoever exec()d us, and silently propagating it
+ * through fork()+exec() into the worker magnusd instances, their magnus
+ * children and all three cells is a real, observed bug: the test harness
+ * serializes `make test` with flock(1), whose lock fd is deliberately
+ * *not* CLOEXEC, so every process in the tree ended up holding
+ * /tmp/magnus-test.lock -- and a single leaked grandchild then blocked
+ * the next run's flock for as long as it lived. Marking the inherited
+ * strays CLOEXEC -- rather than closing them, which is not magnusd's call
+ * to make about a descriptor its invoker deliberately handed down and may
+ * still expect this process itself to hold -- stops the propagation at
+ * the root for every exec below us: the worker magnusd instances, their
+ * magnus children and the cells, i.e. everything that can outlive the
+ * process that was started. Fds magnusd opens itself later are
+ * unaffected, as are the ones it passes down on purpose (those are
+ * created after this runs). */
+static void
+magnusd_cloexec_inherited_fds(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    struct dirent *entry;
+    int dir_fd;
+    if (dir == NULL) return;
+    dir_fd = dirfd(dir);
+    while ((entry = readdir(dir)) != NULL) {
+        char *end;
+        long fd = strtol(entry->d_name, &end, 10);
+        int flags;
+        if (entry->d_name[0] == '\0' || *end != '\0') continue;
+        if (fd <= 2 || fd == dir_fd || fd > INT_MAX) continue;
+        flags = fcntl((int) fd, F_GETFD);
+        if (flags < 0 || (flags & FD_CLOEXEC) != 0) continue;
+        (void) fcntl((int) fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+    closedir(dir);
+}
+
 /* Roadmap (multi-core scaling): `--workers <n>` diverts here instead of
  * ever running the single-child body below. Rather than reworking every
  * single-child-oriented piece of this file (health-check-gated reload/
@@ -2006,12 +2105,68 @@ magnusd_ensure_standard_fds(void)
 
 typedef struct {
     pid_t pid;
+    /* cycle1431 W-1: the worker's own process group id (== the pid it
+     * was spawned with, kept separately because `pid` is cleared the
+     * moment the worker magnusd is reaped while its magnus child and
+     * its three cells can still be alive in that group). 0 once the
+     * group is known to be empty, so a recycled pgid number can never
+     * be signalled by mistake. */
+    pid_t pgid;
     bool active;
     bool running;
     long long last_spawn_ms;
     long long next_spawn_ms;
     long long backoff_ms;
 } magnusd_worker_slot_t;
+
+/* Signals worker `slot`'s entire process group: the worker magnusd, the
+ * magnus child it supervises and its log/dns/health cells, all of which
+ * inherit the group magnusd_launcher_spawn_worker() puts the worker in.
+ *
+ * This is what makes a worker tree reclaimable at all. A worker magnusd
+ * that is SIGTERMed cleanly tears down its own child and cells; one that
+ * dies abnormally (SIGKILL, segfault, OOM kill -- and the H-4 backoff
+ * path exists precisely because that happens) never runs that code, and
+ * its magnus child plus three cells survive, still holding the reuseport
+ * listener on the shared port, the .wN cell sockets and every inherited
+ * fd. The dead worker's pid cannot reach them; its process group can. */
+static void
+magnusd_launcher_kill_group(magnusd_worker_slot_t *slot, int sig)
+{
+    if (slot->pgid > 0) {
+        if (kill(-slot->pgid, sig) == 0) return;
+        if (errno == ESRCH) slot->pgid = 0; /* group empty: forget it */
+        return;
+    }
+    if (slot->pid > 0) kill(slot->pid, sig);
+}
+
+/* True while any process remains in worker `slot`'s group. */
+static bool
+magnusd_launcher_group_alive(magnusd_worker_slot_t *slot)
+{
+    if (slot->pgid <= 0) return false;
+    if (kill(-slot->pgid, 0) == 0) return true;
+    if (errno == ESRCH) slot->pgid = 0;
+    return false;
+}
+
+/* Reaps every child that has already exited -- worker magnusd instances
+ * and, because the launcher made itself a subreaper, the magnus/cell
+ * grandchildren an abnormally-dead worker orphaned. Returns false once
+ * this process has no children left at all (ECHILD), true while some
+ * remain. */
+static bool
+magnusd_launcher_reap_exited(void)
+{
+    for (;;) {
+        pid_t exited = waitpid(-1, NULL, WNOHANG);
+        if (exited > 0) continue;
+        if (exited == 0) return true;
+        if (errno == EINTR) continue;
+        return false;
+    }
+}
 
 /* Spawns worker slot `i`. Returns 1 on success, 0 on transient fork()
  * failure (caller backs off), or -1 on permanent path overflow. */
@@ -2051,13 +2206,22 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
         return 0;
     }
     if (pid == 0) {
+        /* cycle1431 W-1: give the worker its own process group so the
+         * launcher can signal the whole tree it is about to grow (its
+         * magnus child and its three cells inherit this group), both on
+         * shutdown and after an abnormal worker death. Done in the child
+         * *and* in the parent below, the usual race-free pair: whichever
+         * runs first wins and the loser's call is a harmless no-op. */
+        (void) setpgid(0, 0);
         execlp(self_path, self_path, "--config", magnusd_config_path,
               "--magnus-binary", magnusd_magnus_binary, "--socket",
               socket_path, "--audit-log", audit_path, "--rollback-path",
               rollback_path, "--reuseport", "on", (char *) NULL);
         _exit(127);
     }
+    (void) setpgid(pid, pid);
     slot->pid = pid;
+    slot->pgid = pid;
     slot->running = true;
     slot->last_spawn_ms = now_ms;
     slot->next_spawn_ms = 0;
@@ -2073,6 +2237,22 @@ magnusd_launcher_main(const char *self_path)
 
     memset(slots, 0, sizeof(slots));
     for (int i = 0; i < MAGNUSD_MAX_WORKERS; i++) slots[i].pid = -1;
+
+    /* cycle1431 W-1: become a subreaper *before* the first fork(). When a
+     * worker magnusd dies abnormally its magnus child and cells are
+     * reparented -- without this, to init, where this launcher can
+     * neither waitpid() them nor even observe them, so they outlived the
+     * launcher as orphans holding the port and the inherited fds. As a
+     * subreaper they are reparented here instead, which is what lets the
+     * sweep in the reap loop below actually collect them. The attribute
+     * is deliberately not inherited across fork(), so every worker
+     * magnusd keeps ordinary parenting semantics for its own children. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        /* Not fatal: the group-signalling sweep below still reaches the
+         * orphans, they are just reparented to init and reaped there. */
+        fprintf(stderr, "magnusd: launcher: PR_SET_CHILD_SUBREAPER: %s\n",
+                strerror(errno));
+    }
     for (int i = 0; i < magnusd_workers; i++) {
         long long now_ms = magnusd_watch_ms();
         if (magnusd_launcher_spawn_worker(self_path, i, &slots[i], now_ms)
@@ -2104,6 +2284,17 @@ magnusd_launcher_main(const char *self_path)
                     if (!slots[i].running || slots[i].pid != exited) continue;
                     slots[i].running = false;
                     slots[i].pid = -1;
+                    /* cycle1431 W-1: the worker magnusd is gone, but
+                     * anything still alive in its group is its magnus
+                     * child and its cells, which only its own (possibly
+                     * never-executed) shutdown path would have stopped.
+                     * Signal them now, before this slot's backoff even
+                     * starts: they hold the shared reuseport listener and
+                     * the .wN cell sockets the replacement worker needs,
+                     * and after a clean exit the group is already empty
+                     * so this costs one ESRCH. Reaping follows in this
+                     * very loop (they are our children now). */
+                    magnusd_launcher_kill_group(&slots[i], SIGTERM);
                     if (!magnusd_running) {
                         slots[i].active = false;
                         active_count--;
@@ -2156,6 +2347,18 @@ magnusd_launcher_main(const char *self_path)
         for (int i = 0; i < magnusd_workers; i++) {
             if (!slots[i].active || slots[i].running) continue;
             if (now < 0 || now >= slots[i].next_spawn_ms) {
+                /* Leftovers from the previous incarnation have had the
+                 * whole backoff (>= MAGNUSD_WORKER_BACKOFF_MIN_MS) to
+                 * honour the SIGTERM above. Still there means they never
+                 * will, and the replacement would come up alongside a
+                 * magnus still bound to the port and cells still owning
+                 * its socket paths -- so escalate before spawning. */
+                if (magnusd_launcher_group_alive(&slots[i])) {
+                    fprintf(stderr, "magnusd: worker %d: killing leftover "
+                                    "process group %d before respawn\n",
+                            i, (int) slots[i].pgid);
+                    magnusd_launcher_kill_group(&slots[i], SIGKILL);
+                }
                 int rc = magnusd_launcher_spawn_worker(self_path, i, &slots[i],
                                                        now);
                 if (rc < 0) {
@@ -2201,41 +2404,66 @@ magnusd_launcher_main(const char *self_path)
         }
     }
 
-    for (int i = 0; i < magnusd_workers; i++) {
-        if (slots[i].running && slots[i].pid > 0) kill(slots[i].pid, SIGTERM);
-    }
-    for (int attempt = 0; attempt < 150; attempt++) {
-        bool any_live = false;
-        for (int i = 0; i < magnusd_workers; i++) {
-            if (!slots[i].running || slots[i].pid <= 0) continue;
-            int status;
-            pid_t result = waitpid(slots[i].pid, &status, WNOHANG);
-            if (result == slots[i].pid || result < 0) {
-                slots[i].running = false;
-                slots[i].pid = -1;
-            } else {
-                any_live = true;
-            }
-        }
-        if (!any_live) break;
+    /* cycle1431 W-1: shutdown propagates to every worker *tree*, not
+     * just to the worker magnusd pids. kill(-pgid) reaches the worker,
+     * its magnus child and its log/dns/health cells in one call, and it
+     * also reaches the groups of slots whose worker magnusd already died
+     * abnormally (slot not running, pgid still non-empty) -- exactly the
+     * processes that used to survive this function as orphans. Each
+     * group is then drained with waitpid() (subreaper above), so the
+     * launcher only returns once nothing it fathered is left. */
+    for (int i = 0; i < magnusd_workers; i++)
+        magnusd_launcher_kill_group(&slots[i], SIGTERM);
+    bool drained = !magnusd_launcher_reap_exited();
+    for (int attempt = 0; !drained && attempt < 150; attempt++) {
         usleep(100000);
+        drained = !magnusd_launcher_reap_exited();
+    }
+    if (!drained) {
+        for (int i = 0; i < magnusd_workers; i++)
+            magnusd_launcher_kill_group(&slots[i], SIGKILL);
+        for (int attempt = 0; !drained && attempt < 50; attempt++) {
+            usleep(100000);
+            drained = !magnusd_launcher_reap_exited();
+        }
+        if (!drained)
+            fprintf(stderr, "magnusd: launcher: children still present "
+                            "after SIGKILL; giving up waiting\n");
     }
     for (int i = 0; i < magnusd_workers; i++) {
-        if (!slots[i].running || slots[i].pid <= 0) continue;
-        kill(slots[i].pid, SIGKILL);
-        waitpid(slots[i].pid, NULL, 0);
         slots[i].running = false;
         slots[i].pid = -1;
+        slots[i].pgid = 0;
     }
     fprintf(stderr, "magnusd: launcher stopped\n");
     if (!magnusd_running) return 0;
     return had_fatal_exit ? 2 : 1;
 
 fail:
+    /* Same tree-wide teardown as the clean path: a worker that got far
+     * enough to spawn its magnus child before this one failed must not
+     * be left behind. */
     for (int i = 0; i < MAGNUSD_MAX_WORKERS; i++) {
-        if (slots[i].pid > 0) {
-            kill(slots[i].pid, SIGTERM);
-            waitpid(slots[i].pid, NULL, 0);
+        if (slots[i].pid > 0 || slots[i].pgid > 0)
+            magnusd_launcher_kill_group(&slots[i], SIGTERM);
+    }
+    {
+        bool fail_drained = !magnusd_launcher_reap_exited();
+        for (int attempt = 0; !fail_drained && attempt < 150; attempt++) {
+            usleep(100000);
+            fail_drained = !magnusd_launcher_reap_exited();
+        }
+        if (!fail_drained) {
+            for (int i = 0; i < MAGNUSD_MAX_WORKERS; i++) {
+                if (slots[i].pid > 0 || slots[i].pgid > 0)
+                    magnusd_launcher_kill_group(&slots[i], SIGKILL);
+            }
+            /* Bounded like the clean path: a child wedged in D state
+             * must not turn startup failure into a hang. */
+            for (int attempt = 0; !fail_drained && attempt < 50; attempt++) {
+                usleep(100000);
+                fail_drained = !magnusd_launcher_reap_exited();
+            }
         }
     }
     return 1;
@@ -2249,6 +2477,7 @@ main(int argc, char **argv)
     int listener;
 
     magnusd_ensure_standard_fds();
+    magnusd_cloexec_inherited_fds();
 
     if (argc == 4 && (strcmp(argv[1], "--log-cell") == 0
                       || strcmp(argv[1], "--dns-cell") == 0

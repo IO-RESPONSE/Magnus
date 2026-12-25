@@ -228,6 +228,106 @@ main(void)
            == MAGNUS_CONFIG_ERROR);
     assert(strstr(error, "stream_upstream") != NULL);
 
+    /* Cycle0031 item 3: an upstream endpoint is EXACTLY "address:port"
+     * or "address:port:weight" -- never anything with a fourth field, a
+     * repeated ':' or an empty field. magnus_config_parse_upstream()
+     * used to tokenize with strtok_r(), which silently dropped every
+     * token past the third and collapsed runs of ':' into one
+     * separator, so a typo'd line loaded clean and the operator's
+     * intended value simply never took effect:
+     *   upstream = 10.0.0.1:8080:5:garbage  -> accepted, "garbage" ignored
+     *   upstream = 10.0.0.1:8080::5         -> accepted, weight silently 5
+     *   upstream = 10.0.0.1:8080:           -> accepted, weight silently 1
+     *   upstream = 10.0.0.1::8080           -> accepted, port silently 8080
+     * All four must now be a hard config error. This is the same
+     * "extra tokens are an error, not noise" standard
+     * `stream_sni_route` has always applied to its own whitespace
+     * fields. */
+    write_file(config_path, "port = 8080\nupstream = 10.0.0.1:8080:5\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_OK);
+    assert(config.upstream_count == 1);
+    assert(config.upstreams[0].port == 8080);
+    assert(config.upstreams[0].weight == 5);
+    write_file(config_path, "port = 8080\nupstream = 10.0.0.1:8080:5:garbage\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "upstream") != NULL);
+    write_file(config_path, "port = 8080\nupstream = 10.0.0.1:8080:5:9999\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    write_file(config_path, "port = 8080\nupstream = 10.0.0.1:8080::5\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    write_file(config_path, "port = 8080\nupstream = 10.0.0.1:8080:\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    write_file(config_path, "port = 8080\nupstream = 10.0.0.1::8080\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    write_file(config_path, "port = 8080\nupstream = 10.0.0.1:8080:5:::::x\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    /* "https://" still parses, and still only on the plain `upstream`
+     * directive -- the strict split runs on the post-scheme remainder,
+     * not instead of the scheme handling. */
+    write_file(config_path, "port = 8080\nupstream = https://10.0.0.1:8443:2\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_OK);
+    assert(config.upstreams[0].tls);
+    assert(config.upstreams[0].weight == 2);
+    write_file(config_path,
+        "port = 8080\nupstream = https://10.0.0.1:8443:2:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    /* Every directive that shares magnus_config_parse_upstream() gets
+     * the same refusal -- the parser is one function, and this pins
+     * that no caller re-opens the hole with its own tokenizer. Each
+     * line below carries whatever prerequisite directive that kind
+     * needs, so the load really does reach the endpoint parse rather
+     * than failing earlier on a missing fastcgi_root/stream_listen. */
+    write_file(config_path, "port = 8080\ngrpc_upstream = 10.0.0.1:9000:1:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "grpc_upstream") != NULL);
+    write_file(config_path,
+        "port = 8080\nfastcgi_root = /tmp\n"
+        "fastcgi_upstream = 10.0.0.1:9000:1:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "fastcgi_upstream") != NULL);
+    write_file(config_path,
+        "port = 8080\nscgi_root = /tmp\n"
+        "scgi_upstream = 10.0.0.1:4000:1:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "scgi_upstream") != NULL);
+    write_file(config_path,
+        "port = 8080\nuwsgi_root = /tmp\n"
+        "uwsgi_upstream = 10.0.0.1:3031:1:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "uwsgi_upstream") != NULL);
+    write_file(config_path,
+        "port = 8080\nstream_listen = 9091\n"
+        "stream_upstream = 10.0.0.1:6000:2:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "stream_upstream") != NULL);
+    write_file(config_path,
+        "port = 8080\nudp_listen = 9092\n"
+        "udp_upstream = 10.0.3.1:9000:2:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "udp_upstream") != NULL);
+    write_file(config_path,
+        "port = 8080\nstream_listen = 9091\n"
+        "stream_upstream = 10.0.1.1:6000\n"
+        "stream_sni_route = a.example 10.0.2.1:7000:2:junk\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "stream_sni_route") != NULL);
+
     /* upstream_tls_verify only accepts on/off (same as access_log), and
      * upstream_tls_ca_file must name a file that actually exists (same
      * validation tls_cert/tls_key already get). */
@@ -679,6 +779,14 @@ main(void)
         assert(!magnus_config_cgi_root_acceptable("srv"));
         assert(!magnus_config_cgi_root_acceptable("./srv"));
         assert(!magnus_config_cgi_root_acceptable("../srv"));
+        /* Cycle 0631 cross red-team: dot-segments that collapse to '/' or
+         * escape above '/' must also be rejected. */
+        assert(!magnus_config_cgi_root_acceptable("/."));
+        assert(!magnus_config_cgi_root_acceptable("/./"));
+        assert(!magnus_config_cgi_root_acceptable("/.."));
+        assert(!magnus_config_cgi_root_acceptable("/../srv"));
+        assert(!magnus_config_cgi_root_acceptable("/tmp/.."));
+        assert(!magnus_config_cgi_root_acceptable("/a/b/../.."));
         assert(magnus_config_cgi_root_acceptable("/srv"));
         assert(magnus_config_cgi_root_acceptable("/srv/"));
         assert(magnus_config_cgi_root_acceptable("/var/www/app"));
@@ -717,6 +825,161 @@ main(void)
                                       sizeof(error)) == MAGNUS_CONFIG_OK);
         }
         assert(strcmp(config.uwsgi_root, scratch_dir) == 0);
+    }
+
+    /* Regression: magnus_config_parse_upstream() must zero its output
+     * struct so magnus_config_hash() never hashes uninitialized tail/
+     * padding bytes from earlier stack frames or prior upstream entries. */
+    {
+        magnus_config_t c1, c2;
+        uint64_t h1, h2;
+
+        write_file(config_path,
+                   "port = 8080\n"
+                   "upstream = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com:9000\n"
+                   "upstream = 127.0.0.1:9000\n");
+        assert(magnus_config_load(config_path, &c1, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        for (size_t i = strlen(c1.upstreams[1].address);
+             i < sizeof(c1.upstreams[1].address); i++) {
+            assert(c1.upstreams[1].address[i] == '\0');
+        }
+
+        write_file(config_path, "port = 8080\nupstream = 127.0.0.1:9000\n");
+        assert(magnus_config_load(config_path, &c1, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        h1 = magnus_config_hash(&c1);
+
+        write_file(config_path,
+                   "port = 8080\n"
+                   "upstream = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.example.com:9001\n");
+        assert(magnus_config_load(config_path, &c2, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+
+        write_file(config_path, "port = 8080\nupstream = 127.0.0.1:9000\n");
+        assert(magnus_config_load(config_path, &c2, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        h2 = magnus_config_hash(&c2);
+        assert(h1 == h2);
+    }
+
+    /* Regression: reject negative-wrap integers in unsigned directives
+     * and non-finite (inf/nan) rate-limit doubles. */
+    {
+        write_file(config_path, "port = -18446744073709551536\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+
+        write_file(config_path, "port = +8080\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+
+        write_file(config_path, "port = 8080\nrate_limit_rps = inf\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+
+        write_file(config_path, "port = 8080\nrate_limit_rps = 10\n"
+                                "rate_limit_burst = infinity\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+
+        /* Cycle 2310 cross-review hardening: numeric parsing boundaries for
+         * hex, leading +, whitespace, unit suffixes, and CIDR negative-wrap. */
+        write_file(config_path, "port = 0x50\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\ncache_max_bytes = 64M\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\ndrain_timeout_seconds = 10s\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nrate_limit_rps = 0x1p4\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nrate_limit_rps = 0x10\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nrate_limit_rps = +50\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nrate_limit_rps = \x0b" "50\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nrate_limit_rps = 50rps\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nrate_limit_rps = 1.5e2\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.rate_limit_rps == 150.0);
+
+        write_file(config_path,
+                   "port = 8080\ntrusted_proxies = 10.0.0.0/-18446744073709551608\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path,
+                   "port = 8080\ntrusted_proxies = 10.0.0.0/+8\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path,
+                   "port = 8080\ntrusted_proxies = 10.0.0.0/ 8\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path,
+                   "port = 8080\nroute = source_cidr=10.0.0.0/-18446744073709551608; action=deny\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+    }
+
+    /* Cycle 2320 red-team: upstream directive surplus tokens with spaces,
+     * tabs, and inline '#' comments across all 8 upstream directives, plus
+     * direct magnus_config_parse_upstream() parity checks for CLI flags. */
+    {
+        const char *bad_upstreams[] = {
+            "port = 8080\nupstream = 127.0.0.1:8080 extra\n",
+            "port = 8080\nupstream = 127.0.0.1:8080\textra\n",
+            "port = 8080\nupstream = 127.0.0.1:8080 # inline comment\n",
+            "port = 8080\nupstream = 127.0.0.1:8080:5 extra\n",
+            "port = 8080\nupstream = 127.0.0.1:8080:5\t# comment\n",
+            "port = 8080\ngrpc_upstream = 127.0.0.1:50051 extra\n",
+            "port = 8080\nfastcgi_upstream = 127.0.0.1:9000\t# c\n"
+            "fastcgi_root = /tmp\n",
+            "port = 8080\nscgi_upstream = 127.0.0.1:4000 extra\n"
+            "scgi_root = /tmp\n",
+            "port = 8080\nuwsgi_upstream = 127.0.0.1:3031\textra\n"
+            "uwsgi_root = /tmp\n",
+            "port = 8080\nstream_listen = 9000\n"
+            "stream_upstream = 127.0.0.1:9001 # c\n",
+            "port = 8080\nstream_listen = 9000\n"
+            "stream_upstream = 127.0.0.1:9001\n"
+            "stream_sni_route = a.example.com 127.0.0.1:9002 # c\n",
+            "port = 8080\nstream_listen = 9000\n"
+            "stream_upstream = 127.0.0.1:9001\n"
+            "stream_sni_route = a.example.com 127.0.0.1:9002\t127.0.0.3:9003\n",
+            "port = 8080\nudp_listen = 9100\n"
+            "udp_upstream = 127.0.0.1:9101\t# c\n",
+            NULL
+        };
+        for (size_t i = 0; bad_upstreams[i] != NULL; i++) {
+            write_file(config_path, bad_upstreams[i]);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+        }
+        {
+            magnus_config_upstream_t u;
+            assert(!magnus_config_parse_upstream("127.0.0.1:8080:5:junk", &u,
+                                                 true));
+            assert(!magnus_config_parse_upstream("127.0.0.1:8080::5", &u,
+                                                 true));
+            assert(!magnus_config_parse_upstream("127.0.0.1:8080:", &u, true));
+            assert(!magnus_config_parse_upstream(
+                "127.0.0.1:-18446744073709551536", &u, true));
+            assert(!magnus_config_parse_upstream("127.0.0.1:8080 # c", &u,
+                                                 true));
+            assert(magnus_config_parse_upstream("127.0.0.1:8080:5", &u, true));
+            assert(u.port == 8080 && u.weight == 5 && !u.is_hostname);
+        }
     }
 
     unlink(config_path);

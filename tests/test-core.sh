@@ -103,6 +103,25 @@ cleanup() {
     kill -TERM "$backend21_pid" >/dev/null 2>&1 || true
     wait "$backend21_pid" 2>/dev/null || true
   fi
+  # cycle1431 W-1: same backstop as tests/test-control-plane.sh. Every
+  # magnus/backend this script starts carries $web_root in its argv (its
+  # root, or a config file under it), so whichever path ends this script
+  # -- success, a failed assertion under `set -e`, or a signal -- nothing
+  # survives it holding the test port, this tmpdir or any fd inherited
+  # from the harness (a serialized `make test` passes its flock(1) lock
+  # fd down, and a survivor holding it blocks the next run). A product
+  # process that must be killed here is a lifecycle bug, not a test
+  # artefact; tests/test-workers-lifecycle.sh is what asserts that.
+  local stragglers
+  stragglers=$(ps -eo pid=,args= \
+                 | root="$web_root" awk 'index($0, ENVIRON["root"]) > 0 { print $1 }')
+  if [ -n "$stragglers" ]; then
+    kill -TERM $stragglers >/dev/null 2>&1 || true
+    sleep 0.3
+    stragglers=$(ps -eo pid=,args= \
+                   | root="$web_root" awk 'index($0, ENVIRON["root"]) > 0 { print $1 }')
+    [ -n "$stragglers" ] && { kill -KILL $stragglers >/dev/null 2>&1 || true; }
+  fi
   rm -f "$log"
   rm -rf "$web_root"
 }
@@ -9635,3 +9654,578 @@ wait "$backend_pid" 2>/dev/null || true
 server_pid=
 backend_pid=
 echo "cycle1031 (M-1+M-2+M-4+M-5): H3 HTTP/1.0+chunked-502, absent-authority magnus-upstream, multi Cache-Control/Vary+overflow, SCGI/uWSGI TE-502 ok"
+
+# ---------------------------------------------------------------------------
+# cycle1231 M-3 + M-6:
+#   - M-3: H3 single-connection bidi stream credit replenishment (>100
+#          requests on one QUIC connection) paired with per-second new-stream
+#          (100/s) and rapid-reset/stop-sending (50/s) limits closing with
+#          CONNECTION_CLOSE (0x1D, H3_EXCESSIVE_LOAD = 0x0107).
+#   - M-6(1): proxy_invalid unified to 400 across H1/H2/H3 (never 502).
+#   - M-6(2): H1 parse-stage 400/414/505/413/431 use the common rate-limit
+#             and access-log observability tail.
+#   - M-6(3): H2 MAGNUS_AFFINITY extraction reads the combined cookie set
+#             (honoring a pin carried in a second `cookie` header).
+# ---------------------------------------------------------------------------
+port_m36_tls=$((port + 192))
+port_m36_udp=$((port + 193))
+port_m36_up0=$((port + 194))
+port_m36_up1=$((port + 195))
+port_m36_rl=$((port + 196))
+m36_root="$web_root/m36"
+mkdir -p "$m36_root"
+printf 'hello-m36\n' > "$m36_root/hello.txt"
+m36_hits_file="$web_root/m36-hits.log"
+: > "$m36_hits_file"
+
+python3 - "$port_m36_up0" "$port_m36_up1" "$m36_hits_file" <<'PY' &
+import socket, sys, threading
+
+p0, p1, hits_file = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+lock = threading.Lock()
+
+def serve(port, tag):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(32)
+    while True:
+        conn, _ = srv.accept()
+        try:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                c = conn.recv(4096)
+                if not c:
+                    break
+                data += c
+            if data:
+                line = data.split(b"\r\n", 1)[0].decode("latin1")
+                with lock:
+                    with open(hits_file, "a") as f:
+                        f.write(f"{tag} {line}\n")
+                body = f"backend={tag}\n".encode("ascii")
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                    .encode("ascii") + body
+                )
+        finally:
+            conn.close()
+
+t0 = threading.Thread(target=serve, args=(p0, "up0"), daemon=True)
+t1 = threading.Thread(target=serve, args=(p1, "up1"), daemon=True)
+t0.start(); t1.start()
+t0.join(); t1.join()
+PY
+backend_pid=$!
+
+for p in "$port_m36_up0" "$port_m36_up1"; do
+  for _ in $(seq 1 40); do
+    python3 -c "import socket; s=socket.create_connection(('127.0.0.1',$p),0.1); s.close()" 2>/dev/null && break
+    sleep 0.05
+  done
+done
+
+"$binary" --port "$port_m36_tls" --root "$m36_root" \
+  --tls-cert "$web_root/server.crt" --tls-key "$web_root/server.key" \
+  --quic-port "$port_m36_udp" \
+  --upstream "127.0.0.1:$port_m36_up0" \
+  --upstream "127.0.0.1:$port_m36_up1" \
+  --route 'path_prefix=/m36-api; action=proxy' 2>>"$log" &
+server_pid=$!
+
+for _ in $(seq 1 40); do
+  curl -k --silent --output /dev/null "https://127.0.0.1:$port_m36_tls/healthz" && break
+  sleep 0.05
+done
+
+# M-3a: single QUIC/H3 connection completes 110 requests (>100 initial_max_streams_bidi),
+# pausing once at 60 to stay under MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND=100.
+m3a_out=$(QUIC_REPEAT=110 QUIC_PAUSE_AT=60 QUIC_PAUSE_MS=1100 QUIC_DEADLINE_SECONDS=10 \
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_m36_udp" /healthz)
+printf '%s\n' "$m3a_out" | grep -qE '^completed: 110$'
+printf '%s\n' "$m3a_out" | grep -qE '^status: 200$'
+
+# M-3b: bursting >100 new streams within 1s on one H3 connection triggers
+# CONNECTION_CLOSE (0x1D) with H3_EXCESSIVE_LOAD (0x0107).
+m3b_out=$(QUIC_REPEAT=115 QUIC_EXPECT_CLOSE_APP=0x107 QUIC_DEADLINE_SECONDS=10 \
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_m36_udp" /healthz)
+printf '%s\n' "$m3b_out" | grep -qE '^closed: app 0x107$'
+
+# M-3c: bursting >50 RESET_STREAM frames OR >50 STOP_SENDING cancellations
+# within 1s triggers CONNECTION_CLOSE (0x1D) with H3_EXCESSIVE_LOAD (0x0107).
+m3c_rst=$(QUIC_RAPID_RESET=60 QUIC_EXPECT_CLOSE_APP=0x107 QUIC_DEADLINE_SECONDS=10 \
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_m36_udp" /healthz)
+printf '%s\n' "$m3c_rst" | grep -qE '^closed: app 0x107$'
+
+m3c_stop=$(QUIC_RAPID_STOP_SENDING=60 QUIC_EXPECT_CLOSE_APP=0x107 QUIC_DEADLINE_SECONDS=10 \
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_m36_udp" /healthz)
+printf '%s\n' "$m3c_stop" | grep -qE '^closed: app 0x107$'
+
+# Server stays healthy after abuse terminations.
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_m36_udp" /healthz \
+  | grep -qE '^status: 200$'
+
+# ---------------------------------------------------------------------------
+# Cycle0431: HTTP/3 GET/HEAD + DATA is refused at the FIRST non-empty DATA
+# byte, not at END_STREAM.
+#
+# Through 2.33.0 the 400 for a GET/HEAD carrying DATA (RFC 9110 9.3.1/9.3.2)
+# was only submitted from the end_stream callback, so a client that kept
+# sending DATA and simply never sent FIN was never answered at all: its
+# request stream stayed open -- and kept being granted fresh flow-control
+# credit for a body that could only ever be discarded -- until the QUIC idle
+# timeout. Measured against 2.33.0 before the fix: 16 MiB of un-FINed GET
+# DATA accepted, zero responses, the stream held for the client's entire
+# 10-second deadline.
+#
+# `QUIC_BODY_NO_FIN=<kib>` (tests/quic-handshake-check.c) is what reproduces
+# that shape: it streams <kib> KiB of request DATA and then blocks forever
+# without ever setting NGHTTP3_DATA_FLAG_EOF, so FIN never arrives. The byte
+# budget is bounded and the client's own QUIC_DEADLINE_SECONDS bounds every
+# wait, so nothing here can hang or flake -- an unfixed server fails these by
+# timing out (rc 1), never by running long.
+#
+# The assertions below deliberately cover the accounting as well as the
+# status, because the server answers these streams by aborting their read
+# side (STOP_SENDING, H3_NO_ERROR) and the peer answers THAT with
+# RESET_STREAM: without the matching exclusions in magnus_quic_stream_reset()
+# /magnus_quic_stream_close(), 110 such requests on one connection trip
+# MAGNUS_H3_MAX_RESETS_PER_SECOND (50/s, H3_EXCESSIVE_LOAD) or run out of
+# bidi stream credit. Verified by ablation: with those exclusions removed the
+# `completed: 110` case below dies after 51 requests.
+# ---------------------------------------------------------------------------
+c0431_client="$project_dir/build/quic-handshake-check"
+c0431_timed() {
+  # Runs the H3 client and prints "<elapsed_ms> <stdout...>" so a caller can
+  # assert both the status and that it came back promptly rather than after a
+  # stream-occupancy stall.
+  local start_ns end_ns out
+  start_ns=$(date +%s%N)
+  out=$("$@" 2>/dev/null)
+  end_ns=$(date +%s%N)
+  printf 'elapsed-ms: %s\n%s\n' "$(( (end_ns - start_ns) / 1000000 ))" "$out"
+}
+c0431_prompt() {
+  # Fails unless the response arrived well inside the client deadline: an
+  # un-FINed stream that is NOT refused early cannot possibly satisfy this.
+  local ms
+  ms=$(printf '%s\n' "$1" | sed -n 's/^elapsed-ms: //p')
+  test "$ms" -lt 4000
+}
+
+# (a) GET with 16 MiB of un-FINed DATA: answered 400 immediately, and only a
+#     small prefix of the flood is ever accepted (the client reports exactly
+#     how much on stderr as `no-fin-body-sent:`; it stops being granted credit
+#     the moment the read side is aborted).
+c0431_get=$(c0431_timed env QUIC_BODY_NO_FIN=16384 QUIC_DEADLINE_SECONDS=10 \
+  "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt)
+printf '%s\n' "$c0431_get" | grep -qE '^status: 400$'
+c0431_prompt "$c0431_get"
+
+# (b) HEAD is refused on exactly the same terms as GET.
+c0431_head=$(c0431_timed env QUIC_METHOD=HEAD QUIC_BODY_NO_FIN=16384 \
+  QUIC_DEADLINE_SECONDS=10 "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt)
+printf '%s\n' "$c0431_head" | grep -qE '^status: 400$'
+c0431_prompt "$c0431_head"
+
+# (c) Same on a proxy route, and nothing reaches the upstream.
+c0431_proxy=$(c0431_timed env QUIC_BODY_NO_FIN=1024 QUIC_DEADLINE_SECONDS=10 \
+  "$c0431_client" 127.0.0.1 "$port_m36_udp" /m36-api/no-fin)
+printf '%s\n' "$c0431_proxy" | grep -qE '^status: 400$'
+c0431_prompt "$c0431_proxy"
+! grep -q 'no-fin' "$m36_hits_file"
+
+# (d) /healthz is not exempt from the body rejection either.
+c0431_health=$(c0431_timed env QUIC_BODY_NO_FIN=64 QUIC_DEADLINE_SECONDS=10 \
+  "$c0431_client" 127.0.0.1 "$port_m36_udp" /healthz)
+printf '%s\n' "$c0431_health" | grep -qE '^status: 400$'
+c0431_prompt "$c0431_health"
+
+# (e) Cycle0431 risk 4: a GET declaring `content-length: > 0` is refused at
+#     the HEADER stage, before any DATA at all has to arrive -- the same point
+#     HTTP/1.1's magnus_http_parse() refuses it.
+c0431_cl=$(c0431_timed env QUIC_CONTENT_LENGTH=5 QUIC_BODY_NO_FIN=16 \
+  QUIC_DEADLINE_SECONDS=10 "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt)
+printf '%s\n' "$c0431_cl" | grep -qE '^status: 400$'
+c0431_prompt "$c0431_cl"
+
+# (f) A FIN-terminated GET body is still 400 (unchanged), and `content-length:
+#     0` plus a zero-length DATA frame both stay perfectly legal.
+env QUIC_BODY=hello "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt \
+  | grep -qE '^status: 400$'
+env QUIC_CONTENT_LENGTH=0 "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt \
+  | grep -qE '^status: 200$'
+env QUIC_BODY= "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt \
+  | grep -qE '^status: 200$'
+
+# (g) POST keeps its existing behaviour exactly: dispatched at END_STREAM,
+#     answered 405 (no method on this protocol accepts a body), with the
+#     connection and its stream credits left healthy for a follow-up GET.
+c0431_post=$(env QUIC_METHOD=POST QUIC_BODY=hello \
+  QUIC_AFTER_GET_PATH=/hello.txt "$c0431_client" 127.0.0.1 "$port_m36_udp" \
+  /hello.txt)
+printf '%s\n' "$c0431_post" | grep -qE '^status: 405$'
+printf '%s\n' "$c0431_post" | grep -qE '^after-status: 200$'
+
+# (h) A sibling request on the SAME QUIC connection, issued after an un-FINed
+#     GET body was refused, still succeeds: the rejection is strictly
+#     stream-level, never a connection teardown.
+c0431_after=$(env QUIC_BODY_NO_FIN=64 QUIC_AFTER_GET_PATH=/hello.txt \
+  QUIC_DEADLINE_SECONDS=10 "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt)
+printf '%s\n' "$c0431_after" | grep -qE '^status: 400$'
+printf '%s\n' "$c0431_after" | grep -qE '^after-status: 200$'
+
+# (i) The accounting itself: 110 un-FINed GET bodies on ONE connection, past
+#     the 100-stream initial window (so bidi stream credit must be replenished
+#     for server-read-aborted streams) and more than 50 of them inside the
+#     first second (so the RESET_STREAMs the peer sends in answer to our
+#     STOP_SENDING must not be charged to the Rapid-Reset budget). Paused once
+#     at 60, exactly like M-3a above, to stay under the 100 new-streams/second
+#     limit, which this must NOT bypass.
+c0431_burst=$(QUIC_REPEAT=110 QUIC_PAUSE_AT=60 QUIC_PAUSE_MS=1100 \
+  QUIC_BODY_NO_FIN=16 QUIC_DEADLINE_SECONDS=20 \
+  "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt)
+printf '%s\n' "$c0431_burst" | grep -qE '^completed: 110$'
+printf '%s\n' "$c0431_burst" | grep -qE '^status: 400$'
+
+# (j) ... and >100 new streams within one second still terminates the
+#     connection with H3_EXCESSIVE_LOAD even when every one of them is an
+#     un-FINed GET body (the new-stream budget is not weakened by the read
+#     aborts).
+c0431_flood=$(QUIC_REPEAT=115 QUIC_BODY_NO_FIN=16 QUIC_EXPECT_CLOSE_APP=0x107 \
+  QUIC_DEADLINE_SECONDS=20 "$c0431_client" 127.0.0.1 "$port_m36_udp" /hello.txt)
+printf '%s\n' "$c0431_flood" | grep -qE '^closed: app 0x107$'
+
+# (k) The listener is still healthy after all of the above.
+"$c0431_client" 127.0.0.1 "$port_m36_udp" /healthz | grep -qE '^status: 200$'
+
+# M-6(1) proxy_invalid -> 400 across H1/H2/H3 + M-6(3) H2 second cookie affinity.
+python3 - "$port_m36_tls" "$port_m36_udp" "$project_dir/build/quic-handshake-check" "$m36_hits_file" <<'PY'
+import os, socket, ssl, struct, subprocess, sys
+
+tls_port = int(sys.argv[1])
+udp_port = int(sys.argv[2])
+h3_client = sys.argv[3]
+hits_file = sys.argv[4]
+
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+STATIC_STATUS = {8: 200, 9: 204, 10: 206, 11: 304, 12: 400, 13: 404, 14: 500}
+STATIC_NAMES = {
+    8: b":status", 9: b":status", 10: b":status", 11: b":status",
+    12: b":status", 13: b":status", 14: b":status",
+    55: b"set-cookie",
+}
+
+def hpack_int(n, prefix_bits=7):
+    mask = (1 << prefix_bits) - 1
+    if n < mask:
+        return bytes([n])
+    out = [mask]
+    n -= mask
+    while n >= 128:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+def hpack_literal(name, value):
+    nb, vb = name.encode("latin1"), value.encode("latin1")
+    return b"\x00" + hpack_int(len(nb)) + nb + hpack_int(len(vb)) + vb
+
+def h2_frame(ftype, flags, sid, payload):
+    return struct.pack("!I", len(payload))[1:] + struct.pack("!BBI", ftype, flags, sid) + payload
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        c = sock.recv(n - len(buf))
+        if not c:
+            raise EOFError("unexpected EOF")
+        buf += c
+    return buf
+
+def read_h2_frame(sock):
+    hdr = recv_exact(sock, 9)
+    length = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+    ftype, flags, sid = struct.unpack("!BBI", hdr[3:9])
+    payload = recv_exact(sock, length) if length else b""
+    return ftype, flags, sid & 0x7FFFFFFF, payload
+
+def decode_hpack_int(block, i, prefix_bits=7):
+    mask = (1 << prefix_bits) - 1
+    val = block[i] & mask
+    i += 1
+    if val < mask:
+        return val, i
+    shift = 0
+    while True:
+        b = block[i]; i += 1
+        val += (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, i
+        shift += 7
+
+# Minimal Huffman table not needed because nghttp2 sends literal or static
+# for :status and we also handle Huffman-coded strings by checking bit 7.
+def decode_hpack_headers(block):
+    status = None
+    headers = []
+    i = 0
+    while i < len(block):
+        b = block[i]
+        if b & 0x80:
+            idx, i = decode_hpack_int(block, i, 7)
+            if idx in STATIC_STATUS:
+                status = STATIC_STATUS[idx]
+        elif (b & 0xC0) == 0x40 or (b & 0xF0) in (0x00, 0x10):
+            prefix = 6 if (b & 0xC0) == 0x40 else 4
+            idx, i = decode_hpack_int(block, i, prefix)
+            if idx == 0:
+                nh = (block[i] & 0x80) != 0
+                nlen, i = decode_hpack_int(block, i, 7)
+                name = block[i:i+nlen]; i += nlen
+                if nh: name = b""
+            else:
+                name = STATIC_NAMES.get(idx, b"")
+            vh = (block[i] & 0x80) != 0
+            vlen, i = decode_hpack_int(block, i, 7)
+            val = block[i:i+vlen]; i += vlen
+            if name == b":status" and not vh:
+                status = int(val.decode("ascii"))
+            elif name == b"set-cookie":
+                headers.append(("set-cookie", val, vh))
+        elif (b & 0xE0) == 0x20:
+            _, i = decode_hpack_int(block, i, 5)
+        else:
+            break
+    return status, headers
+
+def send_h2(req_headers):
+    ctx = ssl._create_unverified_context()
+    ctx.set_alpn_protocols(["h2"])
+    raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
+    sock = ctx.wrap_socket(raw, server_hostname="localhost")
+    try:
+        sock.sendall(
+            PREFACE
+            + h2_frame(4, 0, 0, b"")
+            + h2_frame(1, 0x05, 1, b"".join(hpack_literal(k, v) for k, v in req_headers))
+        )
+        status = None
+        resp_headers = []
+        body = bytearray()
+        while True:
+            ftype, flags, sid, payload = read_h2_frame(sock)
+            if ftype == 4 and not (flags & 1):
+                sock.sendall(h2_frame(4, 1, 0, b""))
+            elif ftype == 1 and sid == 1:
+                status, resp_headers = decode_hpack_headers(payload)
+                if flags & 1:
+                    return status, resp_headers, body.decode("latin1")
+            elif ftype == 0 and sid == 1:
+                body.extend(payload)
+                if flags & 1:
+                    return status, resp_headers, body.decode("latin1")
+            elif ftype == 3 and sid == 1:
+                err = struct.unpack("!I", payload[:4])[0]
+                return ("rst", err), [], ""
+    finally:
+        sock.close()
+
+def send_h1(raw_req):
+    ctx = ssl._create_unverified_context()
+    ctx.set_alpn_protocols(["http/1.1"])
+    raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
+    sock = ctx.wrap_socket(raw, server_hostname="localhost")
+    try:
+        sock.sendall(raw_req)
+        chunks = []
+        while True:
+            c = sock.recv(4096)
+            if not c:
+                break
+            chunks.append(c)
+        resp = b"".join(chunks).decode("latin1")
+        head, _, body = resp.partition("\r\n\r\n")
+        return int(head.splitlines()[0].split(" ")[1]), head, body
+    finally:
+        sock.close()
+
+def send_h3(path, extra_env=None, auth=None):
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    args = [h3_client, "127.0.0.1", str(udp_port), path]
+    if auth is not None:
+        args += ["-", "-", "-", "-", auth]
+    res = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10, check=True)
+    for ln in res.stdout.splitlines():
+        if ln.startswith("status: "):
+            return int(ln.split(": ", 1)[1])
+    raise AssertionError(f"no status in {res.stdout!r}")
+
+# --- M-6(1): proxy_invalid unified to 400 across H1, H2, H3 ---
+with open(hits_file) as f:
+    hits_before = len(f.readlines())
+
+# Duplicate Authorization on H1 / H2 / H3
+st_h1_auth, _, _ = send_h1(
+    b"GET /m36-api/dup-auth HTTP/1.1\r\nHost: m36.test\r\n"
+    b"Authorization: Bearer a\r\nAuthorization: Bearer b\r\nConnection: close\r\n\r\n"
+)
+assert st_h1_auth == 400, f"H1 dup Authorization expected 400, got {st_h1_auth}"
+
+st_h2_auth, _, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "m36.test"), (":path", "/m36-api/dup-auth"),
+    ("authorization", "Bearer a"), ("authorization", "Bearer b"),
+])
+assert st_h2_auth == 400, f"H2 dup Authorization expected 400, got {st_h2_auth}"
+
+st_h3_auth = send_h3("/m36-api/dup-auth", extra_env={"QUIC_DUP_AUTH": "1"}, auth="Bearer a")
+assert st_h3_auth == 400, f"H3 dup Authorization expected 400, got {st_h3_auth}"
+
+# Duplicate Content-Type on H1 / H2 / H3
+st_h1_ct, _, _ = send_h1(
+    b"GET /m36-api/dup-ct HTTP/1.1\r\nHost: m36.test\r\n"
+    b"Content-Type: text/plain\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+)
+assert st_h1_ct == 400, f"H1 dup Content-Type expected 400, got {st_h1_ct}"
+
+st_h2_ct, _, _ = send_h2([
+    (":method", "GET"), (":scheme", "https"),
+    (":authority", "m36.test"), (":path", "/m36-api/dup-ct"),
+    ("content-type", "text/plain"), ("content-type", "application/json"),
+])
+assert st_h2_ct == 400, f"H2 dup Content-Type expected 400, got {st_h2_ct}"
+
+st_h3_ct = send_h3("/m36-api/dup-ct", extra_env={"QUIC_DUP_CONTENT_TYPE": "1"})
+assert st_h3_ct == 400, f"H3 dup Content-Type expected 400, got {st_h3_ct}"
+
+# None of the proxy_invalid requests may touch an upstream or bump 5xx!
+with open(hits_file) as f:
+    hits_after = len(f.readlines())
+assert hits_after == hits_before, f"proxy_invalid touched upstream: {hits_before} -> {hits_after}"
+st_m, _, metrics_body = send_h1(b"GET /metrics HTTP/1.1\r\nHost: m36.test\r\nConnection: close\r\n\r\n")
+assert st_m == 200 and "magnus_responses_5xx_total 0\n" in metrics_body, metrics_body
+
+# --- M-6(3): H2 MAGNUS_AFFINITY in a second `cookie` header ---
+# Obtain a valid pin for up1 via H1 Set-Cookie (round-robin picks up0 then up1).
+pin_up1 = None
+for _ in range(4):
+    st, hdrs, body = send_h1(b"GET /m36-api/seed HTTP/1.1\r\nHost: m36.test\r\nConnection: close\r\n\r\n")
+    assert st == 200, (st, body)
+    if "backend=up1" in body:
+        for ln in hdrs.splitlines():
+            if ln.lower().startswith("set-cookie:") and "MAGNUS_AFFINITY=" in ln:
+                pin_up1 = ln.split("MAGNUS_AFFINITY=", 1)[1].split(";", 1)[0].strip()
+                break
+        if pin_up1:
+            break
+assert pin_up1 is not None, "failed to obtain up1 MAGNUS_AFFINITY pin"
+
+# Send 6 H2 requests carrying two separate `cookie` headers where the second
+# holds MAGNUS_AFFINITY=<pin_up1>. Every request must pin to up1 and emit no
+# replacement Set-Cookie header.
+for i in range(6):
+    st, rhdrs, body = send_h2([
+        (":method", "GET"), (":scheme", "https"),
+        (":authority", "m36.test"), (":path", f"/m36-api/pin-{i}"),
+        ("cookie", "other=first; pad=12345"),
+        ("cookie", f"MAGNUS_AFFINITY={pin_up1}"),
+    ])
+    assert st == 200, (i, st, body)
+    assert body.strip() == "backend=up1", f"H2 2nd-cookie affinity missed on req {i}: {body!r}"
+    assert not any(k == "set-cookie" for k, _, _ in rhdrs), f"unexpected Set-Cookie on sticky H2 req {i}: {rhdrs}"
+PY
+
+kill -TERM "$server_pid" "$backend_pid"
+wait "$server_pid"
+wait "$backend_pid" 2>/dev/null || true
+server_pid=
+backend_pid=
+
+# --- M-6(2): H1 parse-stage 400/414/505/413/431 rate-limit & access-log tail ---
+m36_rl_log="$web_root/m36-rl.log"
+: > "$m36_rl_log"
+"$binary" --port "$port_m36_rl" --root "$m36_root" \
+  --rate-limit 5 --access-log on 2>"$m36_rl_log" &
+server_pid=$!
+
+for _ in $(seq 1 40); do
+  curl --silent --output /dev/null "http://127.0.0.1:$port_m36_rl/healthz" && break
+  sleep 0.05
+done
+
+python3 - "$port_m36_rl" <<'PY'
+import socket, sys, time
+
+port = int(sys.argv[1])
+
+def raw_h1(payload):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        s.sendall(payload)
+        chunks = []
+        while True:
+            c = s.recv(4096)
+            if not c:
+                break
+            chunks.append(c)
+        resp = b"".join(chunks).decode("latin1")
+        head = resp.split("\r\n\r\n", 1)[0]
+        status = int(head.splitlines()[0].split(" ")[1])
+        req_id = ""
+        for ln in head.splitlines()[1:]:
+            if ln.lower().startswith("x-magnus-request-id:"):
+                req_id = ln.split(":", 1)[1].strip()
+        return status, req_id
+    finally:
+        s.close()
+
+# Align to the first half of a wall-clock second so all 7 requests land in one
+# rate-limit window (magnus_rate_allow_client uses time(NULL)).
+now = time.time()
+if now - int(now) > 0.6:
+    time.sleep(1.05 - (now - int(now)))
+
+# 1. 400 parse error
+st, rid = raw_h1(b"BAD\r\n\r\n")
+assert st == 400 and len(rid) == 32, (st, rid)
+# 2. 414 URI Too Long
+st, rid = raw_h1(b"GET /" + b"a" * 300 + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+assert st == 414 and len(rid) == 32, (st, rid)
+# 3. 505 HTTP Version Not Supported
+st, rid = raw_h1(b"GET / HTTP/2.0\r\nHost: x\r\n\r\n")
+assert st == 505 and len(rid) == 32, (st, rid)
+# 4. 413 Payload Too Large (>default 1 MiB max_body)
+st, rid = raw_h1(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")
+assert st == 413 and len(rid) == 32, (st, rid)
+# 5. 431 Header Fields Too Large (>48 headers)
+hdrs = "".join(f"X-F-{i}: v\r\n" for i in range(60)).encode("ascii")
+st, rid = raw_h1(b"GET / HTTP/1.1\r\nHost: x\r\n" + hdrs + b"\r\n")
+assert st == 431 and len(rid) == 32, (st, rid)
+
+# Bucket of 5 is now exhausted: subsequent parse-stage 400 and 413 must 429.
+st, rid = raw_h1(b"BAD\r\n\r\n")
+assert st == 429 and len(rid) == 32, f"expected 429 for 6th req (400), got {st}"
+st, rid = raw_h1(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")
+assert st == 429 and len(rid) == 32, f"expected 429 for 7th req (413), got {st}"
+PY
+
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+
+# Verify every parse-stage rejection and rate-limited 429 emitted an access-log line.
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=- target=- status=400 ' "$m36_rl_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=- target=- status=414 ' "$m36_rl_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=- target=- status=505 ' "$m36_rl_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=POST target=/upload status=413 ' "$m36_rl_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=- target=- status=431 ' "$m36_rl_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=- target=- status=429 ' "$m36_rl_log")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=POST target=/upload status=429 ' "$m36_rl_log")" -eq 1
+
+echo "cycle1231 (M-3+M-6): H3 110-req single-conn credit replenishment + 100/s stream & 50/s reset/stop-sending H3_EXCESSIVE_LOAD close, proxy_invalid 400 parity (H1/H2/H3), H1 parse-stage 400/414/505/413/431 rate-limit+access-log, H2 second-cookie affinity ok"
+echo "cycle0431 (H3 un-FINed GET/HEAD body): 400 at the first non-empty DATA byte and at header-stage content-length>0, request read aborted (STOP_SENDING), 0-byte DATA/content-length:0/POST 405 unchanged, 110-req credit replenishment + 115-req 100/s H3_EXCESSIVE_LOAD intact ok"

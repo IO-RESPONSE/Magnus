@@ -86,3 +86,50 @@ magnus_ws_mask_direction_ok(const magnus_ws_frame_header_t *header,
 {
     return header->masked == from_client;
 }
+
+static bool
+magnus_ws_b64_char(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || c == '+' || c == '/';
+}
+
+bool
+magnus_ws_key_valid(const char *value, size_t length)
+{
+    const char *start;
+    const char *end;
+    unsigned char last;
+
+    if (value == NULL) return false;
+    start = value;
+    end = value + length;
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if ((size_t) (end - start) != 24) return false;
+    if (start[22] != '=' || start[23] != '=') return false;
+    for (size_t i = 0; i < 21; i++) {
+        if (!magnus_ws_b64_char((unsigned char) start[i])) return false;
+    }
+    /* 16 bytes = 128 bits = 21*6 + 2 bits; the 4 trailing padding bits of
+     * the 22nd base64 character must be zero (RFC 4648 section 3.5), which
+     * permits exactly values 0 ('A'), 16 ('Q'), 32 ('g'), and 48 ('w'). */
+    last = (unsigned char) start[21];
+    return last == 'A' || last == 'Q' || last == 'g' || last == 'w';
+}
+
+bool
+magnus_ws_version_valid(const char *value, size_t length)
+{
+    const char *start;
+    const char *end;
+
+    if (value == NULL) return false;
+    start = value;
+    end = value + length;
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    return (size_t) (end - start) == 2 && start[0] == '1' && start[1] == '3';
+}

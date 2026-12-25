@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <stdint.h>
 #include <string.h>
 
 static struct in_addr
@@ -36,6 +37,42 @@ int main(void)
     assert(magnus_rate_allow(&rate, 0));
     assert(!magnus_rate_allow(&rate, 0));
     assert(magnus_rate_allow(&rate, 500));
+
+    /* Cycle0831: `now_ms` must be monotonic, and a backwards reading
+     * must not refill the bucket. The refill subtraction is on uint64_t,
+     * so before this cycle a now_ms *behind* updated_ms wrapped to
+     * ~1.8e19 ms of "elapsed" time and granted a full burst on every
+     * single call -- i.e. a wall-clock NTP step backwards switched
+     * ingress rate limiting off for every client in magnus.c's shared
+     * table at once. src/magnus.c now feeds this a CLOCK_MONOTONIC
+     * second (magnus_steady_seconds()), and magnus_rate_allow() floors
+     * the elapsed term at 0 regardless; this asserts the floor, since
+     * the clock change itself is invisible to any test on a host whose
+     * clock never steps.
+     *
+     * Drained at t = 2 h, then the clock is stepped back one hour:
+     * every call from inside that stepped-back window must stay refused
+     * exactly as if no time had passed, and forward progress must
+     * resume normally -- not as a one-hour catch-up credit -- once the
+     * reading passes 2 h again. */
+    {
+        const uint64_t two_hours_ms = 2ULL * 3600ULL * 1000ULL;
+        const uint64_t one_hour_ms = 3600ULL * 1000ULL;
+        magnus_rate_limit_t stepped;
+        int call;
+        magnus_rate_init(&stepped, 1.0, 2.0, two_hours_ms);
+        assert(magnus_rate_allow(&stepped, two_hours_ms));
+        assert(magnus_rate_allow(&stepped, two_hours_ms));
+        assert(!magnus_rate_allow(&stepped, two_hours_ms));
+        for (call = 0; call < 8; call++)
+            assert(!magnus_rate_allow(&stepped, two_hours_ms - one_hour_ms));
+        /* and the bucket is still intact afterwards: one token per
+         * second at rate 1.0, so 1000 ms past the last *forward*
+         * reading grants exactly one request and no more -- the
+         * stepped-back hour must not have been banked. */
+        assert(magnus_rate_allow(&stepped, two_hours_ms + 1000));
+        assert(!magnus_rate_allow(&stepped, two_hours_ms + 1000));
+    }
 
     /* sticky selection: an in-range, available preferred index is returned
      * directly and does not disturb the round-robin weight ledger. */

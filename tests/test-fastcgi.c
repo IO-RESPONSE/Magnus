@@ -348,6 +348,50 @@ main(void)
         }
     }
 
+    /* Cycle 2310 cross-review hardening: control/non-token chars in header
+     * names (e.g. Transfer-Encoding\x0b: chunked bypassing TE stripping),
+     * control bytes in header values, embedded NUL, and malformed Status:. */
+    {
+        char out[1024];
+        unsigned status = 0;
+        const char *bad_hdrs[] = {
+            "Status: 200 OK\r\nTransfer-Encoding\x0b: chunked\r\n",
+            "Status: 200 OK\r\nTransfer-Encoding\x0c: chunked\r\n",
+            "Status: 200 OK\r\nTransfer-Encoding\x7f: chunked\r\n",
+            "Status: 200 OK\r\nX-Ctl: a\x0b" "b\r\n",
+            "Status: +200 OK\r\nContent-Type: text/plain\r\n",
+            "Status: 200abc OK\r\nContent-Type: text/plain\r\n",
+            "Status: 200 OK\x07\r\nContent-Type: text/plain\r\n",
+            /* Duplicate Status: header fails closed (RFC 3875 6.3.3). */
+            "Status: 200 OK\r\nStatus: +500\r\nContent-Type: text/plain\r\n",
+            "Status: 200 OK\r\nStatus: 403 Forbidden\r\nContent-Type: text/plain\r\n",
+            /* Cycle 0631 cross red-team: tab after Status code, interim 1xx
+             * status codes, colon-less garbage lines, and empty field names
+             * must fail closed (-1) on both FastCGI and SCGI. */
+            "Status: 200\tOK\r\nContent-Type: text/plain\r\n",
+            "Status: 100 Continue\r\nContent-Type: text/plain\r\n",
+            "Status: 101 Switching Protocols\r\nContent-Type: text/plain\r\n",
+            "Status: 103 Early Hints\r\nContent-Type: text/plain\r\n",
+            "Status: 200 OK\r\nGarbageNoColon\r\n",
+            "Status: 200 OK\r\n: empty-name\r\n",
+            NULL
+        };
+        for (size_t i = 0; bad_hdrs[i] != NULL; i++) {
+            assert(magnus_fastcgi_translate_headers(bad_hdrs[i],
+                strlen(bad_hdrs[i]), 5, false, NULL, "magnus-fastcgi/0.1",
+                out, sizeof(out), &status) == -1);
+            assert(magnus_fastcgi_translate_headers(bad_hdrs[i],
+                strlen(bad_hdrs[i]), 5, false, NULL, "magnus-scgi/0.1",
+                out, sizeof(out), &status) == -1);
+        }
+        {
+            const char nul_hdr[] = "Status: 200 OK\r\nX-A: ok\0evil\r\n";
+            assert(magnus_fastcgi_translate_headers(nul_hdr,
+                sizeof(nul_hdr) - 1, 5, false, NULL, "magnus-fastcgi/0.1",
+                out, sizeof(out), &status) == -1);
+        }
+    }
+
     printf("test-fastcgi: ok\n");
     return 0;
 }

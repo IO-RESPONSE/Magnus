@@ -30,6 +30,28 @@ magnus_proxy_is_hop_by_hop(const char *name)
  * (cycle1031 M-4). Sets *overflowed to true if a single value or the
  * merged list does not fit in dst_capacity, so callers fail closed
  * rather than truncating away a trailing no-store/private/Vary:*. */
+/* True when a single Cache-Control header field value leaves a quoted-string
+ * open at end-of-line. Checked per field before comma-merging so a second
+ * Cache-Control header (e.g. `private, no-store, ext2="`) can never close an
+ * earlier header's unterminated quote and swallow directives in between. */
+static bool
+magnus_proxy_has_unclosed_quote(const char *value)
+{
+    bool in_quotes = false;
+    for (const char *p = value; *p != '\0'; p++) {
+        if (in_quotes) {
+            if (*p == '\\' && p[1] != '\0') {
+                p++;
+                continue;
+            }
+            if (*p == '"') in_quotes = false;
+        } else if (*p == '"') {
+            in_quotes = true;
+        }
+    }
+    return in_quotes;
+}
+
 static void
 magnus_proxy_merge_header(char *dst, size_t dst_capacity, const char *value,
                           bool *overflowed)
@@ -71,32 +93,51 @@ magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
                                size_t reason_capacity)
 {
     char *space;
-    char *end;
-    unsigned long code;
+    char *reason_start;
+    unsigned code;
 
     /* Cycle 2040, vulnerability 1-3 (the "additional observation" on
-     * this same function): without an "HTTP/<digit>" prefix check, any
-     * non-HTTP service whose first line happened to contain a space
-     * followed by three digits -- an SSRF target speaking SMTP, Redis,
-     * or anything else -- was promoted to a well-formed HTTP/1.1
-     * response and relayed to the client. The version itself is not
-     * otherwise interpreted (this relay always speaks HTTP/1.1
-     * downstream, as the status line written below shows), only
-     * required to be present. */
+     * this same function): without an "HTTP/<digit>.<digit> " prefix
+     * check (RFC 9112 2.3), any non-HTTP service whose first line
+     * happened to contain a space followed by three digits -- an SSRF
+     * target speaking SMTP, Redis, or anything else -- was promoted to
+     * a well-formed HTTP/1.1 response and relayed to the client.
+     * Requiring exact "HTTP/" DIGIT "." DIGIT SP also prevents C0/DEL
+     * control bytes or arbitrary junk in the version token (e.g.
+     * "HTTP/1\x01 200 OK") from being laundered into HTTP/1.1. Require
+     * strictly 3 ASCII digits for the status code (rejecting signed/
+     * wrapping/leading-space/trailing-junk tokens like "+200",
+     * "-18446744073709551416", "200abc") and reject C0/DEL control
+     * bytes in the reason phrase. */
     if (strncmp(line, "HTTP/", 5) != 0) return false;
-    if (!isdigit((unsigned char) line[5])) return false;
+    if (line[5] < '0' || line[5] > '9'
+        || line[6] != '.'
+        || line[7] < '0' || line[7] > '9'
+        || line[8] != ' ')
+        return false;
 
-    space = strchr(line + 5, ' ');
-    if (space == NULL) return false;
-    space++;
-    code = strtoul(space, &end, 10);
-    if (end == space || code < 100 || code > 599) return false;
-    while (*end == ' ') end++;
+    space = line + 9;
+    if (space[0] < '0' || space[0] > '9'
+        || space[1] < '0' || space[1] > '9'
+        || space[2] < '0' || space[2] > '9')
+        return false;
+    if (space[3] != '\0' && space[3] != ' ') return false;
+    code = (unsigned) ((space[0] - '0') * 100
+                       + (space[1] - '0') * 10
+                       + (space[2] - '0'));
+    if (code < 100 || code > 599) return false;
+
+    reason_start = space + 3;
+    while (*reason_start == ' ') reason_start++;
+    for (const char *scan = reason_start; *scan != '\0'; scan++) {
+        unsigned char c = (unsigned char) *scan;
+        if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
+    }
     if (reason_capacity > 0) {
-        strncpy(reason, end, reason_capacity - 1);
+        strncpy(reason, reason_start, reason_capacity - 1);
         reason[reason_capacity - 1] = '\0';
     }
-    *status = (unsigned) code;
+    *status = code;
     return true;
 }
 
@@ -184,19 +225,33 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
 
     for (line = magnus_http_header_lines_next(&lines); line != NULL;
          line = magnus_http_header_lines_next(&lines)) {
-        char *colon = strchr(line, ':');
+        char *colon;
         char name[64];
         size_t name_length;
         char *value;
 
-        if (colon == NULL) continue;
+        if (line[0] == '\0') continue;
+        colon = strchr(line, ':');
+        if (colon == NULL) return -1;
         name_length = (size_t) (colon - line);
-        if (name_length == 0 || name_length >= sizeof(name)) continue;
+        if (name_length == 0 || name_length >= sizeof(name)) return -1;
         memcpy(name, line, name_length);
         name[name_length] = '\0';
+        /* RFC 9110 5.1 / 5.5: reject whitespace or non-token bytes in header
+         * field names (prevents "Transfer-Encoding : chunked" bypassing
+         * hop-by-hop stripping, matching magnus_fastcgi/magnus_uwsgi) and
+         * C0/DEL control bytes inside header values. */
+        for (size_t i = 0; i < name_length; i++) {
+            if (!magnus_http_token_char((unsigned char) name[i]))
+                return -1;
+        }
 
         value = colon + 1;
         while (*value == ' ' || *value == '\t') value++;
+        for (const char *scan = value; *scan != '\0'; scan++) {
+            unsigned char c = (unsigned char) *scan;
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
+        }
 
         /* Inspect Connection/Content-Length/Transfer-Encoding for framing
          * purposes even though (being hop-by-hop) none of them get
@@ -234,8 +289,12 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
              * would also receive it from. */
             has_set_cookie = true;
         } else if (strcasecmp(name, "cache-control") == 0) {
-            magnus_proxy_merge_header(cache_control, sizeof(cache_control),
-                                      value, &cache_control_overflow);
+            if (magnus_proxy_has_unclosed_quote(value)) {
+                cache_control_overflow = true;
+            } else {
+                magnus_proxy_merge_header(cache_control, sizeof(cache_control),
+                                          value, &cache_control_overflow);
+            }
         } else if (strcasecmp(name, "expires") == 0) {
             strncpy(expires, value, sizeof(expires) - 1);
             expires[sizeof(expires) - 1] = '\0';

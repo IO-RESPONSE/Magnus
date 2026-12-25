@@ -407,5 +407,81 @@ main(void)
         assert(!magnus_route_matches(&route, &request, ip));
     }
 
+    /* --- Cycle 2031 pentest hardening: host= without port matches Host
+     * carrying :port or a single trailing DNS root dot --- */
+    {
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        assert(magnus_route_parse("host=admin.internal; action=deny", &route,
+                                  error, sizeof(error)));
+        strcpy(request.host, "admin.internal:80");
+        assert(magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "ADMIN.INTERNAL:8443");
+        assert(magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "admin.internal.");
+        assert(magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "other.internal:80");
+        assert(!magnus_route_matches(&route, &request, ip));
+
+        /* Explicit port in route still requires that exact port. */
+        assert(magnus_route_parse("host=admin.internal:8443; action=deny",
+                                  &route, error, sizeof(error)));
+        strcpy(request.host, "admin.internal:8443");
+        assert(magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "admin.internal:80");
+        assert(!magnus_route_matches(&route, &request, ip));
+    }
+
+    /* --- Cycle 2310 cross-review hardening: CIDR negative-wrap/signed/
+     * space prefixes and malformed bracketed IPv6 host patterns --- */
+    {
+        struct in_addr net;
+        unsigned prefix;
+        assert(!magnus_route_parse_cidr("10.0.0.0/-18446744073709551608",
+                                        &net, &prefix));
+        assert(!magnus_route_parse_cidr("10.0.0.0/-0", &net, &prefix));
+        assert(!magnus_route_parse_cidr("10.0.0.0/+8", &net, &prefix));
+        assert(!magnus_route_parse_cidr("10.0.0.0/ 8", &net, &prefix));
+        assert(!magnus_route_parse_cidr("10.0.0.0/0x8", &net, &prefix));
+        assert(magnus_route_parse_cidr("10.0.0.0/8", &net, &prefix));
+        assert(prefix == 8);
+
+        /* Malformed bracketed IPv6 patterns must never silently ignore
+         * trailing junk after ']' or match an unclosed '['. */
+        memset(&request, 0, sizeof(request));
+        strcpy(request.method, "GET");
+        strcpy(request.target, "/");
+        strcpy(request.host, "[2001:db8::1]");
+        assert(magnus_route_parse("host=[2001:db8::1]garbage; action=deny",
+                                  &route, error, sizeof(error)));
+        assert(!magnus_route_matches(&route, &request, ip));
+
+        assert(magnus_route_parse("host=[2001:db8::1; action=deny",
+                                  &route, error, sizeof(error)));
+        assert(!magnus_route_matches(&route, &request, ip));
+
+        /* Cycle 2320 red-team: IPv4-mapped IPv6 canonical equivalence,
+         * port-qualified IPv6 leading-zero normalization, and rejection of
+         * trailing dot/empty-port IPv6 authority suffixes. */
+        assert(magnus_route_parse("host=[::ffff:127.0.0.1]; action=deny",
+                                  &route, error, sizeof(error)));
+        strcpy(request.host, "[::ffff:7f00:1]");
+        assert(magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "[0:0:0:0:0:ffff:127.0.0.1]:8080");
+        assert(magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "[::ffff:127.0.0.1].");
+        assert(!magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "[::ffff:127.0.0.1]:");
+        assert(!magnus_route_matches(&route, &request, ip));
+
+        assert(magnus_route_parse("host=[2001:db8::1]:8080; action=deny",
+                                  &route, error, sizeof(error)));
+        strcpy(request.host, "[2001:0db8::0001]:08080");
+        assert(magnus_route_matches(&route, &request, ip));
+        strcpy(request.host, "[2001:0db8::0001]:9090");
+        assert(!magnus_route_matches(&route, &request, ip));
+    }
+
     return 0;
 }

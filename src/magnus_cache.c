@@ -112,6 +112,9 @@ magnus_cache_hash(const char *host, const char *target)
 static void
 magnus_cache_lru_unlink(magnus_cache_entry_t *entry)
 {
+    if (entry->lru_prev == NULL && entry->lru_next == NULL
+        && magnus_cache_lru_head != entry)
+        return;
     if (entry->lru_prev != NULL) entry->lru_prev->lru_next = entry->lru_next;
     else magnus_cache_lru_head = entry->lru_next;
     if (entry->lru_next != NULL) entry->lru_next->lru_prev = entry->lru_prev;
@@ -410,20 +413,38 @@ magnus_cache_store_normalized(const char *host, const char *target,
     char *body_copy = NULL;
     size_t total_bytes;
 
+    size_t effective_entry_limit;
+
     if (host == NULL || target == NULL || freshness == NULL
         || !freshness->cacheable)
+        return;
+    if ((headers_block == NULL && headers_block_length > 0)
+        || (body == NULL && body_length > 0))
         return;
     if (strlen(host) >= sizeof(entry->host)
         || strlen(target) >= sizeof(entry->target))
         return;
 
+    effective_entry_limit = magnus_cache_max_entry_bytes < magnus_cache_max_bytes
+        ? magnus_cache_max_entry_bytes : magnus_cache_max_bytes;
+    if (body_length > effective_entry_limit) return;
+
     headers_copy = magnus_cache_strip_content_length(headers_block,
         headers_block_length, &headers_copy_length);
     if (headers_copy == NULL) return;
-    total_bytes = headers_copy_length + body_length;
-    if (total_bytes > magnus_cache_max_entry_bytes) {
+    if (headers_copy_length > effective_entry_limit - body_length) {
         free(headers_copy);
         return;
+    }
+    total_bytes = headers_copy_length + body_length;
+
+    if (body_length > 0) {
+        body_copy = malloc(body_length);
+        if (body_copy == NULL) {
+            free(headers_copy);
+            return;
+        }
+        memcpy(body_copy, body, body_length);
     }
 
     hash = magnus_cache_hash(host, target);
@@ -437,7 +458,14 @@ magnus_cache_store_normalized(const char *host, const char *target,
         free(entry->body);
         entry->headers = NULL;
         entry->body = NULL;
+        entry->headers_length = 0;
+        entry->body_length = 0;
         magnus_cache_lru_unlink(entry);
+        while (magnus_cache_used_entries > magnus_cache_max_entries
+               || magnus_cache_used_bytes + total_bytes
+                  > magnus_cache_max_bytes) {
+            if (!magnus_cache_evict_lru()) break;
+        }
     } else {
         while (magnus_cache_used_entries >= magnus_cache_max_entries
                || magnus_cache_used_bytes + total_bytes > magnus_cache_max_bytes) {
@@ -450,6 +478,7 @@ magnus_cache_store_normalized(const char *host, const char *target,
                                   * (should not happen -- used_entries is
                                   * kept in lockstep with in_use slots --
                                   * declined defensively) */
+            free(body_copy);
             return;
         }
         entry->in_use = true;
@@ -458,16 +487,6 @@ magnus_cache_store_normalized(const char *host, const char *target,
         strcpy(entry->target, target);
         magnus_cache_used_entries++;
         magnus_cache_hash_insert(entry);
-    }
-
-    if (body_length > 0) {
-        body_copy = malloc(body_length);
-        if (body_copy == NULL) {
-            free(headers_copy);
-            magnus_cache_release(entry);
-            return;
-        }
-        memcpy(body_copy, body, body_length);
     }
 
     entry->status = status;
@@ -566,32 +585,127 @@ magnus_cache_control_token_is(const char *cursor, size_t remaining,
     return next == ',' || next == '=' || next == ' ' || next == '\t';
 }
 
-/* Parses a Cache-Control header value's comma-separated directives,
- * looking only for the handful this codebase's cacheability decision
- * actually needs (no-store/no-cache/private/max-age) -- unrecognized
- * directives (public, must-revalidate, s-maxage, immutable, ...) are
- * silently skipped, not rejected: RFC 7234 requires ignoring directives a
- * cache does not understand, not treating them as errors. */
+/* Strict RFC 9111 1.2.2 delta-seconds parser (1*DIGIT, optionally wrapped
+ * in double quotes per RFC 9111 5.2.1). Rejects leading whitespace, signs
+ * ('+' or '-'), empty values, and trailing non-digit characters (e.g.
+ * "60abc"). Saturates pure-digit overflow at UINT64_MAX. */
+static bool
+magnus_cache_parse_delta_seconds(const char *value, size_t length,
+                                 uint64_t *out)
+{
+    uint64_t acc = 0;
+
+    while (length > 0 && (value[length - 1] == ' '
+                          || value[length - 1] == '\t'))
+        length--;
+    if (length >= 2 && value[0] == '"' && value[length - 1] == '"') {
+        value++;
+        length -= 2;
+    }
+    if (length == 0) return false;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) value[i];
+        uint64_t digit;
+        if (c < '0' || c > '9') return false;
+        digit = (uint64_t) (c - '0');
+        if (acc > (UINT64_MAX - digit) / 10) acc = UINT64_MAX;
+        else acc = acc * 10 + digit;
+    }
+    *out = acc;
+    return true;
+}
+
+/* Parses a Cache-Control header value's comma-separated directives
+ * (respecting quoted-string values so a comma inside `ext="a, max-age=60"`
+ * never fabricates a directive). Tracks `no-store`, `no-cache`, `private`,
+ * `s-maxage` (shared-cache override per RFC 9111 5.2.2.10), and `max-age`.
+ * Unrecognized directives (public, must-revalidate, stale-while-revalidate,
+ * immutable, ...) are silently skipped; malformed `max-age=`/`s-maxage=`
+ * values latch an invalid flag so the caller fails closed rather than
+ * falling back to a longer lifetime. */
 static void
 magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
-                           bool *private_flag, bool *has_max_age,
-                           long *max_age_seconds)
+                           bool *private_flag, bool *has_s_maxage,
+                           uint64_t *s_maxage_seconds, bool *invalid_s_maxage,
+                           bool *has_max_age, uint64_t *max_age_seconds,
+                           bool *invalid_max_age)
 {
     const char *cursor = value;
     *no_store = false;
     *no_cache = false;
     *private_flag = false;
+    *has_s_maxage = false;
+    *s_maxage_seconds = 0;
+    *invalid_s_maxage = false;
     *has_max_age = false;
     *max_age_seconds = 0;
+    *invalid_max_age = false;
     if (value == NULL) return;
 
     while (*cursor != '\0') {
-        size_t remaining;
-        const char *comma;
+        size_t remaining = 0;
+        bool in_quotes = false;
+        bool saw_eq = false;
+        bool saw_quoted = false;
+        bool quote_closed = false;
         while (*cursor == ' ' || *cursor == '\t' || *cursor == ',') cursor++;
         if (*cursor == '\0') break;
-        comma = strchr(cursor, ',');
-        remaining = comma != NULL ? (size_t) (comma - cursor) : strlen(cursor);
+        while (cursor[remaining] != '\0') {
+            char c = cursor[remaining];
+            if (in_quotes) {
+                if (c == '\\' && cursor[remaining + 1] != '\0') {
+                    remaining += 2;
+                    continue;
+                }
+                if (c == '"') {
+                    in_quotes = false;
+                    quote_closed = true;
+                }
+            } else {
+                if (c == ',') break;
+                if (quote_closed) {
+                    /* RFC 9110 5.6.4 / RFC 9111 5.2: after a quoted-string
+                     * parameter closes, only OWS may precede ',' or end of
+                     * field. Non-OWS trailing text (e.g. `ext="a, no-store,
+                     * b="c` where two malformed quotes cancel out) fails
+                     * closed rather than swallowing directives. */
+                    if (c != ' ' && c != '\t') {
+                        *no_store = true;
+                        return;
+                    }
+                } else if (c == '=') {
+                    /* RFC 9111 5.2 / RFC 9110 5.6.2: a directive contains at
+                     * most one '=' outside quotes; a second '=' (such as
+                     * `ext=a="b, no-store"` or `ext=="b, private"`) is
+                     * malformed and must fail closed rather than entering
+                     * quoted-string mode and swallowing trailing directives. */
+                    if (saw_eq) {
+                        *no_store = true;
+                        return;
+                    }
+                    saw_eq = true;
+                } else if (c == '"') {
+                    /* A quoted-string may only open immediately after '='
+                     * and at most once per directive. */
+                    if (!saw_eq || saw_quoted
+                        || remaining == 0 || cursor[remaining - 1] != '=') {
+                        *no_store = true;
+                        return;
+                    }
+                    in_quotes = true;
+                    saw_quoted = true;
+                }
+            }
+            remaining++;
+        }
+        /* RFC 9110 5.6.4: an unterminated quoted-string in Cache-Control
+         * (including one spanning a comma-merged second Cache-Control
+         * header field) would swallow trailing no-store/private/s-maxage=0
+         * directives if ignored. Fail closed instead. */
+        if (in_quotes) {
+            *no_store = true;
+            return;
+        }
 
         if (magnus_cache_control_token_is(cursor, remaining, "no-store")) {
             *no_store = true;
@@ -599,13 +713,29 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
             *no_cache = true;
         } else if (magnus_cache_control_token_is(cursor, remaining, "private")) {
             *private_flag = true;
-        } else if (remaining > 8 && strncasecmp(cursor, "max-age=", 8) == 0) {
-            char *end;
-            long parsed = strtol(cursor + 8, &end, 10);
-            if (end != cursor + 8) {
+        } else if (magnus_cache_control_token_is(cursor, remaining,
+                                                 "s-maxage")) {
+            uint64_t parsed;
+            if (remaining >= 9 && cursor[8] == '='
+                && magnus_cache_parse_delta_seconds(cursor + 9, remaining - 9,
+                                                    &parsed)) {
+                if (!*has_s_maxage || parsed < *s_maxage_seconds)
+                    *s_maxage_seconds = parsed;
+                *has_s_maxage = true;
+            } else {
+                *invalid_s_maxage = true;
+            }
+        } else if (magnus_cache_control_token_is(cursor, remaining,
+                                                 "max-age")) {
+            uint64_t parsed;
+            if (remaining >= 8 && cursor[7] == '='
+                && magnus_cache_parse_delta_seconds(cursor + 8, remaining - 8,
+                                                    &parsed)) {
                 if (!*has_max_age || parsed < *max_age_seconds)
                     *max_age_seconds = parsed;
                 *has_max_age = true;
+            } else {
+                *invalid_max_age = true;
             }
         }
         cursor += remaining;
@@ -684,8 +814,11 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
                                const char *vary, bool has_set_cookie,
                                uint64_t now_ms, magnus_cache_freshness_t *out)
 {
-    bool no_store, no_cache, private_flag, has_max_age;
-    long max_age_seconds;
+    bool no_store, no_cache, private_flag;
+    bool has_s_maxage, invalid_s_maxage;
+    bool has_max_age, invalid_max_age;
+    uint64_t s_maxage_seconds;
+    uint64_t max_age_seconds;
 
     out->cacheable = false;
     out->expires_at_ms = 0;
@@ -694,13 +827,21 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
     if (!magnus_cache_vary_ok(vary)) return;
 
     magnus_cache_parse_control(cache_control, &no_store, &no_cache,
-                               &private_flag, &has_max_age, &max_age_seconds);
+                               &private_flag, &has_s_maxage,
+                               &s_maxage_seconds, &invalid_s_maxage,
+                               &has_max_age, &max_age_seconds,
+                               &invalid_max_age);
     if (no_store || private_flag) return;
+    if (invalid_s_maxage || (!has_s_maxage && invalid_max_age)) return;
 
-    if (has_max_age) {
-        long clamped = max_age_seconds < 0 ? 0 : max_age_seconds;
+    if (has_s_maxage || has_max_age) {
+        /* RFC 9111 5.2.2.10: for a shared cache, s-maxage overrides both
+         * max-age and Expires. */
+        uint64_t clamped = has_s_maxage ? s_maxage_seconds : max_age_seconds;
+        uint64_t max_seconds = (UINT64_MAX - now_ms) / 1000;
         out->cacheable = true;
-        out->expires_at_ms = now_ms + (uint64_t) clamped * 1000;
+        out->expires_at_ms = clamped >= max_seconds
+            ? UINT64_MAX : now_ms + clamped * 1000;
     } else if (expires != NULL && expires[0] != '\0') {
         time_t when;
         if (!magnus_cache_parse_http_date(expires, &when)) return;
@@ -713,15 +854,28 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
              * into "how far from wall-clock now" and that same delta is
              * then applied to the monotonic `now_ms` this call already
              * received, landing on the monotonic-timeline equivalent
-             * deadline. A negative delta (Expires already in the past --
-             * a common "never cache this" idiom some origins use
-             * deliberately) is preserved as-is, correctly producing an
-             * already-expired entry rather than a wildly wrong one. */
-            int64_t expires_wall_ms = (int64_t) when * 1000;
-            int64_t now_wall_ms = (int64_t) magnus_cache_wall_now_ms();
-            int64_t delta_ms = expires_wall_ms - now_wall_ms;
+             * deadline. Clamp past deadlines at 0 (never underflow
+             * uint64_t into the far future when -delta_ms > now_ms, e.g.
+             * Expires in 1970/1994 on a freshly booted host) and saturate
+             * far-future deadlines at UINT64_MAX. */
             out->cacheable = true;
-            out->expires_at_ms = (uint64_t) ((int64_t) now_ms + delta_ms);
+            if (when <= 0) {
+                out->expires_at_ms = 0;
+            } else if ((uint64_t) when > UINT64_MAX / 1000) {
+                out->expires_at_ms = UINT64_MAX;
+            } else {
+                uint64_t expires_wall_ms = (uint64_t) when * 1000;
+                uint64_t now_wall_ms = magnus_cache_wall_now_ms();
+                if (expires_wall_ms <= now_wall_ms) {
+                    uint64_t past_ms = now_wall_ms - expires_wall_ms;
+                    out->expires_at_ms = past_ms >= now_ms
+                        ? 0 : now_ms - past_ms;
+                } else {
+                    uint64_t future_ms = expires_wall_ms - now_wall_ms;
+                    out->expires_at_ms = future_ms >= UINT64_MAX - now_ms
+                        ? UINT64_MAX : now_ms + future_ms;
+                }
+            }
         }
     }
     /* else: no explicit freshness signal at all -- this increment

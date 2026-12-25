@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -212,6 +213,114 @@ magnus_realip_resolve_headers(const magnus_http_request_t *request,
     return false;
 }
 
+/* Splits one strictly single-SP-delimited field out of a PROXY v1 body
+ * (no leading SP, no double SP, no trailing SP or extra fields on `last`). */
+static char *
+magnus_proxy_v1_field(char **cursor, bool last)
+{
+    char *start = *cursor;
+    char *scan = start;
+    if (*start == '\0' || *start == ' ') return NULL;
+    while (*scan != '\0' && *scan != ' ') scan++;
+    if (last) {
+        if (*scan != '\0') return NULL;
+        *cursor = scan;
+        return start;
+    }
+    if (*scan != ' ') return NULL;
+    *scan = '\0';
+    *cursor = scan + 1;
+    return start;
+}
+
+/* HAProxy PROXY protocol v1 section 2.1 port rule: decimal 1..65535 with no
+ * sign and no leading zeros. */
+static bool
+magnus_proxy_v1_port(const char *token)
+{
+    unsigned long port = 0;
+    size_t len = strlen(token);
+    if (len == 0 || len > 5 || token[0] == '0') return false;
+    for (size_t i = 0; i < len; i++) {
+        if (token[i] < '0' || token[i] > '9') return false;
+        port = port * 10 + (unsigned long) (token[i] - '0');
+    }
+    return port >= 1 && port <= 65535;
+}
+
+/* Standard Castagnoli CRC-32C (RFC 3720 / HAProxy PROXY protocol v2 section
+ * 2.2.1): reflected polynomial 0x82F63B78, initial ~0, final XOR ~0. Check
+ * value for ASCII "123456789" is 0xE3069283. */
+static uint32_t
+magnus_crc32c_update(uint32_t crc, const unsigned char *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+/* Validates a HAProxy PROXY protocol v2 TLV block (section 2.2).
+ * Each TLV is 1-byte type + 2-byte big-endian length + `length` value bytes.
+ * Enforces exact consumption (no trailing 1..2 truncated header bytes and no
+ * length overflowing the block), validates known fixed/structured TLVs
+ * (at most one PP2_TYPE_CRC32C of exact length 4 whose value offset is
+ * reported back for full-header CRC-32C verification, PP2_TYPE_UNIQUE_ID
+ * <= 128 bytes, and PP2_TYPE_SSL >= 5 bytes for client+verify followed by
+ * one non-recursive level of well-formed sub-TLVs), and skips unknown TLV
+ * types per spec. */
+static bool
+magnus_proxy_v2_validate_tlvs(const unsigned char *tlvs, size_t len,
+                              bool is_ssl_subtlv, bool *has_crc32c,
+                              size_t *crc32c_val_offset)
+{
+    size_t offset = 0;
+
+    while (offset < len) {
+        uint8_t type;
+        uint16_t tlv_len;
+
+        if (len - offset < 3) return false;
+        type = tlvs[offset];
+        tlv_len = (uint16_t) (((uint16_t) tlvs[offset + 1] << 8)
+                              | (uint16_t) tlvs[offset + 2]);
+        offset += 3;
+        if (tlv_len > len - offset) return false;
+
+        if (is_ssl_subtlv) {
+            /* Nested PP2_TYPE_SSL (0x20) inside SSL sub-TLVs is invalid. */
+            if (type == 0x20) return false;
+        } else {
+            if (type == 0x03) {
+                /* PP2_TYPE_CRC32C: single 32-bit checksum (4 bytes). */
+                if (tlv_len != 4) return false;
+                if (has_crc32c != NULL) {
+                    if (*has_crc32c) return false;
+                    *has_crc32c = true;
+                    if (crc32c_val_offset != NULL)
+                        *crc32c_val_offset = offset;
+                }
+            } else if (type == 0x05) {
+                /* PP2_TYPE_UNIQUE_ID: maximum 128 bytes per spec 2.2. */
+                if (tlv_len > 128) return false;
+            } else if (type == 0x20) {
+                /* PP2_TYPE_SSL: 1-byte client bitmask + 4-byte verify +
+                 * zero or more nested sub-TLVs. */
+                if (tlv_len < 5) return false;
+                if (!magnus_proxy_v2_validate_tlvs(tlvs + offset + 5,
+                                                   (size_t) tlv_len - 5, true,
+                                                   NULL, NULL))
+                    return false;
+            }
+        }
+        offset += tlv_len;
+    }
+    return true;
+}
+
 magnus_proxy_proto_result_t
 magnus_proxy_proto_parse(const char *buffer, size_t length,
                          size_t *out_consumed, struct in_addr *out_src_ip)
@@ -248,68 +357,71 @@ magnus_proxy_proto_parse(const char *buffer, size_t length,
             return MAGNUS_PROXY_PROTO_INCOMPLETE;
         }
 
-        size_t line_len = (size_t) (crlf - buffer) + 2;
+        size_t body_len = (size_t) (crlf - buffer);
+        size_t line_len = body_len + 2;
         char line[108];
-        memcpy(line, buffer, line_len);
-        line[line_len] = '\0';
+        /* Reject embedded NUL or bare CR/LF inside the PROXY v1 line body
+         * before CRLF, and parse strictly on single SP separators (no
+         * double/trailing SP, no leading-zero ports, validated TCP6). */
+        for (size_t i = 0; i < body_len; i++) {
+            if (buffer[i] == '\0' || buffer[i] == '\r' || buffer[i] == '\n')
+                return MAGNUS_PROXY_PROTO_ERROR;
+        }
+        memcpy(line, buffer, body_len);
+        line[body_len] = '\0';
 
-        char *saveptr = NULL;
-        char *token_proxy = strtok_r(line, " \r\n", &saveptr);
-        char *token_proto = strtok_r(NULL, " \r\n", &saveptr);
+        char *cursor = line + 6; /* right after verified "PROXY " */
+        if (strncmp(cursor, "UNKNOWN", 7) == 0
+            && (cursor[7] == '\0' || cursor[7] == ' ')) {
+            /* HAProxy v1 spec 2.1: UNKNOWN may carry optional opaque text
+             * after a single SP up to CRLF (already screened for NUL/CR/LF). */
+            *out_consumed = line_len;
+            return MAGNUS_PROXY_PROTO_OK;
+        }
 
-        if (token_proxy == NULL || strcmp(token_proxy, "PROXY") != 0
-            || token_proto == NULL) {
+        bool is_tcp4 = strncmp(cursor, "TCP4 ", 5) == 0;
+        bool is_tcp6 = !is_tcp4 && strncmp(cursor, "TCP6 ", 5) == 0;
+        if (!is_tcp4 && !is_tcp6) {
+            return MAGNUS_PROXY_PROTO_ERROR;
+        }
+        cursor += 5;
+
+        char *token_src = magnus_proxy_v1_field(&cursor, false);
+        char *token_dst = token_src != NULL
+            ? magnus_proxy_v1_field(&cursor, false) : NULL;
+        char *token_sport = token_dst != NULL
+            ? magnus_proxy_v1_field(&cursor, false) : NULL;
+        char *token_dport = token_sport != NULL
+            ? magnus_proxy_v1_field(&cursor, true) : NULL;
+        if (token_dport == NULL) {
+            return MAGNUS_PROXY_PROTO_ERROR;
+        }
+        if (!magnus_proxy_v1_port(token_sport)
+            || !magnus_proxy_v1_port(token_dport)) {
             return MAGNUS_PROXY_PROTO_ERROR;
         }
 
-        if (strcmp(token_proto, "UNKNOWN") == 0) {
-            *out_consumed = line_len;
-            return MAGNUS_PROXY_PROTO_OK;
-        }
-
-        if (strcmp(token_proto, "TCP4") == 0) {
-            char *token_src = strtok_r(NULL, " \r\n", &saveptr);
-            char *token_dst = strtok_r(NULL, " \r\n", &saveptr);
-            char *token_sport = strtok_r(NULL, " \r\n", &saveptr);
-            char *token_dport = strtok_r(NULL, " \r\n", &saveptr);
-            char *token_extra = strtok_r(NULL, " \r\n", &saveptr);
-
-            if (token_src == NULL || token_dst == NULL || token_sport == NULL
-                || token_dport == NULL || token_extra != NULL) {
-                return MAGNUS_PROXY_PROTO_ERROR;
-            }
-
+        if (is_tcp4) {
             struct in_addr src_addr;
             struct in_addr dst_addr;
-            if (inet_pton(AF_INET, token_src, &src_addr) != 1) {
+            if (inet_pton(AF_INET, token_src, &src_addr) != 1
+                || inet_pton(AF_INET, token_dst, &dst_addr) != 1) {
                 return MAGNUS_PROXY_PROTO_ERROR;
             }
-            if (inet_pton(AF_INET, token_dst, &dst_addr) != 1) {
-                return MAGNUS_PROXY_PROTO_ERROR;
-            }
-
-            char *endptr;
-            unsigned long sport = strtoul(token_sport, &endptr, 10);
-            if (*endptr != '\0' || sport == 0 || sport > 65535) {
-                return MAGNUS_PROXY_PROTO_ERROR;
-            }
-            unsigned long dport = strtoul(token_dport, &endptr, 10);
-            if (*endptr != '\0' || dport == 0 || dport > 65535) {
-                return MAGNUS_PROXY_PROTO_ERROR;
-            }
-
             *out_consumed = line_len;
             *out_src_ip = src_addr;
             return MAGNUS_PROXY_PROTO_OK;
-        }
-
-        if (strcmp(token_proto, "TCP6") == 0) {
-            /* Valid format according to spec; preserve peer address in IPv4 engine */
+        } else {
+            struct in6_addr src_addr6;
+            struct in6_addr dst_addr6;
+            if (inet_pton(AF_INET6, token_src, &src_addr6) != 1
+                || inet_pton(AF_INET6, token_dst, &dst_addr6) != 1) {
+                return MAGNUS_PROXY_PROTO_ERROR;
+            }
+            /* Valid TCP6 format; preserve peer address in IPv4 engine. */
             *out_consumed = line_len;
             return MAGNUS_PROXY_PROTO_OK;
         }
-
-        return MAGNUS_PROXY_PROTO_ERROR;
     }
 
     if (could_be_v2) {
@@ -332,33 +444,79 @@ magnus_proxy_proto_parse(const char *buffer, size_t length,
         }
 
         uint8_t cmd = ver_cmd & 0x0F;
-        if (cmd == 0x00) {
-            /* LOCAL command: connection established on proxy's own initiative */
-            *out_consumed = total_len;
-            return MAGNUS_PROXY_PROTO_OK;
-        }
-
-        if (cmd == 0x01) {
-            /* PROXY command */
-            uint8_t fam = fam_proto & 0xF0;
-            if (fam == 0x10) {
-                /* AF_INET */
-                if (addr_len < 12) {
-                    return MAGNUS_PROXY_PROTO_ERROR;
-                }
-                memcpy(out_src_ip, buffer + 16, 4);
-                *out_consumed = total_len;
-                return MAGNUS_PROXY_PROTO_OK;
-            }
-            if (fam == 0x00 || fam == 0x20 || fam == 0x30) {
-                /* UNSPEC, AF_INET6, AF_UNIX: valid in v2 spec */
-                *out_consumed = total_len;
-                return MAGNUS_PROXY_PROTO_OK;
-            }
+        if (cmd != 0x00 && cmd != 0x01) {
             return MAGNUS_PROXY_PROTO_ERROR;
         }
 
-        return MAGNUS_PROXY_PROTO_ERROR;
+        /* Enforce HAProxy v2 spec 2.1/2.2 family + transport nibbles,
+         * per-family minimum address-block length, and exact TLV framing
+         * across the remaining bytes (addr_len - base_addr_len) for both
+         * PROXY (0x01) and LOCAL (0x00). */
+        {
+            uint8_t fam = fam_proto & 0xF0;
+            uint8_t proto = fam_proto & 0x0F;
+            size_t base_addr_len = 0;
+
+            if (fam == 0x00) {
+                if (proto != 0x00) return MAGNUS_PROXY_PROTO_ERROR;
+                base_addr_len = 0;
+            } else {
+                if (proto != 0x01 && proto != 0x02)
+                    return MAGNUS_PROXY_PROTO_ERROR;
+                if (fam == 0x10) {
+                    /* AF_INET: 4+4+2+2 = 12 bytes */
+                    base_addr_len = 12;
+                } else if (fam == 0x20) {
+                    /* AF_INET6: 16+16+2+2 = 36 bytes */
+                    base_addr_len = 36;
+                } else if (fam == 0x30) {
+                    /* AF_UNIX: 108+108 = 216 bytes */
+                    base_addr_len = 216;
+                } else {
+                    return MAGNUS_PROXY_PROTO_ERROR;
+                }
+            }
+
+            if (addr_len < base_addr_len) return MAGNUS_PROXY_PROTO_ERROR;
+            {
+                bool has_crc32c = false;
+                size_t crc32c_val_offset = 0;
+                if (!magnus_proxy_v2_validate_tlvs(
+                        (const unsigned char *) buffer + 16 + base_addr_len,
+                        (size_t) addr_len - base_addr_len, false,
+                        &has_crc32c, &crc32c_val_offset))
+                    return MAGNUS_PROXY_PROTO_ERROR;
+
+                /* HAProxy PROXY protocol v2 section 2.2.1: when PP2_TYPE_CRC32C
+                 * is present, compute Castagnoli CRC-32C over the entire header
+                 * [0 .. total_len) with the 4-byte checksum value zeroed, and
+                 * compare against the 32-bit big-endian value in the TLV. */
+                if (has_crc32c) {
+                    size_t crc_abs = 16 + base_addr_len + crc32c_val_offset;
+                    const unsigned char *raw = (const unsigned char *) buffer;
+                    static const unsigned char zeros[4] = { 0, 0, 0, 0 };
+                    uint32_t expected = ((uint32_t) raw[crc_abs] << 24)
+                        | ((uint32_t) raw[crc_abs + 1] << 16)
+                        | ((uint32_t) raw[crc_abs + 2] << 8)
+                        | (uint32_t) raw[crc_abs + 3];
+                    uint32_t computed = 0xFFFFFFFFu;
+                    computed = magnus_crc32c_update(computed, raw, crc_abs);
+                    computed = magnus_crc32c_update(computed, zeros, 4);
+                    computed = magnus_crc32c_update(computed,
+                                                    raw + crc_abs + 4,
+                                                    total_len - (crc_abs + 4));
+                    computed ^= 0xFFFFFFFFu;
+                    if (computed != expected)
+                        return MAGNUS_PROXY_PROTO_ERROR;
+                }
+            }
+
+            if (cmd == 0x01 && fam == 0x10) {
+                memcpy(out_src_ip, buffer + 16, 4);
+            }
+            *out_consumed = total_len;
+            return MAGNUS_PROXY_PROTO_OK;
+        }
     }
 
     return MAGNUS_PROXY_PROTO_NOT_PROXY;

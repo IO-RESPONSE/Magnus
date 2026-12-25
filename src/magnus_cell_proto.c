@@ -1,0 +1,518 @@
+/* Pure cell-packet parsers -- see magnus_cell_proto.h for the wire
+ * formats and the shared fail-closed rules this file implements. No
+ * fds, no globals, no allocation, no side effects. */
+#include "magnus_cell_proto.h"
+
+#include <arpa/inet.h>
+#include <limits.h>
+#include <string.h>
+
+/* Field walker. The packet is length-delimited, so a NUL byte is an
+ * ordinary (always invalid) field byte rather than a terminator. */
+typedef struct {
+    const char *cursor;
+    const char *limit;
+    bool failed;
+    bool separator_pending; /* last field was followed by a SP */
+} magnus_cell_proto_scan_t;
+
+static void
+magnus_cell_proto_scan_init(magnus_cell_proto_scan_t *scan,
+                            const char *buffer, size_t length)
+{
+    scan->cursor = buffer;
+    scan->limit = buffer + length;
+    scan->failed = false;
+    scan->separator_pending = false;
+}
+
+/* Yields the next SP-delimited field. An empty field (leading SP, two
+ * SPs in a row, or a packet that ran out) fails the whole scan: once
+ * `failed` is set every later call returns false, so callers can parse
+ * straight through and check once at the end. */
+static bool
+magnus_cell_proto_field(magnus_cell_proto_scan_t *scan, const char **out,
+                        size_t *out_length)
+{
+    const char *start;
+    if (scan->failed) return false;
+    start = scan->cursor;
+    while (scan->cursor < scan->limit && *scan->cursor != ' ') scan->cursor++;
+    if (scan->cursor == start) {
+        scan->failed = true;
+        return false;
+    }
+    *out = start;
+    *out_length = (size_t) (scan->cursor - start);
+    if (scan->cursor < scan->limit) {
+        scan->cursor++; /* consume exactly one separator */
+        scan->separator_pending = true;
+    } else {
+        scan->separator_pending = false;
+    }
+    return true;
+}
+
+/* True only when the last field consumed ended the packet: no excess
+ * tokens and no trailing SP. */
+static bool
+magnus_cell_proto_scan_done(const magnus_cell_proto_scan_t *scan)
+{
+    return !scan->failed && scan->cursor == scan->limit
+           && !scan->separator_pending;
+}
+
+/* Strict unsigned decimal: digits only, no sign, no leading zeros
+ * (except "0" itself), no overflow, bounded by `max`. This is the
+ * replacement for every sscanf() "%llu"/"%zu"/"%u" conversion on a
+ * cell packet, each of which accepted a leading '-' or '+' (and
+ * leading whitespace) and wrapped a negative value into the unsigned
+ * result -- "-1" became ULLONG_MAX/SIZE_MAX/UINT_MAX. */
+static bool
+magnus_cell_proto_uint(const char *field, size_t length,
+                       unsigned long long max, unsigned long long *out)
+{
+    unsigned long long value = 0;
+    size_t i;
+    if (length == 0 || length > 20) return false;
+    if (length > 1 && field[0] == '0') return false;
+    for (i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char) field[i];
+        unsigned digit;
+        if (byte < '0' || byte > '9') return false;
+        digit = (unsigned) (byte - '0');
+        if (value > (ULLONG_MAX - digit) / 10ULL) return false;
+        value = value * 10ULL + digit;
+    }
+    if (value > max) return false;
+    *out = value;
+    return true;
+}
+
+/* Copies a field out as a NUL-terminated string, rejecting a field
+ * that does not fit or that contains a NUL byte of its own. */
+static bool
+magnus_cell_proto_copy(const char *field, size_t length, char *out,
+                       size_t capacity)
+{
+    size_t i;
+    if (length == 0 || length >= capacity) return false;
+    for (i = 0; i < length; i++)
+        if (field[i] == '\0') return false;
+    memcpy(out, field, length);
+    out[length] = '\0';
+    return true;
+}
+
+/* The hostname charset the DNS cell has always enforced before
+ * handing anything to getaddrinfo(), moved here unchanged: letters,
+ * digits, '-', '.', '_'. Enforced on the magnus side too now, so a
+ * rogue cell cannot echo a token the core would log verbatim. */
+bool
+magnus_cell_proto_hostname_valid(const char *hostname)
+{
+    const char *c;
+    if (hostname == NULL || hostname[0] == '\0') return false;
+    if (strlen(hostname) >= MAGNUS_CELL_PROTO_HOSTNAME_MAX) return false;
+    for (c = hostname; *c != '\0'; c++) {
+        unsigned char byte = (unsigned char) *c;
+        bool alnum = (byte >= '0' && byte <= '9')
+                     || (byte >= 'A' && byte <= 'Z')
+                     || (byte >= 'a' && byte <= 'z');
+        if (!alnum && byte != '-' && byte != '.' && byte != '_')
+            return false;
+    }
+    return true;
+}
+
+/* An IPv4 literal, and only an IPv4 literal: inet_pton() rejects
+ * "0x7f.1", "127.1", leading zeros and every hostname shape that
+ * "%63s" used to wave through into magnus_cluster.endpoints[].address
+ * (where a non-literal silently breaks every connect to that
+ * endpoint) or into a connect() the health cell makes. */
+static bool
+magnus_cell_proto_address_valid(const char *address)
+{
+    struct in_addr parsed;
+    return inet_pton(AF_INET, address, &parsed) == 1;
+}
+
+bool
+magnus_cell_proto_path_valid(const char *path)
+{
+    const char *c;
+    if (path == NULL || path[0] != '/') return false;
+    if (strlen(path) >= MAGNUS_CELL_PROTO_PATH_MAX) return false;
+    for (c = path; *c != '\0'; c++) {
+        unsigned char byte = (unsigned char) *c;
+        /* No SP (it would split the field and the probe's request
+         * line), no C0 control and no DEL: the path is interpolated
+         * straight into "GET %s HTTP/1.1\r\n", and a bare control byte
+         * there is a malformed request target at best. SP/TAB/CR/LF
+         * were already impossible via "%255s"; the other C0 bytes and
+         * DEL were not, and went out on the wire unexamined. */
+        if (byte <= 0x20 || byte == 0x7f) return false;
+    }
+    return true;
+}
+
+/* Shared preamble: a NULL argument or an out-of-range length is a
+ * rejection, and *out is zeroed so a caller that ignores the return
+ * value cannot read a half-filled struct. */
+static bool
+magnus_cell_proto_begin(const char *buffer, size_t length, void *out,
+                        size_t out_size, size_t max_length,
+                        magnus_cell_proto_scan_t *scan)
+{
+    if (out == NULL) return false;
+    memset(out, 0, out_size);
+    if (buffer == NULL || length == 0 || length > max_length) return false;
+    magnus_cell_proto_scan_init(scan, buffer, length);
+    return true;
+}
+
+bool
+magnus_cell_proto_parse_dns_request(const char *buffer, size_t length,
+                                    magnus_cell_proto_dns_request_t *out)
+{
+    magnus_cell_proto_scan_t scan;
+    const char *field;
+    size_t field_length;
+    unsigned long long seq = 0, token = 0;
+    char hostname[MAGNUS_CELL_PROTO_HOSTNAME_MAX] = { 0 };
+
+    if (!magnus_cell_proto_begin(buffer, length, out, sizeof(*out),
+                                 MAGNUS_CELL_PROTO_PACKET_MAX, &scan))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, ULLONG_MAX, &seq))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length,
+                                   MAGNUS_CELL_PROTO_INDEX_MAX, &token))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_copy(field, field_length, hostname,
+                                   sizeof(hostname))
+        || !magnus_cell_proto_hostname_valid(hostname))
+        return false;
+    if (!magnus_cell_proto_scan_done(&scan))
+        return false;
+    out->seq = seq;
+    out->token = (size_t) token;
+    memcpy(out->hostname, hostname, sizeof(hostname));
+    return true;
+}
+
+bool
+magnus_cell_proto_parse_dns_reply(const char *buffer, size_t length,
+                                  magnus_cell_proto_dns_reply_t *out)
+{
+    magnus_cell_proto_scan_t scan;
+    const char *field;
+    size_t field_length;
+    unsigned long long seq = 0, token = 0, ok = 0;
+    char address[MAGNUS_CELL_PROTO_ADDRESS_MAX] = { 0 };
+
+    if (!magnus_cell_proto_begin(buffer, length, out, sizeof(*out),
+                                 MAGNUS_CELL_PROTO_PACKET_MAX, &scan))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, ULLONG_MAX, &seq))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length,
+                                   MAGNUS_CELL_PROTO_INDEX_MAX, &token))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, 1, &ok))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length))
+        return false;
+    if (ok != 0) {
+        /* A success reply must carry a real IPv4 literal: this value
+         * is copied straight into the endpoint's address. */
+        if (!magnus_cell_proto_copy(field, field_length, address,
+                                    sizeof(address))
+            || !magnus_cell_proto_address_valid(address))
+            return false;
+    } else {
+        /* A failure reply carries exactly the "-" placeholder the cell
+         * sends, never a stray address nobody will look at. */
+        if (field_length != 1 || field[0] != '-') return false;
+        address[0] = '\0';
+    }
+    if (!magnus_cell_proto_scan_done(&scan)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    out->seq = seq;
+    out->token = (size_t) token;
+    out->ok = ok != 0;
+    memcpy(out->address, address, sizeof(address));
+    return true;
+}
+
+bool
+magnus_cell_proto_parse_health_request(const char *buffer, size_t length,
+                                       magnus_cell_proto_health_request_t *out)
+{
+    magnus_cell_proto_scan_t scan;
+    const char *field;
+    size_t field_length;
+    unsigned long long seq = 0, cluster = 0, index = 0, mode = 0;
+    unsigned long long port = 0, timeout = 0, expected = 0;
+    char address[MAGNUS_CELL_PROTO_ADDRESS_MAX] = { 0 };
+    char path[MAGNUS_CELL_PROTO_PATH_MAX] = { 0 };
+
+    if (!magnus_cell_proto_begin(buffer, length, out, sizeof(*out),
+                                 MAGNUS_CELL_PROTO_PACKET_MAX, &scan))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, ULLONG_MAX, &seq))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length,
+                                   MAGNUS_CELL_PROTO_CLUSTER_MAX, &cluster))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length,
+                                   MAGNUS_CELL_PROTO_INDEX_MAX, &index))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, 1, &mode))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_copy(field, field_length, address,
+                                   sizeof(address))
+        || !magnus_cell_proto_address_valid(address))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, 65535, &port)
+        || port == 0)
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length,
+                                   MAGNUS_CELL_PROTO_TIMEOUT_MS_MAX, &timeout))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, 599, &expected))
+        return false;
+    /* Couple expected_status to mode: mode 0 (TCP connect) always sends 0
+     * (never smuggling an HTTP status), while mode 1 (HTTP GET) must carry
+     * a real 100..599 status (never 0, which would fail every real 200 OK
+     * backend or match a bogus 000 status line). */
+    if (mode == 0) {
+        if (expected != 0) return false;
+    } else {
+        if (expected < 100) return false;
+    }
+    if (!magnus_cell_proto_field(&scan, &field, &field_length))
+        return false;
+    if (mode == 1) {
+        if (!magnus_cell_proto_copy(field, field_length, path, sizeof(path))
+            || !magnus_cell_proto_path_valid(path))
+            return false;
+    } else {
+        /* Mode 0 (TCP connect) has no path and has always sent "-".
+         * Accepting only that -- rather than any token, as before --
+         * keeps a mode-0 request from smuggling a path the cell would
+         * ignore today and some later version might not. */
+        if (field_length != 1 || field[0] != '-') return false;
+        path[0] = '-';
+        path[1] = '\0';
+    }
+    if (!magnus_cell_proto_scan_done(&scan))
+        return false;
+    out->seq = seq;
+    out->cluster = (unsigned) cluster;
+    out->index = (size_t) index;
+    out->mode = (unsigned) mode;
+    memcpy(out->address, address, sizeof(address));
+    out->port = (unsigned) port;
+    out->timeout_ms = (unsigned) timeout;
+    out->expected_status = (unsigned) expected;
+    memcpy(out->path, path, sizeof(path));
+    return true;
+}
+
+bool
+magnus_cell_proto_parse_health_reply(const char *buffer, size_t length,
+                                     magnus_cell_proto_health_reply_t *out)
+{
+    magnus_cell_proto_scan_t scan;
+    const char *field;
+    size_t field_length;
+    unsigned long long seq = 0, cluster = 0, index = 0, ok = 0, status = 0;
+
+    if (!magnus_cell_proto_begin(buffer, length, out, sizeof(*out),
+                                 MAGNUS_CELL_PROTO_PACKET_MAX, &scan))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, ULLONG_MAX, &seq))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length,
+                                   MAGNUS_CELL_PROTO_CLUSTER_MAX, &cluster))
+        return false;
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length,
+                                   MAGNUS_CELL_PROTO_INDEX_MAX, &index))
+        return false;
+    /* The old "%d ok" plus an "ok != 0" test meant "-1" (parsed as -1)
+     * marked an endpoint healthy. Exactly "0" or "1" now. */
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, 1, &ok))
+        return false;
+    /* The cell only ever reports a 3-digit HTTP status or 0. */
+    if (!magnus_cell_proto_field(&scan, &field, &field_length)
+        || !magnus_cell_proto_uint(field, field_length, 999, &status))
+        return false;
+    if (!magnus_cell_proto_scan_done(&scan)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    out->seq = seq;
+    out->cluster = (unsigned) cluster;
+    out->index = (size_t) index;
+    out->ok = ok != 0;
+    out->status = (unsigned) status;
+    return true;
+}
+
+/* Length of the well-formed UTF-8 sequence starting at `p` (2..4), or
+ * 0 when `p` does not start one. RFC 3629 table 3-7 exactly: overlong
+ * forms (C0/C1 leads, E0 80..9F, F0 80..8F), surrogates (ED A0..BF)
+ * and anything above U+10FFFF (F4 90.., F5..FF) are all "not
+ * well-formed", so their bytes are judged individually by the caller.
+ * A sequence truncated by the end of the batch is not well-formed
+ * either, which is the conservative answer: its continuation bytes
+ * then stand on their own merits. */
+static size_t
+magnus_cell_proto_utf8_length(const unsigned char *p, size_t avail)
+{
+    unsigned char lead = p[0];
+    unsigned char low2 = 0x80, high2 = 0xBF;
+    size_t need;
+
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        need = 2;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        need = 3;
+        if (lead == 0xE0) low2 = 0xA0;        /* no overlong 3-byte */
+        else if (lead == 0xED) high2 = 0x9F;  /* no UTF-16 surrogate */
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        need = 4;
+        if (lead == 0xF0) low2 = 0x90;        /* no overlong 4-byte */
+        else if (lead == 0xF4) high2 = 0x8F;  /* <= U+10FFFF */
+    } else {
+        return 0; /* 0x80..0xC1 (continuation or overlong), 0xF5..0xFF */
+    }
+    if (avail < need) return 0;
+    if (p[1] < low2 || p[1] > high2) return 0;
+    for (size_t i = 2; i < need; i++)
+        if (p[i] < 0x80 || p[i] > 0xBF) return 0;
+    return need;
+}
+
+/* True when the sequence of `length` bytes at `p` decodes to a code
+ * point in U+0080..U+009F -- the C1 control block. See the C1 policy
+ * block comment in magnus_cell_proto.h. Two forms, both of which a
+ * terminal or log viewer acts on:
+ *   - length 1: a bare 0x80..0x9F byte (8-bit C1, what a terminal not
+ *     in UTF-8 mode reads 0x9B as: CSI).
+ *   - length 2: C2 80..C2 9F, the well-formed UTF-8 encoding of the
+ *     same code points, which a terminal *in* UTF-8 mode decodes and
+ *     acts on identically. */
+static bool
+magnus_cell_proto_is_c1(const unsigned char *p, size_t length)
+{
+    if (length == 1) return p[0] >= 0x80 && p[0] <= 0x9F;
+    if (length == 2) return p[0] == 0xC2 && p[1] <= 0x9F;
+    return false;
+}
+
+bool
+magnus_cell_proto_check_log_batch(const char *buffer, size_t length)
+{
+    const unsigned char *bytes = (const unsigned char *) buffer;
+    size_t i = 0;
+    if (buffer == NULL || length == 0
+        || length > MAGNUS_CELL_PROTO_LOG_BATCH_MAX)
+        return false;
+    while (i < length) {
+        unsigned char byte = bytes[i];
+        size_t sequence;
+        if (byte < 0x80) {
+            /* Unchanged since cycle0231: NUL and every C0 control but
+             * LF and HTAB, plus DEL. */
+            if (byte != '\n' && byte != '\t'
+                && (byte < 0x20 || byte == 0x7f))
+                return false;
+            i++;
+            continue;
+        }
+        /* cycle0631: the C1 rule. A byte >= 0x80 is still allowed --
+         * real UTF-8 targets (Hangul, Kanji, Cyrillic) are made almost
+         * entirely of bytes in 0x80..0xBF, so the 0x80..0x9F range
+         * cannot be banned wholesale -- but it is now read in UTF-8
+         * terms rather than byte terms, which is exactly what tells a
+         * legitimate continuation byte from a lone C1 one. */
+        sequence = magnus_cell_proto_utf8_length(bytes + i, length - i);
+        if (sequence == 0) {
+            /* Not the start of a well-formed sequence: this byte
+             * stands alone, so a 0x80..0x9F here is an 8-bit C1
+             * control and nothing else. Any other malformed byte
+             * (a stray 0xA0..0xBF, 0xC0/0xC1, 0xF5..0xFF) is passed
+             * through exactly as before -- it cannot introduce a
+             * control sequence, and rejecting it would make this a
+             * general UTF-8 validator and break the raw Latin-1 /
+             * Shift-JIS targets that are logged today. */
+            if (magnus_cell_proto_is_c1(bytes + i, 1)) return false;
+            i++;
+            continue;
+        }
+        if (magnus_cell_proto_is_c1(bytes + i, sequence)) return false;
+        i += sequence;
+    }
+    return true;
+}
+
+bool
+magnus_cell_proto_escape_log_field(const char *in, char *out, size_t capacity)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    const unsigned char *bytes = (const unsigned char *) in;
+    size_t length;
+    size_t i = 0;
+    size_t used = 0;
+
+    if (in == NULL || out == NULL || capacity == 0) return false;
+    out[0] = '\0';
+    length = strlen(in);
+    while (i < length) {
+        size_t sequence = bytes[i] < 0x80
+            ? 1 : magnus_cell_proto_utf8_length(bytes + i, length - i);
+        size_t width = sequence == 0 ? 1 : sequence;
+        /* Identical walk to magnus_cell_proto_check_log_batch(): whole
+         * well-formed sequences are copied verbatim, a byte that
+         * starts no sequence advances one. That is what makes the two
+         * agree -- the escape writes only ASCII, so every byte after
+         * it is re-read from the same position the checker would. */
+        if (magnus_cell_proto_is_c1(bytes + i, width)) {
+            for (size_t k = 0; k < width; k++) {
+                if (used + 3 >= capacity) return false;
+                out[used++] = '%';
+                out[used++] = hex[bytes[i + k] >> 4];
+                out[used++] = hex[bytes[i + k] & 0x0F];
+            }
+        } else {
+            if (used + width >= capacity) return false;
+            memcpy(out + used, bytes + i, width);
+            used += width;
+        }
+        i += width;
+    }
+    out[used] = '\0';
+    return true;
+}

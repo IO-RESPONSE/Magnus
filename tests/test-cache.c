@@ -521,6 +521,286 @@ main(void)
                                            norm_target, 4));
         assert(magnus_cache_misses_total() == misses_before);
 
+        /* Regression: past Expires (e.g. 1994 or 1970) on a freshly booted
+         * host whose monotonic now_ms < -delta_ms must clamp to 0 (already
+         * stale) rather than underflowing uint64_t into the far future. */
+        {
+            magnus_cache_freshness_t past_f;
+            uint64_t low_now = 50000;
+            magnus_cache_compute_freshness(NULL,
+                                           "Sun, 06 Nov 1994 08:49:37 GMT",
+                                           NULL, false, low_now, &past_f);
+            assert(past_f.cacheable);
+            assert(past_f.expires_at_ms == 0);
+            assert(past_f.expires_at_ms <= low_now);
+
+            magnus_cache_compute_freshness(NULL,
+                                           "Thu, 01 Jan 1970 00:00:00 GMT",
+                                           NULL, false, low_now, &past_f);
+            assert(past_f.cacheable);
+            assert(past_f.expires_at_ms == 0);
+        }
+
+        /* Regression: huge max-age must saturate at UINT64_MAX instead of
+         * overflowing uint64_t and wrapping to the past or a tiny delta. */
+        {
+            magnus_cache_freshness_t big_f;
+            uint64_t base_now = 100000;
+            magnus_cache_compute_freshness("max-age=9223372036854775807",
+                                           NULL, NULL, false, base_now, &big_f);
+            assert(big_f.cacheable);
+            assert(big_f.expires_at_ms == UINT64_MAX);
+            assert(big_f.expires_at_ms > base_now);
+
+            magnus_cache_compute_freshness("max-age=18446744073709552",
+                                           NULL, NULL, false, base_now, &big_f);
+            assert(big_f.cacheable);
+            assert(big_f.expires_at_ms == UINT64_MAX);
+        }
+
+        /* Regression: replacing an existing entry with a larger body must
+         * still enforce max_bytes via LRU eviction, and an entry whose
+         * headers+body overflows size_t or exceeds max_bytes must be
+         * rejected without corrupting used_bytes or the LRU list. */
+        {
+            magnus_cache_freshness_t inf_fr = {
+                .cacheable = true, .expires_at_ms = UINT64_MAX
+            };
+            const char *hdr = "HTTP/1.1 200 OK\r\n"; /* 17 bytes */
+            char body23[23];
+            char body63[63];
+            memset(body23, 'A', sizeof(body23));
+            memset(body63, 'B', sizeof(body63));
+
+            magnus_cache_purge_all();
+            magnus_cache_configure(4, 100, 100);
+            magnus_cache_store("ex.com", "/a", 200, hdr, 17, body23, 23,
+                               NULL, NULL, &inf_fr);
+            magnus_cache_store("ex.com", "/b", 200, hdr, 17, body23, 23,
+                               NULL, NULL, &inf_fr);
+            assert(magnus_cache_entries_count() == 2);
+            assert(magnus_cache_bytes_used() == 80);
+
+            /* Replace /a with 80B: /b must be evicted to stay <= 100B. */
+            magnus_cache_store("ex.com", "/a", 200, hdr, 17, body63, 63,
+                               NULL, NULL, &inf_fr);
+            assert(magnus_cache_bytes_used() <= 100);
+            assert(magnus_cache_entries_count() == 1);
+            assert(magnus_cache_lookup("ex.com", "/a") != NULL);
+            assert(magnus_cache_lookup("ex.com", "/b") == NULL);
+
+            /* size_t overflow on headers_length + body_length must be
+             * rejected cleanly without touching existing entries or LRU. */
+            magnus_cache_store("ex.com", "/a", 200, hdr, 17, body23,
+                               SIZE_MAX - 10, NULL, NULL, &inf_fr);
+            assert(magnus_cache_entries_count() == 1);
+            assert(magnus_cache_bytes_used() == 80);
+            assert(magnus_cache_lookup("ex.com", "/a") != NULL);
+
+            /* Restore default budget. */
+            magnus_cache_purge_all();
+            magnus_cache_configure(MAGNUS_CACHE_MAX_ENTRIES_DEFAULT,
+                                   MAGNUS_CACHE_MAX_BYTES_DEFAULT,
+                                   MAGNUS_CACHE_MAX_ENTRY_BYTES_DEFAULT);
+        }
+
+        /* Cycle 2310 cross-review hardening: shared-cache s-maxage override
+         * (RFC 9111 5.2.2.10), strict delta-seconds parsing, quoted-string
+         * comma isolation, stale-while-revalidate fail-closed, and entry-count
+         * eviction on replacement after budget shrink. */
+        {
+            magnus_cache_freshness_t cf;
+            uint64_t t0 = 200000;
+
+            /* s-maxage overrides max-age and Expires for this shared cache. */
+            magnus_cache_compute_freshness("max-age=3600, s-maxage=0", NULL,
+                                           NULL, false, t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0);
+
+            magnus_cache_compute_freshness("max-age=3600, s-maxage=10", NULL,
+                                           NULL, false, t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0 + 10000);
+
+            magnus_cache_compute_freshness("s-maxage=30", NULL, NULL, false,
+                                           t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0 + 30000);
+
+            /* Repeated s-maxage takes the strictest (minimum) value. */
+            magnus_cache_compute_freshness("s-maxage=60, s-maxage=5", NULL,
+                                           NULL, false, t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0 + 5000);
+
+            /* Quoted delta-seconds value works per RFC 9111 5.2.1. */
+            magnus_cache_compute_freshness("max-age=\"45\"", NULL, NULL, false,
+                                           t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0 + 45000);
+
+            /* Comma inside a quoted extension parameter must not fabricate a
+             * max-age directive. */
+            magnus_cache_compute_freshness("x-note=\"a, max-age=3600\"", NULL,
+                                           NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+
+            /* Malformed delta-seconds fail closed (never cache or fall back to
+             * a longer max-age). */
+            magnus_cache_compute_freshness("max-age=60abc", NULL, NULL, false,
+                                           t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness("max-age=+60", NULL, NULL, false,
+                                           t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness("max-age= 60", NULL, NULL, false,
+                                           t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness("max-age=-10", NULL, NULL, false,
+                                           t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness("max-age=3600, s-maxage=bad", NULL,
+                                           NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+
+            /* stale-while-revalidate is unsupported and stays fail-closed
+             * (never treats an expired entry as fresh). */
+            magnus_cache_compute_freshness("max-age=0, stale-while-revalidate=60",
+                                           NULL, NULL, false, t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0);
+
+            /* Cycle 2320 red-team: unterminated quoted-string in Cache-Control
+             * must fail closed so trailing no-store/private/s-maxage=0 (even
+             * from a second merged Cache-Control header) is never swallowed;
+             * plus s-maxage/max-age boundary checks. */
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=\"unclosed, no-store", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=\"unclosed, private", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=\"unclosed, s-maxage=0", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            /* Cycle 0431 cross red-team: two malformed quotes in one field
+             * (or merged from two unclosed headers) must not cancel each
+             * other out and swallow no-store/private; nor may bare quotes
+             * appear before '=' or with non-OWS trailing text after '"'. */
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=\"a, no-store, b=\"c", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=\"broken1, private, no-store, ext2=\"broken2",
+                NULL, NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext\"a\", no-store", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=foo\"bar\", no-store", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=\"ok\"trailing", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            /* Well-formed quoted extension followed by OWS + comma stays valid. */
+            magnus_cache_compute_freshness(
+                "ext=\"a, b\" \t, max-age=120", NULL, NULL, false,
+                t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0 + 120000ULL);
+            /* Escaped quote inside a properly terminated quoted-string does
+             * not break parsing of a following no-store. */
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=\"a\\\"b\", no-store", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            /* Cycle 0631 cross red-team: duplicate '=' outside quotes
+             * (e.g. ext=a="b, no-store" or ext=="b, private") and whitespace
+             * around '=' or bare s-maxage/max-age must fail closed. */
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext=a=\"b, no-store\"", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, ext==\"b, private, no-store\"", NULL, NULL,
+                false, t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, s-maxage = 0", NULL, NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, s-maxage\t=0", NULL, NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, s-maxage", NULL, NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age = 3600", NULL, NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, private=\"Set-Cookie\"", NULL, NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "max-age=3600, no-cache=\"Set-Cookie\"", NULL, NULL, false,
+                t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0);
+            /* Escaped trailing backslash inside valid quotes + max-age stays cacheable. */
+            magnus_cache_compute_freshness(
+                "ext=\"a\\\\\", max-age=\"120\"", NULL, NULL, false,
+                t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0 + 120000ULL);
+            /* Quoted s-maxage="0" overrides max-age=3600 and future Expires. */
+            magnus_cache_compute_freshness(
+                "max-age=3600, s-maxage=\"0\"",
+                "Wed, 21 Oct 2035 07:28:00 GMT", NULL, false, t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == t0);
+            /* Invalid s-maxage must not fall back to future Expires. */
+            magnus_cache_compute_freshness(
+                "s-maxage=bad", "Wed, 21 Oct 2035 07:28:00 GMT", NULL, false,
+                t0, &cf);
+            assert(!cf.cacheable);
+            /* Overflowing s-maxage saturates cleanly without wraparound. */
+            magnus_cache_compute_freshness(
+                "s-maxage=999999999999999999999999999", NULL, NULL, false,
+                t0, &cf);
+            assert(cf.cacheable && cf.expires_at_ms == UINT64_MAX);
+            /* s-maxage=3600 cannot override private or no-store. */
+            magnus_cache_compute_freshness(
+                "private, s-maxage=3600", NULL, NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+            magnus_cache_compute_freshness(
+                "no-store, s-maxage=3600", NULL, NULL, false, t0, &cf);
+            assert(!cf.cacheable);
+
+            /* Replacing an existing entry after max_entries shrinks evicts
+             * down to the new entry budget. */
+            {
+                magnus_cache_freshness_t inf_fr = {
+                    .cacheable = true, .expires_at_ms = UINT64_MAX
+                };
+                magnus_cache_purge_all();
+                magnus_cache_configure(4, 4096, 1024);
+                magnus_cache_store("ex.com", "/1", 200, "HTTP/1.1 200 OK\r\n",
+                                   17, "a", 1, NULL, NULL, &inf_fr);
+                magnus_cache_store("ex.com", "/2", 200, "HTTP/1.1 200 OK\r\n",
+                                   17, "b", 1, NULL, NULL, &inf_fr);
+                magnus_cache_store("ex.com", "/3", 200, "HTTP/1.1 200 OK\r\n",
+                                   17, "c", 1, NULL, NULL, &inf_fr);
+                assert(magnus_cache_entries_count() == 3);
+                magnus_cache_configure(2, 4096, 1024);
+                magnus_cache_store("ex.com", "/3", 200, "HTTP/1.1 200 OK\r\n",
+                                   17, "cc", 2, NULL, NULL, &inf_fr);
+                assert(magnus_cache_entries_count() <= 2);
+                magnus_cache_purge_all();
+                magnus_cache_configure(MAGNUS_CACHE_MAX_ENTRIES_DEFAULT,
+                                       MAGNUS_CACHE_MAX_BYTES_DEFAULT,
+                                       MAGNUS_CACHE_MAX_ENTRY_BYTES_DEFAULT);
+            }
+        }
+
         magnus_cache_purge_all();
     }
 

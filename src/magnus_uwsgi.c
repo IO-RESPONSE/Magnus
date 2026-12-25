@@ -79,47 +79,69 @@ magnus_uwsgi_translate_headers(const char *header_text,
     bool skipped_first = false;
 
     if (header_text_length >= sizeof(scratch)) return -1;
+    if (memchr(header_text, '\0', header_text_length) != NULL) return -1;
     memcpy(scratch, header_text, header_text_length);
     scratch[header_text_length] = '\0';
 
     /* A real uWSGI server's first response line is a genuine HTTP
-     * status line ("HTTP/<version> <status> [reason]"), never a CGI
-     * "Status:" line -- see this file's own header comment for how
+     * status line ("HTTP/<digit>.<digit> <status> [reason]"), never a
+     * CGI "Status:" line -- see this file's own header comment for how
      * this was confirmed against a real server, not assumed. Only the
      * *first* line is ever checked (unlike magnus_fastcgi_translate_
      * headers()'s own scan-anywhere "Status:" search), since a real
-     * HTTP status line is only ever meaningful in that position. */
+     * HTTP status line is only ever meaningful in that position. When
+     * the first line begins with "HTTP/", any syntax defect (control
+     * bytes in the version token, non-3-digit/out-of-range status code,
+     * or C0/DEL control bytes in the reason phrase) fails closed (-1 ->
+     * 502) instead of silently dropping the line and defaulting to
+     * 200 OK. */
     if (strncmp(scratch, "HTTP/", 5) == 0) {
-        const char *p = scratch + 5;
-        while (*p != '\0' && *p != ' ' && *p != '\r' && *p != '\n') p++;
-        if (*p == ' ') {
-            char *end;
-            unsigned long parsed;
-            p++;
-            errno = 0;
-            parsed = strtoul(p, &end, 10);
-            if (errno == 0 && end != p && parsed >= 100 && parsed <= 599) {
-                const char *reason_start;
-                const char *reason_end;
-                size_t reason_len;
-                status = (unsigned) parsed;
-                first_line_is_status = true;
-                while (*end == ' ' || *end == '\t') end++;
-                reason_start = end;
-                reason_end = reason_start;
-                while (*reason_end != '\0' && *reason_end != '\r'
-                       && *reason_end != '\n')
-                    reason_end++;
-                reason_len = (size_t) (reason_end - reason_start);
-                if (reason_len == 0) {
-                    strcpy(reason, "OK");
-                } else {
-                    if (reason_len >= sizeof(reason))
-                        reason_len = sizeof(reason) - 1;
-                    memcpy(reason, reason_start, reason_len);
-                    reason[reason_len] = '\0';
-                }
-            }
+        const char *p;
+        unsigned parsed;
+        const char *end;
+        const char *reason_start;
+        const char *reason_end;
+        size_t reason_len;
+
+        if (scratch[5] < '0' || scratch[5] > '9'
+            || scratch[6] != '.'
+            || scratch[7] < '0' || scratch[7] > '9'
+            || scratch[8] != ' ')
+            return -1;
+        p = scratch + 9;
+        if (p[0] < '0' || p[0] > '9'
+            || p[1] < '0' || p[1] > '9'
+            || p[2] < '0' || p[2] > '9'
+            || (p[3] != '\0' && p[3] != ' '
+                && p[3] != '\r' && p[3] != '\n'))
+            return -1;
+        parsed = (unsigned) ((p[0] - '0') * 100
+                             + (p[1] - '0') * 10
+                             + (p[2] - '0'));
+        /* uWSGI gateway always emits a final HTTP response with
+         * Content-Length; interim 1xx / 101 status codes would desynchronize
+         * HTTP/1.1 framing. */
+        if (parsed < 200 || parsed > 599) return -1;
+        status = parsed;
+        first_line_is_status = true;
+        end = p + 3;
+        while (*end == ' ' || *end == '\t') end++;
+        reason_start = end;
+        reason_end = reason_start;
+        while (*reason_end != '\0' && *reason_end != '\r'
+               && *reason_end != '\n') {
+            unsigned char c = (unsigned char) *reason_end;
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
+            reason_end++;
+        }
+        reason_len = (size_t) (reason_end - reason_start);
+        if (reason_len == 0) {
+            strcpy(reason, "OK");
+        } else {
+            if (reason_len >= sizeof(reason))
+                reason_len = sizeof(reason) - 1;
+            memcpy(reason, reason_start, reason_len);
+            reason[reason_len] = '\0';
         }
     }
 
@@ -146,16 +168,26 @@ magnus_uwsgi_translate_headers(const char *header_text,
             if (first_line_is_status) continue; /* already consumed above */
         }
 
+        if (line[0] == '\0') continue;
         colon = strchr(line, ':');
-        if (colon == NULL) continue;
+        if (colon == NULL) return -1;
         name_length = (size_t) (colon - line);
-        if (name_length == 0 || name_length >= sizeof(name)) continue;
+        if (name_length == 0 || name_length >= sizeof(name)) return -1;
         memcpy(name, line, name_length);
         name[name_length] = '\0';
         for (size_t i = 0; i < name_length; i++) {
-            if (name[i] == ' ' || name[i] == '\t') return -1;
+            if (!magnus_http_token_char((unsigned char) name[i])) return -1;
+        }
+        for (const char *scan = colon + 1; *scan != '\0'; scan++) {
+            unsigned char c = (unsigned char) *scan;
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
         }
         if (strcasecmp(name, "transfer-encoding") == 0) return -1;
+        /* Reject a CGI-style Status: header when no HTTP/ status line was
+         * sent rather than silently stripping it and promoting 403/500 to
+         * 200 OK. */
+        if (!first_line_is_status && strcasecmp(name, "status") == 0)
+            return -1;
         if (strcasecmp(name, "content-length") == 0
             || strcasecmp(name, "status") == 0
             || magnus_uwsgi_is_hop_by_hop(name))

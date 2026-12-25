@@ -216,10 +216,30 @@ magnus_rate_init(magnus_rate_limit_t *limit, double rate, double burst,
 bool
 magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms)
 {
-    double elapsed = (double) (now_ms - limit->updated_ms) / 1000.0;
+    /* cycle0831: `now_ms` is a monotonic millisecond reading and so can
+     * never move backwards -- but the subtraction below is on uint64_t,
+     * where a single backwards reading would wrap to ~1.8e19 ms of
+     * "elapsed" time and refill the bucket to its full burst, i.e. turn
+     * rate limiting off for that client. That is exactly what the
+     * pre-cycle0831 wall-clock caller could do on an NTP step back, so
+     * the floor stays here as a defence in depth even now that the only
+     * caller is monotonic: a never-negative elapsed is a property this
+     * function can enforce itself and should not have to trust. */
+    double elapsed;
+    if (now_ms <= limit->updated_ms) {
+        /* No forward progress to credit, and -- just as important --
+         * updated_ms is NOT moved backwards, so a stepped-back reading
+         * cannot later be "caught up from" and granted the whole
+         * interval twice. Identical to the original behaviour for any
+         * forward-only clock, where now_ms == updated_ms already meant
+         * zero elapsed and an unchanged high-water mark. */
+        elapsed = 0.0;
+    } else {
+        elapsed = (double) (now_ms - limit->updated_ms) / 1000.0;
+        limit->updated_ms = now_ms;
+    }
     limit->tokens += elapsed * limit->rate;
     if (limit->tokens > limit->burst) limit->tokens = limit->burst;
-    limit->updated_ms = now_ms;
     if (limit->tokens < 1.0) return false;
     limit->tokens -= 1.0;
     return true;
