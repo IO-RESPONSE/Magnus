@@ -34,7 +34,14 @@ main(void)
     magnus_route_t route;
     char error[128];
     magnus_http_request_t request;
-    struct in_addr ip;
+    /* cycle2231: the matcher takes the family-tagged client identity
+     * (src/magnus_ipaddr.h). cycle0031 tagged the *prefix* too, so the
+     * IPv6 half of source_cidr parsing and matching lives in
+     * tests/test-ipv6-cidr.c (with the cross-family and PROXY-intake
+     * cases in tests/test-ipv6-identity.c); everything here is the IPv4
+     * contract, unchanged. */
+    struct in_addr raw_ip;
+    magnus_client_ip_t ip;
 
     /* --- parsing --- */
 
@@ -69,7 +76,8 @@ main(void)
     assert(magnus_route_parse("source_cidr=10.0.0.0/8; action=deny", &route,
                               error, sizeof(error)));
     assert(route.conditions[0].kind == MAGNUS_ROUTE_MATCH_SOURCE_CIDR);
-    assert(route.conditions[0].cidr_prefix_length == 8);
+    assert(!route.conditions[0].cidr.is_ipv6);
+    assert(route.conditions[0].cidr.prefix_length == 8);
 
     /* missing action */
     assert(!magnus_route_parse("host=a.com", &route, error, sizeof(error)));
@@ -105,8 +113,9 @@ main(void)
     strcpy(request.host, "api.example.com");
     set_header(&request, "Cookie", "session=abc; other=x");
     set_header(&request, "X-Debug", "1");
-    ip.s_addr = 0;
-    inet_pton(AF_INET, "10.1.2.3", &ip);
+    raw_ip.s_addr = 0;
+    inet_pton(AF_INET, "10.1.2.3", &raw_ip);
+    ip = magnus_client_ip_from_v4(raw_ip);
 
     assert(magnus_route_parse(
         "host=api.example.com; path_prefix=/v1; method=POST; action=proxy",
@@ -299,6 +308,105 @@ main(void)
         "path_prefix=/; action=static; root=/srv/alt; cache=on", &route,
         error, sizeof(error)));
 
+    /* name=<identifier> (cycle2031 auth follow-up): the stable
+     * matched-route identifier the shared AUTH view prefers over the
+     * file-order index. Unlike cache=/root= it pairs with *every*
+     * action -- it names the route, it does not describe what the route
+     * does -- and unlike them it is validated as a character class
+     * rather than as a path or an enum. Uniqueness across routes is not
+     * visible to this parser and is checked by magnus_config.c
+     * (tests/test-config.c). */
+    assert(magnus_route_parse("path_prefix=/; action=static; name=edge",
+                              &route, error, sizeof(error)));
+    assert(route.name_set);
+    assert(strcmp(route.name, "edge") == 0);
+    /* order-independent, like every other modifier. */
+    assert(magnus_route_parse("name=edge; path_prefix=/; action=static",
+                              &route, error, sizeof(error)));
+    assert(route.name_set);
+    assert(strcmp(route.name, "edge") == 0);
+    /* every action, and alongside the other modifiers. */
+    assert(magnus_route_parse("action=proxy; cache=on; name=edge-api.v2",
+                              &route, error, sizeof(error)));
+    assert(strcmp(route.name, "edge-api.v2") == 0);
+    assert(magnus_route_parse("action=deny; name=blocked_1", &route, error,
+                              sizeof(error)));
+    assert(strcmp(route.name, "blocked_1") == 0);
+    assert(magnus_route_parse("action=static; root=/srv/alt; name=alt",
+                              &route, error, sizeof(error)));
+    assert(route.root_set && route.name_set);
+    /* a route that never mentions name= leaves it unset/empty -- the
+     * identifier then falls back to the index, which is exactly how every
+     * configuration written before this modifier behaves. */
+    assert(magnus_route_parse("path_prefix=/; action=static", &route, error,
+                              sizeof(error)));
+    assert(!route.name_set);
+    assert(route.name[0] == '\0');
+    /* Rejected, never truncated or sanitized: empty, a leading
+     * non-alphanumeric, any byte outside [A-Za-z0-9_.-], a duplicate
+     * name=, and one byte too long. */
+    assert(!magnus_route_parse("action=static; name=", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=-edge", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=.edge", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=_edge", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=edge api", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=edge/api", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=edge\tapi", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=edge\x01", &route, error,
+                               sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=\xc3\xa9" "dge", &route,
+                               error, sizeof(error)));
+    assert(!magnus_route_parse("action=static; name=a; name=b", &route, error,
+                               sizeof(error)));
+    {
+        char spec[256];
+        char name[MAGNUS_ROUTE_NAME_MAX + 8];
+        size_t at;
+        for (at = 0; at < MAGNUS_ROUTE_NAME_MAX - 1; at++) name[at] = 'n';
+        name[MAGNUS_ROUTE_NAME_MAX - 1] = '\0';
+        snprintf(spec, sizeof(spec), "action=static; name=%s", name);
+        assert(magnus_route_parse(spec, &route, error, sizeof(error)));
+        assert(strlen(route.name) == MAGNUS_ROUTE_NAME_MAX - 1);
+        name[MAGNUS_ROUTE_NAME_MAX - 1] = 'n';
+        name[MAGNUS_ROUTE_NAME_MAX] = '\0';
+        snprintf(spec, sizeof(spec), "action=static; name=%s", name);
+        assert(!magnus_route_parse(spec, &route, error, sizeof(error)));
+    }
+    /* The validator itself, which magnus_config.c's duplicate check and
+     * these cases share. */
+    assert(magnus_route_name_valid("a"));
+    assert(magnus_route_name_valid("0"));
+    assert(magnus_route_name_valid("edge-api.v2_3"));
+    assert(!magnus_route_name_valid(""));
+    assert(!magnus_route_name_valid(NULL));
+    assert(!magnus_route_name_valid("-a"));
+    assert(!magnus_route_name_valid("a b"));
+    assert(!magnus_route_name_valid("a=b"));
+    assert(!magnus_route_name_valid("a;b"));
+    /* Naming a route changes nothing about whether it matches. */
+    assert(magnus_route_parse("path_prefix=/named; action=deny; name=n1",
+                              &route, error, sizeof(error)));
+    {
+        magnus_http_request_t named_request;
+        struct in_addr named_raw_ip;
+        magnus_client_ip_t named_ip;
+        memset(&named_request, 0, sizeof(named_request));
+        named_raw_ip.s_addr = htonl(0x7f000001);
+        named_ip = magnus_client_ip_from_v4(named_raw_ip);
+        strcpy(named_request.method, "GET");
+        strcpy(named_request.target, "/named/x");
+        assert(magnus_route_matches(&route, &named_request, named_ip));
+        strcpy(named_request.target, "/other/x");
+        assert(!magnus_route_matches(&route, &named_request, named_ip));
+    }
+
 
     /* --- cycle1031 H-2: route conditions evaluate EVERY occurrence of
      * the named field, and the combined cookie value --- */
@@ -436,16 +544,22 @@ main(void)
     /* --- Cycle 2310 cross-review hardening: CIDR negative-wrap/signed/
      * space prefixes and malformed bracketed IPv6 host patterns --- */
     {
-        struct in_addr net;
-        unsigned prefix;
+        /* cycle0031: the parser now fills a family-tagged magnus_cidr_t
+         * (src/magnus_ipaddr.h) instead of a network/prefix pair. The
+         * prefix *grammar* asserted here is unchanged and shared by
+         * both families -- see tests/test-ipv6-cidr.c for the IPv6
+         * side and for the proof that these same IPv4 inputs still
+         * parse to the same bits. */
+        magnus_cidr_t net;
         assert(!magnus_route_parse_cidr("10.0.0.0/-18446744073709551608",
-                                        &net, &prefix));
-        assert(!magnus_route_parse_cidr("10.0.0.0/-0", &net, &prefix));
-        assert(!magnus_route_parse_cidr("10.0.0.0/+8", &net, &prefix));
-        assert(!magnus_route_parse_cidr("10.0.0.0/ 8", &net, &prefix));
-        assert(!magnus_route_parse_cidr("10.0.0.0/0x8", &net, &prefix));
-        assert(magnus_route_parse_cidr("10.0.0.0/8", &net, &prefix));
-        assert(prefix == 8);
+                                        &net));
+        assert(!magnus_route_parse_cidr("10.0.0.0/-0", &net));
+        assert(!magnus_route_parse_cidr("10.0.0.0/+8", &net));
+        assert(!magnus_route_parse_cidr("10.0.0.0/ 8", &net));
+        assert(!magnus_route_parse_cidr("10.0.0.0/0x8", &net));
+        assert(magnus_route_parse_cidr("10.0.0.0/8", &net));
+        assert(!net.is_ipv6);
+        assert(net.prefix_length == 8);
 
         /* Malformed bracketed IPv6 patterns must never silently ignore
          * trailing junk after ']' or match an unclosed '['. */
@@ -481,6 +595,47 @@ main(void)
         assert(magnus_route_matches(&route, &request, ip));
         strcpy(request.host, "[2001:0db8::0001]:9090");
         assert(!magnus_route_matches(&route, &request, ip));
+    }
+
+    /* --- 2.46.0 cross red-team: route spec 1024B ceiling parity with
+     * trusted_proxies (8 full-length mapped-IPv6 source_cidr conditions +
+     * name + action, plus exact 1023B accepted / 1024B rejected boundary) --- */
+    {
+        char spec[1100];
+        size_t off = 0;
+        for (int i = 0; i < 8; i++) {
+            off += (size_t) snprintf(
+                spec + off, sizeof(spec) - off,
+                "source_cidr=0000:0000:0000:0000:0000:ffff:198.51.100.%d/128; ",
+                100 + i);
+        }
+        off += (size_t) snprintf(spec + off, sizeof(spec) - off,
+                                 "name=long_ipv6_route_name; action=deny");
+        assert(off > 512 && off < 1024);
+        assert(magnus_route_parse(spec, &route, error, sizeof(error)));
+        assert(route.condition_count == 8);
+        assert(route.name_set
+               && strcmp(route.name, "long_ipv6_route_name") == 0);
+        assert(route.action == MAGNUS_ROUTE_ACTION_DENY);
+
+        /* Exact 1023B accepted vs 1024B rejected boundary (using valid
+         * padding spaces before `action=deny`). */
+        memset(spec, ' ', 1023);
+        memcpy(spec, "path_prefix=/a;", 15);
+        memcpy(spec + 1023 - 11, "action=deny", 11);
+        spec[1023] = '\0';
+        assert(strlen(spec) == 1023);
+        assert(magnus_route_parse(spec, &route, error, sizeof(error)));
+        assert(route.condition_count == 1
+               && route.action == MAGNUS_ROUTE_ACTION_DENY);
+
+        memset(spec, ' ', 1024);
+        memcpy(spec, "path_prefix=/a;", 15);
+        memcpy(spec + 1024 - 11, "action=deny", 11);
+        spec[1024] = '\0';
+        assert(strlen(spec) == 1024);
+        assert(!magnus_route_parse(spec, &route, error, sizeof(error)));
+        assert(strstr(error, "too long") != NULL);
     }
 
     return 0;

@@ -18,6 +18,7 @@
 #include <openssl/ssl.h>
 
 #include "magnus_config.h"
+#include "magnus_phase.h"
 #include "magnus_policy.h"
 #include "magnus_route.h"
 
@@ -160,6 +161,33 @@ typedef struct {
     /* NULL unless a matched action=static route also set `root=` --
      * roadmap 1b's per-route document-root override. */
     const char *static_route_root;
+    /* Index into magnus_routes[] of the route that matched, or
+     * MAGNUS_PHASE_ROUTE_NONE (-1) when none did. The matched-route
+     * *identifier* the shared AUTH request view carries
+     * (magnus_request_t::route_index, src/magnus_phase.h) -- the fallback
+     * identifier, used whenever the matched route carries no `name=` of
+     * its own: its position in the configured list, which is exactly the
+     * order magnus_route_decide() evaluates them in and first-match-wins
+     * over. See route_name just below for the preferred one.
+     *
+     * Stays MAGNUS_PHASE_ROUTE_NONE for the two non-list outcomes:
+     * `skip_routing` (HTTP/1.1's admin channel) and the literal "/proxy"
+     * mount prefix, which sets is_proxy_route ahead of the list without
+     * any configured route matching. Both really are "no configured
+     * route", and conflating either with route 0 would hand a policy
+     * hook the wrong identifier in exactly the cases it is least able to
+     * check. */
+    int route_index;
+    /* The matched route's `name=` (magnus_route_t::name), or NULL when
+     * either no route matched or the matched one carries no name -- the
+     * *preferred* half of the identifier pair above (cycle2031 auth
+     * follow-up). A name is stable across config edits in a way an index
+     * is not: inserting a route above a named one moves its index but not
+     * its name, so a policy keyed on the name keeps deciding about the
+     * same route. Points straight into magnus_routes[], which lives for
+     * the life of the process, so no copy is needed here; the shared AUTH
+     * view does copy it (magnus_request_t::route_name). */
+    const char *route_name;
 } magnus_route_decision_t;
 
 /* `skip_routing` is the one caller-specific input: true only for
@@ -176,7 +204,7 @@ typedef struct {
  * and magnus_route.c is also linked into magnusd/magnusctl and five
  * unit/fuzz binaries that define none of them. */
 bool magnus_route_decide(const magnus_http_request_t *parsed,
-                         struct in_addr client_address, bool skip_routing,
+                         magnus_client_ip_t client_address, bool skip_routing,
                          magnus_route_decision_t *out);
 
 /* Real IP (roadmap 2b), exposed here for the identical reason
@@ -263,20 +291,39 @@ bool magnus_is_draining(void);
  * of cycle0831, so no caller can feed this one table a second timeline:
  * mixing a wall-clock second with a monotonic one here would make the
  * token bucket see an arbitrary elapsed time and refill to full burst,
- * i.e. switch rate limiting off. */
-bool magnus_rate_allow_client_steady(struct in_addr address);
-/* cycle0831 compatibility shim for src/magnus_quic.c's two remaining
- * call sites, which still compute a time(NULL) argument: `now` is
- * accepted and discarded, so HTTP/3 shares HTTP/1.1's and HTTP/2's
- * timeline regardless. Drop this (and the argument) once HTTP/3's own
- * data-plane clock survey -- deliberately out of scope for cycle0831,
- * see the cycle report -- moves magnus_quic.c onto the steady clock. */
-bool magnus_rate_allow_client(struct in_addr address, time_t now);
+ * i.e. switch rate limiting off.
+ *
+ * cycle2231: the bucket is keyed on the family-tagged client identity
+ * (src/magnus_ipaddr.h). An IPv4 client keys on its own 4 bytes exactly
+ * as before; an IPv6 client -- which this engine only ever sees through
+ * a trusted L4 balancer's PROXY preamble -- keys on its /64 prefix
+ * rather than its full 128 bits, because a single IPv6 host is normally
+ * handed a whole /64 and can source a fresh address per request from
+ * it: per-address buckets would both exempt it from rate limiting
+ * outright and let it churn the bounded 1024-entry table, evicting
+ * other clients' buckets. Before this, every IPv6 client shared the
+ * balancer's single bucket, so one of them could exhaust the limit for
+ * every client behind that balancer. */
+bool magnus_rate_allow_client_steady(magnus_client_ip_t address);
+/* cycle1031: the cycle0831 `magnus_rate_allow_client(addr, time_t now)`
+ * shim that took and discarded a wall-clock `now` for HTTP/3's own two
+ * call sites is gone -- src/magnus_quic.c is on the steady clock now
+ * (see magnus_quic_steady_seconds() there), so every protocol calls the
+ * one *_steady entry point above directly and no call site computes a
+ * second this table never reads. */
 void magnus_generate_request_id(char out[33]);
+/* cycle0431: `forwarded_unresolved` is this request's own
+ * magnus_realip_resolve_headers_observed() answer (src/magnus_realip.h) --
+ * true when it carried a `Forwarded` field from a trusted peer that
+ * resolved no hop. It only renders the access log's trailing
+ * `forwarded_unresolved=1` field; the /metrics counter is incremented by
+ * the resolver itself, so a caller that forgets to thread this through
+ * loses a log field and never a count. */
 void magnus_record_request_result(const char *request_id,
-                                  struct in_addr client_address,
+                                  magnus_client_ip_t client_address,
                                   const char *method, const char *target,
-                                  unsigned status, double latency_ms);
+                                  unsigned status, double latency_ms,
+                                  bool forwarded_unresolved);
 
 SSL *magnus_upstream_tls_new(size_t endpoint_index, const char *address,
                              int fd);

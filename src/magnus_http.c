@@ -83,6 +83,52 @@ void
 magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
                    const char *v, size_t len)
 {
+    if (magnus_equal_ci(name, n, "authorization")) {
+        bool has_non_ows = false;
+        bool has_invalid = false;
+        /* Single Authorization header must fit in proxy_fields (4096B minus
+         * "Authorization: \r\n" + NUL) and contain only ASCII printable bytes
+         * plus SP/HTAB: C0 controls (incl. NUL/VT/FF/CR/LF), DEL (0x7f), C1
+         * controls (0x80..0x9f), and non-ASCII/Unicode whitespace (>= 0x80,
+         * e.g. UTF-8 NBSP U+00A0 or ideographic space U+3000) fail closed. */
+        if (len >= sizeof(r->proxy_fields) - (sizeof("Authorization: \r\n") - 1)) {
+            has_invalid = true;
+        }
+        for (size_t i = 0; !has_invalid && i < len; i++) {
+            unsigned char ch = (unsigned char) v[i];
+            if ((ch < 0x20 && ch != '\t') || ch >= 0x7f) {
+                has_invalid = true;
+                break;
+            }
+            if (ch != ' ' && ch != '\t') has_non_ows = true;
+        }
+        /* Always track Authorization independently of an earlier unrelated
+         * proxy_invalid (e.g. duplicate Content-Type before Authorization) so
+         * header order never suppresses has_credential or cache bypass.
+         * Duplicate Authorization headers, control/non-ASCII bytes, and
+         * overlong values fail closed while preserving has_auth for cache
+         * bypass. */
+        if (r->has_auth || has_invalid) {
+            r->proxy_invalid = true;
+            r->auth_invalid = true;
+        }
+        r->has_auth = true;
+        if (has_non_ows) r->auth_nonempty = true;
+        if (r->proxy_invalid) return;
+        {
+            char *dst = r->proxy_fields;
+            size_t cap = sizeof(r->proxy_fields);
+            size_t used = strlen(dst);
+            if (len >= cap) {
+                r->proxy_invalid = true;
+                return;
+            }
+            int k = snprintf(dst + used, cap - used, "Authorization: %.*s\r\n",
+                             (int) len, v);
+            if (k < 0 || (size_t) k >= cap - used) r->proxy_invalid = true;
+        }
+        return;
+    }
     if (r->proxy_invalid) return;
     char *dst = r->proxy_fields;
     size_t cap = sizeof(r->proxy_fields);
@@ -93,10 +139,6 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
         prefix = r->has_cookie ? "; " : "";
         suffix = "";
         r->has_cookie = true;
-    } else if (magnus_equal_ci(name, n, "authorization")) {
-        if (r->has_auth) r->proxy_invalid = true;
-        r->has_auth = true;
-        prefix = "Authorization: ";
     } else if (magnus_equal_ci(name, n, "content-type")) {
         if (r->has_type) r->proxy_invalid = true;
         r->has_type = true;
@@ -115,6 +157,26 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
     int k = snprintf(dst + used, cap - used, "%s%.*s%s",
                      prefix, (int) len, v, suffix);
     if (k < 0 || (size_t) k >= cap - used) r->proxy_invalid = true;
+}
+
+bool
+magnus_http_has_credential(const magnus_http_request_t *request)
+{
+    return request != NULL && request->has_auth && request->auth_nonempty
+        && !request->auth_invalid;
+}
+
+/* Deliberately expressed as "has an Authorization header that is not a
+ * credential" rather than by re-listing the defects: the two predicates
+ * can then never drift apart, and the invariant the dispatchers rely on
+ * (has_auth == has_credential || auth_malformed, never both) holds by
+ * construction. A request with no Authorization at all is neither -- that
+ * is the AUTH phase's business (has_credential == false), not a 400. */
+bool
+magnus_http_auth_malformed(const magnus_http_request_t *request)
+{
+    return request != NULL && request->has_auth
+        && !magnus_http_has_credential(request);
 }
 
 
@@ -476,6 +538,57 @@ magnus_http_append_combined(char *destination, size_t capacity,
     return true;
 }
 
+/* True when a single Forwarded field value leaves a quoted-string open at
+ * end-of-line or ends with an unescaped trailing backslash inside quotes.
+ * Checked per occurrence before comma-merging so a second Forwarded header
+ * cannot close an earlier header's unterminated quote or swallow a ", "
+ * separator via a trailing backslash. */
+static bool
+magnus_http_forwarded_quote_unbalanced(const char *value, size_t value_length)
+{
+    bool in_quotes = false;
+
+    for (size_t i = 0; i < value_length; i++) {
+        if (in_quotes) {
+            if (value[i] == '\\') {
+                if (i + 1 >= value_length) return true;
+                i++;
+                continue;
+            }
+            if (value[i] == '"') in_quotes = false;
+        } else if (value[i] == '"') {
+            in_quotes = true;
+        }
+    }
+    return in_quotes;
+}
+
+/* Joins one more occurrence of a comma-separated list field (Forwarded /
+ * X-Forwarded-For) onto `destination`, preserving empty/OWS-only occurrences
+ * as explicit empty list elements per RFC 9110 5.3 so a trailing or middle
+ * empty header cannot be silently dropped before right-to-left hop walking. */
+static bool
+magnus_http_append_list_field(char *destination, size_t capacity, bool *seen,
+                              const char *value, size_t value_length)
+{
+    size_t used = strlen(destination);
+    size_t separator_length = *seen ? 2 : 0;
+
+    if (value_length > 0 && memchr(value, 0, value_length) != NULL)
+        return false;
+    if (!*seen && value_length == 0) {
+        *seen = true;
+        return true;
+    }
+    if (used + separator_length + value_length >= capacity) return false;
+    if (separator_length > 0) memcpy(destination + used, ", ", 2);
+    if (value_length > 0)
+        memcpy(destination + used + separator_length, value, value_length);
+    destination[used + separator_length + value_length] = '\0';
+    *seen = true;
+    return true;
+}
+
 bool
 magnus_http_collect_field(magnus_http_request_t *request, const char *name,
                           size_t name_length, const char *value,
@@ -483,13 +596,18 @@ magnus_http_collect_field(magnus_http_request_t *request, const char *name,
 {
     if (request == NULL || (value == NULL && value_length > 0)) return false;
     if (magnus_equal_ci(name, name_length, "x-forwarded-for"))
-        return magnus_http_append_combined(request->x_forwarded_for,
-                                           sizeof(request->x_forwarded_for),
-                                           ", ", value, value_length);
-    if (magnus_equal_ci(name, name_length, "forwarded"))
-        return magnus_http_append_combined(request->forwarded,
-                                           sizeof(request->forwarded),
-                                           ", ", value, value_length);
+        return magnus_http_append_list_field(request->x_forwarded_for,
+                                             sizeof(request->x_forwarded_for),
+                                             &request->xff_seen, value,
+                                             value_length);
+    if (magnus_equal_ci(name, name_length, "forwarded")) {
+        if (magnus_http_forwarded_quote_unbalanced(value, value_length))
+            request->forwarded_invalid = true;
+        return magnus_http_append_list_field(request->forwarded,
+                                             sizeof(request->forwarded),
+                                             &request->forwarded_seen, value,
+                                             value_length);
+    }
     if (magnus_equal_ci(name, name_length, "cookie"))
         return magnus_http_append_combined(request->cookie,
                                            sizeof(request->cookie),

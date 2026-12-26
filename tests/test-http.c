@@ -792,6 +792,194 @@ main(void)
             assert(magnus_http_header_lines_next(&lines) == NULL);
             assert(magnus_http_header_lines_malformed(&lines));
         }
+
+        /* 2.40 red-team: magnus_http_has_credential() semantics across
+         * empty, OWS-only, duplicate, control-byte, and header-order variants
+         * (while preserving has_auth=true for reverse-proxy cache bypass). */
+        {
+            assert(!magnus_http_has_credential(NULL));
+
+            assert(parse("GET / HTTP/1.1\r\nHost: a\r\n\r\n", &request) == MAGNUS_HTTP_OK);
+            assert(!request.has_auth);
+            assert(!magnus_http_has_credential(&request));
+
+            assert(parse("GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer tok\r\n\r\n",
+                         &request) == MAGNUS_HTTP_OK);
+            assert(request.has_auth);
+            assert(magnus_http_has_credential(&request));
+
+            assert(parse("GET / HTTP/1.1\r\nHost: a\r\nAuthorization:   \t Bearer tok \t\r\n\r\n",
+                         &request) == MAGNUS_HTTP_OK);
+            assert(request.has_auth);
+            assert(magnus_http_has_credential(&request));
+
+            assert(parse("GET / HTTP/1.1\r\nHost: a\r\nAuthorization:\r\n\r\n",
+                         &request) == MAGNUS_HTTP_OK);
+            assert(request.has_auth);
+            assert(!magnus_http_has_credential(&request));
+
+            assert(parse("GET / HTTP/1.1\r\nHost: a\r\nAuthorization:  \t  \r\n\r\n",
+                         &request) == MAGNUS_HTTP_OK);
+            assert(request.has_auth);
+            assert(!magnus_http_has_credential(&request));
+
+            assert(parse("GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer a\r\n"
+                         "Authorization: Bearer b\r\n\r\n",
+                         &request) == MAGNUS_HTTP_OK);
+            assert(request.has_auth);
+            assert(request.proxy_invalid);
+            assert(!magnus_http_has_credential(&request));
+
+            /* Earlier unrelated proxy_invalid (duplicate Content-Type) must
+             * NOT suppress has_credential for a valid Authorization header. */
+            assert(parse("GET / HTTP/1.1\r\nHost: a\r\nContent-Type: a\r\n"
+                         "Content-Type: b\r\nAuthorization: Bearer valid\r\n\r\n",
+                         &request) == MAGNUS_HTTP_OK);
+            assert(request.has_auth);
+            assert(request.proxy_invalid);
+            assert(magnus_http_has_credential(&request));
+
+            /* Direct magnus_proxy_field() control-byte / H2-style OWS checks. */
+            memset(&request, 0, sizeof(request));
+            magnus_proxy_field(&request, "authorization", 13, " \t ", 3);
+            assert(request.has_auth && !magnus_http_has_credential(&request));
+
+            memset(&request, 0, sizeof(request));
+            magnus_proxy_field(&request, "authorization", 13, "Bearer\x01x", 8);
+            assert(request.has_auth && request.proxy_invalid
+                   && !magnus_http_has_credential(&request));
+
+            memset(&request, 0, sizeof(request));
+            magnus_proxy_field(&request, "proxy-authorization", 19, "Basic eA==", 10);
+            assert(!request.has_auth && !magnus_http_has_credential(&request));
+
+            /* magnus_http_auth_malformed() (cycle2031 auth follow-up):
+             * the predicate the unified 400 is keyed on. Its contract is
+             * an *invariant* against has_credential, not a second list of
+             * defects -- for every request, has_auth is exactly
+             * (has_credential || auth_malformed), and the two are never
+             * both true -- so these cases re-walk the same inputs and
+             * assert the pairing rather than the verdict alone. */
+            {
+                static const char *const requests[] = {
+                    /* no Authorization at all: neither */
+                    "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+                    /* one good one: credential, not malformed */
+                    "GET / HTTP/1.1\r\nHost: a\r\n"
+                    "Authorization: Bearer tok\r\n\r\n",
+                    /* empty: malformed */
+                    "GET / HTTP/1.1\r\nHost: a\r\nAuthorization:\r\n\r\n",
+                    /* OWS only: malformed */
+                    "GET / HTTP/1.1\r\nHost: a\r\n"
+                    "Authorization:  \t  \r\n\r\n",
+                    /* duplicated: malformed */
+                    "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer a\r\n"
+                    "Authorization: Bearer b\r\n\r\n",
+                    /* duplicated with identical values is still two
+                     * fields, so still malformed -- "they agree" is not
+                     * a reading this gateway makes for the upstream. */
+                    "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer a\r\n"
+                    "Authorization: Bearer a\r\n\r\n",
+                    /* Proxy-Authorization is not Authorization: neither */
+                    "GET / HTTP/1.1\r\nHost: a\r\n"
+                    "Proxy-Authorization: Basic eA==\r\n\r\n",
+                    /* an unrelated earlier proxy_invalid does not make a
+                     * valid credential malformed */
+                    "GET / HTTP/1.1\r\nHost: a\r\nContent-Type: a\r\n"
+                    "Content-Type: b\r\nAuthorization: Bearer valid\r\n\r\n",
+                    NULL
+                };
+                static const bool want_malformed[] = {
+                    false, false, true, true, true, true, false, false
+                };
+                for (size_t index = 0; requests[index] != NULL; index++) {
+                    assert(parse(requests[index], &request) == MAGNUS_HTTP_OK);
+                    assert(magnus_http_auth_malformed(&request)
+                           == want_malformed[index]);
+                    assert(request.has_auth
+                           == (magnus_http_has_credential(&request)
+                               || magnus_http_auth_malformed(&request)));
+                    assert(!(magnus_http_has_credential(&request)
+                             && magnus_http_auth_malformed(&request)));
+                }
+
+                /* The h2/h3 shapes magnus_proxy_field() sees directly:
+                 * an OWS-only value and a control byte in the value. */
+                memset(&request, 0, sizeof(request));
+                magnus_proxy_field(&request, "authorization", 13, " \t ", 3);
+                assert(magnus_http_auth_malformed(&request));
+                memset(&request, 0, sizeof(request));
+                magnus_proxy_field(&request, "authorization", 13, "", 0);
+                assert(magnus_http_auth_malformed(&request));
+                memset(&request, 0, sizeof(request));
+                magnus_proxy_field(&request, "authorization", 13,
+                                   "Bearer\x01x", 8);
+                assert(magnus_http_auth_malformed(&request));
+                memset(&request, 0, sizeof(request));
+                magnus_proxy_field(&request, "authorization", 13, "Bearer ok",
+                                   9);
+                assert(!magnus_http_auth_malformed(&request));
+
+                assert(!magnus_http_auth_malformed(NULL));
+            }
+            /* 2.41 red-team: tab-only, NUL, DEL, C1 controls, UTF-8 Unicode
+             * whitespace, non-ASCII suffix, and overlong Authorization values
+             * fail closed for has_credential while preserving has_auth=true
+             * for reverse-proxy cache bypass. */
+            memset(&request, 0, sizeof(request));
+            magnus_proxy_field(&request, "authorization", 13, "\t\t", 2);
+            assert(request.has_auth && !magnus_http_has_credential(&request));
+
+            memset(&request, 0, sizeof(request));
+            magnus_proxy_field(&request, "authorization", 13, "Bearer a\0b", 10);
+            assert(request.has_auth && request.proxy_invalid
+                   && !magnus_http_has_credential(&request));
+
+            {
+                const char *bad_vals[] = {
+                    "\x0b", "\x0c", "\x7f",
+                    "\x80", "\x85", "\x9f",
+                    "\xc2\xa0",         /* UTF-8 NBSP (U+00A0) */
+                    "\xe3\x80\x80",     /* UTF-8 Ideographic Space (U+3000) */
+                    "\xe2\x80\x83",     /* UTF-8 EM SPACE (U+2003) */
+                    "\xef\xbb\xbf",     /* UTF-8 BOM (U+FEFF) */
+                    "Bearer ok\xc2\xa0",
+                    NULL
+                };
+                for (size_t i = 0; bad_vals[i] != NULL; i++) {
+                    memset(&request, 0, sizeof(request));
+                    magnus_proxy_field(&request, "authorization", 13,
+                                       bad_vals[i], strlen(bad_vals[i]));
+                    assert(request.has_auth);
+                    assert(request.proxy_invalid);
+                    assert(!magnus_http_has_credential(&request));
+                }
+            }
+
+            /* Exact length ceiling: sizeof(proxy_fields) - 18 (4078B) fits and
+             * counts as a valid credential; 1 byte more (4079B) fails closed. */
+            {
+                size_t max_ok = sizeof(request.proxy_fields)
+                    - (sizeof("Authorization: \r\n") - 1) - 1;
+                char long_val[5000];
+                memset(long_val, 'A', sizeof(long_val));
+                memcpy(long_val, "Bearer ", 7);
+
+                memset(&request, 0, sizeof(request));
+                magnus_proxy_field(&request, "authorization", 13,
+                                   long_val, max_ok);
+                assert(request.has_auth);
+                assert(!request.proxy_invalid);
+                assert(magnus_http_has_credential(&request));
+
+                memset(&request, 0, sizeof(request));
+                magnus_proxy_field(&request, "authorization", 13,
+                                   long_val, max_ok + 1);
+                assert(request.has_auth);
+                assert(request.proxy_invalid);
+                assert(!magnus_http_has_credential(&request));
+            }
+        }
     }
     return 0;
 }

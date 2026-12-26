@@ -79,8 +79,26 @@ main(void)
     result = magnus_base64url_decode("Z!==", 4, out, sizeof(out));
     assert(result == -1);
 
-    /* Invalid: over-padded down to an unrecoverable 1-character tail. */
+    /* Invalid: over-padded down to an unrecoverable 1-character tail, bare
+     * padding runs, spurious padding on a full 4-char quantum, or wrong
+     * padding count for the tail length (RFC 4648 section 3.2). */
     result = magnus_base64url_decode("A===", 4, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("=", 1, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("==", 2, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("====", 4, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("Zm9v=", 5, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("Zm9v====", 8, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("AAMAAABk=", 9, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("Zg=", 3, out, sizeof(out));
+    assert(result == -1);
+    result = magnus_base64url_decode("Zm8==", 5, out, sizeof(out));
     assert(result == -1);
 
     /* Output-capacity overflow must be rejected, never partially

@@ -135,7 +135,7 @@ magnus_cluster_select_rendezvous(magnus_cluster_t *cluster, uint64_t now_ms,
 
 int
 magnus_cluster_select(magnus_cluster_t *cluster, uint64_t now_ms,
-                      const char *affinity_key, struct in_addr client_ip)
+                      const char *affinity_key, magnus_client_ip_t client_ip)
 {
     if (cluster->count == 0) return -1;
     if (affinity_key != NULL && *affinity_key != '\0') {
@@ -144,8 +144,18 @@ magnus_cluster_select(magnus_cluster_t *cluster, uint64_t now_ms,
     }
     switch (cluster->policy) {
     case MAGNUS_LB_IP_HASH:
-        return magnus_cluster_select_rendezvous(cluster, now_ms, &client_ip,
-                                                sizeof(client_ip));
+        /* Exactly the 4 or 16 raw address bytes -- never the
+         * magnus_client_ip_t struct itself, whose padding between the
+         * family tag and the addresses is uninitialized and would make
+         * one client's key depend on uninitialized stack. An IPv4
+         * client's key is byte-for-byte the pre-cycle2231 one. */
+        if (client_ip.is_ipv6)
+            return magnus_cluster_select_rendezvous(cluster, now_ms,
+                                                    client_ip.v6.s6_addr,
+                                                    sizeof(client_ip.v6.s6_addr));
+        return magnus_cluster_select_rendezvous(cluster, now_ms,
+                                                &client_ip.v4,
+                                                sizeof(client_ip.v4));
     case MAGNUS_LB_LEAST_CONN:
         return magnus_cluster_select_least_conn(cluster, now_ms);
     case MAGNUS_LB_ROUND_ROBIN:
@@ -156,7 +166,8 @@ magnus_cluster_select(magnus_cluster_t *cluster, uint64_t now_ms,
 
 int
 magnus_cluster_select_sticky(magnus_cluster_t *cluster, uint64_t now_ms,
-                             size_t preferred_index, struct in_addr client_ip)
+                             size_t preferred_index,
+                             magnus_client_ip_t client_ip)
 {
     if (cluster->count == 0) return -1;
     if (preferred_index < cluster->count) {

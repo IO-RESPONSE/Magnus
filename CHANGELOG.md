@@ -1,5 +1,343 @@
 # Changelog
 
+## 2.47.0
+
+### Added
+
+- **IPv6 hops from `Forwarded`/`X-Forwarded-For` are now adopted as the
+  client identity.** The Real IP resolver returns a family-tagged
+  `magnus_client_ip_t`, so a trusted L7 proxy forwarding
+  `Forwarded: for="[2001:db8::1]"` no longer has that hop discarded for
+  want of a 4-byte field. The adopted identity flows consistently to
+  rate limiting (/64 buckets), `ip_hash`, `source_cidr`, the AUTH
+  `client_address`, the access log `client_ip=` and `REMOTE_ADDR`.
+  IPv4 judgement and trust boundaries are unchanged; zone indexes are
+  still rejected and `::ffff:` mapped forms still normalise to IPv4.
+  Behaviour change: such requests no longer increment
+  `magnus_forwarded_unresolved_total` — an IPv6-only `Forwarded`
+  deployment goes from counting every request to a steady zero.
+
+### Fixed
+
+- **Phantom `forwarded_unresolved` counting (RT-76).** HTTP/2 streams
+  cancelled in the same packet (RST_STREAM, GOAWAY, disconnect) no
+  longer increment the counter with zero access-log lines; the latch is
+  observed only when the stream actually commits.
+- **Built-in `/metrics`/`/healthz` method bypass (RT-77).** With a
+  catch-all proxy/CGI route and no admin socket, non-GET/HEAD requests
+  to the built-in endpoints returned 200 with the full metrics body.
+  They are now always 405 on H1/H2/H3, regardless of route action;
+  when `--admin-socket` withdraws `/metrics` from the public listener,
+  normal routing still applies.
+- **Config single-line parity and NUL truncation (RT-78).** The
+  `route` parser buffer grows 512→1024 bytes to match
+  `trusted_proxies`/config-line limits, and a NUL byte anywhere in a
+  config line is now rejected instead of silently truncating the rest
+  of the line (which also bypassed the line-length cap).
+
+## 2.46.0
+
+### Added
+
+- **Forwarded-unresolved observability.** `/metrics` now exposes
+  `magnus_forwarded_unresolved_total` and the access log gains a
+  `forwarded_unresolved=1` field for requests where a trusted peer sent
+  `Forwarded` but it yielded no usable hop, so the client address fell
+  back to the peer under the 2.45.0 fail-closed rule. Operators can now
+  tell whether a deployment is affected by that behaviour change and
+  which proxy/route is responsible. The suppressed `X-Forwarded-For`
+  value is deliberately not logged.
+
+### Fixed
+
+- **HTTP/2 invalid-header `Forwarded` bypass (RT-72..75).** libnghttp2
+  silently dropped RFC 9113-invalid header fields (leading/trailing
+  whitespace, control bytes) before the header callback, so a trusted
+  peer's malformed `Forwarded` never latched its presence and a forged
+  `X-Forwarded-For` was adopted as the client identity; split
+  `Forwarded`/`X-Forwarded-For` fields could likewise lose their
+  rightmost hop. An `on_invalid_header` callback now latches
+  `forwarded_seen`/`forwarded_invalid` (or an empty XFF element) so
+  resolution fails closed. Known boundary: libnghttp3 1.9.0 has no
+  invalid-header callback and still drops such fields on HTTP/3 before
+  the application sees them; see `docs/ARCHITECTURE.md`.
+- **Config/CLI `trusted_proxies` parity.** The config file parser now
+  accepts a single-line list of 16 full-length IPv6 CIDRs (1024-byte
+  list buffer) exactly like `--trusted-proxies`; previously the same
+  list was rejected from the config file only.
+- **`docs/ARCHITECTURE.md` fact corrections** against the 2.45.0 code.
+
+## 2.45.0
+
+### Fixed
+
+- **Forwarded presence disables the X-Forwarded-For fallback
+  (behaviour change).** When a trusted peer sends any `Forwarded`
+  header, client identity is now derived from `Forwarded` alone; if it
+  yields no usable hop, `X-Forwarded-For` is no longer consulted.
+  Previously an IPv6 `Forwarded` hop (or a malformed `Forwarded`)
+  fell back to client-controlled XFF behind an L7 proxy that adds
+  `Forwarded` without stripping XFF, letting the client inject an
+  IPv4 identity. Deployments whose proxy sends `Forwarded` without a
+  usable `for=` and relies on XFF will now see the peer address
+  instead; fix the proxy to send a usable `for=` or stop sending
+  `Forwarded`.
+- **Forwarded/CIDR sibling hardening (RT-69..71).** Unquoted
+  `Forwarded` parameter values must be RFC 9110 tokens (delimiters and
+  non-ASCII bytes fail closed); CIDR prefix lengths must be canonical
+  decimals (`/032`, `/00` are config errors); `--trusted-proxies`
+  accepts 16 full-length IPv6 CIDR entries like the config file.
+- **`docs/auth-phase.md` fact corrections** against the 2.44.0 code.
+
+## 2.44.0
+
+### Added
+
+- **IPv6 CIDR in `source_cidr` and `trusted_proxies`.** Both settings now
+  accept IPv6 CIDR (including `::ffff:` mapped normalization; zone indexes
+  and malformed forms are config errors, never truncated), so an IPv6
+  deny rule can actually fire and an IPv6 balancer can be trusted for
+  forwarded headers. Family mismatch never matches in either direction;
+  existing IPv4 configs and verdicts are unchanged. See
+  `docs/ARCHITECTURE.md`, IPv6 section.
+
+### Fixed
+
+- **Forwarded-header sibling hardening (RT-66..68).** Bracketed
+  `[ip]:port` hops now validate the port (1-65535, no leading zero) like
+  plain `ip:port`; `Forwarded` parameter names must be tokens with no
+  whitespace around `=`; split empty/OWS-only `Forwarded`/
+  `X-Forwarded-For` header lines are preserved as empty elements so the
+  right-to-left walk stops there instead of reaching a spoofed hop.
+  Previously each of these let a forged client address be adopted behind
+  a trusted proxy.
+- **`docs/ARCHITECTURE.md` fact corrections** against the 2.43.0 code.
+
+## 2.43.0
+
+### Fixed
+
+- **IPv6 clients behind a trusted L4 balancer keep their own identity.**
+  A client announced by PROXY protocol v1 `TCP6` or v2 `AF_INET6` no
+  longer inherits the balancer's IPv4 address (and with it the balancer's
+  trust grade): its `X-Forwarded-For`/`Forwarded` headers are ignored like
+  any untrusted client's, `client_address`, access-log `client_ip=`,
+  `REMOTE_ADDR`, and `ip_hash` use the real IPv6 address, rate limiting
+  buckets by /64, and IPv4 `source_cidr` rules no longer fire (or pass)
+  on the balancer's address for such clients. `::ffff:a.b.c.d` is
+  unmapped to IPv4. There is still no IPv6 listener; IPv6 clients arrive
+  only via PROXY protocol, and IPv6 `source_cidr`/`trusted_proxies`
+  remain config errors (see `docs/ARCHITECTURE.md`, IPv6 section).
+- **Forwarded-header and sibling hardening (RT-60..65).** `Forwarded`
+  parsing is quote-aware with parameter-boundary checks: quoted
+  `,`/`for=` injection, duplicate `for=` in one element, unbalanced or
+  nested quotes, and ports outside 1-65535 all fail closed. Malformed
+  `Authorization` 400, route `name=` boundaries, `PROFILE=required`
+  pre-bind/socket handling, and `has_credential` siblings are pinned by
+  new pentest scenarios.
+
+## 2.42.0
+
+### Added
+
+- **Route `name=` identifier.** A route may carry `name=<identifier>`
+  (1-63 bytes, `[A-Za-z0-9][A-Za-z0-9_.-]*`); duplicate or invalid
+  names are config errors. The AUTH view now exposes `route_name`
+  alongside `route_index`, and the route identifier prefers the name
+  (index is only the fallback), so inserting a route above no longer
+  silently re-points a policy. Configs without `name=` behave exactly
+  as before. See `docs/auth-phase.md`.
+
+### Fixed
+
+- **Malformed `Authorization` is now a uniform 400.** Empty,
+  whitespace-only, or duplicated `Authorization` headers are rejected
+  with 400 after AUTH and before any dispatch branch, identically on
+  HTTP/1.1, HTTP/2, and HTTP/3 and for proxy, static, gRPC, CGI, and
+  WebSocket routes, instead of the previous route-dependent 401/400/
+  200 mix. A registered AUTH hook's explicit verdict still wins.
+  Normal single-`Authorization` requests are unchanged. Clients that
+  sent two or empty `Authorization` headers to static/gRPC/CGI/WS
+  routes now receive 400 where they previously received 200.
+- **Auth profile fail-closed hardening.** An undefined auth profile
+  value no longer passes as `off`, and a `required` build refuses to
+  start before binding listeners or unlinking an existing admin
+  socket. `client_address` can no longer be spoofed through a stale
+  keep-alive `X-Forwarded-For`, an untrusted client behind L4 PROXY
+  protocol, or an unparseable right-most forwarded hop.
+  `has_credential` rejects C1/Unicode-space bytes and over-limit
+  values. HTTP/3 close-error funnel and gRPC early-response
+  completion after upstream FIN/GOAWAY are hardened (RT-53..59).
+
+## 2.41.0
+
+### Added
+
+- **Auth build profiles and a richer AUTH view.** `make
+  PROFILE=default|off|required` selects the build profile; the
+  default and `off` builds behave exactly as before, while a
+  `required` build refuses to start when no AUTH hook is registered
+  (fail-closed instead of silently serving unauthenticated). The
+  AUTH phase view now also carries the validated host/authority,
+  the effective (real-IP-resolved) client address, and the matched
+  route index, injected identically on HTTP/1.1, HTTP/2, and
+  HTTP/3. Credential and cookie values still never enter the view.
+  See `docs/auth-phase.md`.
+
+### Fixed
+
+- **AUTH bypass and credential strictness.** The `gate_only` socket
+  no longer returns before ROUTE/AUTH, and `has_credential` is now
+  true only for a single non-empty, non-OWS, control-byte-free
+  `Authorization` header: empty, whitespace-only, or duplicated
+  headers fail closed, and an unrelated earlier invalid header no
+  longer masks a valid credential.
+- **h2c `HTTP2-Settings` transitions.** `ENABLE_CONNECT_PROTOCOL`
+  1-to-0 reversal and `NO_RFC7540_PRIORITIES` value changes are
+  declined as plain HTTP/1.1 instead of a 101 followed by GOAWAY
+  and a phantom stream-1 access log.
+- **HTTP/3 `CONNECTION_CLOSE` on remaining error paths.** Setup
+  failure from too few unidirectional streams and flush/reset error
+  paths now arm and send `CONNECTION_CLOSE` through one funnel
+  instead of silently freeing the slot.
+- **gRPC early upstream response.** An upstream `END_STREAM` before
+  the client finished sending now completes the client trailers and
+  access log immediately, and late client DATA on a detached stream
+  is discarded instead of destroying the early response with
+  `RST_STREAM(INTERNAL_ERROR)`.
+
+### Changed
+
+- **CHANGELOG corrections for 2.26-2.39** from the docs audit,
+  verified against the code; no behaviour change.
+
+## 2.40.0
+
+### Added
+
+- **Common AUTH phase point across HTTP/1.1, HTTP/2, and HTTP/3.**
+  `MAGNUS_PHASE_AUTH` sits between ROUTE and RESPONSE in all three
+  dispatchers, after the routing decision and before every dispatch
+  branch (static, cache, proxy, gRPC, CGI, WebSocket, healthz,
+  metrics, admin), so a future Auth/Policy hook cannot be bypassed
+  by choosing another protocol. The phase view carries only whether
+  an `Authorization` credential is present, never its value. A
+  denying hook picks 401/403/404/429/503; an unspecified denial
+  keeps the existing 500 `phase error` contract. Release builds
+  register no AUTH hook, so observable behaviour is unchanged;
+  `tests/test-auth-phase.sh` pins denial on all four entry points
+  (H1, h2c, h2, H3) with an upstream that must stay untouched.
+  See `docs/auth-phase.md`.
+
+### Fixed
+
+- **h2c `HTTP2-Settings` padding and parameter ranges validated.**
+  Excess or misplaced base64url padding (including a bare `=`) no
+  longer decodes to an empty settings block that slips past the
+  eligibility check, and out-of-range parameter values
+  (`ENABLE_PUSH=2`, oversized `INITIAL_WINDOW_SIZE`, invalid
+  `MAX_FRAME_SIZE`, and siblings) are declined as plain HTTP/1.1
+  instead of a 101 followed by GOAWAY and a phantom stream-1 log.
+- **HTTP/3 critical-stream closure sends `CONNECTION_CLOSE`.**
+  Resetting the control or QPACK streams now arms an application
+  close (`H3_CLOSED_CRITICAL_STREAM` 0x0104) through one shared
+  helper instead of logging silently and leaving the peer waiting.
+- **gRPC body-overflow phantom log closed.** Overflow failure is
+  deferred until the coalesced receive batch is fully parsed, so a
+  same-packet `RST_STREAM`, connection-fatal frame, or mismatched
+  trailers no longer record a `grpc-status=8` response that was
+  never sent. Pentest RT-45..48 pin the Upgrade-list variants, H3
+  close-code mapping, gRPC overflow interactions, and h2c stream-1
+  ordering (73 cases).
+- **Architecture documentation corrected** against the 2.26..2.39
+  tree (phase wiring, probe exemptions, h2c case counts, header
+  limits, recovery paths).
+
+## 2.39.0
+
+### Fixed
+
+- **h2c `Upgrade` header parsed as a token list.** The eligibility
+  check compared only the first field's entire value to `h2c`.
+  It missed lists such as `Upgrade: h2c, h2` and split fields
+  where `h2c` appeared only in a later field. It now uses the
+  WebSocket handshake's token helper; truncated/extended token spoofing stays
+  declined. Eligibility also rejects HTTP/1.0 requests and
+  duplicate, truncated, or non-multiple-of-6 `HTTP2-Settings`
+  values that previously produced a 101 followed by an immediate
+  connection drop.
+- **HTTP/3 connection errors now send `CONNECTION_CLOSE`.** A
+  libnghttp3 stream error previously closed the connection silently,
+  leaving the peer waiting for its idle timeout. The library error
+  is mapped through `nghttp3_err_infer_quic_app_error_code()` (for
+  example malformed messaging to `H3_MESSAGE_ERROR` 0x010e) and sent
+  as an RFC 9114 section 8.1 application close.
+- **Phantom access-log siblings closed.** gRPC dispatch and the
+  coalesced `Upgrade: h2c` stream 1 are now deferred through the
+  common H2 receive path, so a reset or connection-fatal frame
+  processed in the same receive call no longer leaves an access log, counters, or rate-limit
+  charge for a response that was never sent. Pentest RT-41..44 pin
+  the metrics-exemption variants, h2c eligibility, phantom-log
+  patterns, and the monotonic sweep gate.
+
+## 2.38.0
+
+### Fixed
+
+- **Last wall-clock reader removed from the data plane.** The 1 Hz
+  expiry sweep gate in `main()` now compares `steady_now`
+  (`CLOCK_MONOTONIC`) instead of `time(NULL)`, so `src/magnus.c`
+  contains zero wall-clock calls and no wall-clock value exists in
+  the event loop to hand to an expiry sweep by mistake. Sweep period
+  and first-turn behaviour are unchanged. Source guards pin the
+  gate to the steady clock.
+- **`/metrics` rate-limit exemption scoped to listeners that serve
+  it.** With `--admin-socket` configured, the general listener
+  handles `/metrics` through ordinary routing, but the path still
+  bypassed rate limiting. H1/H2/H3 now exempt eligible probes to
+  `/metrics` only when no admin socket is configured. Eligible
+  `/healthz` probes remain exempt in both configurations.
+  Pinned by `tests/test-metrics-exemption.sh` (admin active, bucket
+  exhausted: `/metrics` 429, `/healthz` 200 on all three protocols).
+- **h2c `Connection` header checked as a token list.** The substring
+  search accepted `Connection: upgraded` / `not-upgrade` (switching
+  to cleartext HTTP/2 unasked) and missed split headers
+  (`Connection: keep-alive` + `Connection: Upgrade`). It now uses
+  the same RFC 9110 token-list check as the WebSocket handshake;
+  pinned by `tests/test-h2c-upgrade-tokens.sh`.
+- **Cross red-team of 2.37.0: phantom access logs closed at every
+  entry point.** Eight same-packet cases (h2c prior-knowledge and
+  `Upgrade: h2c` optimistic streams, early 400/405/414/431 rejects,
+  connection-fatal sibling frames, HEADERS+RST_STREAM, and the H3
+  equivalent) could log a response that was never sent. H2 dispatch
+  commits now defer through a common `magnus_h2_mem_recv()` entry
+  point and H3 dispatch runs only after the whole datagram validates
+  (`magnus_quic_flush_pending_dispatches()`). Pentest RT-37..RT-40
+  added (65/65), including H3 abuse-window behaviour under
+  +/-3600s wall-clock jitter and early-reject exemption interplay.
+
+## 2.37.0
+
+### Fixed
+
+- **HTTP/3 timeouts now run on a monotonic clock.** Stream proxy
+  connect/read deadlines and the 120-second stale connection
+  backstop no longer read the wall clock, so an NTP step can neither
+  fail healthy H3 proxy requests early (504) nor park stale connections
+  indefinitely. The H3 abuse window was already monotonic. The temporary
+  `magnus_rate_allow_client` shim is removed; the whole data plane
+  now shares the steady-clock rate limiter. Verified with an
+  `LD_PRELOAD` clock-step shim (pre-change: early 504 at 3.0s;
+  post-change: 200 at 8.0s); source guards pin the remaining
+  wall-clock calls.
+- **Cross red-team of 2.36.0.** H1 `/healthz`/`/metrics` exemption
+  regression is pinned (pentest RT-35) and an early-413 bypass of
+  the exemption is closed. A `PP2_TYPE_CRC32C` nested inside the
+  PROXY v2 SSL TLV is now rejected instead of passing unverified,
+  WebSocket key truncation token spoofing is closed, and phantom
+  access-log lines from same-packet H2/H3 trailer races are removed
+  (RT-36; pentest 61/61).
+
 ## 2.36.0
 
 ### Fixed
@@ -71,7 +409,8 @@
   non-empty `Sec-WebSocket-Key`; non-101 responses keep the client's
   close intent, and upstream `1xx` is rejected fail-closed on
   H1/H2/H3. `Cache-Control` duplicate-`=` quote smuggling and
-  malformed `s-maxage`/`max-age` fail closed. FastCGI/SCGI/uWSGI
+  malformed `s-maxage` prevent caching. Malformed `max-age` also
+  prevents caching unless a valid `s-maxage` overrides it. FastCGI/SCGI/uWSGI
   status lines are strict (single-SP separator, 200..599 only,
   colon-less lines and empty header names rejected, uWSGI `Status:`
   without an `HTTP/` line no longer downgrades to 200).
@@ -142,7 +481,7 @@
   `request.method`/`request.path` from the same source as the proxy
   path, run the RESPONSE hook, and emit the LOG hook, so hook decisions
   and access logs agree with the status actually sent.
-- **HTTP/3 GET/HEAD with a DATA frame is rejected 400**, matching
+- **HTTP/3 GET/HEAD with non-empty DATA is rejected with 400**, matching
   HTTP/1.1 and HTTP/2. Zero-byte DATA stays legal, other methods and
   stream-credit accounting are untouched. Pentest scenarios RT-14..RT-18
   bring the suite to 43.
@@ -225,7 +564,8 @@
   bypass, a missing header deadline on keep-alive proxy pipelined
   requests, and no method whitelist (TRACE/TRACK/CONNECT/lowercase/
   unknown tokens now answer 405 on H1/H2/H3; GET/HEAD/POST/PUT/
-  DELETE/PATCH/OPTIONS pass).
+  DELETE/PATCH/OPTIONS pass the method check but may still receive
+  a route-specific 405).
 
 ## 2.29.0
 
@@ -269,8 +609,8 @@
   (`magnus_h2_submit_response` / `magnus_quic_submit_response`, the
   only callers of `nghttp2_submit_response2` /
   `nghttp3_conn_submit_response`), and HTTP/1.1 through
-  `magnus_h1_response_admit`. The gate runs before any response head
-  is serialized, exactly once per request (engine latch plus a
+  `magnus_h1_response_admit`. The gate runs before response headers
+  are submitted to the client, once per request (engine latch plus a
   per-connection/stream latch), and a block ends the response as
   `500 phase error` (status-only on h2/h3). Shipped builds register
   no RESPONSE hook, so observable behavior is unchanged. FastCGI/SCGI/

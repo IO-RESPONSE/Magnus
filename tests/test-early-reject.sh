@@ -361,7 +361,11 @@ class H2Conn:
         self.sock.close()
 
 def align_window():
-    # Wait for the start of a fresh wall-clock second (magnus_rate_allow_client uses time(NULL))
+    # Wait for the start of a fresh second so all requests land in one
+    # rate-limit window. The bucket itself refills in milliseconds off
+    # CLOCK_MONOTONIC (magnus_rate_allow_client_steady(); cycle1031
+    # removed the last wall-clock caller), so the boundary this aligns
+    # to only has to be *a* second boundary, not the bucket's own.
     now = time.time()
     time.sleep(1.05 - (now - int(now)))
 

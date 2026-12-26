@@ -582,6 +582,87 @@ test_cell_clock(void)
     }
 }
 
+/* --- cycle1031: the same contract, HTTP/3's own three deadlines ----
+ *
+ * src/magnus_quic.c carried the last wall-clock durations in the data
+ * plane until this cycle: the HTTP/3 proxy-dispatch connect budget
+ * (MAGNUS_QUIC_PROXY_CONNECT_TIMEOUT_SECONDS, 5 s), its read budget
+ * (MAGNUS_QUIC_PROXY_READ_TIMEOUT_SECONDS, 10 s) and the QUIC
+ * connection stale backstop (MAGNUS_QUIC_STALE_SECONDS, 120 s). All
+ * three now funnel through magnus_cell_steady_elapsed() against
+ * magnus_quic_steady_seconds(), so what is pinned here is the
+ * *translation*, which is where an off-by-one would hide:
+ *
+ *   - the two proxy budgets were already `now - since >= N`, so they
+ *     map to magnus_cell_steady_elapsed(now, since, N) unchanged;
+ *   - the stale backstop was `now - since > N`, which is
+ *     magnus_cell_steady_elapsed(now, since, N + 1) -- exactly
+ *     equivalent on integers, and *not* equivalent to passing N.
+ *
+ * The budget values are restated here rather than shared: they are
+ * `#define`-local to src/magnus_quic.c on purpose (see that file's own
+ * comment next to them), and a test that imported them could not catch
+ * a change to them either. The whole-binary measurement that motivated
+ * the conversion lives in the cycle report: a 2.36.0 magnus with an H3
+ * proxy request in flight, under an LD_PRELOAD shim stepping time()
+ * only, answered 504 after 3.0 s of a 10 s read budget whose backend
+ * replied at 8 s; post-conversion the same step returns 200 at 8.0 s.
+ *
+ * The clock *source* in src/magnus_quic.c is pinned by `make test`'s
+ * own source guards, not from here -- the deadlines themselves are
+ * static to that translation unit and not callable from a unit test. */
+static void
+test_h3_deadline_clock(void)
+{
+    const int64_t connect_budget = 5;   /* MAGNUS_QUIC_PROXY_CONNECT_TIMEOUT_SECONDS */
+    const int64_t read_budget = 10;     /* MAGNUS_QUIC_PROXY_READ_TIMEOUT_SECONDS */
+    const int64_t stale_backstop = 120; /* MAGNUS_QUIC_STALE_SECONDS, a `>` test */
+
+    /* 1. The two proxy budgets: `>=` boundaries, unchanged by the move. */
+    assert(!magnus_cell_steady_elapsed(1004, 1000, connect_budget));
+    assert(magnus_cell_steady_elapsed(1005, 1000, connect_budget));
+    assert(!magnus_cell_steady_elapsed(1009, 1000, read_budget));
+    assert(magnus_cell_steady_elapsed(1010, 1000, read_budget));
+
+    /* 2. The stale backstop's `>` -> `>= N + 1` translation. At exactly
+     * 120 s the old test did NOT free the slot; passing the bare 120
+     * here would free it a second early, which is the mistake this
+     * row exists to catch. */
+    assert(!magnus_cell_steady_elapsed(1000 + 120, 1000, stale_backstop + 1));
+    assert(magnus_cell_steady_elapsed(1000 + 121, 1000, stale_backstop + 1));
+
+    /* 3. Both failure modes the wall clock produced, on the exact
+     * numbers the negative control measured. A +30 s step one second
+     * after an H3 proxy request went out expires a 10 s read budget
+     * that has 9 real seconds left (this is the measured 504); a
+     * -3600 s step leaves a connection 200 s past the 120 s backstop
+     * unreaped for the next hour. Fed monotonic readings instead, the
+     * same predicate answers correctly in both rows. */
+    assert(magnus_cell_steady_elapsed(1000 + 31, 1000, read_budget));
+    assert(!magnus_cell_steady_elapsed(1001, 1000, read_budget));
+    assert(!magnus_cell_steady_elapsed(1200 - 3600, 1000, stale_backstop + 1));
+    assert(magnus_cell_steady_elapsed(1200, 1000, stale_backstop + 1));
+
+    /* 4. A fresh QUIC connection slot is zeroed by memset(), so its
+     * last_activity starts at 0 and is overwritten with a real steady
+     * reading before any tick can see it -- but if a future change ever
+     * lets a zero reach the backstop on a host whose uptime is already
+     * past 120 s, the connection is reaped at once rather than parked.
+     * Pinned so that direction of failure stays the deliberate one. */
+    assert(magnus_cell_steady_elapsed(121, 0, stale_backstop + 1));
+    assert(!magnus_cell_steady_elapsed(119, 0, stale_backstop + 1));
+    assert(!magnus_cell_steady_elapsed(120, 0, stale_backstop + 1));
+
+    /* 5. Extreme monotonic boundaries (near-boot negative offsets, INT64
+     *    overflow/underflow guards, MAGNUS_CELL_STEADY_NEVER sentinel). */
+    assert(magnus_cell_steady_elapsed(0, MAGNUS_CELL_STEADY_NEVER, stale_backstop + 1));
+    assert(!magnus_cell_steady_elapsed(0, 0, connect_budget));
+    assert(!magnus_cell_steady_elapsed(4, 0, connect_budget));
+    assert(magnus_cell_steady_elapsed(5, 0, connect_budget));
+    assert(!magnus_cell_steady_elapsed(INT64_MIN, INT64_MAX, stale_backstop + 1));
+    assert(magnus_cell_steady_elapsed(INT64_MAX, INT64_MIN + 1, stale_backstop + 1));
+}
+
 /* --- cycle0631 part 2: the log-cell C1 policy --------------------- *
  *
  * An independent re-implementation of the rule, used as a differential
@@ -832,6 +913,7 @@ main(void)
     assert(magnus_cell_client_enabled(&client));
 
     test_cell_clock();
+    test_h3_deadline_clock();
     test_cell_log_c1();
 
     /* No listener yet: connect fails, and an immediate retry is
@@ -980,10 +1062,30 @@ main(void)
         magnus_cell_client_close(&wedge, epoll_fd);
         assert(wedge.fd == -1);
 
+        /* Extreme negative last_connect_ms (INT64_MIN + 1, not the sentinel):
+         * must route through magnus_cell_steady_elapsed() without signed
+         * subtraction UB and allow reconnect cleanly. */
+        wedge.last_connect_ms = INT64_MIN + 1;
+        assert(magnus_cell_client_connect(&wedge, epoll_fd));
+        assert(wedge.fd >= 0);
+        magnus_cell_client_close(&wedge, epoll_fd);
+        assert(wedge.fd == -1);
+
+        /* Monotonic sentinel & overflow/underflow boundaries on
+         * magnus_cell_steady_elapsed(). */
+        assert(magnus_cell_steady_elapsed(0, MAGNUS_CELL_STEADY_NEVER, 1000));
+        assert(magnus_cell_steady_elapsed(INT64_MIN, MAGNUS_CELL_STEADY_NEVER, 1));
+        assert(magnus_cell_steady_elapsed(INT64_MAX, INT64_MIN + 1, 1000));
+        assert(!magnus_cell_steady_elapsed(INT64_MIN, INT64_MAX, 0));
+        assert(!magnus_cell_steady_elapsed(500, 1000, 1));
+        assert(magnus_cell_steady_elapsed(1000, 1000, 0));
+        assert(!magnus_cell_steady_elapsed(1000, 1000, 1));
+        assert(magnus_cell_steady_elapsed(2000, 1000, 1000));
+
         close(served[0]);
-        /* Drain the reconnect's backlog entry so later accepts in this
+        /* Drain the reconnect's backlog entries so later accepts in this
          * test see only what they created. */
-        {
+        for (int d = 0; d < 2; d++) {
             int drained[1] = { -1 };
             if (magnus_cell_accept(listener, drained, 1, true) >= 0)
                 close(drained[0]);

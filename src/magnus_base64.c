@@ -16,20 +16,26 @@ magnus_base64url_decode(const char *input, size_t input_length,
                         unsigned char *out, size_t out_capacity)
 {
     size_t length = input_length;
+    size_t pad = 0;
     size_t out_length = 0;
     size_t full_quads;
     size_t tail;
     size_t index;
 
-    /* Any number of trailing '=' is tolerated (not just the 0-2 a
-     * well-formed encoding would ever actually need) -- stripping all of
-     * them first and then validating what's left by its length keeps
-     * this simple without accepting anything a strict decoder wouldn't:
-     * an over-padded input like "A===" still correctly fails the length
-     * check below once its (still-invalid) 1-character remainder is all
-     * that's left. */
-    while (length > 0 && input[length - 1] == '=') length--;
+    /* RFC 4648 section 3.2 / section 5: unpadded base64url is accepted, and
+     * when trailing '=' padding IS present it must strictly complete a 4-char
+     * quantum (2 data chars + "==" or 3 data chars + "="). Reject bare "="
+     * runs ("=", "==", "===="), spurious padding after a full 4-char quantum
+     * ("Zm9v=", "AAMAAABk=="), and mismatched counts ("Zg=", "Zm8=="). */
+    while (length > 0 && input[length - 1] == '=') {
+        length--;
+        pad++;
+    }
     if (length % 4 == 1) return -1;
+    if (pad > 0
+        && (length == 0 || (length % 4) == 0 || pad > 2
+            || (length + pad) % 4 != 0))
+        return -1;
 
     full_quads = length / 4;
     tail = length % 4;

@@ -105,6 +105,10 @@ static size_t g_no_fin_body_sent;
  * exercise the server's header-time GET/HEAD + Content-Length > 0 rejection. */
 static const char *g_request_content_length;
 static const char *g_override_method;
+static int64_t g_primary_stream_id = -1;
+static bool g_split_body_hold;
+static unsigned long g_split_body_ms;
+static bool g_split_sibling_fatal;
 static char g_response_status[8];
 static char g_response_content_encoding[32]; /* roadmap 4e */
 static char g_response_vary[32]; /* roadmap 4e */
@@ -116,6 +120,8 @@ static size_t g_response_body_len;
 static bool g_response_done;
 static bool g_draining;
 static bool g_skip_initial_request;
+static const char *g_raw_h3_probe;
+static bool g_raw_stream0_fin;
 
 static ngtcp2_tstamp
 now_ns(void)
@@ -175,6 +181,17 @@ recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
         ngtcp2_conn_extend_max_stream_offset(conn, stream_id, (uint64_t) consumed);
         ngtcp2_conn_extend_max_offset(conn, (uint64_t) consumed);
         return 0;
+    }
+    if (g_raw_h3_probe != NULL && stream_id == 0) {
+        size_t copy_len = datalen;
+        if (g_response_body_len + copy_len > QUIC_HANDSHAKE_CHECK_MAX_BODY)
+            copy_len = QUIC_HANDSHAKE_CHECK_MAX_BODY - g_response_body_len;
+        if (copy_len > 0) {
+            memcpy(g_response_body + g_response_body_len, data, copy_len);
+            g_response_body_len += copy_len;
+        }
+        if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0)
+            g_raw_stream0_fin = true;
     }
     ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
     ngtcp2_conn_extend_max_offset(conn, datalen);
@@ -392,6 +409,7 @@ http_req_body_read_cb(nghttp3_conn *conn, int64_t stream_id,
     (void) veccnt;
     (void) conn_user_data;
     (void) stream_user_data;
+    if (g_split_body_hold) return NGHTTP3_ERR_WOULDBLOCK;
     if (g_no_fin_body) {
         /* Deliberately never sets NGHTTP3_DATA_FLAG_EOF: once the bounded
          * byte total is exhausted the stream stays input-blocked forever
@@ -451,7 +469,7 @@ submit_request(void)
     /* 10 fixed slots + QUIC_FILL_HEADERS' synthetic padding (cycle1031
      * H-2: exercising the server's MAGNUS_HTTP_MAX_HEADERS fail-closed
      * 431 needs more request fields than the limit). */
-    nghttp3_nv headers[16 + MAGNUS_FILL_HEADERS_MAX];
+    nghttp3_nv headers[22 + MAGNUS_FILL_HEADERS_MAX];
     static char fill_names[MAGNUS_FILL_HEADERS_MAX][24];
     size_t header_count = 0;
 
@@ -459,6 +477,7 @@ submit_request(void)
         fprintf(stderr, "quic-handshake-check: open_bidi_stream failed\n");
         return -1;
     }
+    g_primary_stream_id = request_stream_id;
     const char *method = g_override_method != NULL
         ? g_override_method : getenv("QUIC_METHOD");
     const char *authority = getenv("QUIC_AUTHORITY");
@@ -507,6 +526,67 @@ submit_request(void)
             .value = (const uint8_t *) g_request_xff, .namelen = 15,
             .valuelen = strlen(g_request_xff) };
         header_count++;
+    }
+    /* RFC 7239 `Forwarded`, alongside (not instead of) the
+     * x-forwarded-for argv slot above, so the HTTP/3 side of the
+     * Forwarded-suppresses-XFF contract (cycle0231,
+     * magnus_realip_resolve_headers()) can be probed with both fields on
+     * one request the way H1/H2 already can. */
+    {
+        const char *forwarded = getenv("QUIC_FORWARDED");
+        const char *forwarded2 = getenv("QUIC_FORWARDED_2");
+        const char *extra_name = getenv("QUIC_EXTRA_HEADER_NAME");
+        const char *extra_val = getenv("QUIC_EXTRA_HEADER_VALUE");
+        if (forwarded != NULL) {
+            headers[header_count] = (nghttp3_nv) {
+                .name = (const uint8_t *) "forwarded",
+                .value = (const uint8_t *) forwarded, .namelen = 9,
+                .valuelen = strlen(forwarded) };
+            header_count++;
+        }
+        if (forwarded2 != NULL) {
+            headers[header_count] = (nghttp3_nv) {
+                .name = (const uint8_t *) "forwarded",
+                .value = (const uint8_t *) forwarded2, .namelen = 9,
+                .valuelen = strlen(forwarded2) };
+            header_count++;
+        }
+        if (extra_name != NULL && extra_val != NULL) {
+            headers[header_count] = (nghttp3_nv) {
+                .name = (const uint8_t *) extra_name,
+                .value = (const uint8_t *) extra_val,
+                .namelen = strlen(extra_name),
+                .valuelen = strlen(extra_val) };
+            header_count++;
+        }
+    }
+    if (getenv("QUIC_DUP_CT_BEFORE_AUTH") != NULL) {
+        headers[header_count++] = (nghttp3_nv) {
+            .name = (const uint8_t *) "content-type",
+            .value = (const uint8_t *) "text/plain", .namelen = 12,
+            .valuelen = 10 };
+        headers[header_count++] = (nghttp3_nv) {
+            .name = (const uint8_t *) "content-type",
+            .value = (const uint8_t *) "text/html", .namelen = 12,
+            .valuelen = 9 };
+    }
+    if (getenv("QUIC_PROXY_AUTH") != NULL) {
+        headers[header_count++] = (nghttp3_nv) {
+            .name = (const uint8_t *) "proxy-authorization",
+            .value = (const uint8_t *) "Basic dGVzdA==", .namelen = 19,
+            .valuelen = 14 };
+    }
+    if (getenv("QUIC_EMPTY_AUTH") != NULL) {
+        headers[header_count++] = (nghttp3_nv) {
+            .name = (const uint8_t *) "authorization",
+            .value = (const uint8_t *) "", .namelen = 13,
+            .valuelen = 0 };
+    }
+    if (getenv("QUIC_OWS_AUTH") != NULL) {
+        headers[header_count++] = (nghttp3_nv) {
+            .name = (const uint8_t *) "authorization",
+            .value = (const uint8_t *) "   ", .namelen = 13,
+            .valuelen = 3 };
     }
     if (g_request_auth != NULL) {
         headers[header_count] = (nghttp3_nv) {
@@ -586,6 +666,8 @@ submit_request(void)
     return 0;
 }
 
+static int submit_request_get_sid(int64_t *out_sid);
+
 static int
 setup_httpconn(void)
 {
@@ -593,7 +675,7 @@ setup_httpconn(void)
     nghttp3_settings settings;
     int64_t control_stream_id, qpack_encoder_stream_id, qpack_decoder_stream_id;
 
-    if (g_httpconn || !g_request_path) return 0;
+    if (g_httpconn || !g_request_path || g_raw_h3_probe != NULL) return 0;
 
     memset(&callbacks, 0, sizeof(callbacks));
     callbacks.recv_data = http_recv_data_cb;
@@ -630,6 +712,10 @@ setup_httpconn(void)
     }
 
     if (g_skip_initial_request) return 0;
+    if (getenv("QUIC_SAME_PKT_SIBLING") != NULL) {
+        int64_t sibling_sid = -1;
+        if (submit_request_get_sid(&sibling_sid) != 0) return -1;
+    }
     return submit_request();
 }
 
@@ -654,15 +740,16 @@ flush(int fd)
         ngtcp2_ssize ndatalen = -1;
         int64_t stream_id = -1;
         int fin = 0;
-        nghttp3_vec vec[1];
+        nghttp3_vec vec[4];
         nghttp3_ssize veccnt = 0;
         uint32_t write_flags = NGTCP2_WRITE_STREAM_FLAG_MORE;
 
         memset(&path, 0, sizeof(path));
 
         if (g_httpconn && ngtcp2_conn_get_max_data_left(g_conn) > 0) {
+            size_t max_vecs = getenv("QUIC_VEC4") != NULL ? 4 : 1;
             veccnt = nghttp3_conn_writev_stream(g_httpconn, &stream_id, &fin,
-                vec, sizeof(vec) / sizeof(vec[0]));
+                vec, max_vecs);
             if (veccnt < 0) {
                 fprintf(stderr, "quic-handshake-check: "
                                 "nghttp3_conn_writev_stream: %s\n",
@@ -726,6 +813,38 @@ draining_done(void)
 }
 
 static bool
+raw_stream0_or_draining(void)
+{
+    return g_draining || g_raw_stream0_fin;
+}
+
+static int
+send_raw_stream_frame(int fd, int64_t sid, const uint8_t *data, size_t len,
+                      bool fin)
+{
+    uint8_t buffer[1500];
+    size_t sent = 0;
+    while (sent < len || (len == 0)) {
+        ngtcp2_ssize ndatalen = -1;
+        uint32_t flags = (fin && sent == len) || (fin && len > 0)
+            ? NGTCP2_WRITE_STREAM_FLAG_FIN : NGTCP2_WRITE_STREAM_FLAG_NONE;
+        ngtcp2_ssize written = ngtcp2_conn_write_stream(
+            g_conn, NULL, NULL, buffer, sizeof(buffer), &ndatalen, flags,
+            sid, data + sent, len - sent, now_ns());
+        if (written < 0) return -1;
+        if (written > 0) {
+            if (send(fd, buffer, (size_t) written, 0) < 0
+                && errno != EAGAIN && errno != EWOULDBLOCK)
+                return -1;
+        }
+        if (ndatalen > 0) sent += (size_t) ndatalen;
+        if (len == 0 || sent >= len) break;
+        if (written == 0) break;
+    }
+    return 0;
+}
+
+static bool
 bidi_stream_available(void)
 {
     return g_draining || ngtcp2_conn_get_streams_bidi_left(g_conn) > 0;
@@ -785,6 +904,47 @@ submit_request_get_sid(int64_t *out_sid)
         return -1;
     if (out_sid != NULL) *out_sid = request_stream_id;
     return 0;
+}
+
+static nghttp3_ssize
+http_fatal_sibling_read_cb(nghttp3_conn *conn, int64_t stream_id,
+                           nghttp3_vec *vec, size_t veccnt, uint32_t *pflags,
+                           void *conn_user_data, void *stream_user_data)
+{
+    nghttp3_nv tr[1] = {
+        { .name = (const uint8_t *) "x-trailer",
+          .value = (const uint8_t *) "1",
+          .namelen = 9, .valuelen = 1 }
+    };
+    (void) veccnt;
+    (void) conn_user_data;
+    (void) stream_user_data;
+    vec[0].base = (uint8_t *) "";
+    vec[0].len = 0;
+    *pflags |= NGHTTP3_DATA_FLAG_EOF | NGHTTP3_DATA_FLAG_NO_END_STREAM;
+    (void) nghttp3_conn_submit_trailers(conn, stream_id, tr, 1);
+    return 1;
+}
+
+static int
+submit_fatal_sibling_stream(void)
+{
+    int64_t sid;
+    nghttp3_nv headers[5];
+    nghttp3_data_reader dr = { .read_data = http_fatal_sibling_read_cb };
+    if (ngtcp2_conn_open_bidi_stream(g_conn, &sid, NULL) != 0) return -1;
+    headers[0] = (nghttp3_nv) { .name = (const uint8_t *) ":method",
+        .value = (const uint8_t *) "GET", .namelen = 7, .valuelen = 3 };
+    headers[1] = (nghttp3_nv) { .name = (const uint8_t *) ":scheme",
+        .value = (const uint8_t *) "https", .namelen = 7, .valuelen = 5 };
+    headers[2] = (nghttp3_nv) { .name = (const uint8_t *) ":authority",
+        .value = (const uint8_t *) "localhost", .namelen = 10, .valuelen = 9 };
+    headers[3] = (nghttp3_nv) { .name = (const uint8_t *) ":path",
+        .value = (const uint8_t *) g_request_path, .namelen = 5,
+        .valuelen = strlen(g_request_path) };
+    headers[4] = (nghttp3_nv) { .name = (const uint8_t *) "content-length",
+        .value = (const uint8_t *) "5", .namelen = 14, .valuelen = 1 };
+    return nghttp3_conn_submit_request(g_httpconn, sid, headers, 5, &dr, NULL);
 }
 
 static void
@@ -867,6 +1027,24 @@ run_event_loop(int fd, ngtcp2_path *path, ngtcp2_tstamp deadline,
                     return -1;
                 }
                 flush(fd);
+                if (g_split_body_hold && g_request_submitted
+                    && g_primary_stream_id >= 0 && g_httpconn != NULL) {
+                    if (g_split_body_ms > 0) {
+                        struct timespec req = {
+                            .tv_sec = (time_t) (g_split_body_ms / 1000),
+                            .tv_nsec = (long) ((g_split_body_ms % 1000) * 1000000L)
+                        };
+                        nanosleep(&req, NULL);
+                    }
+                    g_split_body_hold = false;
+                    (void) nghttp3_conn_resume_stream(g_httpconn,
+                                                      g_primary_stream_id);
+                    if (g_split_sibling_fatal) {
+                        g_split_sibling_fatal = false;
+                        (void) submit_fatal_sibling_stream();
+                    }
+                    flush(fd);
+                }
             }
         }
     }
@@ -906,6 +1084,16 @@ main(int argc, char **argv)
     const char *rapid_reset_env = getenv("QUIC_RAPID_RESET");
     const char *rapid_stop_env = getenv("QUIC_RAPID_STOP_SENDING");
     const char *expect_close_env = getenv("QUIC_EXPECT_CLOSE_APP");
+    /* Cycle1431 held item (b): unlike QUIC_EXPECT_CLOSE_APP (which is a
+     * burst/repeat mode and therefore skips the initial request --
+     * g_skip_initial_request below), this one sends ONE ordinary request
+     * and then asserts the server answered it with an application
+     * CONNECTION_CLOSE carrying the given error code instead of an HTTP
+     * response. Prints `closed: app 0x<code>` + `reason: <phrase>` and
+     * exits 0 on a match, non-zero if no close arrives before the
+     * deadline, if a real response arrives first, or if the code differs. */
+    const char *expect_close_after_env =
+        getenv("QUIC_EXPECT_CLOSE_AFTER_REQUEST");
     unsigned long repeat_count = repeat_env ? strtoul(repeat_env, NULL, 10) : 0;
     unsigned long pause_at = pause_at_env ? strtoul(pause_at_env, NULL, 10) : 0;
     unsigned long pause_ms = pause_ms_env ? strtoul(pause_ms_env, NULL, 10) : 0;
@@ -916,6 +1104,10 @@ main(int argc, char **argv)
     bool expect_close = expect_close_env != NULL && expect_close_env[0] != '\0';
     uint64_t expected_close_code = expect_close
         ? (uint64_t) strtoull(expect_close_env, NULL, 0) : 0;
+    bool expect_close_after = expect_close_after_env != NULL
+        && expect_close_after_env[0] != '\0';
+    uint64_t expected_close_after_code = expect_close_after
+        ? (uint64_t) strtoull(expect_close_after_env, NULL, 0) : 0;
     int fd;
     struct sockaddr_in address;
     SSL_CTX *ssl_ctx;
@@ -965,10 +1157,27 @@ main(int argc, char **argv)
 
     {
         const char *cl_env = getenv("QUIC_CONTENT_LENGTH");
+        const char *split_env = getenv("QUIC_SPLIT_BODY_MS");
         if (cl_env != NULL && cl_env[0] != '\0')
             g_request_content_length = cl_env;
         if (getenv("QUIC_TRAILERS") != NULL)
             g_send_request_body = true;
+        if (split_env != NULL && split_env[0] != '\0') {
+            unsigned long ms = strtoul(split_env, NULL, 10);
+            if (ms > 2000) ms = 2000;
+            g_split_body_ms = ms;
+            g_split_body_hold = true;
+            g_send_request_body = true;
+        }
+        if (getenv("QUIC_SPLIT_SIBLING_FATAL") != NULL)
+            g_split_sibling_fatal = true;
+        {
+            const char *raw_env = getenv("QUIC_RAW_H3_PROBE");
+            if (raw_env != NULL && raw_env[0] != '\0') {
+                g_raw_h3_probe = raw_env;
+                g_skip_initial_request = true;
+            }
+        }
     }
 
     if (argc < 3 || argc > 9) {
@@ -1108,6 +1317,14 @@ main(int argc, char **argv)
     params.initial_max_stream_data_bidi_remote = 0;
     params.initial_max_streams_bidi = 0;
     params.initial_max_streams_uni = 3;
+    if (g_raw_h3_probe != NULL) {
+        if (strcmp(g_raw_h3_probe, "low_max_streams_uni") == 0)
+            params.initial_max_streams_uni = 2;
+        else if (strcmp(g_raw_h3_probe, "low_max_streams_uni_1") == 0)
+            params.initial_max_streams_uni = 1;
+        else if (strcmp(g_raw_h3_probe, "low_max_streams_uni_0") == 0)
+            params.initial_max_streams_uni = 0;
+    }
     params.initial_max_stream_data_uni = 1u << 16;
 
     if (ngtcp2_conn_client_new(&g_conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
@@ -1123,6 +1340,30 @@ main(int argc, char **argv)
         * NGTCP2_SECONDS;
     if (run_event_loop(fd, &path, deadline, phase1_done) != 0) return 1;
 
+    if (g_raw_h3_probe != NULL
+        && (strcmp(g_raw_h3_probe, "low_max_streams_uni") == 0
+            || strcmp(g_raw_h3_probe, "low_max_streams_uni_1") == 0
+            || strcmp(g_raw_h3_probe, "low_max_streams_uni_0") == 0)) {
+        if (!g_draining) {
+            (void) run_event_loop(fd, &path, deadline, draining_done);
+        }
+        if (!g_draining) {
+            fprintf(stderr, "quic-handshake-check: raw probe '%s' got NO "
+                            "CONNECTION_CLOSE within %ds\n",
+                    g_raw_h3_probe, deadline_seconds);
+            return 1;
+        }
+        {
+            const ngtcp2_ccerr *cc = ngtcp2_conn_get_ccerr(g_conn);
+            printf("closed: %s 0x%llx\n",
+                   cc->type == NGTCP2_CCERR_TYPE_APPLICATION ? "app" : "transport",
+                   (unsigned long long) cc->error_code);
+            printf("reason: %.*s\n", (int) cc->reasonlen,
+                   cc->reason != NULL ? (const char *) cc->reason : "");
+            return 0;
+        }
+    }
+
     if (!g_handshake_confirmed) {
         fprintf(stderr, "quic-handshake-check: handshake not confirmed within "
                         "%d seconds\n", deadline_seconds);
@@ -1133,6 +1374,361 @@ main(int argc, char **argv)
         send_connection_close(fd, &path);
         printf("quic-handshake-check: ok\n");
         return 0;
+    }
+
+    if (g_raw_h3_probe != NULL) {
+        /* Raw HTTP/3 wire-level probe for red-team regression tests (RT-45+):
+         * emits specific HTTP/3 frame / QPACK / control-stream shapes directly
+         * over ngtcp2 streams (bypassing client-side nghttp3 validation). */
+        static const uint8_t req_get_hello[] = {
+            0x01, 0x1b, /* HEADERS frame, len=27 */
+            0x00, 0x00, /* QPACK Required Insert Count=0, Delta Base=0 */
+            0xd1,       /* :method: GET (static 17) */
+            0xd7,       /* :scheme: https (static 23) */
+            0x50, 0x09, 'l','o','c','a','l','h','o','s','t',
+            0x51, 0x0a, '/','h','e','l','l','o','.','t','x','t'
+        };
+        int64_t ctrl_sid = -1, uni2_sid = -1, bidi_sid = -1;
+        bool expect_alive = false;
+
+        if (strcmp(g_raw_h3_probe, "unknown_frame_control") == 0) {
+            /* RFC 9114 7.2.8: unknown / GREASE frame (0x21) after SETTINGS
+             * on control stream + unknown frame (0x21) before HEADERS on
+             * request stream MUST be ignored, and GET /hello.txt answered. */
+            static const uint8_t ctrl_grease[] = {
+                0x00,                   /* control stream */
+                0x04, 0x00,             /* empty SETTINGS */
+                0x21, 0x02, 0xaa, 0xbb  /* GREASE frame 0x21, 2B payload */
+            };
+            uint8_t req_grease[4 + sizeof(req_get_hello)];
+            req_grease[0] = 0x21; req_grease[1] = 0x02;
+            req_grease[2] = 0xcc; req_grease[3] = 0xdd;
+            memcpy(req_grease + 4, req_get_hello, sizeof(req_get_hello));
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_grease,
+                                         sizeof(ctrl_grease), false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || send_raw_stream_frame(fd, bidi_sid, req_grease,
+                                         sizeof(req_grease), true) != 0)
+                return 1;
+            expect_alive = true;
+        } else if (strcmp(g_raw_h3_probe, "reserved_h2_frame_req") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static const uint8_t h2_ping[] = { 0x06, 0x00 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || send_raw_stream_frame(fd, bidi_sid, h2_ping,
+                                         sizeof(h2_ping), true) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "missing_settings") == 0) {
+            /* RFC 9114 6.2.1: first frame on control stream is GOAWAY (0x07)
+             * instead of SETTINGS -> H3_MISSING_SETTINGS (0x010a). */
+            static const uint8_t ctrl_noset[] = { 0x00, 0x07, 0x01, 0x00 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_noset,
+                                         sizeof(ctrl_noset), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "duplicate_settings") == 0) {
+            static const uint8_t ctrl_dup[] = {
+                0x00, 0x04, 0x00, 0x04, 0x00
+            };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_dup,
+                                         sizeof(ctrl_dup), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "invalid_settings_h2") == 0) {
+            /* Reserved HTTP/2 setting ID 0x02 (ENABLE_PUSH) in H3 SETTINGS ->
+             * H3_SETTINGS_ERROR (0x0109). */
+            static const uint8_t ctrl_badset[] = {
+                0x00, 0x04, 0x02, 0x02, 0x00
+            };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_badset,
+                                         sizeof(ctrl_badset), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "dup_control_stream") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "qpack_bad_header") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            /* Invalid QPACK static table index 63+127=190 (> 98). */
+            static const uint8_t bad_qpack[] = {
+                0x01, 0x04, 0x00, 0x00, 0xff, 0x7f
+            };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || send_raw_stream_frame(fd, bidi_sid, bad_qpack,
+                                         sizeof(bad_qpack), true) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "qpack_encoder_err") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            /* QPACK encoder stream (0x02): Duplicate index 0 on empty dynamic
+             * table (0x00) -> QPACK_ENCODER_STREAM_ERROR (0x0201). */
+            static const uint8_t enc_err[] = { 0x02, 0x00 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, enc_err,
+                                         sizeof(enc_err), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "qpack_decoder_err") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            /* QPACK decoder stream (0x03): Section Ack for stream 0 (invalid). */
+            static const uint8_t dec_err[] = { 0x03, 0x80 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, dec_err,
+                                         sizeof(dec_err), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "fin_control_stream") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), true) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "reset_control_stream") == 0
+                   || strcmp(g_raw_h3_probe, "reset_control_with_sibling") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            ngtcp2_tstamp wait_until;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0)
+                return 1;
+            wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
+            (void) run_event_loop(fd, &path, wait_until, draining_done);
+            if (strcmp(g_raw_h3_probe, "reset_control_with_sibling") == 0) {
+                /* Coalesce clean GET /hello.txt + RESET_STREAM(control) into
+                 * the SAME UDP packet to assert zero phantom access logs. */
+                if (ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0)
+                    return 1;
+                (void) ngtcp2_conn_shutdown_stream_write(
+                    g_conn, 0, ctrl_sid, NGHTTP3_H3_NO_ERROR);
+                if (send_raw_stream_frame(fd, bidi_sid, req_get_hello,
+                                          sizeof(req_get_hello), true) != 0)
+                    return 1;
+            } else {
+                (void) ngtcp2_conn_shutdown_stream_write(
+                    g_conn, 0, ctrl_sid, NGHTTP3_H3_NO_ERROR);
+                flush(fd);
+            }
+        } else if (strcmp(g_raw_h3_probe, "reset_qpack_encoder") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static const uint8_t enc_hdr[] = { 0x02 };
+            ngtcp2_tstamp wait_until;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, enc_hdr,
+                                         sizeof(enc_hdr), false) != 0)
+                return 1;
+            wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
+            (void) run_event_loop(fd, &path, wait_until, draining_done);
+            (void) ngtcp2_conn_shutdown_stream_write(
+                g_conn, 0, uni2_sid, NGHTTP3_H3_NO_ERROR);
+            flush(fd);
+        } else if (strcmp(g_raw_h3_probe, "reset_qpack_decoder") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static const uint8_t dec_hdr[] = { 0x03 };
+            ngtcp2_tstamp wait_until;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, dec_hdr,
+                                         sizeof(dec_hdr), false) != 0)
+                return 1;
+            wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
+            (void) run_event_loop(fd, &path, wait_until, draining_done);
+            (void) ngtcp2_conn_shutdown_stream_write(
+                g_conn, 0, uni2_sid, NGHTTP3_H3_NO_ERROR);
+            flush(fd);
+        } else if (strcmp(g_raw_h3_probe, "fin_qpack_encoder") == 0
+                   || strcmp(g_raw_h3_probe, "fin_qpack_decoder") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            uint8_t qhdr[1];
+            qhdr[0] = strcmp(g_raw_h3_probe, "fin_qpack_encoder") == 0
+                ? 0x02 : 0x03;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, qhdr,
+                                         sizeof(qhdr), true) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "stop_sending_srv_control") == 0
+                   || strcmp(g_raw_h3_probe, "stop_sending_srv_qpack_enc") == 0
+                   || strcmp(g_raw_h3_probe, "stop_sending_srv_qpack_dec") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            int64_t target_srv_sid =
+                strcmp(g_raw_h3_probe, "stop_sending_srv_control") == 0 ? 3
+                : strcmp(g_raw_h3_probe, "stop_sending_srv_qpack_enc") == 0 ? 7
+                : 11;
+            ngtcp2_tstamp wait_until;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0)
+                return 1;
+            wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
+            (void) run_event_loop(fd, &path, wait_until, draining_done);
+            (void) ngtcp2_conn_shutdown_stream_read(
+                g_conn, 0, target_srv_sid, NGHTTP3_H3_NO_ERROR);
+            flush(fd);
+        } else if (strcmp(g_raw_h3_probe, "dup_qpack_encoder_with_sibling") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static const uint8_t enc_hdr[] = { 0x02 };
+            int64_t uni3_sid = -1;
+            ngtcp2_tstamp wait_until;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, enc_hdr,
+                                         sizeof(enc_hdr), false) != 0)
+                return 1;
+            wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
+            (void) run_event_loop(fd, &path, wait_until, draining_done);
+            /* Coalesce clean GET /hello.txt + duplicate QPACK encoder stream
+             * into a single UDP datagram (WRITE_MORE -> final flush) to verify
+             * 0x103 close with zero phantom access logs. */
+            if (ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni3_sid, NULL) != 0)
+                return 1;
+            {
+                uint8_t buf[1280];
+                ngtcp2_pkt_info pi;
+                ngtcp2_vec v1 = { (uint8_t *) req_get_hello, sizeof(req_get_hello) };
+                ngtcp2_vec v2 = { (uint8_t *) enc_hdr, sizeof(enc_hdr) };
+                ngtcp2_ssize nd = -1, w;
+                memset(&pi, 0, sizeof(pi));
+                w = ngtcp2_conn_writev_stream(
+                    g_conn, &path, &pi, buf, sizeof(buf), &nd,
+                    NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_FIN,
+                    bidi_sid, &v1, 1, now_ns());
+                if (w != NGTCP2_ERR_WRITE_MORE && w < 0) return 1;
+                w = ngtcp2_conn_writev_stream(
+                    g_conn, &path, &pi, buf, sizeof(buf), &nd,
+                    NGTCP2_WRITE_STREAM_FLAG_NONE,
+                    uni3_sid, &v2, 1, now_ns());
+                if (w <= 0) return 1;
+                if (sendto(fd, buf, (size_t) w, 0,
+                           (const struct sockaddr *) path.remote.addr,
+                           path.remote.addrlen) < 0)
+                    return 1;
+            }
+        } else if (strcmp(g_raw_h3_probe, "dup_qpack_encoder") == 0
+                   || strcmp(g_raw_h3_probe, "dup_qpack_decoder") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            uint8_t qhdr[1];
+            int64_t uni3_sid = -1;
+            qhdr[0] = strcmp(g_raw_h3_probe, "dup_qpack_encoder") == 0
+                ? 0x02 : 0x03;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, qhdr,
+                                         sizeof(qhdr), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni3_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni3_sid, qhdr,
+                                         sizeof(qhdr), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "client_push_stream") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static const uint8_t push_hdr[] = { 0x01, 0x00 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || send_raw_stream_frame(fd, uni2_sid, push_hdr,
+                                         sizeof(push_hdr), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "reserved_h2_setting_04") == 0) {
+            /* Reserved HTTP/2 setting ID 0x04 (INITIAL_WINDOW_SIZE) in H3
+             * SETTINGS -> H3_SETTINGS_ERROR (0x0109). */
+            static const uint8_t ctrl_bad_04[] = {
+                0x00, 0x04, 0x02, 0x04, 0x00
+            };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_bad_04,
+                                         sizeof(ctrl_bad_04), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "invalid_enable_connect_h3") == 0) {
+            /* Invalid boolean ENABLE_CONNECT_PROTOCOL (0x08 = 2) in H3
+             * SETTINGS -> H3_SETTINGS_ERROR (0x0109). */
+            static const uint8_t ctrl_bad_08[] = {
+                0x00, 0x04, 0x02, 0x08, 0x02
+            };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_bad_08,
+                                         sizeof(ctrl_bad_08), false) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "settings_on_req_stream") == 0) {
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static const uint8_t set_frame[] = { 0x04, 0x00 };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || send_raw_stream_frame(fd, bidi_sid, set_frame,
+                                         sizeof(set_frame), true) != 0)
+                return 1;
+        } else if (strcmp(g_raw_h3_probe, "data_on_control_stream") == 0) {
+            static const uint8_t ctrl_data[] = {
+                0x00, 0x04, 0x00, 0x00, 0x01, 'x'
+            };
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_data,
+                                         sizeof(ctrl_data), false) != 0)
+                return 1;
+        } else {
+            fprintf(stderr, "quic-handshake-check: unknown QUIC_RAW_H3_PROBE '%s'\n",
+                    g_raw_h3_probe);
+            return 2;
+        }
+
+        deadline = now_ns() + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
+        if (expect_alive) {
+            (void) run_event_loop(fd, &path, deadline, raw_stream0_or_draining);
+            if (g_draining || !g_raw_stream0_fin) {
+                fprintf(stderr, "quic-handshake-check: raw alive probe failed "
+                                "(draining=%d fin=%d)\n",
+                        (int) g_draining, (int) g_raw_stream0_fin);
+                return 1;
+            }
+            send_connection_close(fd, &path);
+            printf("raw-alive: ok bytes=%zu\n", g_response_body_len);
+            return 0;
+        }
+        (void) run_event_loop(fd, &path, deadline, draining_done);
+        if (!g_draining) {
+            fprintf(stderr, "quic-handshake-check: raw probe '%s' got NO "
+                            "CONNECTION_CLOSE within %ds\n",
+                    g_raw_h3_probe, deadline_seconds);
+            return 1;
+        }
+        {
+            const ngtcp2_ccerr *cc = ngtcp2_conn_get_ccerr(g_conn);
+            printf("closed: %s 0x%llx\n",
+                   cc->type == NGTCP2_CCERR_TYPE_APPLICATION ? "app" : "transport",
+                   (unsigned long long) cc->error_code);
+            printf("reason: %.*s\n", (int) cc->reasonlen,
+                   cc->reason != NULL ? (const char *) cc->reason : "");
+            return 0;
+        }
     }
 
     if (rapid_reset_count > 0 || rapid_stop_count > 0) {
@@ -1179,6 +1775,50 @@ main(int argc, char **argv)
             }
             printf("closed: app 0x%llx\n",
                    (unsigned long long) cc->error_code);
+            return 0;
+        }
+    }
+
+    /* Cycle1431 held item (b): single ordinary request, answered by an
+     * application CONNECTION_CLOSE rather than by an HTTP response. The
+     * phase-1 loop above already returns the moment g_draining is set
+     * (phase1_done()), so in the common case the close has arrived
+     * before this block is even reached; the extra loop only covers a
+     * close that lands after the handshake settled. */
+    if (expect_close_after) {
+        if (!g_draining) {
+            deadline = now_ns()
+                + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
+            (void) run_event_loop(fd, &path, deadline, draining_done);
+        }
+        if (g_response_done) {
+            fprintf(stderr, "quic-handshake-check: expected CONNECTION_CLOSE "
+                            "but got a response (status %s)\n",
+                    g_response_status);
+            return 1;
+        }
+        if (!g_draining) {
+            fprintf(stderr, "quic-handshake-check: expected CONNECTION_CLOSE "
+                            "for '%s', none arrived within %d seconds\n",
+                    g_request_path, deadline_seconds);
+            return 1;
+        }
+        {
+            const ngtcp2_ccerr *cc = ngtcp2_conn_get_ccerr(g_conn);
+            if (cc->type != NGTCP2_CCERR_TYPE_APPLICATION
+                || cc->error_code != expected_close_after_code) {
+                fprintf(stderr,
+                        "quic-handshake-check: unexpected close type=%d "
+                        "code=0x%llx (wanted application 0x%llx)\n",
+                        (int) cc->type,
+                        (unsigned long long) cc->error_code,
+                        (unsigned long long) expected_close_after_code);
+                return 1;
+            }
+            printf("closed: app 0x%llx\n",
+                   (unsigned long long) cc->error_code);
+            printf("reason: %.*s\n", (int) cc->reasonlen,
+                   cc->reason != NULL ? (const char *) cc->reason : "");
             return 0;
         }
     }

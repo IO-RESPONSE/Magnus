@@ -89,15 +89,36 @@
  *   - HTTP `Expires`/`Date` handling and the response cache's own
  *     wall-clock-to-monotonic conversion in src/magnus_cache.c
  *     (see magnus_cache_compute_freshness()'s own comment);
- *   - main()'s 1 Hz sweep *gate* (`now != last_sweep`), which only has
- *     to notice "a second went by" -- any step in either direction
- *     costs at worst one extra or one skipped sweep, never a wrong
- *     expiry decision, because nothing an expiry is measured against
- *     comes from it any more;
- *   - magnus_quic_tick()'s own `now` argument, which src/
- *     magnus_quic.c still keeps on time(NULL) for its own stream/
- *     connection bookkeeping (surveyed, deliberately untouched this
- *     cycle -- see the cycle report).
+ *
+ * cycle1231 closed the last one: main()'s 1 Hz sweep *gate* was the
+ * single remaining time(NULL) call in this file. It only ever had to
+ * notice "a second went by", so a clock step there cost at worst one
+ * extra or one skipped sweep rather than a wrong expiry decision --
+ * but it also meant this file still read two clocks, and the gate's
+ * `now` sat one careless keystroke away from every expiry call below
+ * it (cycle1031's own regression -- the H3 tick being handed the gate's
+ * wall-clock second instead of the monotonic one -- was exactly that
+ * keystroke). The gate now compares `steady_now`, the same
+ * CLOCK_MONOTONIC second every sweep below is measured against, so
+ * there is no wall-clock value in main()'s loop to hand to anything:
+ * `make test` pins the time(NULL) call count in this file at 0.
+ * Behaviourally identical -- CLOCK_MONOTONIC's tv_sec advances by
+ * exactly one per second just as CLOCK_REALTIME's does on an unstepped
+ * host, so "the integer second changed" fires at the same 1 Hz, and
+ * the first turn still runs one sweep because MAGNUS_STEADY_NEVER
+ * (INT64_MIN) can never equal a real reading.
+ *
+ * cycle1031 closed the one hole this note used to carry: magnus_quic_
+ * tick() was handed the gate's wall-clock `now` because src/
+ * magnus_quic.c kept its own stream/connection bookkeeping on
+ * time(NULL). Both ends moved in one patch -- that file now reads the
+ * same cell monotonic-seconds helper through its own
+ * magnus_quic_steady_seconds() (spelled there, not here, so this
+ * file's own `make test` call-site count stays a count of real
+ * reads), the tick takes `steady_now` as an int64_t, and the
+ * magnus_rate_allow_client(addr, time_t) shim that existed only to
+ * swallow HTTP/3's wall-clock argument is gone; every protocol calls
+ * magnus_rate_allow_client_steady() directly.
  * --------------------------------------------------------------------- */
 typedef int64_t magnus_steady_t;
 
@@ -616,6 +637,11 @@ typedef struct {
      * keeps EPOLLOUT armed until the queued output drains, then
      * closes; EPOLLIN is dropped so the EOF does not busy-loop. */
     bool h2_read_eof;
+    /* True while magnus_h2_service() is inside nghttp2_session_mem_recv2(),
+     * and whether any stream on this connection queued a deferred immediate
+     * body-rejection dispatch to run once mem_recv2() returns cleanly. */
+    bool h2_in_mem_recv;
+    bool h2_pending_immediate_dispatch;
     /* Rapid-Reset-class abuse hardening (roadmap 1e-3): a lazily-reset
      * one-second sliding window (refreshed the moment either counter is
      * next touched, not swept separately) counting how many new request
@@ -1072,8 +1098,36 @@ typedef struct {
     size_t uwsgi_response_headers_sent;
     size_t uwsgi_body_offset;
     size_t uwsgi_body_sent;
-    struct in_addr client_address;
+    /* The request currently in flight's effective client identity,
+     * family-tagged (src/magnus_ipaddr.h): an IPv4 address, or the IPv6
+     * address a trusted L4 balancer's PROXY preamble declared. */
+    magnus_client_ip_t client_address;
+    /* The direct TCP peer, always IPv4 (every listener is an AF_INET
+     * socket), and the only thing a PROXY preamble is ever *accepted*
+     * from -- see magnus_accept_connections(). */
     struct in_addr raw_peer_address;
+    /* Connection-scoped base address: raw TCP peer at accept, updated only
+     * when a trusted proxy's validated PROXY v1/v2 preamble resolves an IPv4
+     * source. Every HTTP/1.1 request and HTTP/2 stream resets its effective
+     * client_address from this base before resolving X-Forwarded-For/Forwarded
+     * (and evaluates proxy trust against this base), preventing keep-alive
+     * XFF bleed across requests and XFF spoofing behind L4 PROXY-protocol LBs.
+     *
+     * cycle2231: "an IPv4 source" became "a source", because a
+     * `PROXY TCP6` / v2 AF_INET6 preamble declares a client this engine
+     * can now record (as an IPv6 identity) instead of discarding, and a
+     * discarded one left the balancer's own address here -- which, since
+     * a preamble is only read from a `trusted_proxies` peer in the first
+     * place, made the IPv6 client inherit the balancer's trust and let it
+     * forge client_address through X-Forwarded-For. */
+    magnus_client_ip_t base_client_address;
+    /* cycle0431: the request currently being served on this connection carried a `Forwarded` field that resolved
+     * no hop at all, so 2.45.0's fail-closed rule left it attributed to
+     * the proxy rather than to a client (see
+     * magnus_realip_resolve_headers_observed(), src/magnus_realip.h).
+     * Doubles as the per-request count latch and as what the access
+     * log's `forwarded_unresolved=1` field is rendered from. */
+    bool forwarded_unresolved;
     bool proxy_proto_done;
     bool realip_from_proxy_proto;
     /* set when this connection was accepted on the admin-only Unix
@@ -1589,6 +1643,13 @@ typedef struct magnus_grpc_conn {
      * magnus_h2_grpc_start()'s own comment on why that trade-off is
      * accepted deliberately rather than silently). */
     bool broken;
+    /* Re-entrancy guard while magnus_grpc_conn_drain_recv() is draining the
+     * upstream receive buffer: finalizing one completed stream calls
+     * magnus_h2_stream_teardown_upstream() -> magnus_grpc_conn_push(), which
+     * must not send() (potentially hitting EPIPE/ECONNRESET on an already-
+     * closed upstream) or recurse before sibling streams and remaining bytes
+     * in the kernel receive buffer have been drained and finalized. */
+    bool draining_recv;
     unsigned active_streams;
     unsigned requests_served;
     magnus_steady_t connect_started;
@@ -2483,7 +2544,11 @@ static char magnus_tls_key_path[MAGNUS_CONFIG_PATH_MAX];
  * entry is evicted to make room for a new client -- acceptable for a
  * lightweight gateway's admission control, not a precise per-IP ledger. */
 typedef struct {
-    struct in_addr address;
+    /* cycle2231: the family-tagged identity, normalized for keying --
+     * an IPv6 client's /64 prefix (see magnus_rate_bucket_key() and
+     * magnus_rate_allow_client_steady()'s own contract in
+     * src/magnus_static.h), an IPv4 client's full address. */
+    magnus_client_ip_t address;
     bool in_use;
     magnus_steady_t last_seen;
     magnus_rate_limit_t limiter;
@@ -2758,6 +2823,166 @@ magnus_phase_block_test_response(magnus_request_t *request, void *data)
     return 0;
 }
 
+/* The AUTH-phase negative control (cycle1631 follow-up): the one hook
+ * that proves a *denial* -- not merely a 500 "phase error" -- leaves
+ * every protocol identically, and that the denied request never reached
+ * an upstream. tests/test-auth-phase.sh drives it on HTTP/1.1, h2c,
+ * TLS+ALPN h2 and HTTP/3 against a hit-counting upstream.
+ *
+ * Four behaviours, each chosen to pin a different half of the contract:
+ *
+ *   - "/phase-deny-auth-403..."  -> 403 unconditionally. Mounted as a
+ *     reverse-proxy route by the test, so "did the upstream see it?" is
+ *     an observable, not an argument.
+ *   - "/phase-deny-auth-401..."  -> 401 when no Authorization header
+ *     came with the request, admitted when one did. This is the
+ *     request->has_credential half of the shared view, and the only
+ *     assertion that distinguishes "the hook ran and decided" from "the
+ *     hook ran and always says no".
+ *   - "/phase-deny-auth-500..."  -> blocks *without* setting a status,
+ *     i.e. the pre-existing INGRESS/ROUTE fallback, which must still be
+ *     500 "phase error" so the opt-in status mapping cannot be mistaken
+ *     for a behaviour change on hooks that never asked for one.
+ *   - MAGNUS_PHASE_AUTH_DENY_ALL in the environment -> deny everything,
+ *     /healthz and /metrics included. Phases have no exemptions (only
+ *     rate limiting does), and the only way to assert that is a hook
+ *     that refuses the exempt paths too.
+ *   - "/phase-deny-auth-{host,peer,route,view}..." -> the Auth-0
+ *     follow-up round's decision inputs (authority, effective client
+ *     address, matched-route identifier). See their own block further
+ *     down this function; tests/test-auth-view.sh drives them.
+ *   - "/phase-deny-auth-name..." -> the cycle2031 follow-up's
+ *     name-preferred route identifier (403 on the name, 404 on the "#1"
+ *     index fallback); tests/test-auth-route-name.sh drives it.
+ *
+ * Never compiled into a shipped binary (MAGNUS_PHASE_BLOCK_TEST), and
+ * even in the test binary this phase registers nothing else -- a build
+ * without the define runs MAGNUS_PHASE_AUTH with zero hooks, which
+ * admits unconditionally. */
+static int
+magnus_phase_block_test_auth(magnus_request_t *request, void *data)
+{
+    (void) data;
+    if (getenv("MAGNUS_PHASE_AUTH_DENY_ALL") != NULL) {
+        request->status = 403;
+        return -1;
+    }
+    {
+        const char *deny_file = getenv("MAGNUS_PHASE_AUTH_DENY_FILE");
+        if (deny_file != NULL && deny_file[0] != '\0'
+            && access(deny_file, F_OK) == 0) {
+            request->status = 403;
+            return -1;
+        }
+    }
+    if (strncmp(request->path, "/phase-deny-auth-403",
+                sizeof("/phase-deny-auth-403") - 1) == 0) {
+        request->status = 403;
+        return -1;
+    }
+    if (strncmp(request->path, "/phase-deny-auth-401",
+                sizeof("/phase-deny-auth-401") - 1) == 0) {
+        if (request->has_credential) return 0;
+        request->status = 401;
+        return -1;
+    }
+    if (strncmp(request->path, "/phase-deny-auth-500",
+                sizeof("/phase-deny-auth-500") - 1) == 0) {
+        /* Deliberately no status: the unset-status fallback. */
+        return -1;
+    }
+    /* The Auth-0 follow-up round's four: the shared view's authority,
+     * effective client address and matched-route identifier
+     * (magnus_phase_request_context(), src/magnus_phase.h), each keyed
+     * so that tests/test-auth-view.sh can tell "the hook decided on this
+     * value" apart from "the hook was never consulted" on every
+     * protocol.
+     *
+     *   /phase-deny-auth-host*   403 when the authority is exactly
+     *       "deny.example" (port included -- an authority with a port is
+     *       a different authority, which is itself worth pinning), and
+     *       admitted for any other Host/:authority. The positive and the
+     *       negative differ in nothing but the header, so a protocol
+     *       that never seeds `host` fails the 403 half.
+     *   /phase-deny-auth-peer*   403 when the effective client address
+     *       is 203.0.113.9, which the test produces by sending
+     *       X-Forwarded-For through a trusted proxy. Keyed on the
+     *       forwarded address rather than on loopback on purpose: it
+     *       proves the view carries the *effective* (real-IP-resolved)
+     *       client, the same one rate limiting and route `source_cidr=`
+     *       see, not the TCP/QUIC peer.
+     *   /phase-deny-auth-route*  403 when the matched route is route 0
+     *       and admitted for any other route -- so the assertion is
+     *       "which route matched", not merely "some route did". The test
+     *       mounts two routes over sibling paths for exactly that.
+     *   /phase-deny-auth-view*   503 when ANY of the three is missing
+     *       (empty authority, empty address, no matched route). This is
+     *       the fail-open detector: a protocol whose dispatcher forgot
+     *       magnus_phase_request_context() would answer every host-,
+     *       peer- or route-keyed hook with "no match -> admit", which
+     *       looks exactly like a legitimately allowed request. Here it
+     *       looks like a 503 instead, on that protocol alone. */
+    if (strncmp(request->path, "/phase-deny-auth-host",
+                sizeof("/phase-deny-auth-host") - 1) == 0) {
+        if (strcmp(request->host, "deny.example") != 0) return 0;
+        request->status = 403;
+        return -1;
+    }
+    if (strncmp(request->path, "/phase-deny-auth-peer",
+                sizeof("/phase-deny-auth-peer") - 1) == 0) {
+        if (strcmp(request->client_address, "203.0.113.9") != 0) return 0;
+        request->status = 403;
+        return -1;
+    }
+    if (strncmp(request->path, "/phase-deny-auth-route",
+                sizeof("/phase-deny-auth-route") - 1) == 0) {
+        if (request->route_index != 0) return 0;
+        request->status = 403;
+        return -1;
+    }
+    /* The cycle2031 follow-up's own addition: the matched-route
+     * identifier resolved "name first, index second"
+     * (magnus_phase_route_identifier(), src/magnus_phase.c), which is
+     * what tests/test-auth-route-name.sh keys on.
+     *
+     *   identifier "deny-route" -> 403. A route named `name=deny-route`,
+     *       whatever its position in the file.
+     *   identifier "#1"         -> 404. The index fallback, i.e. the
+     *       second route *when it carries no name of its own*. The test
+     *       inserts an unrelated route above it and re-runs: the named
+     *       route keeps being denied (its identifier did not move) while
+     *       the unnamed one is admitted (it is "#2" now) -- which is the
+     *       whole argument for names in one assertion pair.
+     *   anything else           -> admitted.
+     *
+     * 404 rather than a second 403 so the two halves cannot be confused
+     * for each other in a failure message. */
+    if (strncmp(request->path, "/phase-deny-auth-name",
+                sizeof("/phase-deny-auth-name") - 1) == 0) {
+        char identifier[MAGNUS_PHASE_ROUTE_NAME_MAX];
+        magnus_phase_route_identifier(request, identifier, sizeof(identifier));
+        if (strcmp(identifier, "deny-route") == 0) {
+            request->status = 403;
+            return -1;
+        }
+        if (strcmp(identifier, "#1") == 0) {
+            request->status = 404;
+            return -1;
+        }
+        return 0;
+    }
+    if (strncmp(request->path, "/phase-deny-auth-view",
+                sizeof("/phase-deny-auth-view") - 1) == 0) {
+        if (request->host[0] != '\0' && request->client_address[0] != '\0'
+            && request->route_index != MAGNUS_PHASE_ROUTE_NONE) {
+            return 0;
+        }
+        request->status = 503;
+        return -1;
+    }
+    return 0;
+}
+
 static int
 magnus_phase_block_test_log(magnus_request_t *request, void *data)
 {
@@ -3003,13 +3228,32 @@ magnus_connection_ensure_output(magnus_connection_t *connection)
 #define MAGNUS_ACCESS_LOG_FIELD_MAX (3 * 256 + 1)
 
 static void
-magnus_access_log(const char *request_id, struct in_addr client_address,
+magnus_access_log(const char *request_id, magnus_client_ip_t client_address,
                   const char *method, const char *target, unsigned status,
-                  double latency_ms, int grpc_status)
+                  double latency_ms, int grpc_status,
+                  bool forwarded_unresolved)
 {
     int written;
-    char client_ip[INET_ADDRSTRLEN];
+    /* INET6_ADDRSTRLEN, not INET_ADDRSTRLEN: `client_ip=` carries the
+     * IPv6 literal of a client a trusted L4 balancer declared over the
+     * PROXY protocol (cycle2231), which would otherwise have been logged
+     * as the balancer's own IPv4 address. Unbracketed and zone-free --
+     * the field is a bare address on every protocol, so a log consumer
+     * splitting on `=` gets one token either way. */
+    char client_ip[INET6_ADDRSTRLEN];
     char grpc_field[32] = "";
+    /* cycle0431: appended *after* `client_ip=`, unlike `grpc_status=`
+     * above, and deliberately so. Every existing reader of this format
+     * anchors on the fixed `... latency_ms=<n> client_ip=<addr>` tail
+     * (tests/test-ipv6-realip.sh's own log_client_ip() helper does
+     * exactly that), so inserting a field *between* latency_ms and
+     * client_ip would break those readers on precisely the lines this
+     * field marks -- the ones an operator needs most. A trailing
+     * optional field leaves every line that does not carry it
+     * byte-identical and every prefix anchor intact; `grpc_status=`
+     * keeps its historical position for the same compatibility reason
+     * it was given one. */
+    char forwarded_field[32] = "";
     char safe_method[MAGNUS_ACCESS_LOG_FIELD_MAX];
     char safe_target[MAGNUS_ACCESS_LOG_FIELD_MAX];
     if (!magnus_access_log_enabled) return;
@@ -3022,14 +3266,18 @@ magnus_access_log(const char *request_id, struct in_addr client_address,
     if (!magnus_cell_proto_escape_log_field(target, safe_target,
                                             sizeof(safe_target)))
         strcpy(safe_target, "-");
-    inet_ntop(AF_INET, &client_address, client_ip, sizeof(client_ip));
+    magnus_client_ip_text(&client_address, client_ip, sizeof(client_ip));
+    if (client_ip[0] == '\0') strcpy(client_ip, "-");
     if (grpc_status >= 0)
         snprintf(grpc_field, sizeof(grpc_field), "grpc_status=%d ", grpc_status);
+    if (forwarded_unresolved)
+        strcpy(forwarded_field, " forwarded_unresolved=1");
     written = snprintf(magnus_access_log_buffer + magnus_access_log_length,
         sizeof(magnus_access_log_buffer) - magnus_access_log_length,
         "access request_id=%s method=%s target=%s status=%u "
-        "latency_ms=%.2f %sclient_ip=%s\n", request_id, safe_method,
-        safe_target, status, latency_ms, grpc_field, client_ip);
+        "latency_ms=%.2f %sclient_ip=%s%s\n", request_id, safe_method,
+        safe_target, status, latency_ms, grpc_field, client_ip,
+        forwarded_field);
     if (written < 0) return;
     if ((size_t) written >= sizeof(magnus_access_log_buffer)
                             - magnus_access_log_length) {
@@ -3037,8 +3285,9 @@ magnus_access_log(const char *request_id, struct in_addr client_address,
         written = snprintf(magnus_access_log_buffer,
             sizeof(magnus_access_log_buffer),
             "access request_id=%s method=%s target=%s status=%u "
-            "latency_ms=%.2f %sclient_ip=%s\n", request_id, safe_method,
-            safe_target, status, latency_ms, grpc_field, client_ip);
+            "latency_ms=%.2f %sclient_ip=%s%s\n", request_id, safe_method,
+            safe_target, status, latency_ms, grpc_field, client_ip,
+            forwarded_field);
         if (written > 0 && (size_t) written < sizeof(magnus_access_log_buffer))
             magnus_access_log_length = (size_t) written;
         return;
@@ -3072,8 +3321,21 @@ magnus_record_latency(double latency_ms)
  * for every client in the table at once. A monotonic second can never
  * go backwards, so that subtraction is now always well defined (and
  * magnus_rate_allow() clamps it defensively regardless). */
+/* The table key for one client identity: an IPv4 address keys on
+ * itself; an IPv6 address keys on its /64 prefix with the interface
+ * identifier zeroed, so one host cannot mint a fresh bucket per request
+ * out of the /64 it was delegated (see
+ * magnus_rate_allow_client_steady()'s contract in src/magnus_static.h). */
+static magnus_client_ip_t
+magnus_rate_bucket_key(magnus_client_ip_t address)
+{
+    if (address.is_ipv6)
+        memset(address.v6.s6_addr + 8, 0, 8);
+    return address;
+}
+
 static bool
-magnus_rate_check(struct in_addr address, magnus_steady_t now)
+magnus_rate_check(magnus_client_ip_t address, magnus_steady_t now)
 {
     uint64_t now_ms = (uint64_t) now * 1000;
     size_t free_slot = MAGNUS_RATE_TABLE_SIZE;
@@ -3082,10 +3344,11 @@ magnus_rate_check(struct in_addr address, magnus_steady_t now)
     size_t index;
 
     if (!magnus_rate_limit_enabled) return true;
+    address = magnus_rate_bucket_key(address);
 
     for (index = 0; index < MAGNUS_RATE_TABLE_SIZE; index++) {
         magnus_rate_entry_t *entry = &magnus_rate_table[index];
-        if (entry->in_use && entry->address.s_addr == address.s_addr) {
+        if (entry->in_use && magnus_client_ip_equal(&entry->address, &address)) {
             entry->last_seen = now;
             return magnus_rate_allow(&entry->limiter, now_ms);
         }
@@ -3113,25 +3376,43 @@ magnus_is_draining(void)
     return magnus_draining != 0;
 }
 
+/* May this connection's own `X-Forwarded-For` / `Forwarded` be
+ * believed at all? One place, so the three HTTP/1.1 and HTTP/2 call
+ * sites below cannot drift apart (HTTP/3 asks the same question in
+ * magnus_quic_http_dispatch(), against its own QUIC peer).
+ *
+ * The question is asked of `base_client_address` -- the connection's
+ * *base* identity: the raw TCP peer, or the source a trusted L4
+ * balancer's PROXY preamble declared -- and never of an already-
+ * resolved value, so a forged header can never borrow a trusted hop's
+ * standing (2.42.0). cycle2231 makes it a magnus_client_ip_t question:
+ * an IPv6 base identity answers false, because no IPv6 address can be
+ * configured as a trusted proxy in the first place
+ * (magnus_realip_is_trusted_client(), src/magnus_realip.h). Before the
+ * base identity could hold IPv6 at all, a `PROXY TCP6` client was
+ * recorded as the balancer and so answered *true* here -- forging
+ * client_address from an IPv6 client was a one-header request.
+ * cycle0031 turned cycle2231's blanket "an IPv6 base identity answers
+ * false" into a real lookup: `trusted_proxies` now takes IPv6 prefixes,
+ * so an IPv6 balancer in front of this server can be trusted while an
+ * IPv6 client that is in no configured prefix still is not. */
+static bool
+magnus_realip_headers_trusted(const magnus_connection_t *connection)
+{
+    return magnus_trusted_proxy_count > 0
+        && magnus_realip_is_trusted_client(magnus_trusted_proxies,
+                                           magnus_trusted_proxy_count,
+                                           connection->base_client_address);
+}
+
 bool
-magnus_rate_allow_client_steady(struct in_addr address)
+magnus_rate_allow_client_steady(magnus_client_ip_t address)
 {
     if (!magnus_rate_check(address, magnus_steady_seconds())) {
         magnus_rate_limited_total++;
         return false;
     }
     return true;
-}
-
-/* cycle0831 compatibility shim -- see src/magnus_static.h. `now` is
- * accepted and discarded: the one shared bucket table must be driven by
- * exactly one timeline, and HTTP/3's remaining time(NULL) call sites
- * would otherwise feed it a second, wall-clock one. */
-bool
-magnus_rate_allow_client(struct in_addr address, time_t now)
-{
-    (void) now;
-    return magnus_rate_allow_client_steady(address);
 }
 
 void
@@ -3142,16 +3423,18 @@ magnus_generate_request_id(char out[33])
 
 void
 magnus_record_request_result(const char *request_id,
-                             struct in_addr client_address,
+                             magnus_client_ip_t client_address,
                              const char *method, const char *target,
-                             unsigned status, double latency_ms)
+                             unsigned status, double latency_ms,
+                             bool forwarded_unresolved)
 {
     magnus_requests_total++;
     if (status >= 500) magnus_responses_5xx++;
     else if (status >= 400) magnus_responses_4xx++;
     magnus_record_latency(latency_ms);
     magnus_access_log(request_id, client_address, method, target, status,
-                      latency_ms, -1);
+                      latency_ms, -1,
+                      forwarded_unresolved);
 }
 
 /* Not `static` -- see src/magnus_static.h's own comment on why
@@ -3695,6 +3978,12 @@ magnus_http_header_has_token(const magnus_http_request_t *parsed,
             while (*p != '\0' && *p != ',') p++;
             end = p;
             while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            /* Fail closed on a truncated trailing token: a value exceeding
+             * the 191-byte header slot (e.g. "..., upgrade_evil" or
+             * "..., websocket_evil" cut right after "upgrade"/"websocket")
+             * must never match a shorter token name. Tokens before a ','
+             * delimiter were not cut by truncation and still match. */
+            if (*p == '\0' && field->value_truncated) break;
             if ((size_t) (end - start) == token_len
                 && strncasecmp(start, token, token_len) == 0)
                 return true;
@@ -4109,7 +4398,8 @@ magnus_proxy_fail(int epoll_fd, magnus_connection_t *connection,
         magnus_record_latency(latency_ms);
         magnus_access_log(request.request_id, connection->client_address,
                           request.method, request.path, request.status,
-                          latency_ms, -1);
+                          latency_ms, -1,
+                          connection->forwarded_unresolved);
     }
     return magnus_update_interest(epoll_fd, connection, EPOLLOUT | EPOLLRDHUP);
 }
@@ -4844,7 +5134,8 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
                                       connection->client_address,
                                       connection->proxy_log_method,
                                       connection->proxy_log_target,
-                                      log_request.status, latency_ms, -1);
+                                      log_request.status, latency_ms, -1,
+                                      connection->forwarded_unresolved);
                     (void) magnus_update_interest(epoll_fd, connection,
                                                   EPOLLOUT | EPOLLRDHUP);
                     return magnus_handle_write(epoll_fd, connection);
@@ -4958,7 +5249,8 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
                               connection->client_address,
                               connection->proxy_log_method,
                               connection->proxy_log_target, 101, latency_ms,
-                              -1);
+                              -1,
+                              connection->forwarded_unresolved);
         }
         return magnus_proxy_flush(epoll_fd, connection);
     }
@@ -5232,7 +5524,8 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
                           connection->client_address,
                           connection->proxy_log_method,
                           connection->proxy_log_target, info.status,
-                          latency_ms, -1);
+                          latency_ms, -1,
+                          connection->forwarded_unresolved);
     }
     return magnus_proxy_flush(epoll_fd, connection);
 }
@@ -6188,7 +6481,14 @@ struct magnus_h2_stream {
      * magnus_h2_dispatch(), from connection->client_address by default
      * (see magnus_h2_stream_new()) and overwritten only if this stream's
      * own headers resolve a trusted, more specific value. */
-    struct in_addr effective_client_address;
+    magnus_client_ip_t effective_client_address;
+    /* cycle0431: this request carried a `Forwarded` field that resolved
+     * no hop at all, so 2.45.0's fail-closed rule left it attributed to
+     * the proxy rather than to a client (see
+     * magnus_realip_resolve_headers_observed(), src/magnus_realip.h).
+     * Doubles as the per-request count latch and as what the access
+     * log's `forwarded_unresolved=1` field is rendered from. */
+    bool forwarded_unresolved;
     /* Set the moment magnus_h2_dispatch() runs its committing pass (see
      * that function's own comment on why it can now run twice per stream
      * -- an early, headers-only call for a gRPC route, deferred calls for
@@ -6248,6 +6548,12 @@ struct magnus_h2_stream {
     bool content_length_declared;
     bool route_consumes_body;
     bool request_aborted;
+    bool pending_immediate_dispatch;
+    /* Set when a dispatched streaming gRPC stream exceeds magnus_max_body
+     * inside nghttp2_session_mem_recv2(): deferred to magnus_h2_mem_recv()
+     * so a same-packet RST_STREAM, Content-Length mismatch trailer, or
+     * connection-fatal GOAWAY never emits a phantom grpc_status=8 access log. */
+    bool grpc_body_overflow_pending;
 
     /* -- static-file dispatch (1e-1) -- */
     int file_fd;
@@ -6505,15 +6811,19 @@ struct magnus_h2_stream {
      * upstream nghttp2 session's callback context, where it is unsafe to
      * do anything more than record the fact (see this section's own
      * comment on why nghttp2_session_del() must never be called from
-     * inside one of that same session's own callbacks). The real
-     * finalization (marking response_complete so the client-facing data
-     * provider knows it is safe to emit the trailer once io_buffer
-     * drains, or -- if the upstream never even got as far as sending
-     * response headers -- a synthesized UNAVAILABLE failure) happens back
-     * in magnus_grpc_conn_finalize_closed_streams(), checked right after
+     * inside one of that same session's own callbacks).
+     * `grpc_response_end_stream` is set by
+     * magnus_h2_grpc_client_on_frame_recv() whenever the upstream sends
+     * END_STREAM on response HEADERS/DATA/trailers while the client's
+     * request half-stream is still open (early gRPC response/rejection,
+     * where nghttp2 keeps the upstream stream half-closed(remote) and
+     * does not fire on_stream_close until we cancel or finish sending).
+     * The real finalization happens back in
+     * magnus_grpc_conn_finalize_closed_streams(), checked right after
      * each nghttp2_session_mem_recv2() round (and, since 2c-5, also from
      * magnus_grpc_conn_push() -- see that function's own comment). */
     bool grpc_stream_closed;
+    bool grpc_response_end_stream;
     /* Captured from the upstream response's leading HEADERS frame
      * (NGHTTP2_HCAT_RESPONSE) -- :status, plus every ordinary header
      * (content-type, grpc-encoding, ...) -- to forward to the real client
@@ -6562,7 +6872,7 @@ magnus_h2_stream_new(magnus_connection_t *connection, int32_t stream_id)
      * value for this specific stream -- see effective_client_address's own
      * comment on the struct field for why this cannot just be
      * connection->client_address mutated in place the way HTTP/1.1 does. */
-    stream->effective_client_address = connection->client_address;
+    stream->effective_client_address = connection->base_client_address;
     stream->next = connection->h2_streams;
     stream->prev = NULL;
     if (connection->h2_streams != NULL) connection->h2_streams->prev = stream;
@@ -6747,7 +7057,8 @@ magnus_h2_record_response(struct magnus_h2_stream *stream, unsigned status)
         : (stream->parsed.target[0] != '\0' ? stream->parsed.target : "-");
     magnus_record_request_result(stream->request_id,
                                  stream->effective_client_address,
-                                 method, target, status, latency_ms);
+                                 method, target, status, latency_ms,
+                                 stream->forwarded_unresolved);
     /* MAGNUS_PHASE_LOG (cross-review H-1): this is h2's exact analogue
      * of HTTP/1.1's `log_and_return:` tail -- the one funnel every h2
      * response of every kind passes through (status-only, text,
@@ -7213,10 +7524,14 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
  * magnus_quic.c reaches this directly (cross-review M-7). */
 bool
 magnus_route_decide(const magnus_http_request_t *parsed,
-                    struct in_addr client_address, bool skip_routing,
+                    magnus_client_ip_t client_address, bool skip_routing,
                     magnus_route_decision_t *out)
 {
     memset(out, 0, sizeof(*out));
+    /* Explicitly: 0 is the first route's own index, so "no configured
+     * route matched" needs its own value -- see the field's comment in
+     * src/magnus_static.h. */
+    out->route_index = MAGNUS_PHASE_ROUTE_NONE;
     out->proxy_forward_path = parsed->target;
     if (!skip_routing && magnus_upstream_enabled
         && strncmp(parsed->target, "/proxy", 6) == 0
@@ -7258,6 +7573,12 @@ magnus_route_decide(const magnus_http_request_t *parsed,
                 out->static_route_root = magnus_routes[r].root;
             break;
         }
+        out->route_index = (int) r;
+        /* NULL unless this route carries a `name=` -- the shared AUTH
+         * view prefers the name and falls back to the index (see
+         * magnus_route_decision_t::route_name, src/magnus_static.h). */
+        out->route_name = magnus_routes[r].name_set ? magnus_routes[r].name
+                                                    : NULL;
         break;
     }
     return out->proxy_forward_path != out->literal_target
@@ -7363,15 +7684,88 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
      * let an attacker spoof an earlier client IP (matches HTTP/1.1's
      * parse-stage 431, which passes parsed==NULL and keeps the peer/PROXY-
      * protocol address). */
+    stream->effective_client_address = connection->base_client_address;
     if (!connection->gate_only && !stream->headers_overflow
-        && magnus_trusted_proxy_count > 0
-        && magnus_realip_is_trusted(magnus_trusted_proxies,
-                                    magnus_trusted_proxy_count,
-                                    connection->raw_peer_address)) {
-        struct in_addr resolved;
-        if (magnus_realip_resolve_headers(&stream->parsed, magnus_trusted_proxies,
-                                          magnus_trusted_proxy_count, &resolved)) {
+        && magnus_realip_headers_trusted(connection)) {
+        /* cycle0631: a family-tagged identity, so a trusted proxy's
+         * `Forwarded: for="[2001:db8::1]"` is adopted as this stream's
+         * client rather than discarded for want of a 4-byte field.
+         * Observe `stream->forwarded_unresolved` ONLY once this stream is
+         * actually committing (`!connection->h2_in_mem_recv`): inside
+         * nghttp2_session_mem_recv2() this runs purely to pre-classify
+         * `route_consumes_body`, and passing the latch there would count
+         * streams later cancelled by RST_STREAM/GOAWAY/disconnect with zero
+         * access log lines (phantom counter inflation). The latch itself is
+         * not cleared here; a stream is one request and starts false. */
+        magnus_client_ip_t resolved;
+        if (magnus_realip_resolve_headers_observed(
+                &stream->parsed, magnus_trusted_proxies,
+                magnus_trusted_proxy_count, &resolved,
+                connection->h2_in_mem_recv ? NULL
+                                           : &stream->forwarded_unresolved)) {
             stream->effective_client_address = resolved;
+        }
+    }
+
+    /* Defer all stream commits (including early 405/414/431/400 rejections,
+     * INGRESS/gate_only, completed streams, AND streaming gRPC routes) until
+     * right after nghttp2_session_mem_recv2() returns in magnus_h2_mem_recv().
+     * If a later frame in the same TCP read causes nghttp2 to reset this
+     * stream with PROTOCOL_ERROR (e.g. content-length > 0 + 0-byte DATA +
+     * TRAILERS(ES)), cancel it via RST_STREAM, or terminate the connection
+     * with GOAWAY (e.g. HPACK COMPRESSION_ERROR or invalid CONTINUATION
+     * interleaving on a sibling stream), nghttp2 discards any queued response;
+     * deferring prevents emitting phantom access logs (including synchronous
+     * gRPC 200/grpc_status=14, 429, or 500 responses), 4xx/5xx/gRPC counters,
+     * wasted rate-limit tokens, or speculative upstream connects for streams
+     * never served on the wire. Body-consuming proxy and gRPC routes still
+     * record `stream->route_consumes_body` here so any DATA chunks arriving
+     * later in the same TCP read are buffered into `stream->body`, and
+     * magnus_grpc_stream_attach() flushes those buffered bytes immediately
+     * when magnus_h2_mem_recv() dispatches the stream at the end of the same
+     * epoll turn (zero extra RTT for streaming RPCs). */
+    if (connection->h2_in_mem_recv) {
+        if (stream->method_overflow || stream->path_overflow
+            || stream->headers_overflow || stream->bad_request
+            || stream->parsed.target[0] == '\0' || connection->gate_only) {
+            stream->pending_immediate_dispatch = true;
+            connection->h2_pending_immediate_dispatch = true;
+            return;
+        }
+        {
+            char normalized[MAGNUS_HTTP_NORMALIZED_MAX];
+            if (!magnus_http_normalize_target(stream->parsed.target,
+                                              normalized, sizeof(normalized))
+                || !magnus_route_decide(&stream->parsed,
+                                        stream->effective_client_address,
+                                        false, &decision)) {
+                stream->pending_immediate_dispatch = true;
+                connection->h2_pending_immediate_dispatch = true;
+                return;
+            }
+        }
+        is_healthz_path = strcmp(stream->parsed.target, "/healthz") == 0;
+        is_metrics_path = strcmp(stream->parsed.target, "/metrics") == 0;
+        {
+            bool is_get_or_head = (strcmp(stream->parsed.method, "GET") == 0
+                                   || strcmp(stream->parsed.method, "HEAD") == 0);
+            bool route_consumes_body = !is_get_or_head
+                && !decision.route_denied
+                && magnus_http_method_allowed(stream->parsed.method)
+                && !is_healthz_path
+                && !(is_metrics_path && !magnus_admin_enabled)
+                && (decision.is_proxy_route || decision.is_grpc_route);
+            bool immediate_body_reject = !route_consumes_body
+                && (stream->request_body_received
+                    || stream->content_length_declared);
+
+            stream->route_consumes_body = route_consumes_body;
+            if (stream->request_end_stream_seen || immediate_body_reject
+                || (decision.is_grpc_route && route_consumes_body)) {
+                stream->pending_immediate_dispatch = true;
+                connection->h2_pending_immediate_dispatch = true;
+            }
+            return;
         }
     }
 
@@ -7401,6 +7795,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
      *      the normal dispatch / LOG path below.
      *   3. Normal dispatch runs THIRD: defer non-gRPC until END_STREAM ->
      *      rate limit (/healthz and /metrics exempt) -> MAGNUS_PHASE_ROUTE ->
+     *      MAGNUS_PHASE_AUTH ->
      *      route/method/proxy_invalid (400)/body_overflow (413)/static.
      *
      * `stream->phase_ingress_done` keeps INGRESS to exactly one invocation
@@ -7470,27 +7865,8 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
         }
     }
 
-    if (connection->gate_only) {
-        stream->dispatched = true;
-        if (strcmp(stream->parsed.target, "/healthz") == 0
-            && (strcmp(stream->parsed.method, "GET") == 0
-                || strcmp(stream->parsed.method, "HEAD") == 0)) {
-            bool h2_head = strcmp(stream->parsed.method, "HEAD") == 0;
-            if (magnus_draining) {
-                magnus_h2_submit_text(connection, stream, "503", "text/plain",
-                                      "magnus: draining\n", h2_head);
-            } else {
-                magnus_h2_submit_text(connection, stream, "200", "text/plain",
-                                      "magnus: ok\n", h2_head);
-            }
-        } else {
-            magnus_h2_submit_status(connection, stream, "403");
-        }
-        return;
-    }
-
     if (!magnus_route_decide(&stream->parsed, stream->effective_client_address,
-                             false, &decision)) {
+                             connection->gate_only, &decision)) {
         /* Literal /proxy mount escape (cycle2124 F-1): same F-6
          * treatment as the admission gate above. */
         magnus_h2_reject_early(connection, stream, "400");
@@ -7516,16 +7892,17 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
     is_healthz_path = strcmp(stream->parsed.target, "/healthz") == 0;
     is_metrics_path = strcmp(stream->parsed.target, "/metrics") == 0;
 
-    /* Immediate body rejection (H3 2.35 parity): only non-GET/HEAD allowed
-     * methods on non-denied proxy/gRPC routes (outside /healthz and /metrics)
-     * ever consume a request body over HTTP/2. For GET/HEAD and every
-     * body-ignoring route/method (static, denied, disallowed method,
-     * FastCGI/SCGI/uWSGI 505, /healthz, /metrics), the first non-empty DATA
-     * byte or a declared `content-length: > 0` commits dispatch immediately
-     * without waiting for END_STREAM, never buffering the payload, and
-     * magnus_h2_on_frame_send() emits RFC 9113 8.1 RST_STREAM(NO_ERROR)
-     * right after the response's END_STREAM frame goes out. */
-    {
+    if (!connection->gate_only) {
+        /* Immediate body rejection (H3 2.35 parity): only non-GET/HEAD allowed
+         * methods on non-denied proxy/gRPC routes (outside /healthz and
+         * /metrics) ever consume a request body over HTTP/2. For GET/HEAD and
+         * every body-ignoring route/method (static, denied, disallowed method,
+         * FastCGI/SCGI/uWSGI 505, /healthz, /metrics), the first non-empty
+         * DATA byte or a declared `content-length: > 0` commits dispatch
+         * immediately without waiting for END_STREAM, never buffering the
+         * payload, and magnus_h2_on_frame_send() emits RFC 9113 8.1
+         * RST_STREAM(NO_ERROR) right after the response's END_STREAM frame
+         * goes out. */
         bool is_get_or_head = (strcmp(stream->parsed.method, "GET") == 0
                                || strcmp(stream->parsed.method, "HEAD") == 0);
         bool route_consumes_body = !is_get_or_head
@@ -7543,15 +7920,44 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
             && !stream->request_end_stream_seen
             && !immediate_body_reject)
             return;
+        /* Defer immediate body rejection commit until right after
+         * nghttp2_session_mem_recv2() returns in magnus_h2_service(): if
+         * the same TCP read also contains trailing frames that cause
+         * nghttp2 to reset the stream with PROTOCOL_ERROR (e.g.
+         * content-length > 0 + 0-byte DATA + TRAILERS with END_STREAM),
+         * nghttp2 closes the stream and drops any queued response, so
+         * committing inside on_frame_recv would emit a phantom access log
+         * and 4xx count for a response never sent on the wire. */
+        if (connection->h2_in_mem_recv && !stream->request_end_stream_seen
+            && immediate_body_reject) {
+            stream->pending_immediate_dispatch = true;
+            connection->h2_pending_immediate_dispatch = true;
+            return;
+        }
     }
     stream->dispatched = true;
 
     /* /healthz and /metrics stay exempt from rate limiting ONLY for clean
      * bodyless GET/HEAD probes: non-GET/HEAD methods and GET/HEAD requests
      * carrying a body or positive content-length are never exempt (H3 2.35
-     * observability parity). */
-    {
-        bool healthz_metrics_exempt = (is_healthz_path || is_metrics_path)
+     * observability parity).
+     *
+     * cycle1231: /metrics is exempt only while this listener actually
+     * *serves* it, i.e. only when no --admin-socket is configured. Once
+     * one is, /metrics is withdrawn from the plain listener entirely
+     * (the dispatch branch below is gated on the same
+     * `!magnus_admin_enabled`, and the request falls through to ordinary
+     * routing, normally a 404) -- so keeping it rate-limit-exempt left an
+     * unmetered, unauthenticated path through the per-client-IP bucket
+     * that answers nothing an operator can use. Exactly the kind of
+     * carve-out an attacker reaches for: /healthz-shaped probe cost with
+     * no probe value. /healthz is unconditional, because it is still
+     * answered on the plain listener in both configurations. H1/H2/H3 all
+     * spell this the same way. */
+    if (!connection->gate_only) {
+        bool healthz_metrics_exempt = (is_healthz_path
+                                       || (is_metrics_path
+                                           && !magnus_admin_enabled))
             && (strcmp(stream->parsed.method, "GET") == 0
                 || strcmp(stream->parsed.method, "HEAD") == 0)
             && !(stream->body_length > 0 || stream->body_overflow
@@ -7569,8 +7975,8 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
      * before any dispatch branch acts on it -- the same position
      * HTTP/1.1's own magnus_dispatch_request() runs it. No latch needed:
      * `stream->dispatched` is already set above, which by construction
-     * happens exactly once per request. The future AUTH phase slots in
-     * immediately after this call (src/magnus_phase.h). */
+     * happens exactly once per request. AUTH follows immediately below
+     * (src/magnus_phase.h). */
     magnus_phase_request_begin(&phase_request, MAGNUS_PROTOCOL_HTTP2,
                                stream->parsed.method, stream->parsed.target,
                                stream->request_id[0] != '\0'
@@ -7584,6 +7990,74 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
     if (phase_request.request_id[0] != '\0') {
         memcpy(stream->request_id, phase_request.request_id,
                sizeof(stream->request_id));
+    }
+
+    /* AUTH: same position, same contract, same denial mapping as
+     * HTTP/1.1's own call site (magnus_dispatch_request(), which carries
+     * the long-form comment) and HTTP/3's (magnus_quic_http_dispatch()).
+     * Deliberately on the *same* phase_request the ROUTE call above
+     * seeded, so a hook sees one view -- and the completed-ROUTE bit --
+     * for one request, exactly as it does on HTTP/1.1.
+     *
+     * Every h2 dispatch branch is below this point, including gate_only,
+     * gRPC, and proxy: a denial here cannot bypass AUTH or reach an
+     * upstream. The 500/4xx itself goes out through
+     * magnus_h2_submit_text(), i.e. the same funnel the ROUTE block
+     * uses, which is what keeps the stream's single
+     * magnus_h2_record_response() (counters, latency, access log,
+     * MAGNUS_PHASE_LOG) intact -- no phantom log sibling.
+     *
+     * magnus_phase_request_context() seeds authority/client address/
+     * matched route exactly as HTTP/1.1 does: the authority through the
+     * same magnus_http_request_t::host every protocol fills via
+     * magnus_http_set_authority(), the address through this stream's own
+     * effective_client_address (the real-IP-resolved one h2's rate
+     * limiter and route matcher already use), the route through the
+     * shared magnus_route_decide() decision above. */
+    magnus_phase_request_credential(&phase_request,
+                                    magnus_http_has_credential(&stream->parsed));
+    magnus_phase_request_context(&phase_request, stream->parsed.host,
+                                 stream->effective_client_address,
+                                 decision.route_index, decision.route_name);
+    if (!magnus_phase_admit(MAGNUS_PHASE_AUTH, &phase_request)) {
+        magnus_phase_denial_t denial;
+        magnus_phase_denial(&phase_request, &denial);
+        magnus_h2_submit_text(connection, stream, denial.status_text,
+                              "text/plain", denial.body,
+                              strcmp(stream->parsed.method, "HEAD") == 0);
+        return;
+    }
+
+    /* Unified credential admission -- the HTTP/2 half of the one rule
+     * HTTP/1.1's magnus_dispatch_request() carries the long-form comment
+     * for: a defective `Authorization` header (duplicate, empty, OWS-only,
+     * control byte) is 400 on every protocol and every route kind, after
+     * AUTH and above every dispatch branch, instead of only on the ones
+     * that happened to relay the header upstream. Same status the proxy
+     * branch's own `proxy_invalid` 400 below already answered for the
+     * duplicate case; what is new here is gRPC, static, the cache lookup
+     * and gate_only answering it the same way. */
+    if (magnus_http_auth_malformed(&stream->parsed)) {
+        magnus_h2_submit_status(connection, stream, "400");
+        return;
+    }
+
+    if (connection->gate_only) {
+        if (is_healthz_path
+            && (strcmp(stream->parsed.method, "GET") == 0
+                || strcmp(stream->parsed.method, "HEAD") == 0)) {
+            bool h2_head = strcmp(stream->parsed.method, "HEAD") == 0;
+            if (magnus_draining) {
+                magnus_h2_submit_text(connection, stream, "503", "text/plain",
+                                      "magnus: draining\n", h2_head);
+            } else {
+                magnus_h2_submit_text(connection, stream, "200", "text/plain",
+                                      "magnus: ok\n", h2_head);
+            }
+        } else {
+            magnus_h2_submit_status(connection, stream, "403");
+        }
+        return;
     }
 
     if (decision.route_denied) {
@@ -7619,22 +8093,27 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
      * `|| strcmp(method, "HEAD") == 0` fallback precisely because this
      * field could not be relied on.) */
     stream->head_only = head_only;
-    if (strcmp(stream->parsed.method, "GET") != 0 && !head_only
-        && !decision.is_proxy_route && !decision.is_grpc_route
-        && !decision.is_fastcgi_route && !decision.is_scgi_route
-        && !decision.is_uwsgi_route) {
-        /* Static files, /healthz, and /metrics are inherently read-only;
-         * the reverse proxy is the one route that has always been meant
-         * to relay whatever method (and body) the client sent. The
-         * fastcgi/scgi/uwsgi actions are excluded for the same reason
-         * HTTP/1.1's own identical check excludes them (they relay any
-         * method too) -- here that only decides *which* error a client
-         * sees, since the branch below answers 505 for all three on
-         * this protocol, and answering 405 for a POST but 505 for a GET
-         * to the same route would be a gratuitous divergence from
-         * HTTP/1.1's view of that route. */
-        magnus_h2_submit_status(connection, stream, "405");
-        return;
+    {
+        bool builtin_readonly = is_healthz_path;
+        if (is_metrics_path && !magnus_admin_enabled) builtin_readonly = true;
+        if (strcmp(stream->parsed.method, "GET") != 0 && !head_only
+            && (builtin_readonly
+                || (!decision.is_proxy_route && !decision.is_grpc_route
+                    && !decision.is_fastcgi_route && !decision.is_scgi_route
+                    && !decision.is_uwsgi_route))) {
+            /* Static files, /healthz, and built-in /metrics (when active on
+             * this listener) are inherently read-only, even if a catch-all
+             * proxy/gRPC/CGI route also matches the path -- otherwise
+             * POST/PUT/DELETE /metrics under `route = path_prefix=/;
+             * action=proxy` would skip this 405 and return 200 with the full
+             * metrics body. When --admin-socket withdraws /metrics from the
+             * public listener, the path falls through to normal routing as
+             * ordinary traffic. The fastcgi/scgi/uwsgi actions stay excluded
+             * on non-built-in paths so they answer 505 uniformly across
+             * methods instead of 405 on POST and 505 on GET. */
+            magnus_h2_submit_status(connection, stream, "405");
+            return;
+        }
     }
     if (is_healthz_path) {
         /* Roadmap 5d-1: same drain-aware behavior as the HTTP/1.1 path
@@ -7851,6 +8330,53 @@ magnus_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
     return 0;
 }
 
+/* Catches regular HTTP/2 header fields that libnghttp2 rejects under RFC 9113
+ * 8.2.1 (leading/trailing SP or HTAB, OWS-only values, or forbidden CTLs like
+ * VT/FF/DEL). Without this callback libnghttp2 silently drops the field before
+ * magnus_h2_on_header() ever runs -- which broke two fail-closed invariants:
+ *   1. An invalid `forwarded` field (e.g. `forwarded: " "` or
+ *      `forwarded: " for=\"[2001:db8::1]\""`) vanished without setting
+ *      `forwarded_seen`, causing magnus_realip_resolve_headers() to fall back
+ *      to a client-controlled `x-forwarded-for` (or skip a trailing split
+ *      `forwarded` hop). Latching both `forwarded_seen` and `forwarded_invalid`
+ *      keeps resolution fail-closed on `base_client_address`.
+ *   2. An invalid `x-forwarded-for` field in a split chain (e.g. trailing
+ *      `x-forwarded-for: " \t "`) vanished, letting the right-to-left walk
+ *      reach an attacker-supplied earlier hop. Appending an empty list element
+ *      stops the walk at the dropped hop without letting a client-injected
+ *      malformed XFF disrupt a valid proxy-emitted `Forwarded` field.
+ * Unrelated invalid fields (such as OWS-only `authorization`, pinned by
+ * test-auth-credential-reject.sh / RT-60) stay dropped as before. */
+static int
+magnus_h2_on_invalid_header(nghttp2_session *session,
+                            const nghttp2_frame *frame,
+                            const uint8_t *name, size_t namelen,
+                            const uint8_t *value, size_t valuelen,
+                            uint8_t flags, void *user_data)
+{
+    struct magnus_h2_stream *stream;
+    (void) value;
+    (void) valuelen;
+    (void) flags;
+    (void) user_data;
+    if (frame->hd.type != NGHTTP2_HEADERS
+        || frame->headers.cat != NGHTTP2_HCAT_REQUEST)
+        return 0;
+    stream = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
+    if (stream == NULL) return 0;
+
+    if (namelen == 9 && strncasecmp((const char *) name, "forwarded", 9) == 0) {
+        stream->parsed.forwarded_seen = true;
+        stream->parsed.forwarded_invalid = true;
+    } else if (namelen == 15
+               && strncasecmp((const char *) name, "x-forwarded-for", 15) == 0) {
+        if (!magnus_http_collect_field(&stream->parsed, "x-forwarded-for", 15,
+                                       "", 0))
+            stream->headers_overflow = true;
+    }
+    return 0;
+}
+
 /* Accumulates a proxy-bound stream's request body from DATA frames, up
  * to magnus_max_body -- the same cap (and the same "buffer whole before
  * dispatch" shape) the HTTP/1.1 path enforces via
@@ -7882,12 +8408,24 @@ magnus_h2_on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
     if (stream == NULL || len == 0) return 0;
 
     if (stream->is_grpc && stream->dispatched) {
-        if (stream->body_overflow) return 0;
+        /* Once the upstream has already detached (early response finalized,
+         * synchronous/async gRPC fail, or RESPONSE phase block), discard any
+         * in-flight client DATA without buffering or triggering a spurious
+         * overflow RST_STREAM(INTERNAL_ERROR) over the completed answer. */
+        if (stream->body_overflow || stream->grpc_conn == NULL
+            || stream->response_complete || stream->logged
+            || stream->phase_response_blocked)
+            return 0;
         if (magnus_h2_grpc_relay_request_chunk(stream, data, len) != 0) {
             stream->body_overflow = true;
-            magnus_h2_grpc_fail_or_abort(stream->connection, stream, "8",
-                                         "request body exceeded buffering "
-                                         "limit");
+            if (connection->h2_in_mem_recv) {
+                stream->grpc_body_overflow_pending = true;
+                connection->h2_pending_immediate_dispatch = true;
+            } else {
+                magnus_h2_grpc_fail_or_abort(stream->connection, stream, "8",
+                                             "request body exceeded "
+                                             "buffering limit");
+            }
         }
         return 0;
     }
@@ -7901,8 +8439,15 @@ magnus_h2_on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
     if (!stream->route_consumes_body) {
         /* Immediate rejection on first non-empty DATA byte for GET/HEAD
          * and all body-ignoring routes/methods without buffering a single
-         * byte or waiting for END_STREAM (H3 2.35 parity). */
-        magnus_h2_dispatch(connection, stream);
+         * byte or waiting for END_STREAM (H3 2.35 parity). Deferred until
+         * mem_recv2() returns so a same-packet nghttp2 stream reset never
+         * leaves a phantom access log. */
+        if (connection->h2_in_mem_recv) {
+            stream->pending_immediate_dispatch = true;
+            connection->h2_pending_immediate_dispatch = true;
+        } else {
+            magnus_h2_dispatch(connection, stream);
+        }
         return 0;
     }
 
@@ -7987,7 +8532,8 @@ magnus_h2_on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame,
 
     if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
         stream->request_end_stream_seen = true;
-        if (stream->is_grpc && stream->grpc_session != NULL
+        if (stream->is_grpc && !stream->body_overflow
+            && stream->grpc_session != NULL
             && stream->grpc_request_deferred) {
             stream->grpc_request_deferred = false;
             (void) nghttp2_session_resume_data(stream->grpc_session,
@@ -8006,13 +8552,37 @@ magnus_h2_on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame,
     return 0;
 }
 
-/* RFC 9113 section 8.1: once the server finishes sending a complete
- * response (HEADERS or DATA carrying END_STREAM) for a non-gRPC stream
- * whose client request side is still open (`!request_end_stream_seen`),
- * submit RST_STREAM(NGHTTP2_NO_ERROR) so the un-FINed stream closes
- * immediately instead of staying half-closed(local) until idle timeout,
- * releasing the MAX_CONCURRENT_STREAMS slot while delivering the full
- * response (including 500/505 text bodies) ahead of the reset. */
+static int
+magnus_h2_on_invalid_frame_recv(nghttp2_session *session,
+                                const nghttp2_frame *frame,
+                                int lib_error_code, void *user_data)
+{
+    struct magnus_h2_stream *stream;
+    (void) lib_error_code;
+    (void) user_data;
+    if (frame->hd.stream_id <= 0) return 0;
+    stream = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
+    if (stream != NULL) {
+        /* nghttp2 is resetting this stream (e.g. PROTOCOL_ERROR on a
+         * same-packet content-length vs DATA mismatch at END_STREAM /
+         * TRAILERS): cancel any deferred immediate-rejection dispatch so we
+         * never submit or log a response that nghttp2 will discard behind
+         * its queued RST_STREAM. */
+        stream->pending_immediate_dispatch = false;
+        stream->grpc_body_overflow_pending = false;
+        stream->dispatched = true;
+    }
+    return 0;
+}
+
+/* RFC 9113 section 8.1 (and gRPC-over-HTTP/2): once the server finishes
+ * sending a complete response (HEADERS or DATA carrying END_STREAM, including
+ * gRPC Trailers-Only errors or final response trailers) while the client
+ * request side is still open (`!request_end_stream_seen`), submit
+ * RST_STREAM(NGHTTP2_NO_ERROR) so the un-FINed stream closes cleanly instead
+ * of staying half-closed(local) until idle timeout, releasing the
+ * MAX_CONCURRENT_STREAMS slot while delivering the full response ahead of the
+ * reset. */
 static int
 magnus_h2_on_frame_send(nghttp2_session *session, const nghttp2_frame *frame,
                         void *user_data)
@@ -8023,8 +8593,8 @@ magnus_h2_on_frame_send(nghttp2_session *session, const nghttp2_frame *frame,
         || (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) == 0)
         return 0;
     stream = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
-    if (stream == NULL || stream->is_grpc
-        || stream->request_end_stream_seen || stream->request_aborted)
+    if (stream == NULL || stream->request_end_stream_seen
+        || stream->request_aborted)
         return 0;
     stream->request_aborted = true;
     (void) nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE,
@@ -8059,10 +8629,14 @@ magnus_h2_session_create(magnus_connection_t *connection)
         magnus_h2_on_begin_headers);
     nghttp2_session_callbacks_set_on_header_callback(callbacks,
         magnus_h2_on_header);
+    nghttp2_session_callbacks_set_on_invalid_header_callback(callbacks,
+        magnus_h2_on_invalid_header);
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks,
         magnus_h2_on_data_chunk_recv);
     nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks,
         magnus_h2_on_frame_recv);
+    nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(callbacks,
+        magnus_h2_on_invalid_frame_recv);
     nghttp2_session_callbacks_set_on_frame_send_callback(callbacks,
         magnus_h2_on_frame_send);
     nghttp2_session_callbacks_set_on_stream_close_callback(callbacks,
@@ -8245,6 +8819,59 @@ magnus_h2_push(int epoll_fd, magnus_connection_t *connection)
  * SETTINGS frame (queued by nghttp2_submit_settings() at session
  * creation) onto the wire, since nothing has been read from the client
  * yet at that point to otherwise trigger a send. */
+/* Feeds received bytes into nghttp2_session_mem_recv2() while deferring
+ * all stream dispatches (including gRPC and Upgrade: h2c stream 1 when
+ * optimistic bytes are coalesced) until the full buffer has been validated.
+ * Shared across TLS/ALPN h2 (magnus_h2_service()), h2c prior-knowledge
+ * (magnus_h2c_check_preface()), and Upgrade: h2c optimistic frames
+ * (magnus_h2c_activate()) so none of the three entry points can emit a
+ * phantom access log or counter increment for a stream reset or GOAWAY
+ * triggered later in the same TCP read. */
+static int
+magnus_h2_mem_recv(magnus_connection_t *connection,
+                   const uint8_t *data, size_t length)
+{
+    nghttp2_ssize consumed;
+    connection->h2_in_mem_recv = true;
+    consumed = nghttp2_session_mem_recv2(connection->h2_session, data, length);
+    connection->h2_in_mem_recv = false;
+    if (consumed < 0) return -1;
+    if (connection->h2_pending_immediate_dispatch) {
+        connection->h2_pending_immediate_dispatch = false;
+        /* Drain any control frames nghttp2 itself queued during mem_recv2()
+         * (e.g. RST_STREAM or a terminating GOAWAY on HPACK COMPRESSION_ERROR /
+         * connection-level PROTOCOL_ERROR). nghttp2 flips want_read() to 0
+         * once a TERM_ON_SEND GOAWAY is serialized by mem_send2(), so draining
+         * first lets us detect every connection-fatal GOAWAY without guessing
+         * internal error codes and skip deferred dispatches whose responses
+         * would never reach the wire. */
+        if (connection->h2_output == NULL
+            && magnus_h2_drain_send(connection) < 0)
+            return -1;
+        if (nghttp2_session_want_read(connection->h2_session)) {
+            struct magnus_h2_stream *s = connection->h2_streams;
+            while (s != NULL && s->next != NULL) s = s->next;
+            while (s != NULL) {
+                struct magnus_h2_stream *prev = s->prev;
+                if (s->pending_immediate_dispatch && !s->dispatched) {
+                    s->pending_immediate_dispatch = false;
+                    magnus_h2_dispatch(connection, s);
+                } else if (s->grpc_body_overflow_pending) {
+                    s->grpc_body_overflow_pending = false;
+                    if (s->grpc_conn != NULL && !s->response_complete
+                        && !s->logged && !s->phase_response_blocked) {
+                        magnus_h2_grpc_fail_or_abort(connection, s, "8",
+                                                     "request body exceeded "
+                                                     "buffering limit");
+                    }
+                }
+                s = prev;
+            }
+        }
+    }
+    return 0;
+}
+
 static int
 magnus_h2_service(int epoll_fd, magnus_connection_t *connection)
 {
@@ -8269,11 +8896,13 @@ magnus_h2_service(int epoll_fd, magnus_connection_t *connection)
         ssize_t received = magnus_socket_read(connection, recv_buffer,
                                               sizeof(recv_buffer));
         if (received > 0) {
-            nghttp2_ssize consumed = nghttp2_session_mem_recv2(
-                connection->h2_session, recv_buffer, (size_t) received);
-            if (consumed < 0) return -1;
+            if (magnus_h2_mem_recv(connection, recv_buffer,
+                                   (size_t) received) < 0)
+                return -1;
             connection->last_active = magnus_steady_seconds();
-            if (magnus_h2_drain_send(connection) < 0) return -1;
+            if (connection->h2_output == NULL
+                && magnus_h2_drain_send(connection) < 0)
+                return -1;
             if (connection->h2_output != NULL) break;
             continue;
         }
@@ -10078,6 +10707,7 @@ magnus_h2_grpc_fail(magnus_connection_t *connection,
     if (message != NULL && message[0] != '\0')
         headers[count++] = magnus_h2_nv("grpc-message", message);
     stream->response_headers_submitted = true;
+    stream->response_complete = true;
     /* record=false: the grpc-status-aware accounting below replaces
      * magnus_h2_record_response() for a real trailers-only answer. If
      * RESPONSE blocks, what goes out is a plain HTTP 500 instead --
@@ -10093,7 +10723,8 @@ magnus_h2_grpc_fail(magnus_connection_t *connection,
         magnus_grpc_record_status(grpc_status_code);
         magnus_access_log(stream->request_id, stream->effective_client_address,
                           stream->log_method, stream->log_target, 200, latency_ms,
-                          (int) strtol(grpc_status_code, NULL, 10));
+                          (int) strtol(grpc_status_code, NULL, 10),
+                          stream->forwarded_unresolved);
     }
 }
 
@@ -10478,24 +11109,30 @@ magnus_h2_grpc_client_on_frame_recv(nghttp2_session *session,
 {
     magnus_grpc_conn_t *conn = user_data;
     struct magnus_h2_stream *stream;
+    bool end_stream;
     if (frame->hd.type == NGHTTP2_GOAWAY) {
         conn->goaway_received = true;
         return 0;
     }
-    if (frame->hd.type != NGHTTP2_HEADERS) return 0;
+    if (frame->hd.type != NGHTTP2_HEADERS && frame->hd.type != NGHTTP2_DATA)
+        return 0;
     stream = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
     if (stream == NULL) return 0;
     stream->last_activity = magnus_steady_seconds();
-    if (frame->headers.cat != NGHTTP2_HCAT_RESPONSE
-        || stream->response_headers_submitted)
-        return 0;
-    magnus_h2_grpc_submit_headers(stream->connection, stream);
-    /* A blocked gRPC response submits a terminal 500 with END_STREAM.
-     * Defer teardown + client push to magnus_grpc_conn_finalize_closed_streams()
-     * so magnus_h2_stream_free() cannot re-enter or delete conn->session from
-     * inside its own mem_recv2() callback. */
-    if (!stream->phase_response_blocked)
-        (void) magnus_h2_push(magnus_global_epoll_fd, stream->connection);
+    end_stream = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
+    if (frame->hd.type == NGHTTP2_HEADERS
+        && frame->headers.cat == NGHTTP2_HCAT_RESPONSE
+        && !stream->response_headers_submitted) {
+        magnus_h2_grpc_submit_headers(stream->connection, stream);
+        /* A blocked gRPC response submits a terminal 500 with END_STREAM, and
+         * a response carrying END_STREAM (Trailers-Only or final trailers)
+         * finalizes immediately after mem_recv2() in
+         * magnus_grpc_conn_finalize_closed_streams(); push now only when
+         * streaming continues. */
+        if (!stream->phase_response_blocked && !end_stream)
+            (void) magnus_h2_push(magnus_global_epoll_fd, stream->connection);
+    }
+    if (end_stream) stream->grpc_response_end_stream = true;
     return 0;
 }
 
@@ -10685,7 +11322,8 @@ magnus_grpc_conn_finalize_closed_streams(magnus_grpc_conn_t *conn)
         if (!conn->in_use) return;
         for (stream = conn->streams; stream != NULL;
              stream = stream->grpc_conn_next) {
-            if (stream->phase_response_blocked || stream->grpc_stream_closed)
+            if (stream->phase_response_blocked || stream->grpc_stream_closed
+                || stream->grpc_response_end_stream)
                 break;
         }
         if (stream == NULL) return;
@@ -10729,8 +11367,16 @@ magnus_grpc_conn_finalize_closed_streams(magnus_grpc_conn_t *conn)
                                       stream->effective_client_address,
                                       stream->log_method, stream->log_target,
                                       status_for_log, latency_ms,
-                                      (int) strtol(stream->grpc_status, NULL, 10));
+                                      (int) strtol(stream->grpc_status, NULL, 10),
+                                      stream->forwarded_unresolved);
                 }
+                /* Record a healthy response against the gRPC circuit breaker
+                 * (mirroring HTTP proxy's magnus_proxy_receive_headers()) so
+                 * occasional upstream closes cannot accumulate forever into a
+                 * spurious cooldown across thousands of healthy RPCs. */
+                magnus_cluster_result(&magnus_grpc_cluster,
+                                      conn->endpoint_index, true,
+                                      magnus_now_ms());
             }
             magnus_h2_stream_teardown_upstream(stream);
             (void) magnus_h2_push(magnus_global_epoll_fd, connection);
@@ -10841,15 +11487,85 @@ magnus_grpc_conn_update_interest(int epoll_fd, magnus_grpc_conn_t *conn)
  * finished connecting yet, or is already gone -- magnus_grpc_conn_handle_event()
  * itself picks up anything already queued once it has connected, and
  * nothing is left to push once the connection has already been closed. */
+/* Drains all currently readable bytes from `conn->fd`, feeding them into
+ * `conn->session` and finalizing every completed stream after each read
+ * without issuing outbound send() calls mid-drain. This guarantees that an
+ * upstream which sends an early response (Trailers-Only or multi-chunk
+ * HEADERS+DATA+TRAILERS) and immediately closes/resets the TCP connection
+ * while client request DATA is still being sent never has its completed
+ * response destroyed by an EPIPE/ECONNRESET on send(). */
+static void
+magnus_grpc_conn_drain_recv(magnus_grpc_conn_t *conn, bool *out_peer_eof,
+                            bool *out_recv_error)
+{
+    unsigned char recv_buffer[MAGNUS_PROXY_BUFFER];
+    if (conn->draining_recv || !conn->in_use || conn->fd < 0
+        || conn->session == NULL)
+        return;
+    conn->draining_recv = true;
+    for (;;) {
+        ssize_t received = recv(conn->fd, recv_buffer, sizeof(recv_buffer), 0);
+        if (received > 0) {
+            nghttp2_ssize consumed = nghttp2_session_mem_recv2(
+                conn->session, recv_buffer, (size_t) received);
+            conn->last_activity = magnus_steady_seconds();
+            if (consumed < 0) {
+                *out_recv_error = true;
+                break;
+            }
+            magnus_grpc_conn_finalize_closed_streams(conn);
+            if (!conn->in_use || conn->fd < 0 || conn->session == NULL)
+                break;
+            continue;
+        }
+        if (received == 0) {
+            *out_peer_eof = true;
+            break;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        *out_recv_error = true;
+        break;
+    }
+    conn->draining_recv = false;
+}
+
+/* Closes a pooled gRPC connection after draining readable bytes: if no
+ * streams remain attached and at least one RPC already completed cleanly on
+ * this connected socket (e.g. upstream sent an early response + TCP FIN, or
+ * closed an idle keep-alive connection), retire/close it without tripping the
+ * endpoint's circuit breaker; otherwise run magnus_grpc_conn_fail() to fail
+ * remaining streams and record an endpoint failure. */
+static void
+magnus_grpc_conn_close_after_drain(magnus_grpc_conn_t *conn)
+{
+    if (!conn->in_use || conn->fd < 0 || conn->session == NULL) return;
+    if (conn->connected && conn->active_streams == 0
+        && conn->requests_served > 0) {
+        conn->broken = true;
+        magnus_grpc_conn_maybe_close_idle(conn);
+        return;
+    }
+    magnus_grpc_conn_fail(conn);
+}
+
 static int
 magnus_grpc_conn_push(magnus_grpc_conn_t *conn)
 {
-    if (conn->fd < 0 || conn->session == NULL || !conn->connected) return 0;
+    if (conn->draining_recv || conn->fd < 0 || conn->session == NULL
+        || !conn->connected)
+        return 0;
     magnus_grpc_conn_finalize_closed_streams(conn);
     if (conn->fd < 0 || conn->session == NULL) return 0; /* finalize may have closed an idle, retiring conn */
     if (magnus_grpc_conn_flush_output(conn) < 0
         || (conn->output == NULL && magnus_grpc_conn_drain_send(conn) < 0)) {
-        magnus_grpc_conn_fail(conn);
+        bool peer_eof = false;
+        bool recv_error = false;
+        /* Upstream may have sent an early response and closed/reset before
+         * epoll delivered EPOLLIN: drain readable bytes and finalize completed
+         * streams before closing or failing any remaining incomplete streams. */
+        magnus_grpc_conn_drain_recv(conn, &peer_eof, &recv_error);
+        magnus_grpc_conn_close_after_drain(conn);
         return 0;
     }
     if (conn->fd >= 0 && conn->session != NULL
@@ -10921,16 +11637,16 @@ magnus_h2_grpc_relay_request_chunk(struct magnus_h2_stream *stream,
 static int
 magnus_grpc_conn_handle_event(magnus_grpc_conn_t *conn, uint32_t flags)
 {
-    unsigned char recv_buffer[MAGNUS_PROXY_BUFFER];
+    bool fatal = magnus_upstream_event_fatal(flags);
+    bool send_failed = false;
+    bool peer_eof = false;
+    bool recv_error = false;
 
-    if (magnus_upstream_event_fatal(flags)) {
-        magnus_grpc_conn_fail(conn);
-        return 0;
-    }
     if (!conn->connected) {
         int error = 0;
         socklen_t length = sizeof(error);
-        if (getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0
+        if (fatal
+            || getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0
             || error != 0) {
             magnus_grpc_conn_fail(conn);
             return 0;
@@ -10939,40 +11655,40 @@ magnus_grpc_conn_handle_event(magnus_grpc_conn_t *conn, uint32_t flags)
         conn->last_activity = magnus_steady_seconds();
     }
 
-    if (magnus_grpc_conn_flush_output(conn) < 0
-        || (conn->output == NULL && magnus_grpc_conn_drain_send(conn) < 0)) {
-        magnus_grpc_conn_fail(conn);
+    /* Flush any pending partial write only when not already fatal, and if it
+     * fails (e.g. EPIPE/ECONNRESET because the upstream sent an early response
+     * and closed immediately), defer failing until readable upstream bytes
+     * have been drained below. */
+    if (!fatal && conn->output != NULL
+        && magnus_grpc_conn_flush_output(conn) < 0) {
+        send_failed = true;
+    }
+
+    /* Always drain readable upstream bytes BEFORE outbound drain_send() or
+     * failing on EPOLLHUP/EPOLLERR/send_failed: an upstream that sends an
+     * early response (Trailers-Only or multi-chunk HEADERS+DATA+TRAILERS)
+     * and immediately closes/resets the TCP socket while client DATA is in
+     * flight can deliver EPOLLIN|EPOLLHUP/EPOLLERR or cause EPIPE/ECONNRESET
+     * on send() while the completed response frames are still sitting in the
+     * kernel receive buffer. */
+    if ((conn->output == NULL || fatal || send_failed)
+        && ((flags & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0
+            || send_failed)) {
+        magnus_grpc_conn_drain_recv(conn, &peer_eof, &recv_error);
+        if (!conn->in_use || conn->fd < 0 || conn->session == NULL)
+            return 0;
+    }
+
+    if (peer_eof || recv_error || fatal || send_failed) {
+        magnus_grpc_conn_close_after_drain(conn);
         return 0;
     }
 
-    if (conn->output == NULL && (flags & (EPOLLIN | EPOLLRDHUP)) != 0) {
-        for (;;) {
-            ssize_t received = recv(conn->fd, recv_buffer, sizeof(recv_buffer), 0);
-            if (received > 0) {
-                nghttp2_ssize consumed = nghttp2_session_mem_recv2(
-                    conn->session, recv_buffer, (size_t) received);
-                conn->last_activity = magnus_steady_seconds();
-                if (consumed < 0 || magnus_grpc_conn_drain_send(conn) < 0) {
-                    magnus_grpc_conn_fail(conn);
-                    return 0;
-                }
-                if (conn->output != NULL) break;
-                continue;
-            }
-            if (received == 0) {
-                /* Unlike before pooling, a live connection's peer closing
-                 * it is always unexpected here, whether or not any stream
-                 * is currently mid-flight on it -- a pooled connection is
-                 * meant to stay open indefinitely for reuse, not close
-                 * itself the moment its current work is done. */
-                magnus_grpc_conn_fail(conn);
-                return 0;
-            }
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            magnus_grpc_conn_fail(conn);
-            return 0;
-        }
+    if (magnus_grpc_conn_flush_output(conn) < 0
+        || (conn->output == NULL && magnus_grpc_conn_drain_send(conn) < 0)) {
+        magnus_grpc_conn_drain_recv(conn, &peer_eof, &recv_error);
+        magnus_grpc_conn_close_after_drain(conn);
+        return 0;
     }
 
     magnus_grpc_conn_finalize_closed_streams(conn);
@@ -11172,6 +11888,7 @@ magnus_grpc_stream_attach(struct magnus_h2_stream *stream,
     int32_t submitted_stream_id;
 
     stream->grpc_stream_closed = false;
+    stream->grpc_response_end_stream = false;
     stream->grpc_request_deferred = false;
     stream->grpc_status[0] = '\0';
     stream->grpc_message[0] = '\0';
@@ -11560,6 +12277,19 @@ magnus_build_metrics(char *out, size_t out_capacity)
         "magnus_responses_5xx_total %llu\n"
         "magnus_bytes_sent_total %llu\n"
         "magnus_rate_limited_total %llu\n"
+        /* cycle0431: the one signal an operator has for the 2.45.0
+         * `Forwarded` fail-closed transition -- requests from a trusted
+         * peer that carried a `Forwarded` field which yielded no hop,
+         * and so resolved no client address where 2.44.0 would have
+         * fallen back to X-Forwarded-For. Flat zero on the overwhelming
+         * majority of deployments (X-Forwarded-For-only, or `Forwarded`
+         * carrying a real `for=`); anything else is the blast radius,
+         * and the matching access-log lines say which requests. One
+         * process-wide number across HTTP/1.1, HTTP/2 and HTTP/3, which
+         * is why it is owned by src/magnus_realip.c rather than being a
+         * static of this file like the counters around it. */
+        "# TYPE magnus_forwarded_unresolved_total counter\n"
+        "magnus_forwarded_unresolved_total %llu\n"
         "# TYPE magnus_access_log_dropped_bytes_total counter\n"
         "magnus_access_log_dropped_bytes_total %llu\n"
         "# TYPE magnus_dns_cell_failures_total counter\n"
@@ -11583,6 +12313,7 @@ magnus_build_metrics(char *out, size_t out_capacity)
         (unsigned long long) magnus_responses_5xx,
         (unsigned long long) magnus_bytes_sent,
         (unsigned long long) magnus_rate_limited_total,
+        (unsigned long long) magnus_realip_forwarded_unresolved_total(),
         (unsigned long long) magnus_access_log_dropped_bytes,
         (unsigned long long) magnus_dns_cell.failures,
         (unsigned long long) magnus_health_cell.failures,
@@ -11895,7 +12626,8 @@ magnus_fastcgi_fail(int epoll_fd, magnus_connection_t *connection,
         magnus_record_latency(latency_ms);
         magnus_access_log(request.request_id, connection->client_address,
                           request.method, request.path, request.status,
-                          latency_ms, -1);
+                          latency_ms, -1,
+                          connection->forwarded_unresolved);
     }
     return magnus_update_interest(epoll_fd, connection, EPOLLOUT | EPOLLRDHUP);
 }
@@ -12004,7 +12736,11 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
     char script_name[256];
     char query_string[256];
     char server_port[8];
-    char remote_addr[INET_ADDRSTRLEN];
+    /* INET6_ADDRSTRLEN (cycle2231): REMOTE_ADDR carries the IPv6
+     * literal of a client a trusted L4 balancer declared over the PROXY
+     * protocol, so the application behind this gateway sees the client
+     * rather than the balancer. */
+    char remote_addr[INET6_ADDRSTRLEN];
     char content_length_text[24];
     const char *content_type;
     const char *query_mark = strchr(forward_path, '?');
@@ -12045,9 +12781,9 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
         return false;
 
     snprintf(server_port, sizeof(server_port), "%u", magnus_listen_port);
-    if (inet_ntop(AF_INET, &connection->client_address, remote_addr,
-                 sizeof(remote_addr)) == NULL)
-        strcpy(remote_addr, "0.0.0.0");
+    magnus_client_ip_text(&connection->client_address, remote_addr,
+                          sizeof(remote_addr));
+    if (remote_addr[0] == '\0') strcpy(remote_addr, "0.0.0.0");
     snprintf(content_length_text, sizeof(content_length_text), "%zu",
              connection->body_length);
     content_type = magnus_http_header_find(parsed, "content-type");
@@ -12808,7 +13544,8 @@ magnus_scgi_fail(int epoll_fd, magnus_connection_t *connection,
         magnus_record_latency(latency_ms);
         magnus_access_log(request.request_id, connection->client_address,
                           request.method, request.path, request.status,
-                          latency_ms, -1);
+                          latency_ms, -1,
+                          connection->forwarded_unresolved);
     }
     return magnus_update_interest(epoll_fd, connection, EPOLLOUT | EPOLLRDHUP);
 }
@@ -12842,7 +13579,11 @@ magnus_scgi_build_request(magnus_connection_t *connection,
     char script_name[256];
     char query_string[256];
     char server_port[8];
-    char remote_addr[INET_ADDRSTRLEN];
+    /* INET6_ADDRSTRLEN (cycle2231): REMOTE_ADDR carries the IPv6
+     * literal of a client a trusted L4 balancer declared over the PROXY
+     * protocol, so the application behind this gateway sees the client
+     * rather than the balancer. */
+    char remote_addr[INET6_ADDRSTRLEN];
     char content_length_text[24];
     const char *content_type;
     const char *query_mark = strchr(forward_path, '?');
@@ -12869,9 +13610,9 @@ magnus_scgi_build_request(magnus_connection_t *connection,
     query_string[sizeof(query_string) - 1] = '\0';
 
     snprintf(server_port, sizeof(server_port), "%u", magnus_listen_port);
-    if (inet_ntop(AF_INET, &connection->client_address, remote_addr,
-                 sizeof(remote_addr)) == NULL)
-        strcpy(remote_addr, "0.0.0.0");
+    magnus_client_ip_text(&connection->client_address, remote_addr,
+                          sizeof(remote_addr));
+    if (remote_addr[0] == '\0') strcpy(remote_addr, "0.0.0.0");
     snprintf(content_length_text, sizeof(content_length_text), "%zu",
              connection->body_length);
     content_type = magnus_http_header_find(parsed, "content-type");
@@ -13289,7 +14030,8 @@ magnus_uwsgi_fail(int epoll_fd, magnus_connection_t *connection,
         magnus_record_latency(latency_ms);
         magnus_access_log(request.request_id, connection->client_address,
                           request.method, request.path, request.status,
-                          latency_ms, -1);
+                          latency_ms, -1,
+                          connection->forwarded_unresolved);
     }
     return magnus_update_interest(epoll_fd, connection, EPOLLOUT | EPOLLRDHUP);
 }
@@ -13564,7 +14306,8 @@ magnus_gateway_submit_response(int epoll_fd, magnus_connection_t *connection,
     latency_ms = (double) (magnus_now_ms() - connection->request_started_ms);
     magnus_record_latency(latency_ms);
     magnus_access_log(request.request_id, connection->client_address,
-                      log_method, log_target, status, latency_ms, -1);
+                      log_method, log_target, status, latency_ms, -1,
+                      connection->forwarded_unresolved);
     return magnus_update_interest(epoll_fd, connection, EPOLLOUT | EPOLLRDHUP);
 }
 
@@ -13589,7 +14332,11 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
     char path_info[256];
     char query_string[256];
     char server_port[8];
-    char remote_addr[INET_ADDRSTRLEN];
+    /* INET6_ADDRSTRLEN (cycle2231): REMOTE_ADDR carries the IPv6
+     * literal of a client a trusted L4 balancer declared over the PROXY
+     * protocol, so the application behind this gateway sees the client
+     * rather than the balancer. */
+    char remote_addr[INET6_ADDRSTRLEN];
     char content_length_text[24];
     const char *content_type;
     const char *query_mark = strchr(forward_path, '?');
@@ -13610,9 +14357,9 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
     query_string[sizeof(query_string) - 1] = '\0';
 
     snprintf(server_port, sizeof(server_port), "%u", magnus_listen_port);
-    if (inet_ntop(AF_INET, &connection->client_address, remote_addr,
-                 sizeof(remote_addr)) == NULL)
-        strcpy(remote_addr, "0.0.0.0");
+    magnus_client_ip_text(&connection->client_address, remote_addr,
+                          sizeof(remote_addr));
+    if (remote_addr[0] == '\0') strcpy(remote_addr, "0.0.0.0");
     snprintf(content_length_text, sizeof(content_length_text), "%zu",
              connection->body_length);
     content_type = magnus_http_header_find(parsed, "content-type");
@@ -13951,18 +14698,26 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
     magnus_phase_request_begin(&request, MAGNUS_PROTOCOL_HTTP1,
                                parsed->method, parsed->target, NULL);
 
-    /* Real IP (roadmap 2b): resolved once per request, here, into
-     * connection->client_address itself -- ahead of rate limiting and
-     * the admission check so both attribute traffic to the true client
-     * IP behind trusted proxies without inspecting parsed->target. */
+    /* Real IP (roadmap 2b): reset per-request effective address to the
+     * connection's base address (raw TCP peer, or validated PROXY-protocol
+     * source) before resolving headers so a prior keep-alive request's XFF
+     * never bleeds into a later request and an untrusted client revealed by
+     * PROXY protocol cannot spoof X-Forwarded-For/Forwarded. */
+    connection->client_address = connection->base_client_address;
+    /* Cleared with client_address, and for the same reason: a keep-alive
+     * connection serves many requests, and only *this* request's
+     * `Forwarded` state may reach its counter and its log line. */
+    connection->forwarded_unresolved = false;
     if (!connection->admin_only && !connection->gate_only
-        && magnus_trusted_proxy_count > 0
-        && magnus_realip_is_trusted(magnus_trusted_proxies,
-                                    magnus_trusted_proxy_count,
-                                    connection->raw_peer_address)) {
-        struct in_addr resolved;
-        if (magnus_realip_resolve_headers(parsed, magnus_trusted_proxies,
-                                          magnus_trusted_proxy_count, &resolved)) {
+        && magnus_realip_headers_trusted(connection)) {
+        /* cycle0631: magnus_client_ip_t, so an IPv6 hop handed over by
+         * a trusted L7 proxy becomes this request's client identity
+         * (and flows on into rate limiting, source_cidr, ip_hash, AUTH,
+         * the access log and REMOTE_ADDR) instead of being dropped. */
+        magnus_client_ip_t resolved;
+        if (magnus_realip_resolve_headers_observed(
+                parsed, magnus_trusted_proxies, magnus_trusted_proxy_count,
+                &resolved, &connection->forwarded_unresolved)) {
             connection->client_address = resolved;
         }
     }
@@ -13978,13 +14733,15 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      * here, at the protocol this pipeline was first written for
      * (cross-review H-1):
      *
-     *   INGRESS -> [rate limit] -> [admission gate] -> [gate_only]
-     *           -> [route decision] -> ROUTE -> (future AUTH)
-     *           -> dispatch -> RESPONSE -> LOG
+     *   INGRESS -> [rate limit] -> [admission gate]
+     *           -> [route decision] -> ROUTE -> AUTH
+     *           -> dispatch (incl. gate_only/admin) -> RESPONSE -> LOG
      *
-     *   - INGRESS and ROUTE are blocking: a hook returning non-zero is
-     *     answered 500 "phase error" and falls straight through to the
-     *     shared LOG/latency/access-log tail. Both phases run for
+     *   - INGRESS, ROUTE and AUTH are blocking: a hook returning
+     *     non-zero is answered 500 "phase error" -- or, at AUTH, the
+     *     denial status the hook asked for (magnus_phase_denial(),
+     *     src/magnus_phase.h) -- and falls straight through to the
+     *     shared LOG/latency/access-log tail. All three phases run for
      *     *every* request on every protocol -- /healthz, /metrics, the
      *     admin channel and a gate_only replacement candidate included.
      *     Nothing is exempt from a phase hook; a hook that wants to
@@ -13996,9 +14753,12 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      *     policy, and are untouched by H-1: they sit between INGRESS
      *     and ROUTE exactly where they always did, on all three
      *     protocols.
-     *   - The future AUTH/POLICY phase goes immediately after ROUTE,
-     *     at the single magnus_phase_admit() call site each protocol
-     *     already has -- see src/magnus_phase.h. */
+     *   - AUTH goes immediately after ROUTE, at the single
+     *     magnus_phase_admit() call site each protocol has for it --
+     *     see src/magnus_phase.h and docs/auth-phase.md. It is the
+     *     last thing that runs before *any* dispatch branch, which is
+     *     what makes "a denied request never reaches an upstream" a
+     *     structural property rather than a per-branch one. */
     if (!magnus_phase_admit(MAGNUS_PHASE_INGRESS, &request)) {
         magnus_prepare_response(connection, 500, "Internal Server Error",
                                 "text/plain", "phase error\n", head_only, true,
@@ -14015,10 +14775,22 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      * The admin channel is exempt outright -- access to it is already
      * gated by its socket's own file permissions. Checked before the
      * admission gate so repeated un-normalizable targets cannot bypass
-     * rate limiting (cycle2031 F-6). */
+     * rate limiting (cycle2031 F-6).
+     *
+     * cycle1231: the /metrics half of the exemption is scoped to
+     * `!magnus_admin_enabled`, the same condition the dispatch branch
+     * further down uses to decide whether this listener serves /metrics
+     * at all. With an --admin-socket configured, a plain-listener
+     * /metrics is withdrawn (404 via ordinary routing) -- exempting it
+     * from the limiter as well just donated a free, unmetered request
+     * slot per client IP for a path that answers nothing. /healthz keeps
+     * the unconditional exemption: it is served on the plain listener in
+     * both configurations. H2 (magnus_h2_dispatch) and H3
+     * (magnus_quic_http_dispatch) spell the identical condition. */
     if (!connection->admin_only && !connection->gate_only
         && !((strcmp(request.path, "/healthz") == 0
-              || strcmp(request.path, "/metrics") == 0)
+              || (strcmp(request.path, "/metrics") == 0
+                  && !magnus_admin_enabled))
              && (strcmp(request.method, "GET") == 0 || head_only)
              && connection->body_length == 0
              && !(parsed->has_content_length
@@ -14048,10 +14820,143 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
         }
     }
 
+    /* Routes (advanced host/path/method/header/cookie/query/source-IP
+     * matching -- see magnus_route.h) are evaluated in file order, first
+     * match wins. The admin channel and gate_only replacement candidate
+     * skip routing outright (skip_routing=true) while still passing through
+     * MAGNUS_PHASE_ROUTE and MAGNUS_PHASE_AUTH below. A literal /proxy
+     * mount escape (cycle2124 F-1) is refused here with the same F-6
+     * observability tail as the admission gate. */
+    if (!magnus_route_decide(parsed, connection->client_address,
+                             connection->admin_only || connection->gate_only,
+                             &decision)) {
+        magnus_prepare_response(connection, 400, "Bad Request",
+                                "text/plain", "bad request target\n",
+                                head_only, true, &request);
+        goto log_and_return;
+    }
+
+    /* ROUTE runs *after* the routing decision is known but *before* any
+     * dispatch branch acts on it -- same position on all three
+     * protocols. AUTH follows immediately below (src/magnus_phase.h). */
+    if (!magnus_phase_admit(MAGNUS_PHASE_ROUTE, &request)) {
+        magnus_prepare_response(connection, 500, "Internal Server Error",
+                                "text/plain", "phase error\n", head_only, true,
+                                &request);
+        goto log_and_return;
+    }
+
+    /* AUTH: the authentication/authorization-policy admission point,
+     * identical in position and effect on HTTP/2 (magnus_h2_dispatch())
+     * and HTTP/3 (magnus_quic_http_dispatch()). Three properties this
+     * call site is responsible for, all three asserted end to end by
+     * tests/test-auth-phase.sh:
+     *
+     *   - *Before every dispatch branch.* Not just before the reverse
+     *     proxy: before gate_only, route_denied/405, /healthz, /metrics,
+     *     the admin 404, gRPC, FastCGI/SCGI/uwsgi, the cache lookup and
+     *     the WebSocket upgrade too. A denied request therefore cannot
+     *     have opened an upstream socket, claimed a pooled leg or touched
+     *     the response cache -- there is no branch left between here
+     *     and this function's own `goto log_and_return`.
+     *   - *No exemption.* /healthz and /metrics are exempt from rate
+     *     limiting, never from a phase hook (see the pipeline comment
+     *     at the top of this function): an Auth hook that wants to let
+     *     probe traffic through decides that itself by looking at
+     *     request->path, rather than silently never being consulted.
+     *   - *One log line, through the ordinary tail.* The denial is
+     *     prepared exactly like any other synthesized response and
+     *     falls through to `log_and_return:`, so it gets its
+     *     X-Magnus-Request-Id, its 4xx/5xx counter, its latency sample,
+     *     MAGNUS_PHASE_LOG and its single access-log line -- no phantom
+     *     second line and no missing one.
+     *
+     * close_connection is forced true, matching every other blocking
+     * phase here: a request the policy layer refused is not one to keep
+     * a pipelined connection alive for.
+     *
+     * magnus_phase_request_context() is the second seeding call, added
+     * with the Auth-0 follow-up round: the effective authority, the
+     * effective client address (post real-IP resolution -- that
+     * happened at the top of this function, so this is the same address
+     * rate limiting and route `source_cidr=` matching used, not the
+     * proxy's) and the matched route's identifier. The three values a
+     * real Auth cell decides on and could not otherwise see, injected
+     * identically on all three protocols; the `Authorization` value
+     * itself and every cookie value stay out of the view on purpose
+     * (src/magnus_phase.h). Dropping this call on one protocol is the
+     * H-1 shape one layer up -- a host- or route-scoped hook would see
+     * an empty string there and admit, i.e. fail *open* -- which is
+     * what the Makefile's own call-site count and
+     * tests/test-auth-view.sh pin. */
+    magnus_phase_request_credential(&request,
+                                    magnus_http_has_credential(parsed));
+    magnus_phase_request_context(&request, parsed->host,
+                                 connection->client_address,
+                                 decision.route_index, decision.route_name);
+    if (!magnus_phase_admit(MAGNUS_PHASE_AUTH, &request)) {
+        magnus_phase_denial_t denial;
+        magnus_phase_denial(&request, &denial);
+        magnus_prepare_response(connection, denial.status, denial.reason,
+                                "text/plain", denial.body, head_only, true,
+                                &request);
+        goto log_and_return;
+    }
+
+    /* Unified credential admission (cycle2031 auth follow-up), the one
+     * place every protocol and every route kind answers a *defective*
+     * `Authorization` header: duplicated, empty, OWS-only, or carrying a
+     * control byte -- magnus_http_auth_malformed(), src/magnus_http.h.
+     * Identical code, identical status, identical position on HTTP/2
+     * (magnus_h2_dispatch()) and HTTP/3 (magnus_quic_http_dispatch()).
+     *
+     * Why it is here and not per branch. 2.41.0 answered the same
+     * request differently depending on which route happened to match: a
+     * reverse-proxy route refused it 400 (the `proxy_invalid` latch, see
+     * the is_proxy_route branch below), while a static, gRPC, FastCGI/
+     * SCGI/uwsgi or WebSocket-upgrade route served it as though the
+     * header had never been sent -- the duplicate was simply dropped on
+     * the floor by magnus_proxy_field() and nothing downstream knew. The
+     * defect is a property of the *request*, so the verdict has to be too:
+     * a request that names two different credentials (or names one and
+     * leaves it empty) has no single canonical meaning, and the gateway
+     * and whatever sits behind it agreeing on which one counts is luck,
+     * not design. Same reasoning the admission gate above already applies
+     * to an ambiguous request target and magnus_http_parse() to a
+     * duplicate Content-Length.
+     *
+     * Position. After MAGNUS_PHASE_AUTH, before *every* dispatch branch
+     * -- gate_only, route_denied, the method checks, /healthz, /metrics,
+     * the admin 404, gRPC, FastCGI/SCGI/uwsgi, the cache lookup, the
+     * WebSocket upgrade and the reverse proxy all sit below this point.
+     * So a defective credential still never reaches an upstream socket, a
+     * pooled leg or a cache entry, exactly like an AUTH denial. Running it
+     * *after* the phase rather than before keeps one property 2.40.0
+     * established and tests/test-pentest.sh RT-49 pins: an AUTH hook's own
+     * explicit verdict is final, so a policy hook that answers 401 to a
+     * request with no usable credential keeps answering 401 instead of
+     * having a 400 substituted for it. With zero AUTH hooks registered --
+     * i.e. every shipped build -- the two orders are indistinguishable
+     * from outside, which is why the unification itself does not depend
+     * on the choice. See docs/auth-phase.md section 6.
+     *
+     * What does NOT change: `has_auth`, and with it reverse-proxy cache
+     * bypass, still latches on *any* Authorization occurrence, and
+     * magnus_http_has_credential() still fails closed on each of these
+     * defects (both are now belt-and-braces at this point rather than the
+     * only line of defence). A single, non-empty, control-byte-free
+     * Authorization header is untouched on every path. */
+    if (magnus_http_auth_malformed(parsed)) {
+        magnus_prepare_response(connection, 400, "Bad Request", "text/plain",
+                                "bad request\n", head_only, true, &request);
+        goto log_and_return;
+    }
+
     /* Replacement-candidate gate isolation (cycle2031 F-10): before
      * activation the candidate listens only on its 0700+SO_PEERCRED Unix
      * gate socket, and even authenticated supervisor probes may only hit
-     * /healthz -- never /metrics or the new route table. */
+     * /healthz -- never /metrics or the new route table. Runs AFTER ROUTE
+     * and AUTH so no phase hook can be bypassed via the gate channel. */
     if (connection->gate_only) {
         if (strcmp(request.path, "/healthz") == 0
             && (strcmp(request.method, "GET") == 0 || head_only)) {
@@ -14072,30 +14977,6 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
         goto log_and_return;
     }
 
-    /* Routes (advanced host/path/method/header/cookie/query/source-IP
-     * matching -- see magnus_route.h) are evaluated in file order, first
-     * match wins. The admin channel is exempt outright (skip_routing=true).
-     * A literal /proxy mount escape (cycle2124 F-1) is refused here with
-     * the same F-6 observability tail as the admission gate. */
-    if (!magnus_route_decide(parsed, connection->client_address,
-                             connection->admin_only, &decision)) {
-        magnus_prepare_response(connection, 400, "Bad Request",
-                                "text/plain", "bad request target\n",
-                                head_only, true, &request);
-        goto log_and_return;
-    }
-
-    /* ROUTE runs *after* the routing decision is known but *before* any
-     * dispatch branch acts on it -- same position on all three
-     * protocols. The future AUTH phase slots in immediately after this
-     * call (src/magnus_phase.h). */
-    if (!magnus_phase_admit(MAGNUS_PHASE_ROUTE, &request)) {
-        magnus_prepare_response(connection, 500, "Internal Server Error",
-                                "text/plain", "phase error\n", head_only, true,
-                                &request);
-        goto log_and_return;
-    }
-
     if (decision.route_denied) {
         magnus_prepare_response(connection, 403, "Forbidden", "text/plain",
                                 "forbidden\n", head_only, close_connection,
@@ -14105,15 +14986,19 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
                                 "text/plain", "method not allowed\n", false,
                                 close_connection, &request);
     } else if (strcmp(request.method, "GET") != 0 && !head_only
-               && !decision.is_proxy_route && !decision.is_grpc_route
-               && !decision.is_fastcgi_route && !decision.is_scgi_route
-               && !decision.is_uwsgi_route) {
-        /* Static files, /healthz, and /metrics are inherently read-only;
-         * the reverse proxy and the FastCGI/SCGI/uwsgi dispatch paths
-         * are the routes that have always been meant to relay whatever
-         * method (and body) the client sent -- see the is_proxy_route/
-         * is_fastcgi_route/is_scgi_route/is_uwsgi_route branches below,
-         * which is why all four are excluded here. */
+               && (strcmp(request.path, "/healthz") == 0
+                   || ((connection->admin_only || !magnus_admin_enabled)
+                       && strcmp(request.path, "/metrics") == 0)
+                   || (!decision.is_proxy_route && !decision.is_grpc_route
+                       && !decision.is_fastcgi_route && !decision.is_scgi_route
+                       && !decision.is_uwsgi_route))) {
+        /* Static files, /healthz, and built-in /metrics (on the admin socket
+         * or when no --admin-socket withdraws it) are inherently read-only
+         * even if a catch-all proxy/gRPC/CGI route also matches the path --
+         * otherwise POST/PUT/DELETE /metrics under `route = path_prefix=/;
+         * action=proxy` would skip this 405 and serve 200 with the full
+         * Prometheus dump. Non-built-in proxy/FastCGI/SCGI/uwsgi paths keep
+         * relaying whatever method (and body) the client sent. */
         magnus_prepare_response(connection, 405, "Method Not Allowed",
                                 "text/plain", "method not allowed\n", false,
                                 close_connection, &request);
@@ -14322,7 +15207,8 @@ log_and_return:
         magnus_record_latency(latency_ms);
         magnus_access_log(request.request_id, connection->client_address,
                           request.method, request.path,
-                          request.status, latency_ms, -1);
+                          request.status, latency_ms, -1,
+                          connection->forwarded_unresolved);
     }
     return 0;
 }
@@ -14332,7 +15218,9 @@ log_and_return:
  * points (prior knowledge, Upgrade: h2c) this section implements. */
 
 /* True if `parsed` is a well-formed Upgrade: h2c request this connection
- * should actually accept -- decodes the HTTP2-Settings header into
+ * should actually accept (h2c listed as a token of the Upgrade field,
+ * per RFC 9110 7.8 -- see the token check's own comment below) --
+ * decodes the HTTP2-Settings header into
  * `settings_out` (at least MAGNUS_H2C_SETTINGS_MAX bytes) as a side
  * effect of returning true, since the caller needs it immediately
  * afterward and re-finding/re-decoding the same header a second time
@@ -14355,28 +15243,134 @@ magnus_h2c_upgrade_eligible(magnus_connection_t *connection,
                             unsigned char *settings_out,
                             size_t *settings_length)
 {
-    const char *connection_header;
-    const char *upgrade_header;
-    const char *settings_header;
+    size_t settings_cursor = 0;
+    const magnus_http_header_t *settings_hdr;
+    const magnus_http_header_t *settings_dup;
+    const char *settings_end;
+    size_t settings_len;
     int decoded;
 
+    /* RFC 9110 7.8 / RFC 9113 3.2: a server MUST NOT send 101 Switching
+     * Protocols to an HTTP/1.0 request, and h2c never runs over TLS, the
+     * admin socket, or the replacement gate socket. */
     if (connection->tls != NULL || connection->admin_only
-        || connection->gate_only) return false;
+        || connection->gate_only || !parsed->http_11) return false;
     if (parsed->has_content_length && parsed->content_length > 0) return false;
 
-    upgrade_header = magnus_http_header_find(parsed, "upgrade");
-    if (upgrade_header == NULL || strcasecmp(upgrade_header, "h2c") != 0)
+    /* RFC 9110 7.8 makes Upgrade a comma-separated list of protocol
+     * names *in descending preference order*, so the only correct test
+     * is "is h2c one of the listed tokens", not "is the whole field
+     * value exactly h2c".
+     *
+     * cycle1431 (held item (a)): this was
+     * `strcasecmp(magnus_http_header_find(parsed, "upgrade"), "h2c")`,
+     * a whole-value equality test, which declined every spec-legal
+     * priority list a real client may send -- `Upgrade: h2c, h2`,
+     * `Upgrade: h2c, HTTP/1.1`, `Upgrade: h2c , websocket` -- and, since
+     * magnus_http_header_find() returns only the first occurrence, also
+     * the split form RFC 9110 5.3 permits (`Upgrade: h2c` + `Upgrade:
+     * websocket` as two header lines). Those requests were silently
+     * served as ordinary HTTP/1.1, a false *negative* only: the
+     * false-positive direction never existed here, because equality is
+     * strictly narrower than a token match. Unifying on
+     * magnus_http_header_has_token() -- the same helper the Connection
+     * check below and both halves of the WebSocket handshake
+     * (magnus_proxy_pick_and_start()) already use -- keeps the
+     * truncated/extended spoofs (`Upgrade: h2cx`, `Upgrade: xh2c`,
+     * and an over-long value cut by the 191-byte header slot right
+     * after "h2c") rejected, since the helper compares whole list
+     * members and fails closed on a truncated trailing token.
+     *
+     * 101 Switching Protocols still requires everything else below as
+     * well -- a Connection list carrying the `upgrade` token AND an
+     * HTTP2-Settings header that actually base64url-decodes -- so a
+     * listed h2c token on its own never switches protocol. */
+    if (!magnus_http_header_has_token(parsed, "upgrade", "h2c"))
         return false;
-    connection_header = magnus_http_header_find(parsed, "connection");
-    if (connection_header == NULL
-        || strcasestr(connection_header, "upgrade") == NULL)
+    /* RFC 9110 7.6.1 makes Connection a comma-separated *token* list, so
+     * this is the same magnus_http_header_has_token() the WebSocket
+     * handshake uses (see magnus_proxy_pick_and_start()), not a
+     * substring search.
+     *
+     * cycle1231: it used to be strcasestr(connection_header, "upgrade"),
+     * which matched any header value merely *containing* those seven
+     * characters -- `Connection: upgraded`, `Connection: not-upgrade`,
+     * `Connection: x-upgrade-hint` all passed -- and, because
+     * magnus_http_header_find() returns only the first occurrence, it
+     * simultaneously *missed* the legitimate split form RFC 9110 5.3
+     * explicitly allows (`Connection: keep-alive` + `Connection:
+     * Upgrade` as two header lines). Wrong in both directions, and the
+     * false-positive direction is the one that matters: a request whose
+     * Connection header does not actually request an upgrade would be
+     * answered `101 Switching Protocols` and the connection switched to
+     * h2, which is protocol state the client never asked for and no
+     * longer speaks HTTP/1.1 on. The token helper trims OWS around every
+     * list member of every occurrence, so truncated/extended spoofs are
+     * rejected and the split form is accepted. */
+    if (!magnus_http_header_has_token(parsed, "connection", "upgrade"))
         return false;
-    settings_header = magnus_http_header_find(parsed, "http2-settings");
-    if (settings_header == NULL || settings_header[0] == '\0') return false;
+    /* RFC 9113 3.2.1: require exactly one non-truncated HTTP2-Settings field
+     * (trimming RFC 9110 trailing OWS) whose base64url-decoded payload is a
+     * valid SETTINGS frame body (multiple of 6 octets) so magnus_h2c_activate()
+     * cannot fail nghttp2_session_upgrade2() after 101 has already been sent. */
+    settings_hdr = magnus_http_header_next(parsed, "http2-settings",
+                                           &settings_cursor);
+    settings_dup = settings_hdr != NULL
+        ? magnus_http_header_next(parsed, "http2-settings", &settings_cursor)
+        : NULL;
+    if (settings_hdr == NULL || settings_dup != NULL
+        || settings_hdr->value_truncated)
+        return false;
+    settings_end = settings_hdr->value + strlen(settings_hdr->value);
+    while (settings_end > settings_hdr->value
+           && (settings_end[-1] == ' ' || settings_end[-1] == '\t'))
+        settings_end--;
+    settings_len = (size_t) (settings_end - settings_hdr->value);
+    if (settings_len == 0) return false;
 
-    decoded = magnus_base64url_decode(settings_header, strlen(settings_header),
+    decoded = magnus_base64url_decode(settings_hdr->value, settings_len,
                                       settings_out, MAGNUS_H2C_SETTINGS_MAX);
-    if (decoded < 0) return false;
+    if (decoded <= 0 || (decoded % 6) != 0) return false;
+    /* Validate RFC 9113 6.5.2 / RFC 8441 / RFC 9218 SETTINGS parameter bounds
+     * and multi-entry immutability rules before committing to 101 Switching
+     * Protocols: nghttp2_session_upgrade2() accepts out-of-range values AND
+     * conflicting NO_RFC7540_PRIORITIES transitions (0->1 / 1->0) with rc=0
+     * while queueing a terminating GOAWAY(PROTOCOL_ERROR/FLOW_CONTROL_ERROR),
+     * which would leave stream 1 undelivered behind a 101 and emit a phantom
+     * 200 access log. RFC 8441 section 3 likewise forbids reversing
+     * ENABLE_CONNECT_PROTOCOL from 1 back to 0. Unknown setting identifiers
+     * remain ignored per RFC 9113 6.5.2 without skipping later entries. */
+    {
+        bool seen_enable_connect_1 = false;
+        bool seen_no_rfc7540_prio = false;
+        uint32_t no_rfc7540_prio_val = 0;
+        for (size_t off = 0; off < (size_t) decoded; off += 6) {
+            uint16_t id = (uint16_t) (((uint16_t) settings_out[off] << 8)
+                                      | settings_out[off + 1]);
+            uint32_t val = ((uint32_t) settings_out[off + 2] << 24)
+                | ((uint32_t) settings_out[off + 3] << 16)
+                | ((uint32_t) settings_out[off + 4] << 8)
+                | (uint32_t) settings_out[off + 5];
+            if (id == NGHTTP2_SETTINGS_ENABLE_PUSH && val > 1u) return false;
+            if (id == NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE && val > 0x7fffffffu)
+                return false;
+            if (id == NGHTTP2_SETTINGS_MAX_FRAME_SIZE
+                && (val < 16384u || val > 16777215u))
+                return false;
+            if (id == 0x08u) { /* ENABLE_CONNECT_PROTOCOL (RFC 8441 3) */
+                if (val > 1u) return false;
+                if (val == 1u) seen_enable_connect_1 = true;
+                else if (seen_enable_connect_1) return false;
+            }
+            if (id == 0x09u) { /* NO_RFC7540_PRIORITIES (RFC 9218 5.1) */
+                if (val > 1u) return false;
+                if (seen_no_rfc7540_prio && val != no_rfc7540_prio_val)
+                    return false;
+                seen_no_rfc7540_prio = true;
+                no_rfc7540_prio_val = val;
+            }
+        }
+    }
     *settings_length = (size_t) decoded;
     return true;
 }
@@ -14476,13 +15470,24 @@ magnus_h2c_activate(int epoll_fd, magnus_connection_t *connection)
      * already fully known, or a non-gRPC route here would wait forever
      * for a END_STREAM event that can never arrive on this stream. */
     stream->request_end_stream_seen = true;
-    magnus_h2_dispatch(connection, stream);
-
+    /* When optimistic client bytes were coalesced behind the Upgrade: h2c
+     * request in the same TCP read, defer stream 1's dispatch through
+     * magnus_h2_mem_recv() so an invalid preface, coalesced RST_STREAM(1),
+     * or connection-fatal frame (GOAWAY) prevents emitting a phantom access
+     * log and counter increment for a stream-1 response that never hits the
+     * wire. When the coalesced bytes validate cleanly, magnus_h2_mem_recv()
+     * walks connection->h2_streams tail-to-head and dispatches stream 1 first
+     * followed by any optimistic streams. */
     if (connection->input_length > 0) {
-        nghttp2_ssize consumed = nghttp2_session_mem_recv2(connection->h2_session,
-            (const uint8_t *) connection->input, connection->input_length);
-        if (consumed < 0) return -1;
+        stream->pending_immediate_dispatch = true;
+        connection->h2_pending_immediate_dispatch = true;
+        if (magnus_h2_mem_recv(connection,
+                               (const uint8_t *) connection->input,
+                               connection->input_length) < 0)
+            return -1;
         connection->input_length = 0;
+    } else {
+        magnus_h2_dispatch(connection, stream);
     }
     return magnus_h2_push(epoll_fd, connection);
 }
@@ -14513,11 +15518,9 @@ magnus_h2c_check_preface(int epoll_fd, magnus_connection_t *connection)
     if (connection->input_length < MAGNUS_H2C_PREFACE_LEN) return 0;
     connection->checked_h2c_preface = true;
     if (magnus_h2_session_create(connection) != 0) return -1;
-    {
-        nghttp2_ssize consumed = nghttp2_session_mem_recv2(connection->h2_session,
-            (const uint8_t *) connection->input, connection->input_length);
-        if (consumed < 0) return -1;
-    }
+    if (magnus_h2_mem_recv(connection, (const uint8_t *) connection->input,
+                           connection->input_length) < 0)
+        return -1;
     connection->input_length = 0;
     if (magnus_h2_push(epoll_fd, connection) < 0) return -1;
     return 2;
@@ -14575,7 +15578,8 @@ magnus_proxy_proto_check(int epoll_fd, magnus_connection_t *connection,
     char peek_buffer[MAGNUS_PROXY_PROTO_PEEK_MAX];
     ssize_t peeked;
     size_t consumed = 0;
-    struct in_addr src_ip = {0};
+    bool peer_declared = false;
+    magnus_client_ip_t peer = {0};
     magnus_proxy_proto_result_t proto_result;
 
     peeked = recv(connection->fd, peek_buffer, sizeof(peek_buffer), MSG_PEEK);
@@ -14593,8 +15597,9 @@ magnus_proxy_proto_check(int epoll_fd, magnus_connection_t *connection,
                                       EPOLLIN | EPOLLRDHUP) < 0 ? -1 : 0;
     }
 
-    proto_result = magnus_proxy_proto_parse(peek_buffer, (size_t) peeked,
-                                            &consumed, &src_ip);
+    proto_result = magnus_proxy_proto_parse_peer(peek_buffer, (size_t) peeked,
+                                                 &consumed, &peer_declared,
+                                                 &peer);
     if (proto_result == MAGNUS_PROXY_PROTO_INCOMPLETE) {
         /* If the peer already sent FIN (EPOLLRDHUP) with a truncated PROXY
          * preamble, no further bytes can ever arrive -- abort immediately.
@@ -14622,18 +15627,41 @@ magnus_proxy_proto_check(int epoll_fd, magnus_connection_t *connection,
         while (remaining > 0) {
             size_t chunk = remaining < sizeof(discard) ? remaining : sizeof(discard);
             ssize_t drained = recv(connection->fd, discard, chunk, 0);
+            if (drained < 0 && errno == EINTR) continue;
             if (drained <= 0) return -1;
             remaining -= (size_t) drained;
         }
     }
-    /* TCP4 (v1) / AF_INET PROXY (v2) resolve a real source address; v1
-     * UNKNOWN/TCP6 and v2 LOCAL/UNSPEC/AF_INET6/AF_UNIX are all valid
-     * preambles that intentionally carry none (see magnus_proxy_proto_parse's
-     * own contract) -- raw_peer_address remains the correct, already-set
-     * client_address in every one of those cases, so only overwrite it when
-     * an address actually came back. */
-    if (src_ip.s_addr != 0) {
-        connection->client_address = src_ip;
+    /* TCP4/TCP6 (v1) and AF_INET/AF_INET6 PROXY (v2) all resolve a real
+     * source address; v1 UNKNOWN and v2 LOCAL/UNSPEC/AF_UNIX are valid
+     * preambles that intentionally carry none (see
+     * magnus_proxy_proto_parse_peer()'s own contract) -- raw_peer_address
+     * remains the correct, already-set client_address in each of those
+     * cases, so only overwrite it when an address actually came back.
+     *
+     * cycle2231: TCP6/AF_INET6 moved from the second group to the first.
+     * It used to be *validated and then dropped*, which silently left the
+     * balancer's own address standing as the client's -- and because a
+     * preamble is only ever read from a peer already in trusted_proxies,
+     * that handed the IPv6 client the balancer's trust: its
+     * X-Forwarded-For was then believed verbatim. Now the declared IPv6
+     * source becomes this connection's base identity, which
+     * magnus_realip_headers_trusted() then judges on its own merits, so
+     * the forged header is ignored exactly as an untrusted IPv4
+     * client's is. (Until cycle0031 that judgement was a constant
+     * "untrusted", because no IPv6 address could be *named* in
+     * trusted_proxies; now an IPv6 prefix can be configured, so an IPv6
+     * client is trusted when and only when it falls inside one -- the
+     * same rule an IPv4 client has always been under.)
+     *
+     * A declared 0.0.0.0 is no longer mistaken for "no address" either:
+     * the preamble's own framing says whether a source was declared, and
+     * a balancer that declares the unspecified address is declaring a
+     * client that matches no trusted prefix, not the absence of one.
+     * (The old `src_ip.s_addr != 0` test conflated the two.) */
+    if (peer_declared) {
+        connection->client_address = peer;
+        connection->base_client_address = peer;
         connection->realip_from_proxy_proto = true;
     }
     /* Restore level-triggered interest for subsequent TLS/HTTP I/O (any
@@ -14670,18 +15698,23 @@ magnus_h1_reject_early(magnus_connection_t *connection, unsigned status,
 {
     magnus_request_t request = {0};
 
+    connection->client_address = connection->base_client_address;
+    connection->forwarded_unresolved = false;
     if (parsed != NULL) {
         memcpy(request.method, parsed->method, sizeof(request.method));
         memcpy(request.path, parsed->target, sizeof(request.path));
         if (!connection->admin_only && !connection->gate_only
-            && magnus_trusted_proxy_count > 0
-            && magnus_realip_is_trusted(magnus_trusted_proxies,
-                                        magnus_trusted_proxy_count,
-                                        connection->raw_peer_address)) {
-            struct in_addr resolved;
-            if (magnus_realip_resolve_headers(parsed, magnus_trusted_proxies,
-                                              magnus_trusted_proxy_count,
-                                              &resolved)) {
+            && magnus_realip_headers_trusted(connection)) {
+            magnus_client_ip_t resolved;
+            /* A parse-stage rejection counts like any other request: the
+             * `Forwarded` field was present and yielded nothing, so this
+             * 400/414/431/413 is attributed to the proxy too. An IPv6
+             * hop that *does* resolve (cycle0631) is adopted here as
+             * well, so a rejected request is rate-limited and logged
+             * against the same client a served one would be. */
+            if (magnus_realip_resolve_headers_observed(
+                    parsed, magnus_trusted_proxies, magnus_trusted_proxy_count,
+                    &resolved, &connection->forwarded_unresolved)) {
                 connection->client_address = resolved;
             }
         }
@@ -14702,8 +15735,6 @@ magnus_h1_reject_early(magnus_connection_t *connection, unsigned status,
                                 "text/plain", "phase error\n", head_only, true,
                                 &request);
     } else if (!connection->admin_only && !connection->gate_only
-               && strcmp(request.path, "/healthz") != 0
-               && strcmp(request.path, "/metrics") != 0
                && !magnus_rate_allow_client_steady(
                       connection->client_address)) {
         magnus_prepare_response(connection, 429, "Too Many Requests",
@@ -14721,7 +15752,8 @@ magnus_h1_reject_early(magnus_connection_t *connection, unsigned status,
         magnus_record_latency(latency_ms);
         magnus_access_log(request.request_id, connection->client_address,
                           request.method, request.path,
-                          request.status, latency_ms, -1);
+                          request.status, latency_ms, -1,
+                          connection->forwarded_unresolved);
     }
 }
 
@@ -14928,6 +15960,7 @@ magnus_h1_request_begin(magnus_connection_t *connection)
     connection->request_started_ms = magnus_now_ms();
     connection->phase_response_done = false;
     connection->phase_response_blocked = false;
+    connection->forwarded_unresolved = false;
 }
 
 static int
@@ -15720,8 +16753,19 @@ magnus_accept_connections(int epoll_fd, int listener, magnus_accept_mode_t mode)
         connection->scgi_upstream_fd = -1;
         /* uwsgi dispatch (roadmap 5c-1): same lesson. */
         connection->uwsgi_upstream_fd = -1;
-        connection->client_address = peer_address.sin_addr;
+        /* An AF_INET listener, so the peer is IPv4 by construction (the
+         * admin/gate Unix listeners pass a zeroed sin_addr); an IPv6
+         * client can only ever enter this process through a trusted
+         * balancer's PROXY preamble, which magnus_proxy_proto_check()
+         * applies below. An IPv6 `trusted_proxies` entry (cycle0031)
+         * therefore never decides the accept-time gate just below --
+         * that gate asks about this direct peer -- but it does decide
+         * whether the IPv6 *client* such a preamble declares may have
+         * its forwarded headers believed. */
+        connection->client_address
+            = magnus_client_ip_from_v4(peer_address.sin_addr);
         connection->raw_peer_address = peer_address.sin_addr;
+        connection->base_client_address = connection->client_address;
         connection->admin_only = admin;
         connection->gate_only = gate;
         /* Real IP (roadmap 2b): the PROXY-protocol peek in
@@ -16884,8 +17928,12 @@ magnus_stream_peek_decide(int epoll_fd, magnus_stream_conn_t *conn,
     int selected;
 
     if (cluster == NULL) cluster = &magnus_stream_cluster;
+    /* The L4 stream listener is an AF_INET socket and reads no inbound
+     * PROXY preamble of its own, so its peer is an IPv4 address by
+     * construction -- an `ip_hash` stream cluster therefore never sees
+     * an IPv6 identity here (cycle2231). */
     selected = magnus_cluster_select(cluster, magnus_now_ms(), NULL,
-                                     conn->peer_address);
+                                     magnus_client_ip_from_v4(conn->peer_address));
     if (selected < 0
         || !magnus_stream_connect(epoll_fd, conn, cluster, (size_t) selected)) {
         magnus_stream_close(epoll_fd, conn);
@@ -17073,7 +18121,8 @@ magnus_stream_accept(int epoll_fd)
 
         if (magnus_sni_cluster_count == 0) {
             int selected = magnus_cluster_select(&magnus_stream_cluster,
-                magnus_now_ms(), NULL, conn->peer_address);
+                magnus_now_ms(), NULL,
+                magnus_client_ip_from_v4(conn->peer_address));
             if (selected < 0
                 || !magnus_stream_connect(epoll_fd, conn, &magnus_stream_cluster,
                                           (size_t) selected)) {
@@ -17180,8 +18229,10 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
     struct epoll_event event;
 
     if (magnus_udp_session_count >= magnus_udp_max_sessions) return NULL;
+    /* Same for the UDP listener: AF_INET, recvfrom() into a
+     * sockaddr_in, so always an IPv4 client identity. */
     selected = magnus_cluster_select(&magnus_udp_cluster, magnus_now_ms(), NULL,
-                                     client_addr);
+                                     magnus_client_ip_from_v4(client_addr));
     if (selected < 0
         || !magnus_cluster_endpoint_sockaddr(&magnus_udp_cluster,
                                              (size_t) selected, &upstream_address))
@@ -18849,12 +19900,32 @@ magnus_parse_options(int argc, char **argv)
                 fprintf(stderr, "magnus: --route: %s\n", route_error);
                 exit(2);
             }
+            /* Duplicate `name=` (cycle2031 auth follow-up): the same
+             * rejection magnus_config.c applies to a config file, applied
+             * to the equivalent flag -- plain-flag mode and --config mode
+             * must agree on what a valid route table is, or a name means
+             * one thing in a file and another on a command line. */
+            if (magnus_routes[magnus_route_count].name_set) {
+                const char *new_name = magnus_routes[magnus_route_count].name;
+                size_t existing;
+                for (existing = 0; existing < magnus_route_count; existing++) {
+                    if (magnus_routes[existing].name_set
+                        && strcmp(magnus_routes[existing].name, new_name) == 0) {
+                        fprintf(stderr,
+                                "magnus: --route: duplicate 'name': '%s'\n",
+                                new_name);
+                        exit(2);
+                    }
+                }
+            }
             magnus_route_count++;
         } else if (strcmp(argv[index], "--trusted-proxies") == 0) {
             /* Comma-separated CIDR list; mirrors the config-file
              * 'trusted_proxies' key (magnus_config.c) so plain-flag mode
-             * and --config mode behave identically. */
-            char spec[512];
+             * and --config mode behave identically. 1024B holds all
+             * MAGNUS_CONFIG_MAX_TRUSTED_PROXIES (16) entries even when
+             * every entry is a full-length 43-byte IPv6 CIDR. */
+            char spec[1024];
             char *saveptr = NULL;
             char *token;
             if (strlen(argv[index + 1]) >= sizeof(spec)) {
@@ -18865,8 +19936,7 @@ magnus_parse_options(int argc, char **argv)
             for (token = strtok_r(spec, ",", &saveptr); token != NULL;
                  token = strtok_r(NULL, ",", &saveptr)) {
                 char *cidr_text = token;
-                struct in_addr network;
-                unsigned prefix_length;
+                magnus_cidr_t entry;
                 if (*cidr_text == '\0') continue;
                 if (magnus_trusted_proxy_count == MAGNUS_CONFIG_MAX_TRUSTED_PROXIES) {
                     fprintf(stderr, "magnus: --trusted-proxies: too many "
@@ -18874,13 +19944,16 @@ magnus_parse_options(int argc, char **argv)
                                     MAGNUS_CONFIG_MAX_TRUSTED_PROXIES);
                     exit(2);
                 }
-                if (!magnus_route_parse_cidr(cidr_text, &network, &prefix_length)) {
+                /* Same contract as the config-file path in
+                 * magnus_config.c: IPv4 or IPv6 (cycle0031), whole
+                 * struct, invalid spelling rejected rather than
+                 * trimmed. */
+                if (!magnus_route_parse_cidr(cidr_text, &entry)) {
                     fprintf(stderr, "magnus: --trusted-proxies: invalid "
                                     "CIDR '%s'\n", cidr_text);
                     exit(2);
                 }
-                magnus_trusted_proxies[magnus_trusted_proxy_count].network = network;
-                magnus_trusted_proxies[magnus_trusted_proxy_count].prefix_length = prefix_length;
+                magnus_trusted_proxies[magnus_trusted_proxy_count] = entry;
                 magnus_trusted_proxy_count++;
             }
         } else {
@@ -19223,6 +20296,95 @@ main(int argc, char **argv)
     }
     port = magnus_parse_options(argc, argv);
     magnus_listen_port = port;
+
+    /* One engine, registered once, for every protocol (cross-review
+     * H-1): HTTP/1.1, HTTP/2 (ALPN h2 and h2c) and HTTP/3 all run their
+     * phases against `magnus_phase_engine` via magnus_phase_admit()/
+     * magnus_phase_notify(), so a hook added here is live on all three
+     * without any further per-protocol wiring. Registration order is
+     * irrelevant -- magnus_phase_register() keeps hooks sorted by
+     * `priority` (stable for equal priorities, i.e. registration order
+     * breaks ties), and the shared run loop in src/magnus_phase.c walks
+     * that one sorted array filtering by phase.
+     *
+     * Placed before listener/socket creation so a PROFILE=required build
+     * with zero AUTH hooks refuses to start without binding TCP/UDP/QUIC
+     * ports (no brief accept window or SO_REUSEPORT SYN stealing), without
+     * touching --inherit-fd, and without unlinking or leaving stale
+     * --admin-socket/--upgrade-socket/--gate-socket Unix files on disk. */
+    magnus_phase_init(&magnus_phase_engine);
+    if (magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_INGRESS, 100,
+                              "request-trace", magnus_trace_handler, NULL) != 0) {
+        fprintf(stderr, "magnus: phase registration failed\n");
+        return 1;
+    }
+#ifdef MAGNUS_PHASE_BLOCK_TEST
+    /* Test-only (build/magnus-phase-block, tests/test-phase-wiring.sh
+     * and tests/test-auth-phase.sh): never compiled into a shipped
+     * binary. One blocking hook per blocking phase -- RESPONSE joined
+     * INGRESS/ROUTE in cycle1631, AUTH in its follow-up round -- so the
+     * regression tests can prove that *the same* registered hook blocks
+     * identically on H1, h2, h2c and H3, the only way to actually
+     * observe H-1's fix end to end, since the one production hook
+     * (request-trace, above) never blocks anything. */
+    if (magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_INGRESS, 200,
+                              "block-test-ingress",
+                              magnus_phase_block_test_ingress, NULL) != 0
+        || magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_ROUTE, 200,
+                                 "block-test-route",
+                                 magnus_phase_block_test_route, NULL) != 0
+        || magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_AUTH, 200,
+                                 "block-test-auth",
+                                 magnus_phase_block_test_auth, NULL) != 0
+        || magnus_phase_register(&magnus_phase_engine,
+                                 MAGNUS_PHASE_RESPONSE, 200,
+                                 "block-test-response",
+                                 magnus_phase_block_test_response,
+                                 NULL) != 0
+        || magnus_phase_register(&magnus_phase_engine,
+                                 MAGNUS_PHASE_LOG, 200,
+                                 "block-test-log",
+                                 magnus_phase_block_test_log,
+                                 NULL) != 0) {
+        fprintf(stderr, "magnus: phase registration failed\n");
+        return 1;
+    }
+#endif
+
+    /* Build-profile startup gate (roadmap R4/R5, `make PROFILE=...`).
+     * Runs right after phase registration and BEFORE any listener/socket
+     * creation, readiness byte, or reactor entry, so a build whose profile
+     * is not satisfied never binds a port, never unlinks a live server's
+     * Unix admin socket, and never serves a single request: under
+     * PROFILE=required a binary with zero MAGNUS_PHASE_AUTH hooks refuses
+     * to start rather than quietly admitting everything (see
+     * magnus_auth_profile_t, src/magnus_phase.h).
+     *
+     * Under the default profile -- and under PROFILE=off, which is the
+     * same thing said out loud -- this check returns true unconditionally
+     * and nothing below it changes, which is the invariant
+     * tests/test-auth-profile.sh pins end to end. */
+    {
+        char profile_error[160];
+        if (!magnus_phase_profile_check(MAGNUS_AUTH_PROFILE,
+                                        &magnus_phase_engine, profile_error,
+                                        sizeof(profile_error))) {
+            fprintf(stderr, "magnus: %s\n", profile_error);
+            /* Exit 2 (permanent startup/profile refusal) so magnusd and its
+             * --workers launcher treat this as a fatal non-retryable startup
+             * failure instead of looping in a crash-restart backoff storm. */
+            return 2;
+        }
+        /* Only a non-default profile says anything on success: a plain
+         * build's startup output must stay exactly what it was. */
+        if (MAGNUS_AUTH_PROFILE != MAGNUS_AUTH_PROFILE_OFF) {
+            fprintf(stderr, "magnus: auth profile '%s' satisfied (%zu "
+                            "MAGNUS_PHASE_AUTH hook(s))\n",
+                    magnus_phase_profile_name(MAGNUS_AUTH_PROFILE),
+                    magnus_phase_hook_count(&magnus_phase_engine,
+                                            MAGNUS_PHASE_AUTH));
+        }
+    }
     /* Roadmap 5e-1: --inherit-fd, when given, takes priority over
      * binding a fresh listener -- receiving another process's live
      * listener fd is the whole point of a zero-downtime handoff, and
@@ -19262,13 +20424,24 @@ main(int argc, char **argv)
     int epoll_fd;
     struct epoll_event listener_event;
     struct epoll_event events[MAGNUS_MAX_EVENTS];
-    /* cycle0831: the 1 Hz sweep *gate* only -- deliberately still the
-     * wall clock. It answers "has a second gone by", nothing is measured
-     * against it any more (every expiry below takes `steady_now`
-     * instead), and the worst a step in either direction can do is cost
-     * one extra or one skipped sweep. See the data-plane steady-clock
-     * note at the top of this file. */
-    time_t last_sweep = time(NULL);
+    /* The 1 Hz sweep *gate*: the monotonic second this loop last swept
+     * in. It only answers "has a second gone by" -- nothing is measured
+     * against it (every expiry below takes `steady_now` itself).
+     *
+     * cycle1031 seeded it with "no sweep has run yet" rather than a
+     * second clock reading, so the first turn of the loop runs one
+     * sweep instead of waiting out a second boundary -- every sweep
+     * below is a no-op on the empty state a just-started worker has.
+     * cycle1231 moved it from time_t/wall clock onto magnus_steady_t,
+     * the same CLOCK_MONOTONIC second `steady_now` carries, which is
+     * what removes the last time(NULL) call from this file. Both
+     * properties are preserved exactly: the gate still fires once per
+     * elapsed second (tv_sec advances identically on either clock on an
+     * unstepped host), and MAGNUS_STEADY_NEVER is INT64_MIN, which
+     * CLOCK_MONOTONIC's non-negative tv_sec can never equal, so the
+     * first turn still sweeps. See the data-plane steady-clock note at
+     * the top of this file. */
+    magnus_steady_t last_sweep = MAGNUS_STEADY_NEVER;
 
     /* cycle0631: "never probed" on the monotonic clock is an explicit
      * sentinel, not 0 -- static zero-init would otherwise mean "boot
@@ -19452,49 +20625,6 @@ main(int argc, char **argv)
         }
     }
 
-    /* One engine, registered once, for every protocol (cross-review
-     * H-1): HTTP/1.1, HTTP/2 (ALPN h2 and h2c) and HTTP/3 all run their
-     * phases against `magnus_phase_engine` via magnus_phase_admit()/
-     * magnus_phase_notify(), so a hook added here is live on all three
-     * without any further per-protocol wiring. Registration order is
-     * irrelevant -- magnus_phase_register() keeps hooks sorted by
-     * `priority` (stable for equal priorities, i.e. registration order
-     * breaks ties), and the shared run loop in src/magnus_phase.c walks
-     * that one sorted array filtering by phase. */
-    magnus_phase_init(&magnus_phase_engine);
-    if (magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_INGRESS, 100,
-                              "request-trace", magnus_trace_handler, NULL) != 0) {
-        fprintf(stderr, "magnus: phase registration failed\n");
-        return 1;
-    }
-#ifdef MAGNUS_PHASE_BLOCK_TEST
-    /* Test-only (build/magnus-phase-block, tests/test-phase-wiring.sh):
-     * never compiled into a shipped binary. Three blocking hooks, one
-     * per blocking phase (RESPONSE joined INGRESS/ROUTE in cycle1631),
-     * so the regression test can prove that *the same* registered hook
-     * blocks identically on H1, h2, h2c and H3 -- the only way to
-     * actually observe H-1's fix end to end, since the one production
-     * hook (request-trace, above) never blocks anything. */
-    if (magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_INGRESS, 200,
-                              "block-test-ingress",
-                              magnus_phase_block_test_ingress, NULL) != 0
-        || magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_ROUTE, 200,
-                                 "block-test-route",
-                                 magnus_phase_block_test_route, NULL) != 0
-        || magnus_phase_register(&magnus_phase_engine,
-                                 MAGNUS_PHASE_RESPONSE, 200,
-                                 "block-test-response",
-                                 magnus_phase_block_test_response,
-                                 NULL) != 0
-        || magnus_phase_register(&magnus_phase_engine,
-                                 MAGNUS_PHASE_LOG, 200,
-                                 "block-test-log",
-                                 magnus_phase_block_test_log,
-                                 NULL) != 0) {
-        fprintf(stderr, "magnus: phase registration failed\n");
-        return 1;
-    }
-#endif
     signal(SIGINT, magnus_signal_handler);
     signal(SIGTERM, magnus_signal_handler);
     signal(SIGHUP, magnus_reload_signal_handler);
@@ -19548,7 +20678,6 @@ main(int argc, char **argv)
     }
     while (magnus_running) {
         int ready;
-        time_t now;
         magnus_steady_t steady_now;
         if (magnus_ep_exhausted()) magnus_draining = 1;
         if (magnus_draining) {
@@ -19609,11 +20738,13 @@ main(int argc, char **argv)
         h3_due = false;
         ready = epoll_wait(epoll_fd, events, MAGNUS_MAX_EVENTS,
                            magnus_quic_work_pending() ? 0 : 1000);
-        now = time(NULL);
-        /* Every duration/deadline in the sweep below is measured
-         * against this, never `now` -- see the data-plane steady-clock
-         * note at the top of this file. Read once per turn so one sweep
-         * cannot see two different "now"s. */
+        /* The one clock this loop reads. Every duration/deadline in the
+         * sweep below -- and, since cycle1231, the 1 Hz sweep gate
+         * itself -- is measured against it. Read once per turn so one
+         * sweep cannot see two different "now"s, and read from
+         * CLOCK_MONOTONIC only, so there is no wall-clock value in this
+         * loop that could be handed to an expiry by mistake. See the
+         * data-plane steady-clock note at the top of this file. */
         steady_now = magnus_steady_seconds();
         if (ready < 0) {
             if (errno == EINTR) {
@@ -19909,7 +21040,7 @@ main(int argc, char **argv)
             else
                 h3_due = !h3_first;
         }
-        if (now != last_sweep) {
+        if (steady_now != last_sweep) {
             magnus_expire_proxies(epoll_fd, steady_now);
             magnus_fastcgi_expire(epoll_fd, steady_now);
             magnus_scgi_expire(epoll_fd, steady_now);
@@ -19918,14 +21049,15 @@ main(int argc, char **argv)
             magnus_upgrade_expire_peers(epoll_fd, magnus_now_ms());
             magnus_stream_expire_idle(epoll_fd, steady_now);
             magnus_udp_expire_idle(epoll_fd, steady_now);
-            /* The one expiry sweep still handed the wall clock: src/
-             * magnus_quic.c's own stream/connection bookkeeping is
-             * time(NULL)-based throughout and is deliberately out of
-             * scope this cycle (surveyed only -- see the cycle report),
-             * so feeding it a monotonic second here would compare two
-             * timelines and expire every HTTP/3 connection at once. */
+            /* cycle1031: the last sweep that was handed the wall clock
+             * takes `steady_now` like every other one above. src/
+             * magnus_quic.c's stream/connection bookkeeping moved onto
+             * the same CLOCK_MONOTONIC second in the same patch (see
+             * magnus_quic_steady_seconds() there), and magnus_quic_
+             * tick()'s parameter changed from time_t to int64_t so the
+             * two timelines cannot be mixed up here again unnoticed. */
             if (magnus_quic_enabled && magnus_quic_listener >= 0)
-                magnus_quic_tick(magnus_quic_listener, now);
+                magnus_quic_tick(magnus_quic_listener, steady_now);
             /* Roadmap 5d-1/5e-1 + cycle2031 F-4: check drain completion
              * AFTER every protocol's expiry sweep (HTTP/1.1+h2, L4 TCP
              * stream, UDP sessions, and QUIC/HTTP/3 connections), and
@@ -19969,13 +21101,12 @@ main(int argc, char **argv)
             magnus_grpc_pool_expire(steady_now);
             magnus_fastcgi_pool_expire_idle(steady_now);
             magnus_cache_expire_sweep(magnus_cache_now_ms());
-            /* cycle0631: cell-IPC schedules read CLOCK_MONOTONIC, not
-             * the wall-clock `now` above -- see src/magnus_cell.h. The
-             * sweep itself is still gated on the wall-clock second
-             * changing (it only has to fire about once a second, and a
-             * clock step there costs at worst one skipped or one extra
-             * sweep), but nothing a cell deadline is measured against
-             * may come from it. */
+            /* cycle0631: cell-IPC schedules read CLOCK_MONOTONIC --
+             * see src/magnus_cell.h. Since cycle1231 the sweep gate
+             * reads the same clock, so this inner reading is simply the
+             * cell domain's own entry point to it (one implementation,
+             * two domain-named call sites) rather than a second
+             * timeline standing in for a wall-clock `now`. */
             {
                 int64_t steady_now = magnus_cell_now_seconds();
                 magnus_dns_tick(steady_now);
@@ -19988,7 +21119,7 @@ main(int argc, char **argv)
             if (listener >= 0) magnus_resume_paused_listener(epoll_fd, listener);
             if (magnus_admin_enabled)
                 magnus_resume_paused_listener(epoll_fd, magnus_admin_listener);
-            last_sweep = now;
+            last_sweep = steady_now;
         }
     }
 

@@ -1,6 +1,7 @@
 #ifndef MAGNUS_CONFIG_H
 #define MAGNUS_CONFIG_H
 
+#include "magnus_ipaddr.h"
 #include "magnus_policy.h"
 #include "magnus_route.h"
 
@@ -46,8 +47,8 @@
  * backend the real client (source IP, source port) it would otherwise
  * never see (every connection looks like it originates from magnus's
  * own address). Defined here (not magnus_realip.h, which already
- * depends on this header for magnus_cidr_t and cannot be depended on in
- * the other direction) so both this config schema and
+ * depends on this header and cannot be depended on in the other
+ * direction) so both this config schema and
  * magnus_realip.h's own build-side declarations can share one enum. */
 typedef enum {
     MAGNUS_PROXY_PROTOCOL_OFF = 0,
@@ -55,10 +56,13 @@ typedef enum {
     MAGNUS_PROXY_PROTOCOL_V2
 } magnus_proxy_protocol_mode_t;
 
-typedef struct {
-    struct in_addr network;
-    unsigned prefix_length;
-} magnus_cidr_t;
+/* magnus_cidr_t -- one configured address range (`trusted_proxies`
+ * entries below, route `source_cidr=` conditions) -- used to be declared
+ * right here as an IPv4-only network/prefix pair. cycle0031 made it
+ * family-tagged and moved it to src/magnus_ipaddr.h, beside the
+ * family-tagged client identity it is matched against; this header
+ * includes that one (via magnus_route.h), so the name is still in scope
+ * for everything that reaches it through magnus_config.h. */
 
 typedef struct {
     /* Either a literal IPv4 address, or (is_hostname true) a hostname to

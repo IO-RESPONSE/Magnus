@@ -145,7 +145,7 @@ void magnus_turn_compress_charge(size_t bytes);
  * shared string constant and this was the simplest way to give magnus.c
  * and magnus_quic.c one shared definition instead of two that could
  * drift. */
-#define MAGNUS_VERSION "2.36.0"
+#define MAGNUS_VERSION "2.47.0"
 
 /* One-time global setup: builds the QUIC-specific SSL_CTX (TLS 1.3
  * only, ALPN "h3", the same server certificate/key the HTTPS listener
@@ -201,8 +201,23 @@ void magnus_quic_listener_service(int listener_fd);
  * (retransmission back-off, idle timeout, end of the post-close
  * draining period) and reaps any connection that expiry closes out.
  * `listener_fd` is where any packet expiry generates (e.g. a PTO
- * retransmission) gets sent from. */
-void magnus_quic_tick(int listener_fd, time_t now);
+ * retransmission) gets sent from.
+ *
+ * cycle1031: `steady_now` is a CLOCK_MONOTONIC second -- magnus.c's
+ * own `steady_now` (magnus_steady_seconds(), i.e.
+ * magnus_cell_now_seconds()), the exact value every other expiry sweep
+ * in that loop already takes, never the sweep gate's time(NULL)
+ * second. The type changed from time_t to int64_t so that handing this
+ * a wall-clock second is a compile-time-visible mistake rather than a
+ * silent one: the HTTP/3 connection stale backstop and both proxy
+ * deadlines inside are measured against it, and mixing the two
+ * timelines would compare a seconds-since-boot reading with a
+ * seconds-since-1970 one -- i.e. expire every H3 connection and 504
+ * every in-flight H3 proxy request on the first sweep. See src/
+ * magnus_quic.c's own steady-clock note for the per-deadline survey
+ * and for what in that file was already monotonic (ngtcp2 tstamps,
+ * the H3 abuse window, latency/cluster ms, cache freshness). */
+void magnus_quic_tick(int listener_fd, int64_t steady_now);
 
 /* Tears down every active QUIC connection and frees the QUIC-specific
  * SSL_CTX. Called once at shutdown, after the listener fd itself has

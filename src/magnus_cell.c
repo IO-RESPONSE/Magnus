@@ -116,8 +116,7 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
      * MAGNUS_CELL_STEADY_NEVER so the very first connect succeeds
      * even when monotonic uptime is below 1000ms (and never triggers
      * signed overflow on `now - INT64_MIN`). */
-    if (client->last_connect_ms != MAGNUS_CELL_STEADY_NEVER
-        && now - client->last_connect_ms < 1000)
+    if (!magnus_cell_steady_elapsed(now, client->last_connect_ms, 1000))
         return false;
     client->last_connect_ms = now;
     if (strlen(client->path) >= sizeof(address.sun_path)) {
@@ -353,8 +352,7 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
     }
     if (pending_rejected > 0 || pending_full > 0) {
         int64_t now = magnus_cell_now_ms();
-        if (last_report_ms == MAGNUS_CELL_STEADY_NEVER
-            || now - last_report_ms >= 1000) {
+        if (magnus_cell_steady_elapsed(now, last_report_ms, 1000)) {
             fprintf(stderr,
                     "magnus: %s accept: turned away %llu peer(s) on bad "
                     "credentials and %llu with the client table full "

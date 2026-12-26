@@ -756,6 +756,102 @@ main(void)
         assert(!config.routes[0].root_set);
     }
 
+    /* Route `name=` (cycle2031 auth follow-up). The modifier itself is
+     * validated by magnus_route_parse() (tests/test-route.c covers the
+     * syntax exhaustively); what belongs *here* is the one rule a
+     * single-route parser cannot see -- two routes may not share a name,
+     * because the whole point of a name is to be an unambiguous
+     * identifier for a policy decision -- plus the compatibility
+     * guarantee that a configuration which never mentions `name=` is
+     * loaded exactly as before. */
+    {
+        write_file(config_path,
+                   "port = 8080\n"
+                   "route = path_prefix=/a; action=static; name=alpha\n"
+                   "route = path_prefix=/b; action=static; name=beta\n"
+                   "route = path_prefix=/c; action=static\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.route_count == 3);
+        assert(config.routes[0].name_set);
+        assert(strcmp(config.routes[0].name, "alpha") == 0);
+        assert(config.routes[1].name_set);
+        assert(strcmp(config.routes[1].name, "beta") == 0);
+        /* The un-named route keeps the pre-modifier shape exactly:
+         * name_set false, name an empty string -- which is what the
+         * shared AUTH view reads as "identify me by my index". */
+        assert(!config.routes[2].name_set);
+        assert(config.routes[2].name[0] == '\0');
+
+        /* Duplicate names are a config error, in either order and
+         * regardless of what else the two routes have in common. */
+        write_file(config_path,
+                   "port = 8080\n"
+                   "route = path_prefix=/a; action=static; name=dup\n"
+                   "route = path_prefix=/b; action=static; name=dup\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "duplicate") != NULL);
+        assert(strstr(error, "dup") != NULL);
+
+        /* ...and case matters: names are compared byte-exactly, so
+         * `api` and `API` are two different routes, not a duplicate. */
+        write_file(config_path,
+                   "port = 8080\n"
+                   "route = path_prefix=/a; action=static; name=api\n"
+                   "route = path_prefix=/b; action=static; name=API\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+
+        /* Three routes where the collision is with the *first*, not the
+         * immediately preceding one. */
+        write_file(config_path,
+                   "port = 8080\n"
+                   "route = path_prefix=/a; action=static; name=same\n"
+                   "route = path_prefix=/b; action=static; name=other\n"
+                   "route = path_prefix=/c; action=static; name=same\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "duplicate") != NULL);
+
+        /* A syntactically invalid name is refused by the route parser
+         * itself, surfaced through the same "'route': ..." error. */
+        {
+            static const char *const bad_names[] = {
+                "port = 8080\nroute = action=static; name=\n",
+                "port = 8080\nroute = action=static; name=-leading\n",
+                "port = 8080\nroute = action=static; name=.leading\n",
+                "port = 8080\nroute = action=static; name=_leading\n",
+                "port = 8080\nroute = action=static; name=has space\n",
+                "port = 8080\nroute = action=static; name=has/slash\n",
+                "port = 8080\nroute = action=static; name=has:colon\n",
+                "port = 8080\nroute = action=static; name=a; name=b\n",
+                "port = 8080\nroute = action=static; "
+                "name=0123456789012345678901234567890123456789"
+                "0123456789012345678901234\n",
+                NULL
+            };
+            for (size_t index = 0; bad_names[index] != NULL; index++) {
+                write_file(config_path, bad_names[index]);
+                assert(magnus_config_load(config_path, &config, error,
+                                          sizeof(error))
+                       == MAGNUS_CONFIG_ERROR);
+                assert(strstr(error, "route") != NULL);
+            }
+        }
+
+        /* A name is valid with every action, not just static -- it names
+         * the route, it does not describe what the route does. */
+        write_file(config_path,
+                   "port = 8080\nupstream = 127.0.0.1:9000\n"
+                   "route = path_prefix=/p; action=proxy; name=edge-api\n"
+                   "route = path_prefix=/d; action=deny; name=blocked.v2\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(strcmp(config.routes[0].name, "edge-api") == 0);
+        assert(strcmp(config.routes[1].name, "blocked.v2") == 0);
+    }
+
     /* cycle2031 F-3/F-7: fastcgi_root/scgi_root/uwsgi_root must be
      * absolute *and* name at least one segment. Before this, config mode
      * asked only "non-empty, and a directory on disk", so both a
@@ -980,6 +1076,160 @@ main(void)
             assert(magnus_config_parse_upstream("127.0.0.1:8080:5", &u, true));
             assert(u.port == 8080 && u.weight == 5 && !u.is_hostname);
         }
+    }
+
+    /* 2.45 cross red-team: single-line 16-slot full-length IPv6 and mapped
+     * IPv6 trusted_proxies parity with CLI --trusted-proxies (1024B spec),
+     * plus 17th-slot, >=1024B list-too-long, and CIDR prefix-notation rejects. */
+    {
+        char buf[1600];
+        size_t off;
+        /* 16 full-length 43-byte IPv6 CIDRs on a single config line (~738B). */
+        off = (size_t) snprintf(buf, sizeof(buf),
+                                "port = 8080\ntrusted_proxies = 127.0.0.1/32");
+        for (int i = 1; i < 16; i++) {
+            off += (size_t) snprintf(buf + off, sizeof(buf) - off,
+                                     ", 2001:0db8:%04x:0000:0000:0000:0000:0000/64",
+                                     i);
+        }
+        snprintf(buf + off, sizeof(buf) - off, "\n");
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.trusted_proxy_count == 16);
+        assert(!config.trusted_proxies[0].is_ipv6);
+        assert(config.trusted_proxies[15].is_ipv6
+               && config.trusted_proxies[15].prefix_length == 64);
+
+        /* 16 full-length 48-byte IPv4-mapped IPv6 CIDRs on a single line (~800B). */
+        off = (size_t) snprintf(buf, sizeof(buf),
+                                "port = 8080\ntrusted_proxies = 127.0.0.1/32");
+        for (int i = 1; i < 16; i++) {
+            off += (size_t) snprintf(buf + off, sizeof(buf) - off,
+                                     ", 0000:0000:0000:0000:0000:ffff:198.51.100.%d/128",
+                                     100 + i);
+        }
+        snprintf(buf + off, sizeof(buf) - off, "\n");
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.trusted_proxy_count == 16);
+        assert(!config.trusted_proxies[15].is_ipv6
+               && config.trusted_proxies[15].prefix_length == 32);
+
+        /* 17th entry on single line -> error. */
+        off = (size_t) snprintf(buf, sizeof(buf),
+                                "port = 8080\ntrusted_proxies = 127.0.0.1/32");
+        for (int i = 1; i <= 16; i++) {
+            off += (size_t) snprintf(buf + off, sizeof(buf) - off,
+                                     ", 10.0.0.%d/32", i);
+        }
+        snprintf(buf + off, sizeof(buf) - off, "\n");
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+
+        /* >= 1024B trusted_proxies value on single line -> list too long. */
+        off = (size_t) snprintf(buf, sizeof(buf),
+                                "port = 8080\ntrusted_proxies = 127.0.0.1/32");
+        memset(buf + off, ',', 1020);
+        off += 1020;
+        snprintf(buf + off, sizeof(buf) - off, "10.0.0.1/32\n");
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+    }
+
+    /* 2.46.0 cross red-team: single-line parity for sibling `route` /
+     * `source_cidr` (1023B ok / 1024B reject, 8x mapped-IPv6 source_cidr on
+     * one line) and rejection of embedded NUL bytes on any config line. */
+    {
+        char buf[1600];
+        size_t off;
+        FILE *raw_file;
+
+        off = (size_t) snprintf(buf, sizeof(buf), "port = 8080\nroute = ");
+        for (int i = 0; i < 8; i++) {
+            off += (size_t) snprintf(
+                buf + off, sizeof(buf) - off,
+                "source_cidr=0000:0000:0000:0000:0000:ffff:198.51.100.%d/128; ",
+                100 + i);
+        }
+        snprintf(buf + off, sizeof(buf) - off,
+                 "name=long_ipv6_route_name; action=deny\n");
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.route_count == 1
+               && config.routes[0].condition_count == 8);
+
+        /* Exact 1023B route value accepted; 1024B rejected as route spec too long. */
+        off = (size_t) snprintf(buf, sizeof(buf), "port = 8080\nroute = ");
+        memset(buf + off, ' ', 1023);
+        memcpy(buf + off, "path_prefix=/a;", 15);
+        memcpy(buf + off + 1023 - 11, "action=deny", 11);
+        buf[off + 1023] = '\n';
+        buf[off + 1024] = '\0';
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+
+        off = (size_t) snprintf(buf, sizeof(buf), "port = 8080\nroute = ");
+        memset(buf + off, ' ', 1024);
+        memcpy(buf + off, "path_prefix=/a;", 15);
+        memcpy(buf + off + 1024 - 11, "action=deny", 11);
+        buf[off + 1024] = '\n';
+        buf[off + 1025] = '\0';
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "route spec too long") != NULL);
+
+        /* Embedded NUL byte must be rejected rather than truncating trailing
+         * tokens or bypassing the 1280B line-length check. */
+        raw_file = fopen(config_path, "wb");
+        assert(raw_file != NULL);
+        {
+            static const char nul_tp[] =
+                "port = 8080\ntrusted_proxies = 127.0.0.1/32\0, BAD_CIDR\n";
+            assert(fwrite(nul_tp, 1, sizeof(nul_tp) - 1, raw_file)
+                   == sizeof(nul_tp) - 1);
+        }
+        fclose(raw_file);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "NUL") != NULL);
+
+        raw_file = fopen(config_path, "wb");
+        assert(raw_file != NULL);
+        {
+            static const char nul_rt[] =
+                "port = 8080\nroute = path_prefix=/a; action=deny\0; bogus\n";
+            assert(fwrite(nul_rt, 1, sizeof(nul_rt) - 1, raw_file)
+                   == sizeof(nul_rt) - 1);
+        }
+        fclose(raw_file);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "NUL") != NULL);
+
+        /* Exact 1278B + '\n' (1279B) comment line ok; 1279B + '\n' (1280B) rejected. */
+        buf[0] = '#';
+        memset(buf + 1, 'x', 1277);
+        buf[1278] = '\n';
+        strcpy(buf + 1279, "port = 8080\n");
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+
+        buf[0] = '#';
+        memset(buf + 1, 'x', 1278);
+        buf[1279] = '\n';
+        strcpy(buf + 1280, "port = 8080\n");
+        write_file(config_path, buf);
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "line too long") != NULL);
     }
 
     unlink(config_path);

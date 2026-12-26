@@ -261,14 +261,54 @@ magnus_config_parse_upstream(const char *value, magnus_config_upstream_t *out,
     return true;
 }
 
+/* Reads one logical line from a config file into `line` (capacity bytes,
+ * NUL-terminated). Unlike raw fgets() + strlen(), tracks exact byte count
+ * and rejects any embedded NUL byte outright so a '\0' in `trusted_proxies`,
+ * `route`, or any other directive can neither silently truncate trailing
+ * tokens nor bypass the single-line length limit / inject a second line. */
+static bool
+magnus_config_read_line(FILE *file, char *line, size_t capacity,
+                        bool *too_long, bool *has_nul)
+{
+    size_t length = 0;
+    int ch;
+
+    *too_long = false;
+    *has_nul = false;
+    while ((ch = fgetc(file)) != EOF) {
+        if (ch == '\0') {
+            *has_nul = true;
+            return true;
+        }
+        if (length >= capacity - 1) {
+            *too_long = true;
+            return true;
+        }
+        line[length++] = (char) ch;
+        if (ch == '\n') break;
+    }
+    if (length == 0) return false;
+    if (length == capacity - 1 && line[length - 1] != '\n') {
+        *too_long = true;
+        return true;
+    }
+    line[length] = '\0';
+    return true;
+}
+
 magnus_config_result_t
 magnus_config_load(const char *path, magnus_config_t *config, char *error,
                    size_t error_capacity)
 {
     FILE *file;
-    char line[512];
+    /* 1280B accommodates single-line `trusted_proxies = <list>` and
+     * `route = <spec>` directives up to their full 1024B spec ceilings
+     * (matching CLI `--trusted-proxies` and `--route` in src/magnus.c). */
+    char line[1280];
     int line_number = 0;
     bool port_seen = false;
+    bool line_too_long = false;
+    bool line_has_nul = false;
 
     memset(config, 0, sizeof(*config));
     config->access_log_enabled = true;
@@ -303,14 +343,21 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
         return MAGNUS_CONFIG_ERROR;
     }
 
-    while (fgets(line, sizeof(line), file) != NULL) {
+    while (magnus_config_read_line(file, line, sizeof(line),
+                                   &line_too_long, &line_has_nul)) {
         char *cursor;
         char *key;
         char *value;
         char *equals;
 
         line_number++;
-        if (strlen(line) == sizeof(line) - 1 && line[sizeof(line) - 2] != '\n') {
+        if (line_has_nul) {
+            magnus_config_set_error(error, error_capacity, line_number,
+                                    "invalid NUL byte");
+            fclose(file);
+            return MAGNUS_CONFIG_ERROR;
+        }
+        if (line_too_long) {
             magnus_config_set_error(error, error_capacity, line_number,
                                     "line too long");
             fclose(file);
@@ -1172,9 +1219,37 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                     return MAGNUS_CONFIG_ERROR;
                 }
             }
+            /* `name=` (cycle2031 auth follow-up): uniqueness is the one
+             * part of the modifier magnus_route_parse() cannot check --
+             * it sees one route at a time -- so it is checked here, the
+             * same place the `root=` directory check lives and for the
+             * same reason. Two routes sharing a name would make the
+             * identifier a policy hook keys on ambiguous, which is the
+             * exact failure naming exists to remove: refuse the
+             * configuration rather than silently let the first (or last)
+             * win. Comparison is byte-exact and case-sensitive, matching
+             * the way the name is validated and later compared. */
+            if (config->routes[config->route_count].name_set) {
+                const char *new_name = config->routes[config->route_count].name;
+                size_t index;
+                for (index = 0; index < config->route_count; index++) {
+                    if (config->routes[index].name_set
+                        && strcmp(config->routes[index].name, new_name) == 0) {
+                        magnus_config_set_error(error, error_capacity,
+                                                line_number,
+                                                "'route': duplicate 'name': "
+                                                "'%s'", new_name);
+                        fclose(file);
+                        return MAGNUS_CONFIG_ERROR;
+                    }
+                }
+            }
             config->route_count++;
         } else if (strcmp(key, "trusted_proxies") == 0) {
-            char spec[512];
+            /* 1024B matches CLI `--trusted-proxies` (src/magnus.c) so all
+             * MAGNUS_CONFIG_MAX_TRUSTED_PROXIES (16) full-length IPv6 or
+             * IPv4-mapped IPv6 CIDRs fit on a single config line. */
+            char spec[1024];
             char *saveptr = NULL;
             char *token;
             if (strlen(value) >= sizeof(spec)) {
@@ -1187,8 +1262,7 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
             for (token = strtok_r(spec, ",", &saveptr); token != NULL;
                  token = strtok_r(NULL, ",", &saveptr)) {
                 char *cidr_text = magnus_config_trim(token);
-                struct in_addr network;
-                unsigned prefix_length;
+                magnus_cidr_t entry;
                 if (*cidr_text == '\0') continue;
                 if (config->trusted_proxy_count == MAGNUS_CONFIG_MAX_TRUSTED_PROXIES) {
                     magnus_config_set_error(error, error_capacity, line_number,
@@ -1198,15 +1272,21 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
                     fclose(file);
                     return MAGNUS_CONFIG_ERROR;
                 }
-                if (!magnus_route_parse_cidr(cidr_text, &network, &prefix_length)) {
+                /* IPv4 or IPv6, family-tagged, copied as a whole
+                 * struct -- never field by field, which would leave
+                 * `is_ipv6` to whatever was on the stack (cycle0031;
+                 * see magnus_cidr_t in src/magnus_ipaddr.h). A
+                 * malformed entry of either family is a startup error
+                 * here, not a silently-truncated or
+                 * silently-unmatchable prefix. */
+                if (!magnus_route_parse_cidr(cidr_text, &entry)) {
                     magnus_config_set_error(error, error_capacity, line_number,
                                             "'trusted_proxies': invalid CIDR '%s'",
                                             cidr_text);
                     fclose(file);
                     return MAGNUS_CONFIG_ERROR;
                 }
-                config->trusted_proxies[config->trusted_proxy_count].network = network;
-                config->trusted_proxies[config->trusted_proxy_count].prefix_length = prefix_length;
+                config->trusted_proxies[config->trusted_proxy_count] = entry;
                 config->trusted_proxy_count++;
             }
         } else {

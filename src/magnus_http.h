@@ -122,13 +122,54 @@ typedef struct {
      * called once per header field by each protocol's own parser. */
     char forwarded[MAGNUS_HTTP_FORWARDED_MAX];
     char x_forwarded_for[MAGNUS_HTTP_FORWARDED_MAX];
+    /* Tracks prior Forwarded/X-Forwarded-For occurrences so empty/OWS-only
+     * split headers still contribute ", " per RFC 9110 5.3 instead of being
+     * dropped ahead of right-to-left hop resolution; `forwarded_invalid`
+     * latches when any single Forwarded field has an unbalanced quote or
+     * trailing backslash, blocking cross-header quote smuggling. */
+    bool forwarded_seen, xff_seen, forwarded_invalid;
     char cookie[MAGNUS_HTTP_COOKIE_MAX];
     char proxy_fields[4096], proxy_cookie[2048];
     bool proxy_invalid, has_auth, has_type, has_cookie;
+    /* Refined Authorization state for MAGNUS_PHASE_AUTH's has_credential view:
+     * `has_auth` alone remains true for ANY Authorization occurrence (including
+     * empty/OWS-only or duplicate) so reverse-proxy cache bypass never relaxes,
+     * while magnus_http_has_credential() requires a single non-empty,
+     * non-OWS-only, control-byte-free Authorization header regardless of
+     * whether an earlier unrelated header already latched proxy_invalid. */
+    bool auth_nonempty, auth_invalid;
 } magnus_http_request_t;
 
 void magnus_proxy_field(magnus_http_request_t *, const char *, size_t,
                         const char *, size_t);
+
+/* True iff `request` carried exactly one syntactically valid Authorization
+ * header containing at least one non-OWS character. Empty/OWS-only values,
+ * duplicate Authorization fields, and control bytes all fail closed (false),
+ * and an earlier unrelated proxy_invalid header cannot suppress a valid one. */
+bool magnus_http_has_credential(const magnus_http_request_t *request);
+
+/* True iff `request` carried an `Authorization` header that is NOT a usable
+ * credential: a duplicate occurrence, an empty or OWS-only value, or a
+ * control byte in the value. Exactly the complement of
+ * magnus_http_has_credential() *within* has_auth, i.e. for every request
+ *
+ *     has_auth == (magnus_http_has_credential() || magnus_http_auth_malformed())
+ *
+ * and the two are never both true. This is the predicate the unified
+ * credential-admission rejection is keyed on (cycle2031 auth follow-up):
+ * such a request has no single canonical meaning -- which of two
+ * Authorization fields is the credential, and what an empty one is
+ * supposed to authenticate, are questions this gateway and whatever sits
+ * behind it would have to agree on by luck -- so every protocol and every
+ * route kind answers it 400, in one place, instead of each dispatch branch
+ * reaching its own verdict (a reverse-proxy 400 here, a served static file
+ * there). Deliberately *not* folded into `proxy_invalid`: that flag also
+ * covers defects which only matter when a request is actually relayed
+ * upstream (an over-long header block, a duplicate Content-Type), and
+ * widening those to every route kind is a different decision from this
+ * one. See docs/auth-phase.md section 6. */
+bool magnus_http_auth_malformed(const magnus_http_request_t *request);
 
 /* Case-insensitive lookup of the *first* occurrence of a header field's
  * value. Appropriate only where a repeated field is either impossible or

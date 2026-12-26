@@ -49,28 +49,96 @@ magnus_route_find_pair(const char *text, size_t text_length, char separator,
     return false;
 }
 
+/* See magnus_route.h for why the accepted set is this narrow. Written
+ * against explicit byte classes rather than isalnum()/isalpha() so the
+ * answer cannot change with the process locale -- a route name is config
+ * syntax, not text. */
 bool
-magnus_route_parse_cidr(const char *text, struct in_addr *network,
-                        unsigned *prefix_length)
+magnus_route_name_valid(const char *name)
+{
+    size_t index;
+
+    if (name == NULL || name[0] == '\0') return false;
+    for (index = 0; name[index] != '\0'; index++) {
+        unsigned char ch = (unsigned char) name[index];
+        bool alphanumeric = (ch >= '0' && ch <= '9')
+            || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        if (index == 0) {
+            if (!alphanumeric) return false;
+            continue;
+        }
+        if (index >= MAGNUS_ROUTE_NAME_MAX - 1) return false;
+        if (!alphanumeric && ch != '_' && ch != '-' && ch != '.')
+            return false;
+    }
+    return true;
+}
+
+bool
+magnus_route_parse_cidr(const char *text, magnus_cidr_t *out)
 {
     char address[64];
-    char *slash = strchr(text, '/');
+    const char *slash;
     unsigned long prefix;
     char *end;
     size_t address_length;
+    struct in6_addr parsed6;
+    bool wrote_ipv6;
 
+    if (text == NULL || out == NULL) return false;
+    memset(out, 0, sizeof(*out));
+    slash = strchr(text, '/');
     if (slash == NULL) return false;
     address_length = (size_t) (slash - text);
     if (address_length == 0 || address_length >= sizeof(address)) return false;
     memcpy(address, text, address_length);
     address[address_length] = '\0';
-    if (inet_pton(AF_INET, address, network) != 1) return false;
+
+    /* Which family the operator *wrote* is decided before either
+     * inet_pton() runs, by the one character that appears in every IPv6
+     * spelling and no IPv4 one. Deciding it this way (rather than
+     * "try AF_INET, then AF_INET6") is what makes a mistyped IPv6
+     * prefix a rejected IPv6 prefix instead of something that quietly
+     * falls through to a second, differently-shaped parse. */
+    wrote_ipv6 = strchr(address, ':') != NULL;
+
+    /* The prefix grammar is shared and strict: a bare canonical decimal
+     * integer (no sign, no whitespace, no 0x, no leading zero on multi-digit
+     * lengths such as /00 or /032, nothing trailing). Only the upper bound
+     * depends on the family. */
     if (slash[1] < '0' || slash[1] > '9') return false;
+    if (slash[1] == '0' && slash[2] != '\0') return false;
     errno = 0;
     prefix = strtoul(slash + 1, &end, 10);
-    if (errno != 0 || end == slash + 1 || *end != '\0' || prefix > 32)
-        return false;
-    *prefix_length = (unsigned) prefix;
+    if (errno != 0 || end == slash + 1 || *end != '\0') return false;
+
+    if (!wrote_ipv6) {
+        if (prefix > 32) return false;
+        if (inet_pton(AF_INET, address, &out->network) != 1) return false;
+        out->prefix_length = (unsigned) prefix;
+        return true;
+    }
+
+    if (prefix > 128) return false;
+    /* A zone index names a local interface, not a range a remote client
+     * can be judged against; reject it here explicitly rather than
+     * leaning on inet_pton() happening to refuse it. */
+    if (strchr(address, '%') != NULL) return false;
+    if (inet_pton(AF_INET6, address, &parsed6) != 1) return false;
+    if (magnus_client_ip_v6_is_v4_mapped(&parsed6)) {
+        /* ::ffff:a.b.c.d/N is the IPv4 range a.b.c.d/(N-96): the same
+         * normalization magnus_client_ip_from_v6() applies to a mapped
+         * *client*, so the two sides of the comparison agree. A prefix
+         * shorter than /96 does not describe a range inside the mapped
+         * space at all, so there is nothing to normalize it to. */
+        if (prefix < 96) return false;
+        memcpy(&out->network, parsed6.s6_addr + 12, sizeof(out->network));
+        out->prefix_length = (unsigned) prefix - 96;
+        return true;
+    }
+    out->is_ipv6 = true;
+    out->network6 = parsed6;
+    out->prefix_length = (unsigned) prefix;
     return true;
 }
 
@@ -78,7 +146,12 @@ bool
 magnus_route_parse(const char *value, magnus_route_t *out, char *error,
                    size_t error_capacity)
 {
-    char buffer[512];
+    /* 1024B matches `trusted_proxies` (`spec[1024]` in magnus_config.c and
+     * magnus.c) and fits inside magnus_config_load()'s 1280B line buffer, so
+     * a single-line route carrying up to MAGNUS_ROUTE_MAX_CONDITIONS (8)
+     * full-length IPv6/mapped `source_cidr=` clauses plus `name=`/`root=`
+     * parses identically from config files and CLI `--route`. */
+    char buffer[1024];
     char *saveptr = NULL;
     char *token;
     bool action_seen = false;
@@ -183,6 +256,30 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
             continue;
         }
 
+        if (colon == NULL && strncmp(cursor, "name", (size_t) (equals - cursor)) == 0
+            && (size_t) (equals - cursor) == 4) {
+            char *name_value = equals + 1;
+            if (out->name_set) {
+                if (error != NULL && error_capacity > 0)
+                    snprintf(error, error_capacity, "duplicate 'name'");
+                return false;
+            }
+            /* Rejected, never silently truncated or sanitized: a route
+             * whose identifier is not the one the operator wrote is worse
+             * than a configuration that refuses to load. */
+            if (!magnus_route_name_valid(name_value)) {
+                if (error != NULL && error_capacity > 0)
+                    snprintf(error, error_capacity,
+                            "'name' must be 1-%d chars of [A-Za-z0-9_.-] "
+                            "starting with a letter or digit, got '%s'",
+                            MAGNUS_ROUTE_NAME_MAX - 1, name_value);
+                return false;
+            }
+            strcpy(out->name, name_value);
+            out->name_set = true;
+            continue;
+        }
+
         if (out->condition_count == MAGNUS_ROUTE_MAX_CONDITIONS) {
             if (error != NULL && error_capacity > 0)
                 snprintf(error, error_capacity,
@@ -256,11 +353,11 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
                 condition->kind = MAGNUS_ROUTE_MATCH_METHOD;
                 strcpy(condition->value, field_value);
             } else if (magnus_route_equal_ci(cursor, key_length, "source_cidr")) {
-                if (!magnus_route_parse_cidr(field_value, &condition->cidr_network,
-                                             &condition->cidr_prefix_length)) {
+                if (!magnus_route_parse_cidr(field_value, &condition->cidr)) {
                     if (error != NULL && error_capacity > 0)
                         snprintf(error, error_capacity,
-                                "'source_cidr' must be a.b.c.d/prefix, got '%s'",
+                                "'source_cidr' must be a.b.c.d/0-32 or "
+                                "<ipv6>/0-128, got '%s'",
                                 field_value);
                     return false;
                 }
@@ -432,7 +529,7 @@ magnus_route_host_matches(const char *request_host, const char *pattern)
 static bool
 magnus_route_condition_matches(const magnus_route_condition_t *condition,
                                const magnus_http_request_t *request,
-                               struct in_addr client_ip)
+                               magnus_client_ip_t client_ip)
 {
     switch (condition->kind) {
     case MAGNUS_ROUTE_MATCH_HOST:
@@ -535,12 +632,13 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
             return false;
         return strcmp(actual, condition->value) == 0;
     }
-    case MAGNUS_ROUTE_MATCH_SOURCE_CIDR: {
-        uint32_t mask = condition->cidr_prefix_length == 0
-            ? 0 : htonl(0xFFFFFFFFu << (32 - condition->cidr_prefix_length));
-        return (client_ip.s_addr & mask)
-            == (condition->cidr_network.s_addr & mask);
-    }
+    case MAGNUS_ROUTE_MATCH_SOURCE_CIDR:
+        /* One family-tagged comparison for both families, shared with
+         * `trusted_proxies` (magnus_cidr_contains(), src/magnus_ipaddr.h).
+         * A client never matches a prefix of the other family -- not an
+         * IPv6 client against 0.0.0.0/0, not an IPv4 one against ::/0 --
+         * see magnus_route_matches()' own header comment. */
+        return magnus_cidr_contains(&condition->cidr, client_ip);
     default:
         return false;
     }
@@ -549,7 +647,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
 bool
 magnus_route_matches(const magnus_route_t *route,
                      const magnus_http_request_t *request,
-                     struct in_addr client_ip)
+                     magnus_client_ip_t client_ip)
 {
     for (size_t i = 0; i < route->condition_count; i++)
         if (!magnus_route_condition_matches(&route->conditions[i], request,

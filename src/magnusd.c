@@ -70,6 +70,7 @@ static char magnusd_socket_path[MAGNUS_CONFIG_PATH_MAX];
 static char magnusd_upgrade_socket_path[MAGNUS_CONFIG_PATH_MAX];
 static char magnusd_audit_log_path[MAGNUS_CONFIG_PATH_MAX];
 static pid_t magnusd_child_pid = -1;
+static int magnusd_child_exit_code = -1;
 /* Honeycomb phase 1 (log cell): a separate supervised process that
  * owns the access-log sink. magnusd derives its socket path from the
  * control socket ("<socket>.log"), spawns the cell (this same binary
@@ -553,6 +554,9 @@ magnusd_child_alive(void)
      * status. Either way the child is gone; only a genuine "still
      * running" (result == 0) counts as alive. */
     if (result == magnusd_child_pid || result < 0) {
+        if (result == magnusd_child_pid) {
+            magnusd_child_exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
         remove_endpoint(magnusd_child_pid);
         remove_gate_endpoint(magnusd_child_pid);
         if (state == DRAINING) state = DRAINED;
@@ -618,8 +622,10 @@ magnusd_wait_healthy(int total_timeout_ms)
     clock_gettime(CLOCK_MONOTONIC, &started);
     for (;;) {
         if (!magnusd_child_alive()) return false;
-        if (magnusd_check_health(&active, magnusd_port, MAGNUSD_HEALTH_POLL_INTERVAL_MS))
+        if (magnusd_check_health(&active, magnusd_port, MAGNUSD_HEALTH_POLL_INTERVAL_MS)) {
+            if (!magnusd_child_alive()) return false;
             return true;
+        }
         clock_gettime(CLOCK_MONOTONIC, &now);
         if ((now.tv_sec - started.tv_sec) * 1000
             + (now.tv_nsec - started.tv_nsec) / 1000000 >= total_timeout_ms)
@@ -1297,7 +1303,10 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
     cell->killing_since_ms = MAGNUS_CELL_STEADY_NEVER;
     cell->pid = pid;
     cell->rss_warned = 0;
-    cell->last_spawn_ms = magnusd_watch_ms();
+    {
+        long long now_ms = magnusd_watch_ms();
+        cell->last_spawn_ms = now_ms >= 0 ? now_ms : MAGNUS_CELL_STEADY_NEVER;
+    }
     return true;
 }
 
@@ -1416,6 +1425,7 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
         if (result == cell->pid || result < 0) {
             magnusd_close_beat(cell);
             cell->pid = -1;
+            cell->killing_since_ms = MAGNUS_CELL_STEADY_NEVER;
         }
     }
     if (cell->pid <= 0) {
@@ -1428,7 +1438,8 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
         {
             long long now = magnusd_watch_ms();
             if (cell->last_spawn_ms != MAGNUS_CELL_STEADY_NEVER
-                && now >= 0 && now - cell->last_spawn_ms < 1000)
+                && now >= 0
+                && !magnus_cell_steady_elapsed(now, cell->last_spawn_ms, 1000))
                 return;
         }
         if (magnusd_spawn_cell(cell)) {
@@ -1447,7 +1458,10 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
          * latch forever -- re-kill and re-report every 10s so the
          * cell is never silently abandoned. */
         long long now = magnusd_watch_ms();
-        if (now >= 0 && now - cell->killing_since_ms >= 10000) {
+        if (now >= 0
+            && (cell->killing_since_ms < 0
+                || magnus_cell_steady_elapsed(now, cell->killing_since_ms,
+                                              10000))) {
             cell->killing_since_ms = now;
             magnusd_kill_cell(cell, "watchdog: kill not reaped, retrying");
             cell->killing_since_ms = now;
@@ -1580,6 +1594,7 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
         execv(binary, (char * const *) args);
         _exit(127);
     }
+    magnusd_child_exit_code = -1;
     magnusd_child_pid = pid;
     return true;
 }
@@ -1830,6 +1845,42 @@ magnusd_drain(char *response, size_t response_capacity)
     strcpy(magnusd_last_result, "ok");
     magnusd_audit("drain", magnusd_current_hash, "ok", NULL);
     snprintf(response, response_capacity, "OK draining");
+}
+
+/* Returns true when an active listener is already serving on Unix socket
+ * `path` (stale sockets left by a crashed process return ECONNREFUSED and
+ * answer false). Checked before sweeping endpoints, overwriting rollback,
+ * or spawning cells so a duplicate magnusd (including one launching a
+ * refusing PROFILE=required worker) never unlinks a live supervisor's
+ * control socket or .log/.dns/.health cell sockets. */
+static bool
+magnusd_unix_socket_live(const char *path, int socktype)
+{
+    struct stat existing;
+    struct sockaddr_un address = {0};
+    int fd;
+    int rc;
+
+    if (path == NULL || path[0] == '\0'
+        || strlen(path) >= sizeof(address.sun_path))
+        return false;
+    if (lstat(path, &existing) != 0 || !S_ISSOCK(existing.st_mode))
+        return false;
+    fd = socket(AF_UNIX, socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    address.sun_family = AF_UNIX;
+    strcpy(address.sun_path, path);
+    rc = connect(fd, (struct sockaddr *) &address, sizeof(address));
+    if (rc == 0) {
+        close(fd);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS) {
+        close(fd);
+        return true;
+    }
+    close(fd);
+    return false;
 }
 
 static int
@@ -2237,6 +2288,35 @@ magnusd_launcher_main(const char *self_path)
 
     memset(slots, 0, sizeof(slots));
     for (int i = 0; i < MAGNUSD_MAX_WORKERS; i++) slots[i].pid = -1;
+
+    /* Refuse before forking any worker if another live magnusd pool already
+     * owns any derived .wN control or cell socket: without this pre-check,
+     * duplicate `magnusd --workers N` spawns workers that each exit 1 on their
+     * live-socket guard and loops forever in the launcher restart backoff. */
+    for (int i = 0; i < magnusd_workers; i++) {
+        static const struct {
+            const char *suffix;
+            int socktype;
+            const char *label;
+        } worker_checks[] = {
+            { "", SOCK_STREAM, "control socket" },
+            { ".log", SOCK_SEQPACKET, "log cell socket" },
+            { ".dns", SOCK_SEQPACKET, "dns cell socket" },
+            { ".health", SOCK_SEQPACKET, "health cell socket" },
+        };
+        for (size_t k = 0; k < sizeof(worker_checks) / sizeof(worker_checks[0]); k++) {
+            char check_path[MAGNUSD_SUN_PATH_MAX];
+            int n = snprintf(check_path, sizeof(check_path), "%s.w%d%s",
+                             magnusd_socket_path, i, worker_checks[k].suffix);
+            if (n > 0 && (size_t) n < sizeof(check_path)
+                && magnusd_unix_socket_live(check_path, worker_checks[k].socktype)) {
+                fprintf(stderr, "magnusd: %s '%s' is already in use by a live "
+                                "process; refusing to start\n",
+                        worker_checks[k].label, check_path);
+                return 1;
+            }
+        }
+    }
 
     /* cycle1431 W-1: become a subreaper *before* the first fork(). When a
      * worker magnusd dies abnormally its magnus child and cells are
@@ -2711,6 +2791,34 @@ main(int argc, char **argv)
         return magnusd_launcher_main(argv[0]);
     }
 
+    /* Refuse to start if another live magnusd or cell is already bound to
+     * our control socket or derived cell sockets: spawning cells before
+     * checking would unlink and clobber the live instance's .log/.dns/
+     * .health sockets (and then unlink them again on startup failure, e.g.
+     * when a PROFILE=required worker refuses to boot). Stale sockets from a
+     * crashed process return ECONNREFUSED and proceed normally. */
+    {
+        const struct {
+            const char *path;
+            int socktype;
+            const char *label;
+        } live_checks[] = {
+            { magnusd_socket_path, SOCK_STREAM, "control socket" },
+            { magnusd_log_cell.socket_path, SOCK_SEQPACKET, "log cell socket" },
+            { magnusd_dns_cell.socket_path, SOCK_SEQPACKET, "dns cell socket" },
+            { magnusd_health_cell.socket_path, SOCK_SEQPACKET, "health cell socket" },
+        };
+        for (size_t i = 0; i < sizeof(live_checks) / sizeof(live_checks[0]); i++) {
+            if (magnusd_unix_socket_live(live_checks[i].path,
+                                         live_checks[i].socktype)) {
+                fprintf(stderr, "magnusd: %s '%s' is already in use by a live "
+                                "process; refusing to start\n",
+                        live_checks[i].label, live_checks[i].path);
+                return 1;
+            }
+        }
+    }
+
     /* cycle0631 M-1: before anything binds or forks, reclaim the
      * pid-suffixed endpoints a SIGKILLed predecessor left behind. Run
      * after the --workers branch above on purpose: each sub-instance
@@ -2761,7 +2869,11 @@ main(int argc, char **argv)
         magnusd_stop_cell(&magnusd_log_cell);
         magnusd_stop_cell(&magnusd_dns_cell);
         magnusd_stop_cell(&magnusd_health_cell);
-        return 1;
+        /* Propagate permanent non-retryable startup failures (e.g. exit 2
+         * from PROFILE=required with 0 AUTH hooks or exec failure 127) so
+         * `magnusd --workers N` stops immediately instead of respawning. */
+        return (magnusd_child_exit_code == 2 || magnusd_child_exit_code == 127)
+            ? 2 : 1;
     }
     magnusd_current_hash = magnus_config_hash(&config);
     magnusd_applied_at = time(NULL);

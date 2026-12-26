@@ -38,8 +38,61 @@ SOURCES := src/magnus.c src/magnus_base64.c src/magnus_cache.c \
            src/magnus_uwsgi.c src/magnus_ws.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
 
-.PHONY: all clean test sanitize tsan
+# ---- Build profile (roadmap R4/R5) ---------------------------------
+# What a build asserts about its own authentication posture. The full
+# rationale is magnus_auth_profile_t's doc comment in src/magnus_phase.h;
+# the short form:
+#
+#   PROFILE=default   (the default) No assertion. Identical in every
+#                     respect to every build before this knob existed:
+#                     no -D is added, so src/magnus.c compiles with
+#                     MAGNUS_AUTH_PROFILE undefined, which magnus_phase.h
+#                     defines to MAGNUS_AUTH_PROFILE_OFF.
+#   PROFILE=off       The same behaviour, stated explicitly, so a
+#                     deployment can record the choice rather than
+#                     inherit it. Differs from `default` only in that it
+#                     compiles the constant in by hand.
+#   PROFILE=required  Fail closed at startup: build/magnus refuses to
+#                     start at all if no MAGNUS_PHASE_AUTH hook is
+#                     registered by the end of main()'s registration
+#                     block. A shipped build registers none, so a plain
+#                     `make PROFILE=required` produces a binary that
+#                     deliberately will not boot -- that is the point: it
+#                     is for a build that also links an Auth cell, and it
+#                     turns "the hook silently did not register" from a
+#                     gateway that admits everything into a start
+#                     failure.
+#
+# Only src/magnus.c reads the macro (main()'s startup gate), so only its
+# object carries the -D -- everything else, src/magnus_phase.c's policy
+# function included, is compiled once and is profile-agnostic. That is
+# also why tests/test-auth-profile.c can exercise both profiles in a
+# single process.
+PROFILE ?= default
+ifeq ($(PROFILE),default)
+PROFILE_CPPFLAGS :=
+else ifeq ($(PROFILE),off)
+PROFILE_CPPFLAGS := -DMAGNUS_AUTH_PROFILE=MAGNUS_AUTH_PROFILE_OFF
+else ifeq ($(PROFILE),required)
+PROFILE_CPPFLAGS := -DMAGNUS_AUTH_PROFILE=MAGNUS_AUTH_PROFILE_REQUIRED
+else
+$(error PROFILE must be one of: default, off, required (got '$(PROFILE)'))
+endif
+
+.PHONY: all clean test sanitize tsan FORCE
 all: build/magnus build/magnusd build/magnusctl
+
+# Switching PROFILE must rebuild build/magnus.o: the macro reaches the
+# preprocessor only, so neither the .c nor any .d would otherwise look
+# stale and `make PROFILE=required` after a plain `make` would silently
+# relink the old object. The stamp holds the profile name and is
+# rewritten only when it actually changes, so a repeat build of the same
+# profile is still a no-op.
+FORCE:
+build/profile.stamp: FORCE
+	@mkdir -p build
+	@printf '%s\n' '$(PROFILE)' | cmp -s - $@ || printf '%s\n' '$(PROFILE)' >$@
+build/magnus.o: build/profile.stamp
 
 # Full test suite built with ASan+UBSan instead of the normal optimized
 # build. Enforce -O1 -g and -fno-sanitize-recover=all with halt_on_error
@@ -77,7 +130,8 @@ build/magnus: $(OBJECTS)
 
 build/%.o: src/%.c
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS) $(if $(filter $@,build/magnus.o),$(PROFILE_CPPFLAGS)) \
+		$(CFLAGS) -MMD -MP -c $< -o $@
 
 # Cross-review H-1 end-to-end harness: a second magnus binary, identical
 # to build/magnus in every respect except that src/magnus.c is compiled
@@ -101,6 +155,62 @@ build/magnus-phase-block: build/magnus-phase-block.o \
 	$(CC) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
 -include build/magnus-phase-block.d
+
+# Build-profile end-to-end harness (roadmap R4/R5), three more magnus
+# binaries built the same way build/magnus-phase-block is -- only
+# src/magnus.c is recompiled, with a profile (and, for one of them, the
+# block-test hooks) baked in; the other objects are reused. They exist
+# because the profile is a *build* property: the only way to assert
+# "PROFILE=required refuses to boot with no AUTH hook, PROFILE=off and
+# the default do not" is to have all three artifacts on disk at once.
+# tests/test-auth-profile.sh drives them; tests/test-auth-profile.c
+# covers the policy function itself without a server.
+#
+#   magnus-profile-required       required + the shipped hook set (zero
+#                                 AUTH hooks) -> must refuse to start.
+#   magnus-profile-off            off, explicitly + the shipped hook set
+#                                 -> must start and behave exactly like
+#                                 build/magnus.
+#   magnus-phase-block-required   required + -DMAGNUS_PHASE_BLOCK_TEST
+#                                 (which registers one AUTH hook) ->
+#                                 must start and serve normally, i.e.
+#                                 required is satisfiable, not merely
+#                                 refusing.
+#
+# None of these depend on build/profile.stamp: their profile comes from
+# the recipe itself, not from $(PROFILE), so `make test` builds the same
+# three binaries whatever profile the tree was last built under.
+build/magnus-profile-required.o: src/magnus.c
+	mkdir -p build
+	$(CC) $(CPPFLAGS) -DMAGNUS_AUTH_PROFILE=MAGNUS_AUTH_PROFILE_REQUIRED \
+		$(CFLAGS) -MMD -MP -c $< -o $@
+
+build/magnus-profile-required: build/magnus-profile-required.o \
+		$(filter-out build/magnus.o,$(OBJECTS))
+	$(CC) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+build/magnus-profile-off.o: src/magnus.c
+	mkdir -p build
+	$(CC) $(CPPFLAGS) -DMAGNUS_AUTH_PROFILE=MAGNUS_AUTH_PROFILE_OFF \
+		$(CFLAGS) -MMD -MP -c $< -o $@
+
+build/magnus-profile-off: build/magnus-profile-off.o \
+		$(filter-out build/magnus.o,$(OBJECTS))
+	$(CC) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+build/magnus-phase-block-required.o: src/magnus.c
+	mkdir -p build
+	$(CC) $(CPPFLAGS) -DMAGNUS_PHASE_BLOCK_TEST \
+		-DMAGNUS_AUTH_PROFILE=MAGNUS_AUTH_PROFILE_REQUIRED \
+		$(CFLAGS) -MMD -MP -c $< -o $@
+
+build/magnus-phase-block-required: build/magnus-phase-block-required.o \
+		$(filter-out build/magnus.o,$(OBJECTS))
+	$(CC) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+-include build/magnus-profile-required.d
+-include build/magnus-profile-off.d
+-include build/magnus-phase-block-required.d
 
 # Header-dependency tracking for the rule above: without this, editing a
 # .h with no matching same-day .c change left `make` reporting "Nothing
@@ -148,6 +258,74 @@ build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 # of the shared magnus_phase_admit()/magnus_phase_notify() entry points.
 # tests/test-phase-wiring.sh proves the same thing behaviourally; this
 # catches it a few seconds earlier and without a server.
+#
+# Cycle1631's follow-up round added the MAGNUS_PHASE_AUTH lines: the
+# authentication/authorization-policy admission point exists on exactly
+# the same three dispatchers ROUTE does (2 in src/magnus.c for HTTP/1.1
+# and h2/h2c, 1 in src/magnus_quic.c for HTTP/3) -- never on the
+# early-reject tails, which answer before routing and so never reach it
+# on any protocol. The magnus_phase_request_credential() counts pin that
+# each of those three seeds the shared view's Authorization-presence bit
+# (a call site that forgets it would quietly report "no credential" for
+# every request on its protocol -- fail-open for a hook that admits on
+# credential presence), and the magnus_phase_denial() counts pin that
+# all three resolve a denial through the one shared mapping instead of
+# hard-coding a status of their own. tests/test-auth-phase.sh carries
+# the behavioural half.
+#
+# The Auth-0 follow-up round (roadmap R4/R5) adds the
+# magnus_phase_request_context()/decision.route_index counts, which are
+# the same guard one layer up: the shared view's authority, effective
+# client address and matched-route identifier must be seeded at all
+# three AUTH call sites and from the shared routing decision, never
+# re-derived per protocol. A protocol that drops the call hands every
+# host-, peer- or route-keyed hook an empty string and a "no route"
+# identifier, which such a hook reads as "no match -> admit": fail
+# *open*, and indistinguishable from a legitimately allowed request
+# from outside. tests/test-auth-view.sh carries the behavioural half
+# (including the 503 fail-open detector that makes a missing call
+# visible per protocol).
+#
+# The cycle2031 auth follow-up adds four more of the same kind. The
+# `decision.route_name` counts extend the matched-route-identifier guard
+# above to its *preferred* half: all three AUTH call sites must seed the
+# route's configured name alongside its index, or a hook keyed on a name
+# sees "" on one protocol and admits -- fail open again, one field over.
+# The `if (magnus_http_auth_malformed(` counts pin the unified credential
+# admission to exactly the same three dispatchers and nowhere else: two in
+# src/magnus.c (HTTP/1.1 and h2/h2c), one in src/magnus_quic.c (HTTP/3).
+# Dropping one brings back exactly the divergence the rule removed -- a
+# duplicate/empty/OWS-only Authorization refused on two protocols and
+# served on the third -- and adding a fourth site would mean a route kind
+# deciding it for itself again. tests/test-auth-credential-reject.sh and
+# tests/test-auth-route-name.sh carry the behavioural halves. The two
+# `define ... 64` lines pin MAGNUS_ROUTE_NAME_MAX and its deliberate copy
+# MAGNUS_PHASE_ROUTE_NAME_MAX to the same value: src/magnus_phase.h stays
+# standalone (it is compiled with no route machinery at all by
+# tests/test-phase.c), so the only thing keeping a configured name from
+# silently truncating on its way into the shared view is that these two
+# numbers agree.
+#
+# The `magnus_phase_profile_check(MAGNUS_AUTH_PROFILE` count pins the
+# build-profile startup gate itself to exactly one call site, in main():
+# a second one would mean a second place to get the ordering (before the
+# readiness byte, before the reactor) wrong, and zero means a
+# PROFILE=required build that boots anyway -- the exact failure the
+# profile exists to prevent. tests/test-auth-profile.sh is the
+# behavioural half.
+#
+# The last two: `out->route_index = ` twice pins magnus_route_decide()
+# writing the identifier in both of its two places -- the
+# MAGNUS_PHASE_ROUTE_NONE default right after the memset() and the
+# matched index in the loop -- since dropping the first turns "no route
+# matched" into "route 0 matched" for every unrouted request, and
+# dropping the second reports "no route" for every routed one. The final
+# `! grep` keeps the credential itself out of the shared view: the view
+# is copied into *every* registered hook on every phase, log and trace
+# hooks included, so an `Authorization` or `Cookie` value stored in it
+# is one hook away from the access log (src/magnus_phase.h's own
+# has_credential comment, docs/auth-phase.md section 2). A presence bit
+# is deliberately all it carries.
 #
 # Cycle1631 added the MAGNUS_PHASE_RESPONSE half of the same guard.
 # RESPONSE is blocking too now, and runs through
@@ -202,11 +380,14 @@ build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 # funnel (the admitted submit and the blocked-500 one)
 # -- because a new submit call site added anywhere else is a RESPONSE
 # hook silently bypassed, which is H-1 all over again one phase later.
-test: all build/magnus-phase-block \
+test: all build/magnus-phase-block build/magnus-phase-block-required \
+		build/magnus-profile-required build/magnus-profile-off \
 		build/test-epoll build/test-dispatch build/test-cell build/test-http \
-		build/test-phase build/test-policy build/test-proxy build/test-config \
+		build/test-phase build/test-auth-profile \
+		build/test-policy build/test-proxy build/test-config \
 		build/test-route build/test-dns build/test-ws build/test-h2 \
 		build/test-base64 build/test-compression build/test-realip \
+		build/test-ipv6-identity build/test-ipv6-cidr \
 		build/test-cache build/test-sni build/test-fastcgi build/test-scgi \
 		build/test-uwsgi \
 		build/quic-handshake-check \
@@ -214,6 +395,15 @@ test: all build/magnus-phase-block \
 		build/fuzz-base64 build/fuzz-compression build/fuzz-realip \
 		build/fuzz-sni build/fuzz-fastcgi build/fuzz-scgi build/fuzz-uwsgi \
 		build/fuzz-cache build/fuzz-config build/fuzz-cell-proto
+# The suite runs against a build/magnus whose profile admits by default
+# (roadmap R4/R5): `PROFILE=required` deliberately produces a binary
+# that refuses to boot with the shipped hook set, so every server-backed
+# test below would fail for that one reason and say nothing useful. The
+# required profile's own behaviour is covered without this knob, by the
+# build/magnus-profile-* binaries tests/test-auth-profile.sh drives.
+	case '$(PROFILE)' in default|off) ;; *) \
+		echo "make test runs against a bootable profile; PROFILE=$(PROFILE) is covered by tests/test-auth-profile.sh instead" >&2; \
+		exit 1;; esac
 	! grep -En 'epoll_ctl[[:space:]]*[(]|data[.](fd|ptr)' $(filter-out src/magnus_epoll.c,$(wildcard src/*.[ch]))
 # Cycle0631 item 1: the cell transport reads exactly one clock. A
 # time(NULL)/gettimeofday()/CLOCK_REALTIME anywhere in magnus_cell.c is
@@ -224,42 +414,155 @@ test: all build/magnus-phase-block \
 # test run.
 	! grep -En 'time[[:space:]]*\([[:space:]]*NULL|gettimeofday|CLOCK_REALTIME' src/magnus_cell.c
 # ...and the cell-IPC schedules in magnus.c read the shared monotonic
-# helper, never the sweep's wall-clock `now`. 8 call sites plus the 2
-# comments that name it; the second check is the one that matters, since
-# `now` in the sweep is still the wall clock on purpose (the sweep only
-# has to fire about once a second) and feeding it to either tick is
-# exactly the regression.
+# helper. 8 call sites plus the 2 comments that name it; the second
+# check keeps the pre-cycle1231 regression shape (`magnus_dns_tick(now)`
+# / `magnus_health_tick(epoll_fd, now)`) unspellable even though there
+# is no longer any `now` in main()'s loop for it to pick up.
 	test "$$(grep -c 'magnus_cell_now_seconds()' src/magnus.c)" = 12
 	! grep -En 'magnus_(dns|health)_tick\((epoll_fd, )?now\)' src/magnus.c
-# Cycle0831: the *data plane* reads exactly one clock too. src/magnus.c
-# is allowed precisely two time(NULL) calls -- main()'s `last_sweep`
-# initializer and the `now = time(NULL)` that feeds the 1 Hz sweep gate
-# and magnus_quic_tick() (the only sweep still on the wall clock on
-# purpose; src/magnus_quic.c's own bookkeeping is time(NULL)-based and
-# out of scope this cycle). The `^[^*]*` prefix excludes the prose that
-# names time(NULL) in the comment blocks explaining all of this. A third
-# one is an HTTP/proxy/FastCGI/SCGI/uwsgi/stream/UDP duration measured
-# on a clock an NTP step moves: a +1 h step cuts every live connection
-# at once, a -1 h step parks every idle connection, pooled socket and
-# UDP session an hour past its budget. The second check names the fields
-# directly, so a new timeout field assigned from the wall clock is
-# caught even if the two allowed calls above are ever restructured.
+# Cycle0831/cycle1231: the *data plane* reads exactly one clock too, and
+# as of cycle1231 src/magnus.c reads NO wall clock at all. The last
+# time(NULL) in the file was `now = time(NULL)`, feeding main()'s 1 Hz
+# sweep *gate*; the gate now compares `steady_now`, the same
+# CLOCK_MONOTONIC second every expiry below it already took, so the
+# allowed count went 2 -> 1 (cycle1031, `last_sweep`'s initializer
+# became a "no sweep yet" sentinel) -> 0. The `^[^*]*` prefix excludes
+# the prose that names time(NULL) in the comment blocks explaining all
+# of this. Any new one is an HTTP/proxy/FastCGI/SCGI/uwsgi/stream/UDP
+# duration measured on a clock an NTP step moves: a +1 h step cuts every
+# live connection at once, a -1 h step parks every idle connection,
+# pooled socket and UDP session an hour past its budget. The field check
+# names the fields directly, so a new timeout field assigned from the
+# wall clock is caught even if the gate is ever restructured; the
+# positive check pins the gate itself onto the monotonic second, since
+# re-introducing a wall-clock `now` beside it is exactly the regression
+# (the only thing that ever made `magnus_quic_tick(..., now)` typeable).
 # Enforced as a source check because the failure is invisible on a host
 # whose clock never steps, i.e. in every test run -- tests/test-policy.c
 # carries the behavioural half (the rate-limit bucket's own backwards
 # step).
-	test "$$(grep -cE '^[^*]*\btime[[:space:]]*\([[:space:]]*NULL' src/magnus.c)" = 2
+	! grep -En '^[^*]*\btime[[:space:]]*\([[:space:]]*NULL' src/magnus.c
 	! grep -En '(_deadline|last_active|last_activity|idle_since|connect_started|peek_started|last_seen|window_start)[[:space:]]*=[[:space:]]*time[[:space:]]*\(' src/magnus.c
+	grep -q 'magnus_steady_t last_sweep = MAGNUS_STEADY_NEVER;' src/magnus.c
+	grep -q 'if (steady_now != last_sweep) {' src/magnus.c
+# Cycle1031: ...and the HTTP/3 data plane reads the same one clock. Every
+# duration and deadline in src/magnus_quic.c (both proxy-dispatch
+# deadlines, the 120 s connection stale backstop) was a wall-clock
+# interval until this cycle; the negative control stepped the wall clock
+# forward 30 s under LD_PRELOAD one second into an H3 proxy request and
+# watched the 10 s read budget 504 it at 3.0 s, against a backend that
+# answered at 8 s (post-conversion: 200). Nothing in that file
+# prints a date, so it may read no wall clock at all -- not time(NULL),
+# not gettimeofday(), not CLOCK_REALTIME -- and the field check pins the
+# two fields themselves, so a new assignment from the wall clock is
+# caught even if the file ever grows a legitimate date printer.
+	! grep -En '^[^*]*(\btime[[:space:]]*\([[:space:]]*NULL|gettimeofday|CLOCK_REALTIME)' src/magnus_quic.c
+	! grep -En '(last_activity|connect_started)[[:space:]]*=[[:space:]]*time[[:space:]]*\(' src/magnus_quic.c
+# ...the H3 tick takes magnus.c's own monotonic `steady_now`, never the
+# sweep gate's wall-clock second -- handing it `now` is exactly the
+# regression (two timelines compared: seconds-since-boot against
+# seconds-since-1970, which expires every H3 connection on the first
+# sweep). The int64_t parameter makes it a compiler diagnostic too; this
+# catches it even if time_t and int64_t coincide.
+	grep -q 'magnus_quic_tick(magnus_quic_listener, steady_now)' src/magnus.c
+	! grep -En 'magnus_quic_tick\([^,]*, *now\)' src/magnus.c
+# ...and the cycle0831 magnus_rate_allow_client(addr, time_t) shim, which
+# existed only to accept and discard HTTP/3's wall-clock argument, stays
+# gone: one shared per-client-IP bucket table, one entry point, one
+# timeline.
+	! grep -En '^[^*]*magnus_rate_allow_client[[:space:]]*\(' src/magnus.c src/magnus_quic.c src/magnus_static.h
 # ...and no elapsed-time test may be computed through an unsigned cast:
 # `(unsigned) (now - since)` turns a single backwards reading into a
 # huge positive elapsed time and so into an instant expiry. This was
 # magnus_udp_expire_idle()'s own shape until cycle0831; the signed
 # magnus_steady_elapsed() helper replaced it.
 	! grep -En '^[^*]*\((unsigned|size_t|uint32_t|uint64_t)\)[[:space:]]*\([[:space:]]*now' src/magnus.c
+# Cycle1231 held item (b): the /metrics rate-limit exemption is scoped to
+# the configurations where this listener actually SERVES /metrics. With an
+# --admin-socket configured, /metrics is withdrawn from the regular
+# listener (the dispatch branch is gated on !magnus_admin_enabled and the
+# request falls through to ordinary routing, normally 404) -- exempting it
+# from the per-client-IP bucket as well donated a free, unmetered,
+# unauthenticated request slot per client IP for a path that answers
+# nothing. The pre-fix shape was a bare `is_healthz_path ||
+# is_metrics_path` (H2/H3) and a bare `"/healthz" == 0 || "/metrics" == 0`
+# (H1); all three now carry the admin condition. tests/
+# test-metrics-exemption.sh carries the behavioural half on all three
+# protocols -- this pins the shape so a fourth protocol (or a refactor)
+# cannot reintroduce the unconditional form silently.
+	! grep -En 'is_healthz_path[[:space:]]*\|\|[[:space:]]*is_metrics_path' src/magnus.c src/magnus_quic.c
+	test "$$(grep -c '|| (is_metrics_path' src/magnus.c)" = 1
+	test "$$(grep -c '|| (is_metrics_path' src/magnus_quic.c)" = 1
+	test "$$(grep -c '|| (strcmp(request.path, "/metrics") == 0' src/magnus.c)" = 1
+	test "$$(grep -cE '^ +&& !magnus_admin_enabled\)\)$$' src/magnus.c)" = 2
+	test "$$(grep -cE '^ +&& !magnus_admin_enabled\)\)$$' src/magnus_quic.c)" = 1
+# Cycle1231 held item (c): no upgrade-path header check in src/magnus.c
+# may be a substring search. `Connection: upgraded` / `not-upgrade` /
+# `x-upgrade-hint` all satisfy strcasestr(value, "upgrade") while
+# requesting no upgrade at all -- the h2c path answered 101 Switching
+# Protocols and switched the connection to cleartext HTTP/2 for each of
+# them -- and magnus_http_header_find() sees only the first occurrence, so
+# the split form RFC 9110 5.3 allows was simultaneously missed. Both
+# upgrade paths in this file (WebSocket and h2c) now go through
+# magnus_http_header_has_token(). The `^[^*]*` prefix excludes the comment
+# that names the removed call. tests/test-h2c-upgrade-tokens.sh carries
+# the behavioural half.
+	! grep -En '^[^*]*strcasestr' src/magnus.c
+	test "$$(grep -c 'magnus_http_header_has_token(parsed, "connection", "upgrade")' src/magnus.c)" = 2
+# Cycle1431 held item (a): ...and neither may an upgrade-path header check
+# be a whole-value equality test. cycle1231 unified the Connection half
+# above but left Upgrade on
+# `strcasecmp(magnus_http_header_find(parsed, "upgrade"), "h2c")`, which
+# declined every RFC 9110 7.8 preference list a real client may send
+# (`Upgrade: h2c, h2`) and, since magnus_http_header_find() returns only
+# the first occurrence, the split form 5.3 permits as well. All four
+# upgrade-path header checks in this file (h2c and WebSocket, x Upgrade
+# and Connection) now go through the one token helper; the header_find
+# check below keeps the whole-value shape unspellable (the `^[^*]*`
+# prefix excludes the comment that names the removed call).
+# tests/test-h2c-upgrade-tokens.sh (sections D1-D4) and
+# tests/test-ws-upgrade-tokens.sh carry the behavioural half on both paths.
+	test "$$(grep -c 'magnus_http_header_has_token(parsed, "upgrade", "h2c")' src/magnus.c)" = 1
+	test "$$(grep -c 'magnus_http_header_has_token(parsed, "upgrade", "websocket")' src/magnus.c)" = 1
+	! grep -En '^[^*]*magnus_http_header_find\(parsed, "upgrade"\)' src/magnus.c
+# Cycle1431 held item (b): a connection-level libnghttp3 error must ARM an
+# application CONNECTION_CLOSE, not just drop the slot. Before this, a
+# failing nghttp3_conn_read_stream() returned NGTCP2_ERR_CALLBACK_FAILURE
+# with pending_app_close_error still 0, so magnus_quic_service()'s error
+# branch took its silent `else` path and the peer -- whose request nghttp3
+# had just rejected -- waited for its own idle timeout instead (measured:
+# a 4 s client deadline fully consumed; 0.007 s after). The error code
+# comes from nghttp3's own library-error mapping rather than a
+# hand-maintained table, and the reason phrase stays a fixed string so the
+# library symbol is neither duplicated into the operator log (RT-40 counts
+# it) nor put on the wire. tests/test-h3-connection-close.sh carries the
+# behavioural half.
+	test "$$(grep -cE '^[^*]*nghttp3_err_infer_quic_app_error_code' src/magnus_quic.c)" = 1
+	test "$$(grep -c '"h3 stream error"' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'magnus_quic_send_connection_close(' src/magnus_quic.c)" = 2
 	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_INGRESS' src/magnus.c)" = 3
 	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_ROUTE' src/magnus.c)" = 2
+	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_AUTH' src/magnus.c)" = 2
 	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_INGRESS' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_ROUTE' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_AUTH' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'magnus_phase_request_credential(&' src/magnus.c)" = 2
+	test "$$(grep -c 'magnus_phase_request_credential(&' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'magnus_phase_request_context(&' src/magnus.c)" = 2
+	test "$$(grep -c 'magnus_phase_request_context(&' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'decision.route_index' src/magnus.c)" = 2
+	test "$$(grep -c 'decision.route_index' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'out->route_index = ' src/magnus.c)" = 2
+	test "$$(grep -c 'decision.route_name' src/magnus.c)" = 2
+	test "$$(grep -c 'decision.route_name' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'if (magnus_http_auth_malformed(' src/magnus.c)" = 2
+	test "$$(grep -c 'if (magnus_http_auth_malformed(' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'define MAGNUS_ROUTE_NAME_MAX 64' src/magnus_route.h)" = 1
+	test "$$(grep -c 'define MAGNUS_PHASE_ROUTE_NAME_MAX 64' src/magnus_phase.h)" = 1
+	test "$$(grep -c 'magnus_phase_profile_check(MAGNUS_AUTH_PROFILE' src/magnus.c)" = 1
+	! grep -nE '^[[:space:]]*char[[:space:]]+(authorization|credential|cookie|token|bearer|secret)' src/magnus_phase.h
+	test "$$(grep -c 'magnus_phase_denial(&' src/magnus.c)" = 2
+	test "$$(grep -c 'magnus_phase_denial(&' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_phase_admit_once(MAGNUS_PHASE_RESPONSE' src/magnus.c)" = 2
 	test "$$(grep -c 'magnus_phase_admit_once(MAGNUS_PHASE_RESPONSE' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_h1_response_admit(connection' src/magnus.c)" = 5
@@ -282,6 +585,7 @@ test: all build/magnus-phase-block \
 	./build/test-cell
 	./build/test-http
 	./build/test-phase
+	./build/test-auth-profile
 	./build/test-policy
 	./build/test-proxy
 	./build/test-config
@@ -292,6 +596,8 @@ test: all build/magnus-phase-block \
 	./build/test-base64
 	./build/test-compression
 	./build/test-realip
+	./build/test-ipv6-identity
+	./build/test-ipv6-cidr
 	./build/test-cache
 	./build/test-sni
 	./build/test-fastcgi
@@ -312,10 +618,24 @@ test: all build/magnus-phase-block \
 	./build/fuzz-config
 	./build/fuzz-cell-proto
 	./tests/test-phase-wiring.sh
+	./tests/test-auth-phase.sh
+	./tests/test-auth-view.sh
+	./tests/test-auth-profile.sh
+	./tests/test-auth-credential-reject.sh
+	./tests/test-auth-route-name.sh
 	./tests/test-gateway-phase.sh
 	./tests/test-gateway-observability.sh
 	./tests/test-head-body.sh
 	./tests/test-early-reject.sh
+	./tests/test-metrics-exemption.sh
+	./tests/test-h2c-upgrade-tokens.sh
+	./tests/test-ws-upgrade-tokens.sh
+	./tests/test-h3-connection-close.sh
+	./tests/test-ipv6-realip.sh
+	./tests/test-forwarded-xff-fallback.sh
+	./tests/test-forwarded-unresolved.sh
+	./tests/test-forwarded-ipv6-hop.sh
+	./tests/test-ipv6-cidr.sh
 	./tests/test-pentest.sh
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
@@ -338,16 +658,29 @@ build/fuzz-cell-proto: tests/fuzz-cell-proto.c src/magnus_cell_proto.c \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-cell-proto.c \
 		src/magnus_cell_proto.c $(LDFLAGS) -o $@
 
-build/test-phase: tests/test-phase.c src/magnus_phase.c src/magnus_phase.h
+build/test-phase: tests/test-phase.c src/magnus_phase.c src/magnus_phase.h \
+		src/magnus_ipaddr.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-phase.c src/magnus_phase.c \
 		$(LDFLAGS) -o $@
+
+# Build-profile policy, server-free (roadmap R4/R5). Deliberately
+# compiled with NO -DMAGNUS_AUTH_PROFILE at all: magnus_phase_profile_
+# check() takes the profile as an argument precisely so both profiles
+# can be exercised in one process, and this binary also pins that the
+# *default* (undefined macro) resolves to OFF.
+build/test-auth-profile: tests/test-auth-profile.c src/magnus_phase.c \
+		src/magnus_phase.h src/magnus_ipaddr.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-auth-profile.c \
+		src/magnus_phase.c $(LDFLAGS) -o $@
 
 build/test-http: tests/test-http.c src/magnus_http.c src/magnus_http.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-http.c src/magnus_http.c $(LDFLAGS) -o $@
 
-build/test-policy: tests/test-policy.c src/magnus_policy.c src/magnus_policy.h
+build/test-policy: tests/test-policy.c src/magnus_policy.c src/magnus_policy.h \
+		src/magnus_ipaddr.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-policy.c src/magnus_policy.c $(LDFLAGS) -o $@
 
@@ -364,7 +697,7 @@ build/test-config: tests/test-config.c src/magnus_config.c src/magnus_config.h \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-route: tests/test-route.c src/magnus_route.c src/magnus_route.h \
-		src/magnus_http.c src/magnus_http.h
+		src/magnus_http.c src/magnus_http.h src/magnus_ipaddr.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-route.c src/magnus_route.c \
 		src/magnus_http.c $(LDFLAGS) -o $@
@@ -401,7 +734,7 @@ build/fuzz-http: tests/fuzz-http.c src/magnus_http.c src/magnus_http.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-http.c src/magnus_http.c $(LDFLAGS) -o $@
 
 build/fuzz-route: tests/fuzz-route.c src/magnus_route.c src/magnus_route.h \
-		src/magnus_http.c src/magnus_http.h
+		src/magnus_http.c src/magnus_http.h src/magnus_ipaddr.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-route.c src/magnus_route.c \
 		src/magnus_http.c $(LDFLAGS) -o $@
@@ -446,13 +779,41 @@ build/fuzz-compression: tests/fuzz-compression.c src/magnus_compression.c \
 		src/magnus_compression.c -lz -lzstd -lbrotlienc -lbrotlicommon $(LDFLAGS) -o $@
 
 build/test-realip: tests/test-realip.c src/magnus_realip.c src/magnus_realip.h \
-		src/magnus_route.c src/magnus_http.c src/magnus_config.h
+		src/magnus_route.c src/magnus_http.c src/magnus_config.h \
+		src/magnus_ipaddr.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-realip.c src/magnus_realip.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
+# cycle2231: the IPv6 client-identity contract -- PROXY TCP6/AF_INET6
+# intake, forwarded IPv6 hops, source_cidr, the ip_hash key and the AUTH
+# view's rendering. Links the four modules those four judgements live in
+# (realip/route/policy/phase) plus the request parser they all read.
+build/test-ipv6-identity: tests/test-ipv6-identity.c src/magnus_realip.c \
+		src/magnus_realip.h src/magnus_ipaddr.h src/magnus_route.c \
+		src/magnus_policy.c src/magnus_phase.c src/magnus_http.c \
+		src/magnus_config.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-ipv6-identity.c \
+		src/magnus_realip.c src/magnus_route.c src/magnus_policy.c \
+		src/magnus_phase.c src/magnus_http.c $(LDFLAGS) -o $@
+
+# cycle0031: IPv6 `source_cidr` / `trusted_proxies` -- the family-tagged
+# magnus_cidr_t, its parser, and the one containment test both
+# configuration surfaces share. Links realip (the trusted-proxy
+# consumer), route (the parser and the source_cidr consumer) and the
+# request parser magnus_route_matches() reads.
+build/test-ipv6-cidr: tests/test-ipv6-cidr.c src/magnus_realip.c \
+		src/magnus_realip.h src/magnus_ipaddr.h src/magnus_route.c \
+		src/magnus_route.h src/magnus_http.c src/magnus_config.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-ipv6-cidr.c \
+		src/magnus_realip.c src/magnus_route.c src/magnus_http.c \
+		$(LDFLAGS) -o $@
+
 build/fuzz-realip: tests/fuzz-realip.c src/magnus_realip.c src/magnus_realip.h \
-		src/magnus_route.c src/magnus_http.c src/magnus_config.h
+		src/magnus_route.c src/magnus_http.c src/magnus_config.h \
+		src/magnus_ipaddr.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-realip.c src/magnus_realip.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@

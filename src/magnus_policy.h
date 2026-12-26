@@ -1,6 +1,8 @@
 #ifndef MAGNUS_POLICY_H
 #define MAGNUS_POLICY_H
 
+#include "magnus_ipaddr.h"
+
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -107,9 +109,15 @@ int magnus_cluster_add(magnus_cluster_t *cluster, const char *address,
  * on the raw address bytes); ignored by every other policy, but still
  * required as a parameter (rather than optional) so a caller can never
  * silently forget to pass it and only notice once ip_hash is configured
- * in production. */
+ * in production. It is the family-tagged client identity
+ * (src/magnus_ipaddr.h): an IPv6 client hashes on its own 16 address
+ * bytes, where before cycle2231 every IPv6 client arriving through a
+ * trusted L4 balancer hashed on the *balancer's* 4 bytes and so pinned
+ * the entire IPv6 side of the traffic onto a single upstream. An IPv4
+ * client still hashes on exactly the same 4 bytes as before, so no
+ * existing ip_hash assignment moves. */
 int magnus_cluster_select(magnus_cluster_t *cluster, uint64_t now_ms,
-                          const char *affinity_key, struct in_addr client_ip);
+                          const char *affinity_key, magnus_client_ip_t client_ip);
 /* Like magnus_cluster_select(), but keys directly off a known endpoint
  * index (e.g. one decoded from a sticky-session cookie) instead of hashing
  * a string. Returns `preferred_index` directly when it is in range and
@@ -119,7 +127,7 @@ int magnus_cluster_select(magnus_cluster_t *cluster, uint64_t now_ms,
  * MAGNUS_LB_IP_HASH). */
 int magnus_cluster_select_sticky(magnus_cluster_t *cluster, uint64_t now_ms,
                                  size_t preferred_index,
-                                 struct in_addr client_ip);
+                                 magnus_client_ip_t client_ip);
 void magnus_cluster_result(magnus_cluster_t *cluster, size_t endpoint,
                            bool success, uint64_t now_ms);
 /* Bumps/drops `endpoint`'s own live active_requests count -- see that

@@ -10184,8 +10184,10 @@ def raw_h1(payload):
     finally:
         s.close()
 
-# Align to the first half of a wall-clock second so all 7 requests land in one
-# rate-limit window (magnus_rate_allow_client uses time(NULL)).
+# Align to the first half of a second so all 7 requests land in one
+# rate-limit window. The bucket refills in milliseconds off CLOCK_MONOTONIC
+# (magnus_rate_allow_client_steady(); cycle1031 removed the last wall-clock
+# caller), so this only has to hit *a* second boundary, not the bucket's.
 now = time.time()
 if now - int(now) > 0.6:
     time.sleep(1.05 - (now - int(now)))

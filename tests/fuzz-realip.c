@@ -23,6 +23,16 @@ static const char *const magnus_fuzz_xff_seeds[] = {
     "10.0.0.1, 10.0.0.2",
     "203.0.113.195:8080, 10.0.0.1:443",
     "[2001:db8::1], 10.0.0.1",
+    /* cycle0631: these spellings now reach the IPv6 arm of the hop
+     * parser and the IPv6 arm of the trust match, so the mutator has to
+     * start from them or the new code path is never fuzzed at all. */
+    "2001:db8::1",
+    "2001:db8::1, 10.0.0.1",
+    "203.0.113.195, 2001:db8::1, 10.0.0.1",
+    "[2001:db8::1]:443, 10.0.0.1",
+    "::ffff:10.0.0.1, 10.0.0.2",
+    "fe80::1%eth0, 10.0.0.1",
+    "2001:0db8:0000:0000:0000:0000:0000:0001",
     "",
     "   ",
     ",,,,",
@@ -37,6 +47,12 @@ static const char *const magnus_fuzz_fwd_seeds[] = {
     "for=\"[2001:db8::1]:443\", for=198.51.100.17",
     "by=10.0.0.1;for=198.51.100.17;proto=https;host=example.com",
     "for=_hidden, for=unknown",
+    /* cycle0631 IPv6-hop adoption seeds, same reason as the XFF ones. */
+    "for=\"[2001:db8::1]\"",
+    "for=\"[2001:db8::1]\", for=10.0.0.1",
+    "for=203.0.113.9, for=\"[2001:db8::1]\", for=10.0.0.1",
+    "for=\"[fe80::1%eth0]\"",
+    "for=\"[::ffff:10.0.0.1]:443\"",
     "",
     ";;;",
     "for=",
@@ -111,9 +127,13 @@ main(void)
     const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
     const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
-    magnus_cidr_t trusted[2];
-    (void) magnus_route_parse_cidr("10.0.0.0/8", &trusted[0].network, &trusted[0].prefix_length);
-    (void) magnus_route_parse_cidr("172.16.0.0/12", &trusted[1].network, &trusted[1].prefix_length);
+    /* cycle0631: an IPv6 prefix is in the list too, so a fuzzed IPv6 hop
+     * can be judged *trusted* as well as untrusted -- without it the
+     * walk's new "step past an IPv6 proxy" arm is unreachable. */
+    magnus_cidr_t trusted[3];
+    (void) magnus_route_parse_cidr("10.0.0.0/8", &trusted[0]);
+    (void) magnus_route_parse_cidr("172.16.0.0/12", &trusted[1]);
+    (void) magnus_route_parse_cidr("2001:db8:ffff::/48", &trusted[2]);
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)
                                          : 0x2545f491u;
@@ -134,7 +154,7 @@ main(void)
         /* Fuzz X-Forwarded-For & Forwarded */
         {
             magnus_http_request_t req;
-            struct in_addr out_ip;
+            magnus_client_ip_t out_ip;
             memset(&req, 0, sizeof(req));
 
             char xff_buf[MAGNUS_FUZZ_MAX_FIELD];
@@ -156,7 +176,7 @@ main(void)
             (void) magnus_http_collect_field(&req, "x-forwarded-for", 15,
                                              req.headers[0].value, xff_len);
 
-            (void) magnus_realip_resolve_headers(&req, trusted, 2, &out_ip);
+            (void) magnus_realip_resolve_headers(&req, trusted, 3, &out_ip);
 
             /* Also test Forwarded */
             char fwd_buf[MAGNUS_FUZZ_MAX_FIELD];
@@ -174,7 +194,21 @@ main(void)
             (void) magnus_http_collect_field(&req, "forwarded", 9,
                                              req.headers[1].value, fwd_len);
 
-            (void) magnus_realip_resolve_headers(&req, trusted, 2, &out_ip);
+            /* cycle0431: the observing wrapper on the Forwarded-bearing
+             * pass, so the counter path (and its latch) sees the same
+             * mutated inputs as the resolver it wraps. The counter's
+             * value is nobody's business here -- only that no input can
+             * make this crash or trip UBSan/ASan. */
+            {
+                bool unresolved = false;
+                (void) magnus_realip_resolve_headers_observed(&req, trusted, 3,
+                                                              &out_ip,
+                                                              &unresolved);
+                (void) magnus_realip_resolve_headers_observed(&req, trusted, 3,
+                                                              &out_ip,
+                                                              &unresolved);
+            }
+            (void) magnus_realip_resolve_headers(&req, trusted, 3, &out_ip);
         }
 
         /* Fuzz PROXY v1 */

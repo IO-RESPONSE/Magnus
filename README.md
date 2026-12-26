@@ -89,12 +89,38 @@ independently by IORESPONSE.
   HTTP/2-only)
 - Real IP resolution behind a trusted reverse proxy: PROXY protocol v1/v2
   (detected before TLS handshake or h2c preface, for either entry point)
-  and RFC 7239 `Forwarded`/`X-Forwarded-For` (right-most-untrusted-hop,
-  `Forwarded` taking precedence), gated entirely on a `trusted_proxies`
+  and RFC 7239 `Forwarded`/`X-Forwarded-For` (right-most-untrusted-hop;
+  a `Forwarded` field present on the request suppresses `X-Forwarded-For`
+  outright, with no fallback when it yields no hop -- the
+  `magnus_forwarded_unresolved_total` `/metrics` counter and the access
+  log's `forwarded_unresolved=1` field report every request that
+  suppression resolved nothing for, so the one deployment shape the rule
+  costs, a proxy emitting `Forwarded` without a usable `for=` beside a
+  separate `X-Forwarded-For`, is visible rather than silent), gated
+  entirely on a `trusted_proxies`
   CIDR allowlist (`trusted_proxies=`/`--trusted-proxies`, default off);
   the resolved address feeds `source_cidr` route matching, rate limiting,
   and access logging alike, always trusted against the connection's real
-  direct TCP peer so a spoofed hop can never forge trust for the next
+  direct TCP peer so a spoofed hop can never forge trust for the next.
+  The listeners are IPv4-only, but a PROXY `TCP6`/`AF_INET6` preamble can
+  still declare an IPv6 client: that client is carried as an IPv6
+  identity (access log, AUTH view, `REMOTE_ADDR`, a /64 rate-limit
+  bucket, its own `ip_hash` key). Both `trusted_proxies` and route
+  `source_cidr=` take IPv6 prefixes as well as IPv4 ones
+  (`2001:db8::/32`, `::1/128`, `::/0`, and `::ffff:a.b.c.d/N` normalized
+  to the IPv4 range it denotes), so an IPv6 balancer can be named as
+  trusted and an IPv6 source denial is enforced here rather than at the
+  balancer; a prefix never matches a client of the other family, and a
+  malformed prefix -- out-of-range length, zone index, brackets -- is a
+  startup error rather than a silently unmatchable rule. An IPv6 hop
+  inside a forwarded *header* is adopted as the client identity too: a
+  trusted L7 proxy's `Forwarded: for="[2001:db8::1]"` (or a bare
+  `X-Forwarded-For: 2001:db8::1`) resolves that client rather than
+  attributing the request to the proxy, with the trust boundary
+  unchanged -- a hop is still only read from a peer already in
+  `trusted_proxies`, a hop inside an IPv6 trusted prefix is stepped past
+  as a proxy, and a zone-indexed literal still resolves nothing -- see
+  the IPv6 section of `docs/ARCHITECTURE.md`
 - gRPC reverse-proxy dispatch, including client-streaming, server-
   streaming, and bidi RPCs: a route with `action=grpc` relays a client h2
   stream to a real, HTTP/2-native gRPC upstream (`grpc_upstream=`/

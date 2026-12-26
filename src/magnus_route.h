@@ -2,6 +2,7 @@
 #define MAGNUS_ROUTE_H
 
 #include "magnus_http.h"
+#include "magnus_ipaddr.h"
 
 #include <netinet/in.h>
 #include <stdbool.h>
@@ -11,6 +12,13 @@
  * Generous for the compact single-line DSL magnus_route_parse() reads;
  * nothing about the matcher itself needs a higher bound. */
 #define MAGNUS_ROUTE_MAX_CONDITIONS 8
+
+/* Longest `name=` a route may carry, NUL included. 64 because the name is
+ * an operator-chosen *identifier*, not a description: it is what a policy
+ * hook keys on and what shows up in a report, so it wants to be short
+ * enough to read at a glance and long enough to stay unambiguous across a
+ * few hundred routes. */
+#define MAGNUS_ROUTE_NAME_MAX 64
 
 typedef enum {
     MAGNUS_ROUTE_MATCH_HOST,
@@ -43,10 +51,12 @@ typedef struct {
     /* Expected value for HOST/PATH_PREFIX/METHOD/HEADER/HEADER_PREFIX/
      * COOKIE/QUERY; unused for SOURCE_CIDR. */
     char value[192];
-    /* Parsed network address and prefix length for SOURCE_CIDR; unused
-     * otherwise. Both already validated by magnus_route_parse(). */
-    struct in_addr cidr_network;
-    unsigned cidr_prefix_length;
+    /* Parsed prefix for SOURCE_CIDR; unused otherwise. Already
+     * validated by magnus_route_parse(), and family-tagged since
+     * cycle0031 -- an IPv6 `source_cidr=2001:db8::/32` is stored here
+     * exactly the way an IPv4 one is, and matched against the request's
+     * own family-tagged client identity (src/magnus_ipaddr.h). */
+    magnus_cidr_t cidr;
 } magnus_route_condition_t;
 
 typedef enum {
@@ -127,16 +137,55 @@ typedef struct {
      * empty string) for every route that never mentions `root=`. */
     bool root_set;
     char root[256];
+    /* Optional stable identifier for this route, set by the `name=`
+     * modifier (cycle2031 auth follow-up). `name` is only meaningful when
+     * `name_set` is true; both are zero-valued (false / empty string) for
+     * every route that never mentions `name=`, which is every route in
+     * every configuration written before this modifier existed -- those
+     * keep being identified by their position in the list, exactly as
+     * before.
+     *
+     * What it is for: the matched-route identifier the shared AUTH request
+     * view carries (magnus_request_t::route_name / ::route_index,
+     * src/magnus_phase.h). Without a name, that identifier is the route's
+     * index in file order, which changes the moment a route is inserted
+     * above it -- so a policy keyed on "route 3" silently starts deciding
+     * about a different route after an unrelated edit. A name does not
+     * move. Routes are still *evaluated* in file order and first match
+     * still wins; naming changes nothing about matching.
+     *
+     * Validated by magnus_route_parse(): 1..MAGNUS_ROUTE_NAME_MAX-1 bytes,
+     * first byte alphanumeric, the rest alphanumeric or one of `_`, `-`,
+     * `.`. Uniqueness across routes cannot be checked here (this parser
+     * sees one route at a time) and is enforced by magnus_config.c's own
+     * `route` handler, which refuses a configuration with two routes of
+     * the same name. */
+    bool name_set;
+    char name[MAGNUS_ROUTE_NAME_MAX];
 } magnus_route_t;
+
+/* True iff `name` is a syntactically valid route name: 1..
+ * MAGNUS_ROUTE_NAME_MAX-1 bytes, first byte [A-Za-z0-9], every further
+ * byte [A-Za-z0-9_.-]. Exposed (rather than kept inside
+ * magnus_route_parse()) so the duplicate-name check in magnus_config.c
+ * and the unit tests validate against the one definition. Deliberately
+ * narrow: a name reaching an operator's policy file, a log line and a
+ * report should not be able to carry whitespace, a `;`/`=` that the route
+ * DSL itself uses as a separator, a control byte, or a non-ASCII
+ * look-alike. */
+bool magnus_route_name_valid(const char *name);
 
 /* Parses one `route = ...` config value into `out`: semicolon-separated
  * conditions (each `key=value`, or `key:subkey=value` for header/
  * header_prefix/cookie/query, which need a field name as well as an
  * expected value) plus exactly one `action=proxy|deny|static|grpc|fastcgi|scgi|uwsgi`, plus
  * an optional `cache=on|off` modifier (roadmap 2d-1; only valid alongside
- * `action=proxy` -- see magnus_route_t's own `cache_enabled` field) and/or
+ * `action=proxy` -- see magnus_route_t's own `cache_enabled` field),
  * an optional `root=<path>` modifier (roadmap 1b; only valid alongside
- * `action=static` -- see magnus_route_t's own `root`/`root_set` fields),
+ * `action=static` -- see magnus_route_t's own `root`/`root_set` fields)
+ * and/or an optional `name=<identifier>` modifier (cycle2031 auth
+ * follow-up; valid with every action -- see magnus_route_t's own
+ * `name`/`name_set` fields),
  * in any order, combinable up to MAGNUS_ROUTE_MAX_CONDITIONS. A route with
  * zero conditions is valid and matches every request -- a deliberate
  * catch-all, e.g. for a route whose only job is to be an explicit
@@ -146,25 +195,80 @@ typedef struct {
  * header_prefix:<name> (case-insensitive prefix match on the header's
  * value -- e.g. `header_prefix:content-type=application/grpc` matches
  * both "application/grpc" and "application/grpc+proto"), cookie:<name>,
- * query:<name>, source_cidr (value must be a.b.c.d/prefix-length).
+ * query:<name>, source_cidr (value must be a.b.c.d/0-32 or an IPv6
+ * prefix such as 2001:db8::/32 -- magnus_route_parse_cidr() below).
  *
  * Returns true on success with `out` fully populated. Returns false on
  * any malformed token, an unrecognized key, a value that overflows the
  * fixed field it would be stored in, more than MAGNUS_ROUTE_MAX_CONDITIONS
  * conditions, a missing/duplicate/invalid action, a duplicate/invalid
  * `cache=`, `cache=on` without `action=proxy`, a duplicate/empty/too-long
- * `root=`, or `root=` without `action=static` -- writing a human-readable
- * reason into `error` (if non-NULL and error_capacity > 0) in every
- * failure case. */
+ * `root=`, `root=` without `action=static`, or a duplicate/syntactically
+ * invalid `name=` (magnus_route_name_valid() above) -- writing a
+ * human-readable reason into `error` (if non-NULL and error_capacity > 0)
+ * in every failure case. A *duplicate* name across two routes is not
+ * visible here and is rejected by magnus_config.c instead. */
 bool magnus_route_parse(const char *value, magnus_route_t *out, char *error,
                         size_t error_capacity);
 
-/* Parses an IPv4 CIDR string (e.g. "192.168.1.0/24") into `network` and
- * `prefix_length`. Returns true on success, false on malformed input (non-IPv4,
- * prefix > 32, missing slash, etc.). Exposed so config loading and trusted-proxy
- * parsing can reuse the same validator. */
-bool magnus_route_parse_cidr(const char *text, struct in_addr *network,
-                             unsigned *prefix_length);
+/* Parses one CIDR string into a family-tagged `magnus_cidr_t`
+ * (src/magnus_ipaddr.h), zero-initializing `*out` first so no field is
+ * ever left to chance. This is the sole validator behind both
+ * `trusted_proxies`/`--trusted-proxies` and route `source_cidr=`.
+ *
+ * Accepted (cycle0031 added the second line; before it, an IPv6 prefix
+ * was rejected outright and `source_cidr` deny rules simply could not
+ * be written for IPv6 clients while `trusted_proxies` could not name an
+ * IPv6 balancer):
+ *
+ *   a.b.c.d/0-32        -- IPv4, `is_ipv6 == false`. Bit for bit the
+ *                          same parse as before: inet_pton(AF_INET) and
+ *                          the same strtoul() prefix grammar, so no
+ *                          existing configuration changes meaning.
+ *   <ipv6>/0-128        -- IPv6, `is_ipv6 == true`. Any spelling
+ *                          inet_pton(AF_INET6) accepts, which is to say
+ *                          the compressed ("2001:db8::/32", "::/0",
+ *                          "::1/128") and fully-expanded forms, in
+ *                          either hex case. Stored as the 16 wire bytes,
+ *                          so "2001:0DB8::" and "2001:db8::" are one
+ *                          range and not two.
+ *   ::ffff:a.b.c.d/N    -- IPv4-mapped (RFC 4291 4.2.2), N >= 96:
+ *                          normalized to the IPv4 range it denotes,
+ *                          a.b.c.d/(N-96). This mirrors
+ *                          magnus_client_ip_from_v6(), which unmaps such
+ *                          a *client* to plain IPv4: without the same
+ *                          normalization here a `::ffff:10.0.0.0/104`
+ *                          entry would parse and then match nothing at
+ *                          all, since no client identity is ever
+ *                          v4-mapped.
+ *
+ * Rejected, as a configuration error the operator sees at startup
+ * ("invalid CIDR" / "'source_cidr' must be ...") rather than a value
+ * that is silently truncated or silently unmatchable -- a
+ * never-matching `action=deny` rule reads as protection and provides
+ * none:
+ *
+ *   - no '/', an empty address half, an address half >= 64 bytes;
+ *   - a prefix that is not a bare canonical decimal integer (`/+8`,
+ *     `/0x8`, `/ 8`, `/-0`, `/00`, `/08`, `/032`, `/8x`, `/`), or is out
+ *     of range for its family (`/33` on IPv4, `/129` on IPv6);
+ *   - anything inet_pton() refuses: a bracketed `[2001:db8::]`, a
+ *     trailing-garbage `2001:db8::zz`, `2001:db8:::1`, `10.0.0.1.5`;
+ *   - a zone index (`fe80::1%eth0`, `fe80::1%25eth0`). A scope is a
+ *     property of a local interface, not of a range a remote client can
+ *     be judged against, and no client identity ever carries one
+ *     (magnus_client_ip_text() never prints one); checked explicitly
+ *     here rather than relying on inet_pton() refusing it;
+ *   - an IPv4-mapped address with a prefix shorter than /96
+ *     (`::ffff:0:0/95`), which would be a range straddling the boundary
+ *     between the mapped space and the rest of IPv6 and so has no
+ *     single-family meaning.
+ *
+ * Which family was written is decided by whether the address half
+ * contains a ':' -- true of every IPv6 spelling and of no IPv4 one --
+ * so an IPv6 typo is diagnosed as a bad IPv6 prefix rather than
+ * silently retried as IPv4. */
+bool magnus_route_parse_cidr(const char *text, magnus_cidr_t *out);
 
 /* True if every one of `route`'s conditions matches `request` (vacuously
  * true if it has none). `client_ip` is the connection's peer address, used
@@ -191,9 +295,29 @@ bool magnus_route_parse_cidr(const char *text, struct in_addr *network,
  * An exact HEADER comparison additionally refuses to match a value that
  * had to be truncated into its 191-byte slot (magnus_http_header_t::
  * value_truncated), so a 191-byte condition cannot be satisfied by the
- * first 191 bytes of a longer value. */
+ * first 191 bytes of a longer value.
+ *
+ * `client_ip` is the request's effective (real-IP-resolved) client
+ * identity, family-tagged (src/magnus_ipaddr.h), and a `source_cidr=`
+ * condition is a family-tagged prefix (magnus_route_parse_cidr()
+ * above). The two are compared within one family and never across:
+ * an IPv6 client matches an IPv6 `source_cidr` exactly as precisely as
+ * an IPv4 client matches an IPv4 one, and matches no IPv4 prefix at all
+ * -- not even `0.0.0.0/0` -- while an IPv4 client matches no IPv6
+ * prefix, `::/0` included (magnus_cidr_contains()).
+ *
+ * Two bugs' worth of history sit behind that sentence. Before cycle2231
+ * an IPv6 client arriving through a trusted L4 balancer was recorded as
+ * the *balancer*, so `source_cidr=10.0.0.0/8; action=allow` on an
+ * internal-only route matched the balancer's own address and admitted
+ * every IPv6 client on the internet. cycle2231 fixed the identity but
+ * left the grammar IPv4-only, so an `action=deny` rule could not be
+ * written for an IPv6 source at all -- fail-closed for allow-lists,
+ * silently inert for deny-lists. cycle0031 closed that second half by
+ * tagging the prefix too; an IPv6 deny rule now fires in the engine and
+ * no longer has to live on the balancer. */
 bool magnus_route_matches(const magnus_route_t *route,
                           const magnus_http_request_t *request,
-                          struct in_addr client_ip);
+                          magnus_client_ip_t client_ip);
 
 #endif

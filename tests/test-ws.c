@@ -144,6 +144,30 @@ main(void)
     assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZA=A", 24));  /* bad pad */
     assert(!magnus_ws_key_valid("0123456789-_abcdefghiQ==", 24));  /* base64url */
     assert(!magnus_ws_key_valid("dGhlIHNhbX sZSBub25jZQ==", 24));  /* inner SP */
+    assert(!magnus_ws_key_valid("dGhlIHNhbX\tsZSBub25jZQ==", 24)); /* inner HTAB */
+    assert(!magnus_ws_key_valid("AAAAAAAAAAAAAAAAAAAAA===", 24));  /* triple pad */
+    assert(!magnus_ws_key_valid("dGhl=HNhbXBsZSBub25jZQ==", 24));  /* mid '=' */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZQ%3D%3D", 28)); /* pct-enc */
+    assert(!magnus_ws_key_valid("\"dGhlIHNhbXBsZSBub25jZQ==\"", 26)); /* quoted */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZQ==, dGhlIHNhbXBsZSBub25jZQ==", 50));
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25\xc3\xa9Q==", 24)); /* non-ASCII */
+    assert(!magnus_ws_key_valid("\x0bdGhlIHNhbXBsZSBub25jZQ==", 25)); /* VT */
+    assert(!magnus_ws_key_valid("dGhlIHNhbXBsZSBub25jZQ==\x0c", 25)); /* FF */
+
+    /* Exhaustive check of all 64 Base64 digits at index 21 (the 22nd char):
+     * only the 4 canonical values with zero trailing 4 bits (A, Q, g, w) may
+     * pass; every other Base64 digit carries non-zero pad bits and must fail. */
+    {
+        static const char b64[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        char key[25] = "dGhlIHNhbXBsZSBub25jZA==";
+        for (size_t i = 0; i < 64; i++) {
+            char c = b64[i];
+            bool expect = (c == 'A' || c == 'Q' || c == 'g' || c == 'w');
+            key[21] = c;
+            assert(magnus_ws_key_valid(key, 24) == expect);
+        }
+    }
 
     /* Sec-WebSocket-Version must be exact "13" (with optional OWS). */
     assert(magnus_ws_version_valid("13", 2));

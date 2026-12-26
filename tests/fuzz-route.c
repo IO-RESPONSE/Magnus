@@ -125,7 +125,7 @@ main(void)
     unsigned long iterations;
     const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
     magnus_route_t routes[7];
-    struct in_addr client_ip = {0};
+    magnus_client_ip_t client_ip = {0};
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)
                                          : 0x2545f491u;

@@ -34,6 +34,23 @@ static const char *const magnus_fuzz_configs[] = {
     "route = host=api.example.com; path_prefix=/v1; action=proxy; cache=on\n"
     "route = cookie:session=abc; query:debug=1; action=deny\n"
     "trusted_proxies = 10.0.0.0/8, 172.16.0.0/12\n",
+    /* Route `name=` (cycle2031 auth follow-up), including the two
+     * rejections the loader itself owns: a duplicate name across routes
+     * and a syntactically invalid one. Mutation turns these into every
+     * nearby shape -- truncated name=, a name= with the value cut at the
+     * field boundary, a third colliding route, names that differ only in
+     * case -- which is exactly the surface the duplicate scan walks. */
+    "port = 8080\nupstream = 10.0.0.1:80\n"
+    "route = path_prefix=/a; action=proxy; name=edge-api.v2\n"
+    "route = path_prefix=/b; action=static; name=b_1\n"
+    "route = path_prefix=/c; action=deny\n",
+    "port = 8080\n"
+    "route = path_prefix=/a; action=static; name=dup\n"
+    "route = path_prefix=/b; action=static; name=dup\n"
+    "route = path_prefix=/c; action=static; name=-bad\n"
+    "route = path_prefix=/d; action=static; name=\n",
+    "port = 8080\nroute = action=static; name="
+    "0123456789012345678901234567890123456789012345678901234567890123\n",
     "port = 8080\nstream_listen = 8443\nstream_upstream = 10.0.1.1:6000:2\n"
     "stream_lb_policy = ip_hash\nstream_proxy_protocol = v2\n"
     "stream_sni_route = *.a.example.com 10.0.2.1:7000:3\n"

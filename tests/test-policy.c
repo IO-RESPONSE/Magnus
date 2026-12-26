@@ -5,17 +5,20 @@
 #include <stdint.h>
 #include <string.h>
 
-static struct in_addr
+static magnus_client_ip_t
 ip(const char *text)
 {
     struct in_addr address;
     assert(inet_pton(AF_INET, text, &address) == 1);
-    return address;
+    return magnus_client_ip_from_v4(address);
 }
+
+/* The IPv6 half of the same key lives in tests/test-ipv6-identity.c
+ * (cycle2231), beside the rest of the IPv6 identity contract. */
 
 int main(void)
 {
-    struct in_addr no_ip = {0};
+    magnus_client_ip_t no_ip = {0};
     magnus_cluster_t cluster;
     magnus_rate_limit_t rate;
     int first;
@@ -147,8 +150,8 @@ int main(void)
      * different endpoints, only to each be internally consistent. */
     {
         magnus_cluster_t ih;
-        struct in_addr client_a = ip("10.0.0.5");
-        struct in_addr client_b = ip("10.0.0.6");
+        magnus_client_ip_t client_a = ip("10.0.0.5");
+        magnus_client_ip_t client_b = ip("10.0.0.6");
         int a1, a2, b1;
         magnus_cluster_init(&ih, 3, 1000, MAGNUS_LB_IP_HASH);
         assert(magnus_cluster_add(&ih, "127.0.0.1", 9201, 1) == 0);
