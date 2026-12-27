@@ -440,6 +440,10 @@ magnus_cell_proto_check_log_batch(const char *buffer, size_t length)
     if (buffer == NULL || length == 0
         || length > MAGNUS_CELL_PROTO_LOG_BATCH_MAX)
         return false;
+    /* cycle1031 RT-109: an unterminated batch splices the next batch
+     * onto its own last record -- see the final-LF block in
+     * magnus_cell_proto.h for the forged line this produced. */
+    if (buffer[length - 1] != '\n') return false;
     while (i < length) {
         unsigned char byte = bytes[i];
         size_t sequence;

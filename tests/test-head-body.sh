@@ -59,6 +59,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 blocking_binary="$project_dir/build/magnus-phase-block"
 plain_binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
@@ -497,7 +498,7 @@ root = $web_root
 access_log = on
 tls_cert = $work/head.crt
 tls_key = $work/head.key
-quic_listen = $quic_udp_port
+$(quic_config "$quic_udp_port")
 upstream = 127.0.0.1:$origin_port
 health_check_interval_seconds = 3600
 route = path_prefix=/cached; action=proxy; cache=on
@@ -549,6 +550,7 @@ grep -qi '^content-length: 27' "$work/h2-hdr"
 # D/h3: quic-handshake-check prints the body length it actually
 # received, which is the assertion that matters here, and x-cache only
 # when the response carried one.
+if http3_enabled; then
 "$h3_client" 127.0.0.1 "$quic_udp_port" /cached/doc >"$work/h3-get"
 grep -qE '^status: 200$' "$work/h3-get"
 grep -qE '^x-cache: HIT$' "$work/h3-get"
@@ -557,6 +559,7 @@ QUIC_METHOD=HEAD "$h3_client" 127.0.0.1 "$quic_udp_port" /cached/doc \
 grep -qE '^status: 200$' "$work/h3-head"
 grep -qE '^content-length: 0$' "$work/h3-head"
 ! grep -qE '^x-cache:' "$work/h3-head"
+fi
 
 stop_magnus
 

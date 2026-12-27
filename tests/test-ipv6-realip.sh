@@ -60,6 +60,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 blocking_binary="$project_dir/build/magnus-phase-block"
 h3_client="$project_dir/build/quic-handshake-check"
 port=${MAGNUS_IPV6_REALIP_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
@@ -67,6 +68,7 @@ port=${MAGNUS_IPV6_REALIP_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 320))
 tls_port=$((port + 321))
 quic_port=$((port + 322))
+set_quic_args "$quic_port"
 
 work=$(mktemp -d)
 web_root="$work/root"
@@ -282,7 +284,7 @@ route_args=(
 plain_pid=$!
 "$blocking_binary" --port "$tls_port" --root "$web_root" \
   --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-  --quic-port "$quic_port" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
+  "${quic_args[@]}" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
 tls_pid=$!
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
   plain_code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
@@ -337,6 +339,7 @@ h3_status() { # <path> <xff>
   QUIC_AUTHORITY=localhost "$h3_client" 127.0.0.1 "$quic_port" "$1" \
     - - - "$2" - | awk '/^status: /{ print $2 }'
 }
+if http3_enabled; then
 got=$(h3_status "$peer/x.txt" 203.0.113.9)
 test "$got" = 403 || { echo "h3 plain xff: expected 403, got $got" >&2; exit 1; }
 # An IPv6 right-most hop means the *forged* 203.0.113.9 to its left is
@@ -348,6 +351,7 @@ test "$got" = 200 \
 got=$(h3_status "$peer/x.txt" '203.0.113.9, [2001:db8::1]:443')
 test "$got" = 200 \
   || { echo "h3 bracketed ipv6 hop: expected 200, got $got" >&2; exit 1; }
+fi
 # ...and the same two on HTTP/1.1, so the rule is protocol-independent.
 expect_h1 "h1 ipv6 right-most hop" none "$peer/x.txt" '203.0.113.9, 2001:db8::1' 200
 expect_h1 "h1 v4-mapped hop"       none "$peer/x.txt" '203.0.113.9, ::ffff:198.51.100.77' 200

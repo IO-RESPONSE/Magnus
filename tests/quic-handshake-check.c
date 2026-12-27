@@ -34,6 +34,7 @@
 #include <openssl/ssl.h>
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -443,17 +444,132 @@ http_req_body_read_cb(nghttp3_conn *conn, int64_t stream_id,
         return 1;
     }
     if (getenv("QUIC_TRAILERS") != NULL && g_override_method == NULL) {
-        static const nghttp3_nv tr[1] = {{
+        /* cycle1831: QUIC_TRAILER_FORWARDED replaces the default marker
+         * trailer with a `forwarded` one -- valid or deliberately
+         * RFC-invalid -- so a test can pin that the request field
+         * section is the ONLY thing HTTP/3 Real-IP resolution reads,
+         * matching HTTP/2's NGHTTP2_HCAT_REQUEST-only handling. */
+        const char *trailer_forwarded = getenv("QUIC_TRAILER_FORWARDED");
+        static char trailer_value[64];
+        nghttp3_nv tr[1] = {{
             .name = (const uint8_t *) "x-trailer",
             .value = (const uint8_t *) "1",
             .namelen = 9, .valuelen = 1
         }};
+        if (trailer_forwarded != NULL) {
+            size_t n = 0;
+            while (n + 1 < sizeof(trailer_value) && trailer_forwarded[n] != 0) {
+                trailer_value[n] = trailer_forwarded[n];
+                n++;
+            }
+            tr[0].name = (const uint8_t *) "forwarded";
+            tr[0].namelen = 9;
+            tr[0].value = (const uint8_t *) trailer_value;
+            tr[0].valuelen = n;
+        }
         *pflags |= NGHTTP3_DATA_FLAG_EOF | NGHTTP3_DATA_FLAG_NO_END_STREAM;
         (void) nghttp3_conn_submit_trailers(conn, stream_id, tr, 1);
         return 0;
     }
     *pflags |= NGHTTP3_DATA_FLAG_EOF;
     return 0;
+}
+
+/* --- cycle1831: Shadow QPACK test shapes ----------------------------
+ *
+ * The HTTP/2 half of the invalid-header contract (RT-72/RT-76) sends
+ * `forwarded` / `x-forwarded-for` values carrying NUL, CR, LF and other
+ * forbidden CTLs. None of those bytes survives an environment variable,
+ * and split `x-forwarded-for` chains need more than the single argv
+ * slot, so the HTTP/3 client grows:
+ *
+ *   QUIC_HDR_ESCAPES=1   interpret \xNN, \t, \r, \n, \0 and \\ in the
+ *                        header values listed below. Opt-in, because an
+ *                        existing caller's literal value may legitimately
+ *                        contain a backslash (a `Forwarded` quoted-string
+ *                        escape, for one) and must keep being sent byte
+ *                        for byte.
+ *   QUIC_XFF_2/QUIC_XFF_3  further `x-forwarded-for` fields after argv[7]'s,
+ *                        in that order, for split-chain wire-order tests.
+ *   QUIC_TRAILER_FORWARDED  send `forwarded: <value>` in the TRAILER field
+ *                        section instead of the default `x-trailer: 1`,
+ *                        to pin that trailers never feed request Real-IP.
+ *   QUIC_ENCODER_DTABLE=<bytes>  let this client's own QPACK encoder use a
+ *                        dynamic table of that capacity (nghttp3's default
+ *                        is 0, i.e. literal/static only), so the server's
+ *                        Shadow QPACK decoder is exercised on
+ *                        encoder-stream insertions and dynamic references.
+ *
+ * cycle0031 RT-93 adds four hand-encoded Shadow QPACK sibling probes
+ * (QUIC_RAW_H3_PROBE=shadow_dyn_ref / shadow_frame_boundary /
+ * shadow_two_streams / shadow_uni_slots), driven by:
+ *
+ *   QUIC_SHADOW_UNI_WIDTH=1|2|4|8  byte width of the peer QPACK encoder
+ *                        stream's own stream-type varint (a width wider
+ *                        than 0x02 needs is a legal RFC 9000 16
+ *                        non-minimal encoding).
+ *   QUIC_SHADOW_LEN_WIDTH=1|2|4|8  same, for the HEADERS frame's length
+ *                        varint.
+ *   QUIC_SHADOW_PAD=<n>  bytes of `x-pad` filler ahead of `forwarded` in
+ *                        the field section, to push the HEADERS payload
+ *                        past the 16384-byte 4-byte-varint boundary and
+ *                        across many QUIC packets.
+ *   QUIC_SHADOW_GREASE=1 prepend a GREASE frame (type 0x21) whose type and
+ *                        length varints are both 8 bytes wide.
+ *   QUIC_SHADOW_DRIP     deliver the first n bytes one per QUIC STREAM
+ *                        frame (a bare value means "all of them" for
+ *                        shadow_dyn_ref's encoder stream).
+ *   QUIC_SHADOW_PATH2    second request stream's target for
+ *                        shadow_two_streams; its forged X-Forwarded-For
+ *                        comes from QUIC_XFF_2.
+ *   QUIC_SHADOW_ORDER=reverse  send that second stream's bytes first.
+ *   QUIC_SHADOW_UNI_STREAMS=<n>  open n client uni streams that each stop
+ *                        one byte into an 8-byte stream-type varint,
+ *                        pinning n entries of the server's 4-slot
+ *                        shadow_uni_pending[] table.
+ *
+ * Values are carried as (pointer, length) pairs rather than NUL-terminated
+ * strings from here on: a field value containing NUL is one of the cases
+ * under test.
+ */
+#define QUIC_HDR_VALUE_MAX 2048
+
+static size_t
+decode_header_value(const char *in, char *out, size_t capacity)
+{
+    size_t length = 0;
+    bool escapes = getenv("QUIC_HDR_ESCAPES") != NULL;
+    for (const char *p = in; *p != '\0' && length + 1 < capacity; p++) {
+        if (!escapes || *p != '\\') {
+            out[length++] = *p;
+            continue;
+        }
+        p++;
+        switch (*p) {
+        case '\0': out[length++] = '\\'; return length;
+        case 't': out[length++] = '\t'; break;
+        case 'r': out[length++] = '\r'; break;
+        case 'n': out[length++] = '\n'; break;
+        case '0': out[length++] = '\0'; break;
+        case '\\': out[length++] = '\\'; break;
+        case 'x': {
+            unsigned value = 0;
+            int digits = 0;
+            while (digits < 2 && isxdigit((unsigned char) p[1])) {
+                char c = *++p;
+                value = (value << 4)
+                    | (unsigned) (c <= '9' ? c - '0'
+                                           : (c | 0x20) - 'a' + 10);
+                digits++;
+            }
+            if (digits == 0) { out[length++] = 'x'; break; }
+            out[length++] = (char) value;
+            break;
+        }
+        default: out[length++] = *p; break;
+        }
+    }
+    return length;
 }
 
 /* roadmap 4l: split out of setup_httpconn() below so a second,
@@ -520,12 +636,24 @@ submit_request(void)
             .valuelen = strlen(g_request_cookie) };
         header_count++;
     }
-    if (g_request_xff != NULL) {
-        headers[header_count] = (nghttp3_nv) {
-            .name = (const uint8_t *) "x-forwarded-for",
-            .value = (const uint8_t *) g_request_xff, .namelen = 15,
-            .valuelen = strlen(g_request_xff) };
-        header_count++;
+    /* cycle1831: argv[7]'s X-Forwarded-For, plus QUIC_XFF_2/QUIC_XFF_3,
+     * all three escape-decoded, so a split chain can be sent in wire
+     * order with an RFC-invalid occurrence anywhere in it. */
+    {
+        static char xff_values[3][QUIC_HDR_VALUE_MAX];
+        const char *xff_sources[3];
+        xff_sources[0] = g_request_xff;
+        xff_sources[1] = getenv("QUIC_XFF_2");
+        xff_sources[2] = getenv("QUIC_XFF_3");
+        for (size_t i = 0; i < 3; i++) {
+            if (xff_sources[i] == NULL) continue;
+            headers[header_count] = (nghttp3_nv) {
+                .name = (const uint8_t *) "x-forwarded-for",
+                .value = (const uint8_t *) xff_values[i], .namelen = 15,
+                .valuelen = decode_header_value(xff_sources[i], xff_values[i],
+                                                sizeof(xff_values[i])) };
+            header_count++;
+        }
     }
     /* RFC 7239 `Forwarded`, alongside (not instead of) the
      * x-forwarded-for argv slot above, so the HTTP/3 side of the
@@ -537,26 +665,33 @@ submit_request(void)
         const char *forwarded2 = getenv("QUIC_FORWARDED_2");
         const char *extra_name = getenv("QUIC_EXTRA_HEADER_NAME");
         const char *extra_val = getenv("QUIC_EXTRA_HEADER_VALUE");
+        /* cycle1831: escape-decoded too -- `forwarded: "\x00"` and
+         * friends are exactly the shapes libnghttp3 1.9.0 drops. */
+        static char forwarded_values[2][QUIC_HDR_VALUE_MAX];
+        static char extra_value[QUIC_HDR_VALUE_MAX];
         if (forwarded != NULL) {
             headers[header_count] = (nghttp3_nv) {
                 .name = (const uint8_t *) "forwarded",
-                .value = (const uint8_t *) forwarded, .namelen = 9,
-                .valuelen = strlen(forwarded) };
+                .value = (const uint8_t *) forwarded_values[0], .namelen = 9,
+                .valuelen = decode_header_value(forwarded, forwarded_values[0],
+                                                sizeof(forwarded_values[0])) };
             header_count++;
         }
         if (forwarded2 != NULL) {
             headers[header_count] = (nghttp3_nv) {
                 .name = (const uint8_t *) "forwarded",
-                .value = (const uint8_t *) forwarded2, .namelen = 9,
-                .valuelen = strlen(forwarded2) };
+                .value = (const uint8_t *) forwarded_values[1], .namelen = 9,
+                .valuelen = decode_header_value(forwarded2, forwarded_values[1],
+                                                sizeof(forwarded_values[1])) };
             header_count++;
         }
         if (extra_name != NULL && extra_val != NULL) {
             headers[header_count] = (nghttp3_nv) {
                 .name = (const uint8_t *) extra_name,
-                .value = (const uint8_t *) extra_val,
+                .value = (const uint8_t *) extra_value,
                 .namelen = strlen(extra_name),
-                .valuelen = strlen(extra_val) };
+                .valuelen = decode_header_value(extra_val, extra_value,
+                                                sizeof(extra_value)) };
             header_count++;
         }
     }
@@ -691,6 +826,16 @@ setup_httpconn(void)
      * "optional due to backward compatibility" per nghttp3's own docs. */
 
     nghttp3_settings_default(&settings);
+    /* cycle1831: nghttp3's encoder leaves the QPACK dynamic table unused
+     * unless this is non-zero, so without it no test could ever reach
+     * the server's encoder-stream mirroring or a dynamic field-line
+     * reference at all. */
+    {
+        const char *dtable = getenv("QUIC_ENCODER_DTABLE");
+        if (dtable != NULL && dtable[0] != '\0')
+            settings.qpack_encoder_max_dtable_capacity
+                = (size_t) strtoul(dtable, NULL, 10);
+    }
 
     if (nghttp3_conn_client_new(&g_httpconn, &callbacks, &settings, NULL,
                                 NULL) != 0) {
@@ -818,9 +963,16 @@ raw_stream0_or_draining(void)
     return g_draining || g_raw_stream0_fin;
 }
 
+/* cycle0031 RT-93: same as send_raw_stream_frame() below, but reports how
+ * many payload bytes actually made it out. ngtcp2's initial congestion
+ * window is ~14 KiB, so a field section larger than that stops producing
+ * packets part-way through and the caller has to pump ACKs back in and
+ * resume -- silently sending less than asked is exactly how a >16 KiB
+ * HEADERS frame would have looked like a server bug instead of a client
+ * one. */
 static int
-send_raw_stream_frame(int fd, int64_t sid, const uint8_t *data, size_t len,
-                      bool fin)
+send_raw_stream_frame_n(int fd, int64_t sid, const uint8_t *data, size_t len,
+                        bool fin, size_t *out_sent)
 {
     uint8_t buffer[1500];
     size_t sent = 0;
@@ -841,6 +993,188 @@ send_raw_stream_frame(int fd, int64_t sid, const uint8_t *data, size_t len,
         if (len == 0 || sent >= len) break;
         if (written == 0) break;
     }
+    if (out_sent != NULL) *out_sent = sent;
+    return 0;
+}
+
+static int
+send_raw_stream_frame(int fd, int64_t sid, const uint8_t *data, size_t len,
+                      bool fin)
+{
+    return send_raw_stream_frame_n(fd, sid, data, len, fin, NULL);
+}
+
+/* ---- cycle0031 RT-93: Shadow QPACK sibling-probe encoders -------------
+ *
+ * The 2.50.0 server grew a second, "shadow" QPACK decoder for HTTP/3
+ * (magnus_quic_shadow_observe() in src/magnus_quic.c) because libnghttp3
+ * 1.9.0 has no invalid-header callback. QPACK decoding itself is done by
+ * the same library on both sides, so the only places the two decoders can
+ * diverge are the server's OWN additions around it:
+ *
+ *   1. its RFC 9114 7.1 frame scanner (QUIC varint widths, payload_left
+ *      tracking across STREAM-frame boundaries, GREASE skipping),
+ *   2. its mirroring of the peer's QPACK ENCODER stream (the stream-type
+ *      varint, and the dynamic-table insertions behind it), and
+ *   3. its per-stream bookkeeping (one verdict per request stream).
+ *
+ * These three encoders exist to drive exactly those, which is why they
+ * hand-build QPACK rather than going through client-side nghttp3:
+ * nghttp3's encoder emits only minimal varints, never references the
+ * dynamic table before the server has acknowledged the insert, and never
+ * splits a stream-type varint. */
+
+/* RFC 9204 4.1.1 prefix integer. `pattern` carries the instruction bits
+ * above the `prefix_bits`-wide field. */
+static size_t
+qpack_put_int(uint8_t *out, uint8_t pattern, unsigned prefix_bits,
+              uint64_t value)
+{
+    uint64_t limit = ((uint64_t) 1u << prefix_bits) - 1;
+    size_t n = 0;
+    if (value < limit) {
+        out[n++] = (uint8_t) (pattern | value);
+        return n;
+    }
+    out[n++] = (uint8_t) (pattern | limit);
+    value -= limit;
+    while (value >= 128) {
+        out[n++] = (uint8_t) ((value & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out[n++] = (uint8_t) value;
+    return n;
+}
+
+/* RFC 9000 16 QUIC varint written in exactly `width` bytes (1/2/4/8). A
+ * width wider than the value needs is a legal NON-MINIMAL encoding, used
+ * on purpose below: the server's frame scanner derives its read length
+ * from the same two prefix bits libnghttp3 does, so the two must agree on
+ * all four widths or the shadow silently desynchronises. */
+static size_t
+quic_put_varint(uint8_t *out, uint64_t value, size_t width)
+{
+    static const uint8_t prefix[9] = {
+        0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0xc0
+    };
+    for (size_t i = 0; i < width; i++)
+        out[i] = (uint8_t) (value >> (8 * (width - 1 - i)));
+    out[0] = (uint8_t) (out[0] | prefix[width]);
+    return width;
+}
+
+/* One hand-encoded HTTP/3 request field section. Every field uses a
+ * static name reference (so no field NAME ever appears on the wire as
+ * text -- the reason a raw byte scan could not stand in for QPACK
+ * decoding) except the `x-pad` filler, which needs none.
+ *
+ * With `dyn_forwarded`, `forwarded` is an INDEXED DYNAMIC field line
+ * instead: Required Insert Count 1 (encoded (1 mod 2*MaxEntries) + 1 = 2
+ * for MaxEntries = 4096/32 = 128), Delta Base 0, relative index 0 -- i.e.
+ * the single entry shadow_build_encoder_stream() inserted. It decodes
+ * only if the server mirrored the peer's encoder stream into its shadow
+ * decoder, which is the whole point.
+ *
+ * Returns the section length, or 0 if `cap` is too small. */
+static size_t
+shadow_build_section(uint8_t *out, size_t cap, const char *path,
+                     bool dyn_forwarded, const char *forwarded,
+                     size_t forwarded_len, const char *xff, size_t pad_len)
+{
+    size_t n = 0;
+    size_t path_len = strlen(path);
+    size_t xff_len = xff != NULL ? strlen(xff) : 0;
+
+    if (cap < 64 + path_len + forwarded_len + xff_len + pad_len) return 0;
+    out[n++] = dyn_forwarded ? 0x02 : 0x00; /* Required Insert Count */
+    out[n++] = 0x00;                        /* Delta Base (sign 0) */
+    n += qpack_put_int(out + n, 0xc0, 6, 17); /* indexed static: GET */
+    n += qpack_put_int(out + n, 0xc0, 6, 23); /* indexed static: https */
+    n += qpack_put_int(out + n, 0x50, 4, 0);  /* literal name 0: :authority */
+    n += qpack_put_int(out + n, 0x00, 7, 9);
+    memcpy(out + n, "localhost", 9);
+    n += 9;
+    n += qpack_put_int(out + n, 0x50, 4, 1);  /* literal name 1: :path */
+    n += qpack_put_int(out + n, 0x00, 7, path_len);
+    memcpy(out + n, path, path_len);
+    n += path_len;
+    if (pad_len > 0) {
+        /* RFC 9204 4.5.6 literal field line with a LITERAL name: 001NH +
+         * 3-bit name length. Placed BEFORE `forwarded` on purpose, so the
+         * scanner has to carry payload_left across many STREAM frames
+         * before the field that actually matters shows up. */
+        n += qpack_put_int(out + n, 0x20, 3, 5);
+        memcpy(out + n, "x-pad", 5);
+        n += 5;
+        n += qpack_put_int(out + n, 0x00, 7, pad_len);
+        memset(out + n, 'a', pad_len);
+        n += pad_len;
+    }
+    if (dyn_forwarded) {
+        n += qpack_put_int(out + n, 0x80, 6, 0); /* indexed dynamic, rel 0 */
+    } else if (forwarded != NULL) {
+        n += qpack_put_int(out + n, 0x50, 4, 88); /* literal name 88 */
+        n += qpack_put_int(out + n, 0x00, 7, forwarded_len);
+        memcpy(out + n, forwarded, forwarded_len);
+        n += forwarded_len;
+    }
+    if (xff != NULL) {
+        n += qpack_put_int(out + n, 0x50, 4, 96); /* literal name 96 */
+        n += qpack_put_int(out + n, 0x00, 7, xff_len);
+        memcpy(out + n, xff, xff_len);
+        n += xff_len;
+    }
+    return n;
+}
+
+/* Wraps `section` in an RFC 9114 7.2.2 HEADERS frame whose type and
+ * length varints are written in the requested widths. */
+static size_t
+shadow_wrap_headers(uint8_t *out, const uint8_t *section, size_t section_len,
+                    size_t type_width, size_t len_width)
+{
+    size_t n = 0;
+    n += quic_put_varint(out + n, 0x01, type_width);
+    n += quic_put_varint(out + n, section_len, len_width);
+    memcpy(out + n, section, section_len);
+    return n + section_len;
+}
+
+/* The peer's QPACK encoder stream (RFC 9204 4.3): the stream-type varint
+ * (width chosen by the caller), "Set Dynamic Table Capacity" to the 4096
+ * the server's SETTINGS advertises, then one "Insert With Name Reference"
+ * against static index 88 (`forwarded`) carrying `value`. */
+static size_t
+shadow_build_encoder_stream(uint8_t *out, size_t type_width,
+                            const char *value, size_t value_len)
+{
+    size_t n = 0;
+    n += quic_put_varint(out + n, 0x02, type_width);
+    n += qpack_put_int(out + n, 0x20, 5, 4096); /* Set Capacity 4096 */
+    n += qpack_put_int(out + n, 0xc0, 6, 88);   /* Insert, static name 88 */
+    n += qpack_put_int(out + n, 0x00, 7, value_len);
+    memcpy(out + n, value, value_len);
+    return n + value_len;
+}
+
+/* Sends `len` bytes of `data` on `sid`, one byte per QUIC STREAM frame
+ * for the first `drip` of them and in bulk for the rest -- a whole 17 KiB
+ * field section one byte at a time is minutes of handshake-free packet
+ * churn, while the first few dozen bytes are where every frame-header
+ * varint boundary actually lives. */
+static int
+shadow_send_dripped(int fd, int64_t sid, const uint8_t *data, size_t len,
+                    size_t drip, bool fin)
+{
+    size_t i;
+    if (drip > len) drip = len;
+    for (i = 0; i < drip; i++) {
+        bool last = (i + 1 == len);
+        if (send_raw_stream_frame(fd, sid, data + i, 1, fin && last) != 0)
+            return -1;
+    }
+    if (i < len)
+        return send_raw_stream_frame(fd, sid, data + i, len - i, fin);
     return 0;
 }
 
@@ -1686,6 +2020,348 @@ main(int argc, char **argv)
                 || send_raw_stream_frame(fd, bidi_sid, set_frame,
                                          sizeof(set_frame), true) != 0)
                 return 1;
+        } else if (strcmp(g_raw_h3_probe, "shadow_byte_split") == 0) {
+            /* cycle1831: the sharpest test of the server's Shadow QPACK
+             * frame scanner. A hand-encoded request field section -- with
+             * `forwarded` taken from QUIC_FORWARDED and `x-forwarded-for`
+             * from argv[7], both as "Literal Field Line With Name
+             * Reference" against RFC 9204 Appendix A static indices 88 and
+             * 96 -- is sent ONE BYTE PER QUIC STREAM FRAME, and the
+             * HEADERS frame length deliberately uses a 2-byte varint. So
+             * the frame type varint, the frame length varint and the QPACK
+             * payload each arrive straddling STREAM-frame boundaries, which
+             * is what the server's incremental scanner has to survive. The
+             * oracle is the server's own access log (`client_ip=`) and
+             * /metrics, not a decoded status: this path bypasses client
+             * nghttp3 entirely and cannot read the response headers.
+             *
+             * Note the names never appear on the wire as text (each is two
+             * bytes of index), which is exactly why a raw byte scan could
+             * not have substituted for QPACK decoding here.
+             *
+             * Beware: an nghttp3 QPACK *token* is not a static table
+             * index. NGHTTP3_QPACK_TOKEN_FORWARDED is 73 and
+             * NGHTTP3_QPACK_TOKEN_X_FORWARDED_FOR is 95, but the static
+             * table entries for those two names are 88 and 96 (verified by
+             * decoding every index 0..98 through
+             * nghttp3_qpack_decoder_read_request()); `:path` is token 8 at
+             * index 1, which is the clearest case of the two numbering
+             * schemes not lining up. The server matches on the token
+             * (nghttp3_qpack_nv::token); only this hand encoder needs the
+             * index. */
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            uint8_t section[512];
+            uint8_t frame[3 + sizeof(section)];
+            size_t n = 0;
+            size_t total;
+            const char *path = g_request_path != NULL ? g_request_path
+                                                      : "/hello.txt";
+            const char *forwarded = getenv("QUIC_FORWARDED");
+            static char forwarded_value[QUIC_HDR_VALUE_MAX];
+            size_t forwarded_len = 0;
+            size_t path_len = strlen(path);
+
+            if (path_len > 120) return 2;
+            section[n++] = 0x00; /* Required Insert Count = 0 */
+            section[n++] = 0x00; /* Delta Base = 0 */
+            section[n++] = 0xd1; /* indexed static 17: :method: GET */
+            section[n++] = 0xd7; /* indexed static 23: :scheme: https */
+            section[n++] = 0x50; /* literal w/ static name 0: :authority */
+            section[n++] = 0x09;
+            memcpy(section + n, "localhost", 9);
+            n += 9;
+            section[n++] = 0x51; /* literal w/ static name 1: :path */
+            section[n++] = (uint8_t) path_len;
+            memcpy(section + n, path, path_len);
+            n += path_len;
+            if (forwarded != NULL) {
+                forwarded_len = decode_header_value(forwarded, forwarded_value,
+                                                    sizeof(forwarded_value));
+                if (forwarded_len > 120) return 2;
+                section[n++] = 0x5f; /* literal, static name, index >= 15 */
+                section[n++] = 88 - 15; /* -> static index 88: forwarded */
+                section[n++] = (uint8_t) forwarded_len;
+                memcpy(section + n, forwarded_value, forwarded_len);
+                n += forwarded_len;
+            }
+            if (g_request_xff != NULL) {
+                size_t xff_len = strlen(g_request_xff);
+                if (xff_len > 120) return 2;
+                section[n++] = 0x5f;
+                section[n++] = 96 - 15; /* -> static index 96: x-forwarded-for */
+                section[n++] = (uint8_t) xff_len;
+                memcpy(section + n, g_request_xff, xff_len);
+                n += xff_len;
+            }
+            frame[0] = 0x01; /* HEADERS */
+            /* 2-byte QUIC varint for the length, on purpose. */
+            frame[1] = (uint8_t) (0x40 | ((n >> 8) & 0x3f));
+            frame[2] = (uint8_t) (n & 0xff);
+            memcpy(frame + 3, section, n);
+            total = n + 3;
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0)
+                return 1;
+            for (size_t i = 0; i < total; i++) {
+                if (send_raw_stream_frame(fd, bidi_sid, frame + i, 1,
+                                          i + 1 == total) != 0)
+                    return 1;
+            }
+            expect_alive = true;
+        } else if (strcmp(g_raw_h3_probe, "shadow_dyn_ref") == 0) {
+            /* cycle0031 RT-93 (a): `forwarded` reaches the server ONLY as a
+             * QPACK dynamic-table reference. The entry is inserted over the
+             * peer's own encoder stream, whose stream-type varint width is
+             * QUIC_SHADOW_UNI_WIDTH (1/2/4/8 -- a non-minimal width is legal
+             * per RFC 9000 16) and which is optionally delivered one byte per
+             * STREAM frame (QUIC_SHADOW_DRIP), so the server's
+             * shadow_uni_pending[] stitching is exercised too.
+             *
+             * The discriminating case is the POSITIVE one: if the server
+             * failed to mirror the encoder stream, its shadow decoder would
+             * latch `shadow_failed` and attribute even a VALID `forwarded`
+             * to the raw QUIC peer. */
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static uint8_t enc[512];
+            static uint8_t section[1024];
+            static uint8_t frame[1024 + 16];
+            static char fwd_value[QUIC_HDR_VALUE_MAX];
+            const char *fwd = getenv("QUIC_FORWARDED");
+            const char *width_env = getenv("QUIC_SHADOW_UNI_WIDTH");
+            size_t uni_width = width_env != NULL
+                ? (size_t) strtoul(width_env, NULL, 10) : 1;
+            size_t drip = getenv("QUIC_SHADOW_DRIP") != NULL ? sizeof(enc) : 0;
+            size_t fwd_len, enc_len, section_len, frame_len;
+            const char *req_path = g_request_path != NULL ? g_request_path
+                                                      : "/hello.txt";
+
+            if (fwd == NULL) return 2;
+            if (uni_width != 1 && uni_width != 2 && uni_width != 4
+                && uni_width != 8)
+                return 2;
+            fwd_len = decode_header_value(fwd, fwd_value, sizeof(fwd_value));
+            if (fwd_len > 200 || strlen(req_path) > 120) return 2;
+            enc_len = shadow_build_encoder_stream(enc, uni_width, fwd_value,
+                                                  fwd_len);
+            section_len = shadow_build_section(section, sizeof(section), req_path,
+                                               true, NULL, 0, g_request_xff, 0);
+            if (section_len == 0) return 2;
+            frame_len = shadow_wrap_headers(frame, section, section_len, 1, 2);
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                || shadow_send_dripped(fd, uni2_sid, enc, enc_len, drip,
+                                       false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || send_raw_stream_frame(fd, bidi_sid, frame, frame_len,
+                                         true) != 0)
+                return 1;
+            expect_alive = true;
+        } else if (strcmp(g_raw_h3_probe, "shadow_frame_boundary") == 0) {
+            /* cycle0031 RT-93 (b): frame-scanner boundaries. A GREASE frame
+             * whose type AND length varints both use the widest legal
+             * (8-byte, non-minimal) encoding sits ahead of the HEADERS
+             * frame, whose own length varint width is QUIC_SHADOW_LEN_WIDTH
+             * and whose field section carries QUIC_SHADOW_PAD filler bytes
+             * -- so a 4-byte length varint (payload >= 16384) and a field
+             * section spanning a dozen-plus QUIC packets are both reachable.
+             * The first QUIC_SHADOW_DRIP bytes go one per STREAM frame, which
+             * is where every varint boundary lives. */
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static uint8_t section[40960];
+            static uint8_t frame[40960 + 64];
+            static char fwd_value[QUIC_HDR_VALUE_MAX];
+            const char *fwd = getenv("QUIC_FORWARDED");
+            const char *pad_env = getenv("QUIC_SHADOW_PAD");
+            const char *lw_env = getenv("QUIC_SHADOW_LEN_WIDTH");
+            const char *drip_env = getenv("QUIC_SHADOW_DRIP");
+            size_t pad_len = pad_env != NULL
+                ? (size_t) strtoul(pad_env, NULL, 10) : 0;
+            size_t len_width = lw_env != NULL
+                ? (size_t) strtoul(lw_env, NULL, 10) : 2;
+            size_t drip = drip_env != NULL
+                ? (size_t) strtoul(drip_env, NULL, 10) : 0;
+            size_t fwd_len = 0, section_len, frame_len = 0;
+            const char *req_path = g_request_path != NULL ? g_request_path
+                                                      : "/hello.txt";
+
+            if (len_width != 1 && len_width != 2 && len_width != 4
+                && len_width != 8)
+                return 2;
+            if (pad_len > sizeof(section) - 512 || strlen(req_path) > 120)
+                return 2;
+            if (fwd != NULL) {
+                fwd_len = decode_header_value(fwd, fwd_value,
+                                              sizeof(fwd_value));
+                if (fwd_len > 200) return 2;
+            }
+            section_len = shadow_build_section(section, sizeof(section), req_path,
+                                               false,
+                                               fwd != NULL ? fwd_value : NULL,
+                                               fwd_len, g_request_xff,
+                                               pad_len);
+            if (section_len == 0) return 2;
+            if (getenv("QUIC_SHADOW_GREASE") != NULL) {
+                /* GREASE type 0x21 and a 2-byte payload, both varints at
+                 * 8-byte width: 0x21 is reserved-for-GREASE per RFC 9114
+                 * 7.2.8 and its payload must be skipped, not decoded. */
+                frame_len += quic_put_varint(frame + frame_len, 0x21, 8);
+                frame_len += quic_put_varint(frame + frame_len, 2, 8);
+                frame[frame_len++] = 0xaa;
+                frame[frame_len++] = 0xbb;
+            }
+            frame_len += shadow_wrap_headers(frame + frame_len, section,
+                                             section_len, 1, len_width);
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0)
+                return 1;
+            {
+                /* The first `drip` bytes one per STREAM frame (that is where
+                 * the frame-header varints live), then the rest in bulk --
+                 * resuming after each congestion-window stall, since a field
+                 * section past ~14 KiB cannot be written in one burst. FIN
+                 * goes out on its own zero-length write once every byte of
+                 * the frame has been accepted. */
+                size_t off = 0;
+                if (drip > 0) {
+                    size_t head = drip < frame_len ? drip : frame_len;
+                    if (shadow_send_dripped(fd, bidi_sid, frame, head, head,
+                                            false) != 0)
+                        return 1;
+                    off = head;
+                }
+                while (off < frame_len && !g_draining) {
+                    size_t sent = 0;
+                    if (send_raw_stream_frame_n(fd, bidi_sid, frame + off,
+                                                frame_len - off, false,
+                                                &sent) != 0)
+                        return 1;
+                    off += sent;
+                    if (off < frame_len
+                        && run_event_loop(fd, &path,
+                                          now_ns() + 100 * NGTCP2_MILLISECONDS,
+                                          draining_done) != 0)
+                        return 1;
+                }
+                if (!g_draining
+                    && send_raw_stream_frame(fd, bidi_sid, frame, 0, true) != 0)
+                    return 1;
+            }
+            expect_alive = true;
+        } else if (strcmp(g_raw_h3_probe, "shadow_two_streams") == 0) {
+            /* cycle0031 RT-93 (c): two request streams on ONE connection.
+             * Stream 0 carries an RFC-invalid `forwarded` next to a forged
+             * X-Forwarded-For; stream 4 carries only the forged
+             * X-Forwarded-For (QUIC_XFF_2) on a different path
+             * (QUIC_SHADOW_PATH2). The shadow decoder keys its verdict on
+             * the stream, so stream 4 must still adopt its hop -- a
+             * per-connection latch, or a node looked up by anything other
+             * than the stream id, would misattribute it. With
+             * QUIC_SHADOW_ORDER=reverse the clean stream's bytes go first,
+             * so neither ordering can hide a leak. */
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static uint8_t sec_a[1024], sec_b[1024];
+            static uint8_t frame_a[1024 + 16], frame_b[1024 + 16];
+            static char fwd_value[QUIC_HDR_VALUE_MAX];
+            const char *fwd = getenv("QUIC_FORWARDED");
+            const char *path2 = getenv("QUIC_SHADOW_PATH2");
+            const char *xff2 = getenv("QUIC_XFF_2");
+            const char *order = getenv("QUIC_SHADOW_ORDER");
+            bool reverse = order != NULL && strcmp(order, "reverse") == 0;
+            int64_t bidi_b = -1;
+            size_t fwd_len = 0, len_a, len_b, frame_a_len, frame_b_len;
+            const char *req_path = g_request_path != NULL ? g_request_path
+                                                      : "/hello.txt";
+
+            if (path2 == NULL) return 2;
+            if (strlen(req_path) > 120 || strlen(path2) > 120) return 2;
+            if (fwd != NULL) {
+                fwd_len = decode_header_value(fwd, fwd_value,
+                                              sizeof(fwd_value));
+                if (fwd_len > 200) return 2;
+            }
+            len_a = shadow_build_section(sec_a, sizeof(sec_a), req_path, false,
+                                         fwd != NULL ? fwd_value : NULL,
+                                         fwd_len, g_request_xff, 0);
+            len_b = shadow_build_section(sec_b, sizeof(sec_b), path2, false,
+                                         NULL, 0, xff2, 0);
+            if (len_a == 0 || len_b == 0) return 2;
+            frame_a_len = shadow_wrap_headers(frame_a, sec_a, len_a, 1, 2);
+            frame_b_len = shadow_wrap_headers(frame_b, sec_b, len_b, 1, 2);
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || ngtcp2_conn_open_bidi_stream(g_conn, &bidi_b, NULL) != 0)
+                return 1;
+            if (reverse) {
+                if (send_raw_stream_frame(fd, bidi_b, frame_b, frame_b_len,
+                                          true) != 0
+                    || send_raw_stream_frame(fd, bidi_sid, frame_a,
+                                             frame_a_len, true) != 0)
+                    return 1;
+            } else if (send_raw_stream_frame(fd, bidi_sid, frame_a,
+                                             frame_a_len, true) != 0
+                       || send_raw_stream_frame(fd, bidi_b, frame_b,
+                                                frame_b_len, true) != 0) {
+                return 1;
+            }
+            expect_alive = true;
+        } else if (strcmp(g_raw_h3_probe, "shadow_uni_slots") == 0) {
+            /* cycle0031 RT-93 (d): QUIC_SHADOW_UNI_STREAMS client-initiated
+             * unidirectional streams each deliver ONE byte of an 8-byte
+             * stream-type varint and then stop, pinning a slot in the
+             * server's 4-entry shadow_uni_pending[] table apiece. Then a
+             * normal request with a VALID `forwarded` follows. Within the
+             * table the hop must still resolve; past it the server is
+             * expected to latch shadow_failed and fall back to the raw QUIC
+             * peer -- a bounded, fail-closed degradation of Real-IP on that
+             * one connection, and never the other way round. */
+            static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
+            static const uint8_t varint8_head = 0xc0;
+            static uint8_t section[1024];
+            static uint8_t frame[1024 + 16];
+            static char fwd_value[QUIC_HDR_VALUE_MAX];
+            const char *fwd = getenv("QUIC_FORWARDED");
+            const char *count_env = getenv("QUIC_SHADOW_UNI_STREAMS");
+            unsigned long want = count_env != NULL
+                ? strtoul(count_env, NULL, 10) : 0;
+            size_t fwd_len = 0, section_len, frame_len;
+            const char *req_path = g_request_path != NULL ? g_request_path
+                                                      : "/hello.txt";
+
+            if (want > 8 || strlen(req_path) > 120) return 2;
+            if (fwd != NULL) {
+                fwd_len = decode_header_value(fwd, fwd_value,
+                                              sizeof(fwd_value));
+                if (fwd_len > 200) return 2;
+            }
+            if (ngtcp2_conn_open_uni_stream(g_conn, &ctrl_sid, NULL) != 0
+                || send_raw_stream_frame(fd, ctrl_sid, ctrl_ok,
+                                         sizeof(ctrl_ok), false) != 0)
+                return 1;
+            for (unsigned long i = 0; i < want; i++) {
+                if (ngtcp2_conn_open_uni_stream(g_conn, &uni2_sid, NULL) != 0
+                    || send_raw_stream_frame(fd, uni2_sid, &varint8_head, 1,
+                                             false) != 0)
+                    return 1;
+            }
+            section_len = shadow_build_section(section, sizeof(section), req_path,
+                                               false,
+                                               fwd != NULL ? fwd_value : NULL,
+                                               fwd_len, g_request_xff, 0);
+            if (section_len == 0) return 2;
+            frame_len = shadow_wrap_headers(frame, section, section_len, 1, 2);
+            if (ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0
+                || send_raw_stream_frame(fd, bidi_sid, frame, frame_len,
+                                         true) != 0)
+                return 1;
+            expect_alive = true;
         } else if (strcmp(g_raw_h3_probe, "data_on_control_stream") == 0) {
             static const uint8_t ctrl_data[] = {
                 0x00, 0x04, 0x00, 0x00, 0x01, 'x'

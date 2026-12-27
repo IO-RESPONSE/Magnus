@@ -107,32 +107,44 @@ HTTP/2·HTTP/3의 `RESPONSE`·`LOG`(`magnus_h2_submit_response()`,
   2.45.0(`cycle0231`)부터 신뢰 프록시(`trusted_proxies`) 뒤에서 온 요청에
   **`Forwarded` 헤더가 존재하기만 하면(`forwarded_seen`)** — 파싱 성공·홉 산출
   여부와 무관하게, 빈 값·공백(OWS) 전용 값, `for=` 없는 `proto=`/`host=`/`by=`,
-  IPv6 `for=`, `_hidden`/`unknown`, `forwarded_invalid`, 그리고 HTTP/2의
-  `magnus_h2_on_invalid_header()`가 래치한 RFC 9113 무효 `forwarded`까지 모두
+  따옴표 없는 맨 IPv6(`for=2001:db8::1`), 존 인덱스 IPv6(`fe80::1%eth0`/
+  `%25eth0`), `_hidden`/`unknown`, `forwarded_invalid`, 그리고 HTTP/2의
+  `magnus_h2_on_invalid_header()` 및 HTTP/3 Shadow QPACK이 감지한 무효 `forwarded`까지 모두
   포함하여 — **`X-Forwarded-For`를 클라이언트 식별에 전혀 읽지 않는다
-  (fail-closed, 폴백 없음)**. `Forwarded`에서 유효한 IPv4 `for=` 홉을 얻지
-  못하면 아무 주소도 해석하지 않고 연결의 기준 피어 주소(`base_client_address`,
-  직접 TCP/QUIC peer 또는 신뢰 L4 밸런서의 검증된 PROXY protocol 출처)가
-  그대로 유지된다. `X-Forwarded-For`는 요청에 `Forwarded` 필드가 **전혀 없을
-  때만** 참조한다.
-  - 2.46.0(`cycle0431`)부터 신뢰 피어의 `Forwarded`가 홉을 산출하지 못해
+  (fail-closed, 폴백 없음)**. `Forwarded`에서 유효한 `for=` 홉(**IPv4 또는
+  2.47.0부터 IPv6**; `::ffff:a.b.c.d`는 IPv4로 정규화)을 얻지 못하면 아무
+  주소도 해석하지 않고 연결의 기준 피어 주소(`base_client_address`, 직접
+  TCP/QUIC peer 또는 신뢰 L4 밸런서의 검증된 PROXY protocol 출처)가 그대로
+  유지된다. `X-Forwarded-For`는 요청에 `Forwarded` 필드가 **전혀 없을 때만**
+  참조한다.
+  - 2.46.0(`cycle0431`)부터 신뢰 피어의 `Forwarded`가 유효한 홉을 산출하지 못해
     `base_client_address`가 유지된 요청은 `/metrics`의
     `magnus_forwarded_unresolved_total` 카운터(요청당 1회, HTTP/2 재진입
     래치)와 액세스 로그의 후행 `forwarded_unresolved=1` 필드(`client_ip=`
     뒤에 추가, 억제된 `X-Forwarded-For` 값은 기록하지 않음)로 관측할 수 있다.
-    비신뢰 피어나 `Forwarded`가 없는 요청(`X-Forwarded-For` 해석 실패 포함)은
-    집계하지 않는다.
+    비신뢰 피어나 `forwarded_seen`이 거짓인 요청(`X-Forwarded-For` 해석 실패 포함)은
+    집계하지 않는다. 2.47.0(`cycle0631`)부터는 잘 형성된 IPv6 `for=` 홉이
+    유효 클라이언트로 채택되므로 카운터와 `forwarded_unresolved=1`의 모집단에서
+    빠진다. 존 인덱스·`for=` 누락·`_hidden`/`unknown`·형식 오류·빈 필드·
+    H2 및 H3 무효 `Forwarded` 등은 여전히 집계 대상이다. 또한
+    2.47.0(`RT-76`)부터 HTTP/2(`magnus_h2_dispatch()`)는
+    `nghttp2_session_mem_recv2()` 실행 중(`h2_in_mem_recv == true`)에는
+    `NULL` 래치를 넘겨 카운터를 올리지 않고 스트림이 실제 커밋될 때만 관측해
+    동일 패킷 내 `RST_STREAM`/`GOAWAY`/`PROTOCOL_ERROR`/미종료 EOF 취소
+    스트림의 팬텀 카운터 증가를 차단한다.
   - 2.46.0의 무효 헤더 경계: HTTP/2(h2/h2c)는 요청 `HEADERS` 프레임의
     `magnus_h2_on_invalid_header()` 콜백으로 앞/뒤 SP·HTAB, OWS 전용, 금지된
     제어 바이트(VT/FF/DEL 등)가 포함된 RFC 9113 무효 `forwarded`를
     `forwarded_seen`/`forwarded_invalid`로 래치하고, 무효 `x-forwarded-for`는
     빈 요소(`""`)를 추가해(`headers_overflow` 포함) 분할 체인의 우측-좌측
-    역추적을 중단시켜 fail-closed를 유지한다. 반면 HTTP/3의 `libnghttp3`
-    1.9.0에는 무효 헤더 콜백이 없어 앞/뒤 OWS나 제어 바이트가 든 일반 헤더
-    필드는 `magnus_quic_http_recv_header()` 호출 전에
-    `NGHTTP3_ERR_REMOVE_HTTP_HEADER`로 폐기된다(비어 있는 `valuelen == 0`
-    또는 RFC 준수 `forwarded`는 정상 전달되어 `X-Forwarded-For`를 억제하며,
-    대문자 헤더명과 미지 의사 헤더는 `libnghttp3`가 거부한다).
+    역추적을 중단시켜 fail-closed를 유지한다.
+  - 2.50.0부터는 HTTP/3 연결별 Shadow QPACK 디코더가 각 요청의 첫 HEADERS를 관찰한다.
+    `magnus_quic_shadow_apply()`는 주소 해석 전에 무효 `forwarded`를
+    `forwarded_seen`·`forwarded_invalid`로 표시하고 무효 XFF를 원래 위치의
+    빈 요소로 복원한다. 재구성 한도 초과는 `headers_overflow`로 처리한다.
+    `shadow_failed`가 설정되면 해당 연결에서 이후 디스패치되는 요청은 실제
+    필드가 없어도 무효 `Forwarded`로 처리되어 XFF 폴백이 막힌다. 신뢰 피어의
+    요청이 주소 해석에 도달하면 이 경우도 `forwarded_unresolved`에 포함된다.
   - 해석되지 않거나 기준 피어가 `trusted_proxies`에 속하지 않은 경우, 그리고
     HTTP/1.1 `admin_only`, HTTP/1.1·HTTP/2 `gate_only`, HTTP/1.1 파싱 단계
     431 및 HTTP/2·HTTP/3 `headers_overflow`(AUTH 도달 전 431 조기 거부)에서는
@@ -140,42 +152,58 @@ HTTP/2·HTTP/3의 `RESPONSE`·`LOG`(`magnus_h2_submit_response()`,
     연결에서는 매 요청마다 `client_address`를 연결 기준 주소
     (`base_client_address`)로 초기화하고 `forwarded_unresolved` 플래그도 함께
     리셋한 뒤 신뢰 경계를 판정하므로, 이전 요청의 `X-Forwarded-For` 잔류나 L4
-    PROXY protocol 뒤 비신뢰 클라이언트의 헤더 위조, 비-IPv4/파싱 불가 우측 홉
-    건너뛰기로 위조할 수 없다(계약·고정: `src/magnus_realip.h`,
+    PROXY protocol 뒤 비신뢰 클라이언트의 헤더 위조, 파싱 불가 우측 홉(예:
+    `unknown`, `_hidden`, 존 인덱스 IPv6, 빈 요소 등) 건너뛰기로 위조할 수
+    없다(계약·고정: `src/magnus_realip.h`,
     `tests/test-forwarded-xff-fallback.sh`,
-    `tests/test-forwarded-unresolved.sh`).
-* `client_address`는 **IPv6 리터럴일 수 있다**(cycle2231). 신뢰 L4 밸런서가
-  PROXY protocol v1 `TCP6` 또는 v2 `AF_INET6`로 IPv6 클라이언트를 알려 준 연결이
-  그 경우이며, 표기는 `inet_ntop()` 정규형(소문자 축약, 대괄호 없음, 존 인덱스
-  없음 — 예: `2001:db8::1`)이다. 버퍼는 `MAGNUS_PHASE_ADDRESS_MAX`(46 =
+    `tests/test-forwarded-unresolved.sh`,
+    `tests/test-forwarded-ipv6-hop.sh`).
+* `client_address`는 **IPv6 리터럴일 수 있다**(cycle2231, cycle0631). 유입
+  경로는 세 가지다. (1) 신뢰 L4 밸런서가 PROXY protocol v1 `TCP6` 또는 v2
+  `AF_INET6`로 IPv6 클라이언트를 연결 기준 주소(`base_client_address`)로 알려
+  준 연결, (2) 2.47.0(`cycle0631`)부터 신뢰 L7 프록시(`trusted_proxies`)가
+  `Forwarded`(예: `for="[2001:db8::1]"`, `for="[2001:db8::1]:443"`,
+  `for="2001:db8::1"`) 또는 `X-Forwarded-For`(예: `2001:db8::1`,
+  `[2001:db8::1]:443`)로 IPv6 홉을 전달한 HTTP/1.1·h2c·h2·HTTP/3 요청,
+  (3) 2.48.0부터 `listen_address`로 IPv6에 바인드한 주 HTTP/HTTPS 리스너에
+  직접 접속한 IPv6 피어다.
+  표기는 `inet_ntop()` 정규형(소문자 축약, 대괄호 없음, 존 인덱스 없음 — 예:
+  `2001:db8::1`)이다. 버퍼는 `MAGNUS_PHASE_ADDRESS_MAX`(46 =
   `INET6_ADDRSTRLEN`)이므로 가장 긴 표기도 잘리지 않는다. `::ffff:a.b.c.d`는
-  **IPv4로 되돌려** 채우므로(듀얼스택 밸런서가 실제 IPv4 클라이언트를 보고하는
-  형식) IPv4 클라이언트는 표기도 판정도 전과 동일하다. 따라서 IPv4 리터럴 비교로
-  판정하는 훅은 IPv6 클라이언트에 대해 **일치하지 않는다** — 전환 전에는 그런
-  연결의 `client_address`가 *밸런서의* IPv4 주소였으므로 조용히 일치했고, 같은
-  이유로 그 클라이언트의 `X-Forwarded-For`가 신뢰되어 `client_address` 위조가
-  가능했다. 2.44.0(cycle0031)부터 `trusted_proxies`와 라우트 `source_cidr=`는
-  IPv4 CIDR뿐 아니라 IPv6 CIDR(`<ipv6>/0-128`, `::ffff:a.b.c.d/96-128`은 대응 IPv4
-  CIDR로 정규화; 존 인덱스·대괄호·`/129+`·`/96` 미만 `::ffff:`·선행 0 접두 길이
-  `/00`/`/08`/`/032` 등 비정규 형식은 설정 오류로 거부; 2.46.0부터 설정 파일
-  단일 `trusted_proxies =` 행과 CLI `--trusted-proxies` 모두 최대 16개·1024바이트
-  목록 버퍼로 패리티 유지)도 받으며, family 불일치는 양방향 모두 일치하지 않는다. 따라서 PROXY
-  protocol로 선언된 IPv6 기준 주소도 `magnus_realip_is_trusted_client()`로
-  `trusted_proxies`와 대조된다 — 어떤 IPv6 접두에도 속하지 않으면 그 연결의 전달
-  헤더는 비신뢰 IPv4 클라이언트와 똑같이 무시되고, `trusted_proxies`에 포함된
-  IPv6 접두에 속한 프록시/밸런서라면 그 연결의 전달 헤더가 신뢰된다. 다만 IPv6
-  리스너가 없는 이 빌드에서 IPv6 클라이언트가 들어오는 경로는 여전히 PROXY
-  protocol 하나뿐이며, 전달 헤더 안의 IPv6 홉은 어떤 프로토콜에서도 채택되지
-  않는다(`docs/ARCHITECTURE.md`의 IPv6 절).
+  직접 연결·PROXY protocol·전달 헤더 모두에서 **IPv4로 되돌려** 채우므로(듀얼스택
+  밸런서·프록시가 실제 IPv4 클라이언트를 보고하는 형식) IPv4 클라이언트는 표기도
+  판정도 전과 동일하다(폐기된 `::a.b.c.d`는 IPv6로 유지). 따라서 IPv4 리터럴
+  비교로 판정하는 훅은 IPv6 클라이언트에 대해 **일치하지 않는다** — 전환 전에는
+  그런 연결의 `client_address`가 *밸런서·프록시의* IPv4 주소였으므로 조용히
+  일치했고, PROXY protocol 경로에서는 같은 이유로 그 클라이언트의
+  `X-Forwarded-For`가 신뢰되어 `client_address` 위조가 가능했다.
+  2.44.0(cycle0031)부터 `trusted_proxies`와 라우트 `source_cidr=`는 IPv4 CIDR뿐
+  아니라 IPv6 CIDR(`<ipv6>/0-128`, `::ffff:a.b.c.d/96-128`은 대응 IPv4 CIDR로
+  정규화; 존 인덱스·대괄호·`/129+`·`/96` 미만 `::ffff:`·선행 0 접두 길이
+  `/00`/`/08`/`/032` 등 비정규 형식은 설정 오류로 거부; 2.46.0~2.47.0에서 설정
+  파일 단일 `trusted_proxies =`·`route =` 행과 CLI `--trusted-proxies`·`--route`
+  모두 1024바이트 목록·명세 버퍼 패리티를 유지하며 설정 파일의 내장 `NUL` 바이트는
+  거부)도 받으며, family 불일치는 양방향 모두 일치하지 않는다. 따라서 직접 연결 또는 PROXY
+  protocol로 얻은 IPv6 기준 주소와 전달 헤더 안의 IPv6 홉 모두
+  `magnus_realip_is_trusted_client()`로 `trusted_proxies`와 대조된다 — 기준
+  주소가 어떤 `trusted_proxies` 접두에도 속하지 않으면 그 연결의 전달 헤더는
+  무시되고, 신뢰 프록시에서 전달된 체인의 우측-좌측 주행에서는 설정된 IPv6
+  `trusted_proxies` 접두 안의 IPv6 홉을 프록시로 보아 지나치고 접두 밖의 우측
+  끝 IPv6 홉을 유효 클라이언트(`client_address`)로 채택한다. 주 리스너는 기본 IPv4이며 `listen_address = ::`와
+  기본값 `listen_v6only = off` 조합은 두 주소 계열을 받는다. QUIC 리스너는
+  IPv4 전용이지만 신뢰 프록시의 전달 헤더로 H3에서도 유효 주소가 IPv6가 될 수
+  있다(`docs/ARCHITECTURE.md`의 IPv6 절).
 * `Forwarded` 헤더는 따옴표 인지(quote-aware) 분할과 RFC 7239 파라미터 경계
   검사를 적용해 따옴표 안의 `,` / `for=` 주입, 단일 요소 내 중복 `for=`,
   짝이 맞지 않거나 중첩된 따옴표, `=` 전후 공백·탭, 비-토큰 파라미터 이름 및
-  비따옴표 비-토큰 파라미터 값(RFC 9110 `tchar` 외 구분자·C1·비-ASCII 등),
-  256요소 상한 초과, 분할된 `Forwarded` 헤더 간 미종료 따옴표·후행 백슬래시
-  스머글링, 분할된 빈 `Forwarded`/`X-Forwarded-For` 헤더 누락, 대괄호 `[ip]`
-  뒤 잔여 문자, 그리고 일반 `ip:port` 및 대괄호 `[ip]:port` 양쪽의 1~65535
-  범위 외·선행 0 포트(`:0`, `:080`, `:65536` 등)를 모두 fail-closed로 차단하며,
-  어느 실패에서도 `X-Forwarded-For`로 폴백하지 않는다.
+  비따옴표 비-토큰 파라미터 값(RFC 9110 `tchar` 외 구분자·C1·비-ASCII 등 —
+  따옴표 없는 `for=2001:db8::1` 포함), 256요소 상한 초과, 분할된 `Forwarded`
+  헤더 간 미종료 따옴표·후행 백슬래시 스머글링, 분할된 빈
+  `Forwarded`/`X-Forwarded-For` 헤더 누락, IPv6 존 인덱스(`fe80::1%eth0`/
+  `%25eth0`), IPv4·IPv6 대괄호 `[ip]` 뒤 잔여 문자, 그리고 일반 `ip:port` 및
+  대괄호 `[ip]:port` 양쪽의 1~65535 범위 외·선행 0 포트(`:0`, `:080`,
+  `:65536` 등)를 모두 fail-closed로 차단하며, 어느 실패에서도 `X-Forwarded-For`로
+  폴백하지 않는다.
 * 매칭 라우트 **식별자**는 `route_name`(라우트의 `name=`)이 우선이고, 이름이
   없을 때만 `route_index`(설정 파일 순서 인덱스)로 떨어진다. 둘을 한 문자열로
   합치는 결정은 `magnus_phase_route_identifier()` 한 곳에만 있다 — 이름이 있으면
@@ -219,7 +247,7 @@ Makefile의 `! grep` 소스 체크는 `src/magnus_phase.h`에 6개 접두사
 단일 비어 있지 않은 비-OWS, ASCII 인쇄 가능 문자(SP/HTAB 허용, C0·DEL·C1·비-ASCII/유니코드 공백 차단)로만 이루어지고 단일 값 최대 4078바이트(`len >= 4079` 거부) 한도 내의 `Authorization` 헤더가 있을 때만
 `true`이며, 빈 값·공백 전용·중복 `Authorization`·제어 바이트·C1·비-ASCII/유니코드 공백·4078바이트 초과는 fail-closed로
 `false`다. 앞선 무관한 `proxy_invalid` 헤더는 유효한 `Authorization`을 가리지
-않으며, 역프록시 캐시 우회용 `has_auth`는 모든 `Authorization` 출현에 대해
+않으며, 역프록시 캐시 우회용 `has_auth`는 일반 헤더 처리에 도달한 모든 `Authorization` 출현에 대해
 유지된다(참고: 유효한 4078바이트 이하 `Authorization`과 `Content-Type`이 합쳐져
 4096바이트 `proxy_fields` 버퍼를 넘길 때는 `proxy_invalid`만 세워져 프록시 경로가
 400이 되며 `auth_invalid`는 세워지지 않아 `has_credential`은 `true`로 유지된다).
@@ -247,6 +275,16 @@ Auth/Policy 셀이 도입되더라도 이 지점에서 **동기** 요청을 보�
   ("조용히 호출되지 않는" 대신 "호출된 뒤 통과시킨다").
   `tests/test-auth-phase.sh`가 `MAGNUS_PHASE_AUTH_DENY_ALL` 모드로 네 진입점 모두에서
   `/healthz`·`/metrics`가 403으로 거부되는 것을 고정한다.
+* **게이트 진입 조건(2.50.0)**. `--config` 기동 시 `--gate-fd`와
+  `--gate-socket`은 함께 지정하고 `--upgrade-socket`도 제공해야 한다.
+  누락 시 소켓 생성 전에 종료 코드 2로 거부한다. 게이트는 `SO_PEERCRED`로
+  유효 UID와 기동 시 저장한 감독 부모 PID를 모두 확인한다. 이 검사는 요청 AUTH보다 앞선다.
+* **게이트 본문 검사(2.49.0)**. `gate_only`의 GET/HEAD는 경로와 무관하게
+  양수 Content-Length가 있으면 H1에서 AUTH 전에 파서가 400으로 거부한다.
+  TLS H2는 양수 길이 선언 또는 첫 비어 있지 않은 DATA로 디스패치한다.
+  AUTH와 자격증명 검사를 통과하면 게이트 분기에서 경로 검사보다 먼저
+  본문이 있는 GET/HEAD(양수 길이 선언 포함)에 400을 반환한다.
+  본문 없는 GET/HEAD `/healthz`는 200(드레인 중 503), 나머지는 403이다.
 * **조기 거부**: 1절 참조. 라우팅 이전 거부는 `AUTH`에 도달하지 않는다(HTTP/1.1
   `magnus_h1_reject_early()`는 `INGRESS`·`LOG`를 직접 실행하며 2절 참고처럼
   `request = {0}`으로 초기화해 `route_index`가 `0`이다).
@@ -356,7 +394,7 @@ admin 404·gRPC·FastCGI/SCGI/uwsgi·캐시 조회·WebSocket 업그레이드·�
   순서를 AUTH 앞으로 옮기려면 세 호출 지점을 `magnus_phase_admit()` 위로
   올리기만 하면 되지만, 그 순간 위 성질이 깨지고 RT-49의 401 단정들이 400이
   된다 — 정책 합의가 먼저 필요한 변경이다.
-* **바뀌지 않는 것.** 캐시 우회용 `has_auth`는 여전히 모든 `Authorization`
+* **바뀌지 않는 것.** 캐시 우회용 `has_auth`는 여전히 일반 헤더 처리에 도달한 모든 `Authorization`
   출현에 대해 참이고, `magnus_http_has_credential()`의 fail-closed도 그대로다
   (이제는 둘 다 단일 방어선이 아니라 이중 방어다). 정상적인 단일
   `Authorization` 요청은 모든 경로에서 전과 동일하다 — 상태·본문·업스트림
@@ -371,11 +409,10 @@ admin 404·gRPC·FastCGI/SCGI/uwsgi·캐시 조회·WebSocket 업그레이드·�
   400이다(후자는 101 전환 뒤 스트림 1이 `:status: 400`으로 응답).
   2.46.0에서 HTTP/2에 추가된 `magnus_h2_on_invalid_header()` 콜백은 Real-IP
   fail-closed 불변량을 지키기 위해 `forwarded`와 `x-forwarded-for`만 래치하며,
-  OWS 전용 `authorization` 같은 무관한 무효 필드는 의도적으로 그대로 폐기한다
-  — `libnghttp3` 1.9.0에는 invalid-header 콜백 자체가 없어 H3에서 이 필드를
-  관측할 방법이 없고, h2에서만 `authorization`을 거부하면 h2와 H3가 서로
-  달라지므로 현재는 측정된 사실 그대로 `tests/test-auth-credential-reject.sh`
-  (및 `tests/test-pentest.sh` RT-60)에 고정해 두었다.
+  OWS 전용 `authorization`은 래치하지 않는다. 2.50.0의 H3 Shadow QPACK도
+  같은 두 전달 헤더만 반영하므로 이 필드로 `has_auth`나 `auth_malformed`를
+  설정하지 않는다. 이 동작은 `tests/test-auth-credential-reject.sh` 및
+  `tests/test-pentest.sh` RT-60에서 확인한다.
 * **`Proxy-Authorization`은 대상이 아니다.** 이 게이트웨이가 읽는 자격증명
   헤더가 아니므로 단독 `Proxy-Authorization`은 `has_auth`도 `auth_malformed`도
   아니며 `has_credential`을 참으로 만들지 않는다. 다만 `Proxy-Authorization`과
@@ -394,7 +431,6 @@ admin 404·gRPC·FastCGI/SCGI/uwsgi·캐시 조회·WebSocket 업그레이드·�
 * 헤더 값 기반 판정. 현재 뷰는 `Authorization` **유무**만 전달한다.
 * 런타임 프로필 전환. 프로필은 빌드 속성이며 설정 리로드로 바뀌지 않는다.
 * 자격증명 admission을 AUTH **앞**으로 옮기는 것(6.2의 순서 논의).
-* h2/H3에서 OWS 전용 `Authorization` 헤더 필드를 관측·거부하는 경로(H2의
-  `magnus_h2_on_invalid_header()`는 `forwarded`/`x-forwarded-for`만 래치하고
-  `authorization`은 H3 패리티 유지를 위해 의도적으로 미래치; H3 `libnghttp3`
-  1.9.0에는 무효 헤더 콜백 자체가 없음 — 2절·6.2절 참조).
+* h2/H3에서 라이브러리가 제거한 OWS 전용 `Authorization`을 근거로 한 거부.
+  H2 무효 헤더 콜백과 H3 Shadow QPACK 모두 이 필드를 인증 판정에 반영하지
+  않는다(2절·6.2절).

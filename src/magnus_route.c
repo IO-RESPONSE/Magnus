@@ -20,10 +20,43 @@ magnus_route_equal_ci(const char *value, size_t value_length, const char *expect
  * value, or a `?`-delimited query string with `&`-separated pairs -- same
  * shape either way once the leading `?` and any fragment/param-separator
  * quirks are normalized by the caller) and copies `value` into `out`.
- * Returns false if `name` is absent or its value does not fit `out`. */
+ * Returns false if `name` is absent or its value does not fit `out`.
+ *
+ * `trim_ows` strips SP/HTAB from both ends of the name and of the value.
+ *
+ * cycle1031 RT-109, the cookie half of the trailing-OWS sibling sweep.
+ * RFC 6265 4.2.1 writes the cookie-string as `cookie-pair *( ";" SP
+ * cookie-pair )` and every real client and server parser tolerates OWS
+ * around the `;`, so `role=admin ; x=1` and `role=admin; x=1` are the
+ * same cookie jar to the application behind the gateway -- but this
+ * function used to compare the raw bytes, so
+ *
+ *   route = cookie:role=admin; action=deny
+ *     `Cookie: role=admin; x=1`   -> 403   (the rule fires)
+ *     `Cookie: role=admin ; x=1`  -> 200   (one SP walks past it)
+ *     `Cookie: role=admin<TAB>; x=1` -> 200
+ *
+ * (measured on 2.55.0). Trimming the field's own tail in
+ * magnus_http_parse() cannot reach this: the OWS is in the *middle* of
+ * the combined cookie value, and on HTTP/2 and HTTP/3 -- where padding a
+ * field's edges is malformed but padding inside the value is perfectly
+ * legal -- it is the only reachable spelling of the bypass. So the trim
+ * belongs here, where it covers all three protocols at once.
+ *
+ * It also makes this function agree with magnus_http_extract_cookie()
+ * (src/magnus_http.c), which has always trimmed the SP/HTAB around a
+ * cookie value it extracts; the affinity cookie and a `cookie:`
+ * condition can no longer read the same jar differently.
+ *
+ * Query strings deliberately do NOT trim (`trim_ows == false`): a space
+ * in a query value is application-defined data, not RFC-sanctioned
+ * syntactic padding, and folding `role=admin%20` and `role=admin` into
+ * one would make an `action=allow` condition match a value the
+ * application reads as different -- the bypass in the other direction. */
 static bool
 magnus_route_find_pair(const char *text, size_t text_length, char separator,
-                       const char *name, char *out, size_t out_capacity)
+                       const char *name, char *out, size_t out_capacity,
+                       bool trim_ows)
 {
     size_t name_length = strlen(name);
     const char *cursor = text;
@@ -34,15 +67,35 @@ magnus_route_find_pair(const char *text, size_t text_length, char separator,
         const char *stop = pair_end != NULL ? pair_end : end;
         const char *scan = cursor;
         const char *eq;
-        while (scan < stop && *scan == ' ') scan++;
+        while (scan < stop
+               && (*scan == ' ' || (trim_ows && *scan == '\t')))
+            scan++;
         eq = memchr(scan, '=', (size_t) (stop - scan));
-        if (eq != NULL && (size_t) (eq - scan) == name_length
-            && strncmp(scan, name, name_length) == 0) {
-            size_t value_length = (size_t) (stop - (eq + 1));
-            if (value_length >= out_capacity) return false;
-            memcpy(out, eq + 1, value_length);
-            out[value_length] = '\0';
-            return true;
+        if (eq != NULL) {
+            const char *name_end = eq;
+            const char *value_end = stop;
+            if (trim_ows) {
+                while (name_end > scan
+                       && (name_end[-1] == ' ' || name_end[-1] == '\t'))
+                    name_end--;
+                while (value_end > eq + 1
+                       && (value_end[-1] == ' ' || value_end[-1] == '\t'))
+                    value_end--;
+            }
+            if ((size_t) (name_end - scan) == name_length
+                && strncmp(scan, name, name_length) == 0) {
+                const char *value = eq + 1;
+                size_t value_length;
+                if (trim_ows)
+                    while (value < value_end
+                           && (*value == ' ' || *value == '\t'))
+                        value++;
+                value_length = (size_t) (value_end - value);
+                if (value_length >= out_capacity) return false;
+                memcpy(out, value, value_length);
+                out[value_length] = '\0';
+                return true;
+            }
         }
         cursor = pair_end != NULL ? pair_end + 1 : end;
     }
@@ -250,6 +303,21 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
                     snprintf(error, error_capacity,
                             "'root' path too long or empty");
                 return false;
+            }
+            if (root_value[0] != '/') {
+                if (error != NULL && error_capacity > 0)
+                    snprintf(error, error_capacity,
+                            "'root' must be an absolute path");
+                return false;
+            }
+            for (size_t i = 0; i < root_length; i++) {
+                unsigned char ch = (unsigned char) root_value[i];
+                if (ch < 0x20 || ch == 0x7f) {
+                    if (error != NULL && error_capacity > 0)
+                        snprintf(error, error_capacity,
+                                "'root' contains invalid control character");
+                    return false;
+                }
             }
             strcpy(out->root, root_value);
             out->root_set = true;
@@ -618,7 +686,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
         if (request->cookie[0] == '\0') return false;
         if (!magnus_route_find_pair(request->cookie, strlen(request->cookie),
                                     ';', condition->key, actual,
-                                    sizeof(actual)))
+                                    sizeof(actual), true))
             return false;
         return strcmp(actual, condition->value) == 0;
     }
@@ -628,7 +696,8 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
         if (question == NULL) return false;
         question++;
         if (!magnus_route_find_pair(question, strlen(question), '&',
-                                    condition->key, actual, sizeof(actual)))
+                                    condition->key, actual, sizeof(actual),
+                                    false))
             return false;
         return strcmp(actual, condition->value) == 0;
     }

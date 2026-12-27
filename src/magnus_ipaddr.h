@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdbool.h>
+#include <sys/socket.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -11,13 +12,23 @@
 /* One canonical client identity for the whole engine (cycle2231 IPv6
  * audit).
  *
- * Magnus binds IPv4 listeners only (every socket() in src/magnus.c is
+ * Magnus bound IPv4 listeners only (every socket() in src/magnus.c was
  * AF_INET), so for most of its life the engine could carry a client as a
- * bare `struct in_addr` everywhere. That is no longer the whole truth:
- * a trusted L4 load balancer speaking the PROXY protocol may hand this
- * server an IPv6 client over an IPv4 connection (`PROXY TCP6 ...` /
- * v2 AF_INET6), and when it does, the 4-byte field cannot hold what the
- * preamble said. Before this type existed every such connection silently
+ * bare `struct in_addr` everywhere. That is no longer the whole truth,
+ * for two separate reasons now:
+ *
+ *   - a trusted L4 load balancer speaking the PROXY protocol may hand
+ *     this server an IPv6 client over an IPv4 connection
+ *     (`PROXY TCP6 ...` / v2 AF_INET6), and when it does, the 4-byte
+ *     field cannot hold what the preamble said; and
+ *   - cycle0831: the HTTP listener itself can now be bound to an IPv6
+ *     address (`listen_address`, magnus_bind_addr_t below), so an IPv6
+ *     client can arrive *directly* -- accept4() hands back an
+ *     AF_INET6 sockaddr and there is no preamble involved at all.
+ *
+ * Both produce the same identity through this one type, which is the
+ * point: nothing downstream of accept()/PROXY resolution has to know
+ * which of the two it was. Before this type existed every such connection silently
  * kept the *balancer's* own IPv4 address as its client identity, which
  * made the balancer -- normally a configured `trusted_proxies` member --
  * look like the client:
@@ -128,6 +139,186 @@ magnus_client_ip_text(const magnus_client_ip_t *ip, char *out, size_t capacity)
     }
     if (inet_ntop(AF_INET, &ip->v4, out, (socklen_t) capacity) == NULL)
         out[0] = '\0';
+}
+
+/* A configured listener bind address (cycle0831: the direct IPv6
+ * listener).
+ *
+ * Until this existed every listening socket in the engine was opened
+ * `socket(AF_INET, ...)` and bound to INADDR_ANY, so an IPv6 client
+ * could only ever reach Magnus through a dual-stack load balancer's
+ * PROXY preamble -- the limitation docs/ARCHITECTURE.md recorded. The
+ * HTTP listener now takes a bind address, and this is the parsed,
+ * validated form of it.
+ *
+ * `is_ipv6 == false` -- `v4` is the address; `v6`/`v6only` are unused.
+ * `is_ipv6 == true`  -- `v6` is the address and `v6only` is the
+ *                       IPV6_V6ONLY value to set on the socket (see
+ *                       below); `v4` is unused.
+ *
+ * The dual-stack policy is deliberately *explicit*, never inherited
+ * from the host's net.ipv6.bindv6only sysctl: the same config must
+ * produce the same listener on every box. magnus_bind_addr_parse()
+ * takes the operator's choice and the socket setup always calls
+ * setsockopt(IPV6_V6ONLY) with it, so a host that defaults either way
+ * is overridden. The shipped default for a wildcard `::` is dual-stack
+ * (v6only off), which makes one listener serve both families; an
+ * IPv4 peer then arrives as ::ffff:a.b.c.d and
+ * magnus_client_ip_from_v6() normalizes it back to the IPv4 identity it
+ * denotes, so trusted_proxies/source_cidr/rate-limit/AUTH/access-log
+ * all see exactly what they would have seen on the old AF_INET
+ * listener. For a non-wildcard IPv6 address the flag changes no
+ * routing (only the wildcard can accept the other family at all), but
+ * it is still set, so the socket never presents a mapped peer on a
+ * listener an operator scoped to one address.
+ *
+ * An IPv4-mapped bind address is normalized the same way a client
+ * identity is: `::ffff:127.0.0.1` binds AF_INET 127.0.0.1, because that
+ * is the address it denotes and a mapped listener would otherwise be a
+ * second spelling of the IPv4 listener with different peer plumbing. */
+typedef struct {
+    bool is_ipv6;
+    struct in_addr v4;
+    struct in6_addr v6;
+    bool v6only;
+} magnus_bind_addr_t;
+
+/* Parses one `listen_address` value. Accepts a bare IPv4 literal
+ * ("0.0.0.0", "127.0.0.1"), a bare IPv6 literal ("::", "::1",
+ * "2001:db8::1") and the bracketed IPv6 form ("[::1]") an operator is
+ * most likely to paste out of a URL -- brackets select the IPv6 parse
+ * only, so "[127.0.0.1]" is refused rather than quietly accepted.
+ *
+ * IPv4 is tried first and IPv6 second, the same order (and for the same
+ * reason) magnus_route_parse_cidr() uses: inet_pton(AF_INET6) accepts
+ * nothing that inet_pton(AF_INET) does, so the order only decides which
+ * of the two diagnoses a malformed value, never which family a valid one
+ * lands in. A zone index ("fe80::1%eth0") is refused outright -- nothing
+ * in this engine carries a scope id, and silently dropping the "%eth0"
+ * would bind a link-local address on whichever interface the kernel
+ * picked. Returns false (leaving `*out` unspecified) on anything else,
+ * including an empty string, so a bad value is a startup error rather
+ * than a listener on an address nobody wrote. */
+static inline bool
+magnus_bind_addr_parse(const char *text, bool v6only, magnus_bind_addr_t *out)
+{
+    char buffer[64];
+    const char *body = text;
+    size_t length;
+    bool bracketed = false;
+    struct in6_addr parsed6;
+
+    if (text == NULL || out == NULL || *text == '\0') return false;
+    length = strlen(text);
+    if (text[0] == '[') {
+        if (length < 3 || text[length - 1] != ']') return false;
+        body = text + 1;
+        length -= 2;
+        bracketed = true;
+    }
+    if (length == 0 || length >= sizeof(buffer)) return false;
+    memcpy(buffer, body, length);
+    buffer[length] = '\0';
+    if (strchr(buffer, '%') != NULL) return false;
+
+    memset(out, 0, sizeof(*out));
+    if (!bracketed && inet_pton(AF_INET, buffer, &out->v4) == 1) return true;
+    if (inet_pton(AF_INET6, buffer, &parsed6) != 1) return false;
+    if (magnus_client_ip_v6_is_v4_mapped(&parsed6)) {
+        /* ::ffff:a.b.c.d is the IPv4 address it denotes -- see the type
+         * comment. Bind the IPv4 listener, not a mapped IPv6 one. */
+        memset(out, 0, sizeof(*out));
+        memcpy(&out->v4, parsed6.s6_addr + 12, 4);
+        return true;
+    }
+    out->is_ipv6 = true;
+    out->v6 = parsed6;
+    out->v6only = v6only;
+    return true;
+}
+
+/* Fills `*out` with the sockaddr to bind() and returns its length, or 0
+ * if `bind` is malformed (which magnus_bind_addr_parse() cannot
+ * produce). Port is in host byte order. */
+static inline socklen_t
+magnus_bind_addr_sockaddr(const magnus_bind_addr_t *bind, unsigned port,
+                          struct sockaddr_storage *out)
+{
+    if (bind == NULL || out == NULL) return 0;
+    memset(out, 0, sizeof(*out));
+    if (bind->is_ipv6) {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *) out;
+        v6->sin6_family = AF_INET6;
+        v6->sin6_addr = bind->v6;
+        v6->sin6_port = htons((uint16_t) port);
+        return (socklen_t) sizeof(*v6);
+    }
+    {
+        struct sockaddr_in *v4 = (struct sockaddr_in *) out;
+        v4->sin_family = AF_INET;
+        v4->sin_addr = bind->v4;
+        v4->sin_port = htons((uint16_t) port);
+        return (socklen_t) sizeof(*v4);
+    }
+}
+
+/* Renders a bind address back for startup diagnostics. IPv6 is printed
+ * bracketed, the form an operator can paste straight into a URL (and the
+ * form `listen_address` itself accepts back). `capacity` wants
+ * INET6_ADDRSTRLEN + 2; requires capacity >= 1. */
+static inline void
+magnus_bind_addr_text(const magnus_bind_addr_t *bind, char *out,
+                      size_t capacity)
+{
+    char body[INET6_ADDRSTRLEN];
+    if (out == NULL || capacity == 0) return;
+    out[0] = '\0';
+    body[0] = '\0';
+    if (bind == NULL) return;
+    if (bind->is_ipv6) {
+        if (inet_ntop(AF_INET6, &bind->v6, body, sizeof(body)) == NULL)
+            return;
+        if (strlen(body) + 3 > capacity) return;
+        out[0] = '[';
+        memcpy(out + 1, body, strlen(body));
+        out[strlen(body) + 1] = ']';
+        out[strlen(body) + 2] = '\0';
+        return;
+    }
+    if (inet_ntop(AF_INET, &bind->v4, body, sizeof(body)) == NULL) return;
+    if (strlen(body) + 1 > capacity) return;
+    memcpy(out, body, strlen(body) + 1);
+}
+
+/* The identity of a direct TCP peer accept4() just returned, from
+ * whatever sockaddr family the listener produced (cycle0831).
+ *
+ * AF_INET6 goes through magnus_client_ip_from_v6(), so a dual-stack
+ * listener's IPv4 peer (::ffff:a.b.c.d) becomes a plain IPv4 identity
+ * and is judged by every IPv4 trusted_proxies/source_cidr rule exactly
+ * as it was on the old AF_INET listener. Anything else -- AF_UNIX (the
+ * admin/gate listeners, which pass NULL and never reach here) or a
+ * truncated sockaddr -- yields the unspecified IPv4 identity 0.0.0.0,
+ * matching the zeroed sin_addr those listeners carried before. */
+static inline magnus_client_ip_t
+magnus_client_ip_from_sockaddr(const struct sockaddr_storage *peer,
+                               socklen_t length)
+{
+    if (peer != NULL && peer->ss_family == AF_INET
+        && length >= (socklen_t) sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *) peer;
+        return magnus_client_ip_from_v4(v4->sin_addr);
+    }
+    if (peer != NULL && peer->ss_family == AF_INET6
+        && length >= (socklen_t) sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *) peer;
+        return magnus_client_ip_from_v6(&v6->sin6_addr);
+    }
+    {
+        struct in_addr unspecified;
+        memset(&unspecified, 0, sizeof(unspecified));
+        return magnus_client_ip_from_v4(unspecified);
+    }
 }
 
 /* A configured address range: one `trusted_proxies` entry, or one route

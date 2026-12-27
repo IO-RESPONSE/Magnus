@@ -65,6 +65,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
 port=${MAGNUS_FWD_UNRESOLVED_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
@@ -72,6 +73,7 @@ port=${MAGNUS_FWD_UNRESOLVED_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 350))
 tls_port=$((port + 351))
 quic_port=$((port + 352))
+set_quic_args "$quic_port"
 
 work=$(mktemp -d)
 web_root="$work/root"
@@ -120,7 +122,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
 plain_pid=$!
 "$binary" --port "$tls_port" --root "$web_root" \
   --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-  --quic-port "$quic_port" --trusted-proxies 127.0.0.1/32 \
+  "${quic_args[@]}" --trusted-proxies 127.0.0.1/32 \
   2>>"$work/magnus-tls.log" &
 tls_pid=$!
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
@@ -221,6 +223,7 @@ check_delta() { # <label> <forwarded> <xff> <want-delta> [target]
   local label="$1" fwd="$2" xff="$3" want="$4" target="${5:-/hello.txt}"
   local proto before after got
   for proto in h1 h2c h2 h3; do
+    if [[ $proto == h3 ]] && ! http3_enabled; then continue; fi
     before=$(counter_for "$proto")
     "send_$proto" "$fwd" "$xff" "$target" || true
     after=$(counter_for "$proto")
@@ -366,22 +369,27 @@ test "$((after - before))" = 1 || {
 send_h1  'for="[fe80::1%eth0]"' '203.0.113.9' /fu-neg-h1.txt
 send_h2c 'for="[fe80::1%eth0]"' '203.0.113.9' /fu-neg-h2c.txt
 send_h2  'for="[fe80::1%eth0]"' '203.0.113.9' /fu-neg-h2.txt
-send_h3  'for="[fe80::1%eth0]"' '203.0.113.9' /fu-neg-h3.txt
+if http3_enabled; then
+  send_h3  'for="[fe80::1%eth0]"' '203.0.113.9' /fu-neg-h3.txt
+fi
 send_h1  '' '203.0.113.9' /fu-pos-h1.txt
 send_h2c '' '203.0.113.9' /fu-pos-h2c.txt
 send_h2  '' '203.0.113.9' /fu-pos-h2.txt
-send_h3  '' '203.0.113.9' /fu-pos-h3.txt
+if http3_enabled; then
+  send_h3  '' '203.0.113.9' /fu-pos-h3.txt
+fi
 # The access log is flushed from the event loop's once-a-second sweep
-# (magnus_access_log_flush()), so wait for all eight lines rather than
-# guessing a sleep.
+# (magnus_access_log_flush()), so wait for two lines per active protocol.
+tls_expected=2
+if http3_enabled; then tls_expected=4; fi
 for attempt in $(seq 1 40); do
   plain_lines=$(grep -cF '/fu-' "$work/magnus-plain.log" || true)
   tls_lines=$(grep -cF '/fu-' "$work/magnus-tls.log" || true)
-  [ "$plain_lines" -ge 4 ] && [ "$tls_lines" -ge 4 ] && break
+  [ "$plain_lines" -ge 4 ] && [ "$tls_lines" -ge "$tls_expected" ] && break
   sleep 0.25
 done
-test "${plain_lines:-0}" -ge 4 && test "${tls_lines:-0}" -ge 4 || {
-  echo "access log did not receive all eight lines (plain=$plain_lines" \
+test "${plain_lines:-0}" -ge 4 && test "${tls_lines:-0}" -ge "$tls_expected" || {
+  echo "access log did not receive all expected lines (plain=$plain_lines" \
        "tls=$tls_lines)" >&2
   exit 1
 }
@@ -389,6 +397,7 @@ test "${plain_lines:-0}" -ge 4 && test "${tls_lines:-0}" -ge 4 || {
 for case in "plain neg-h1 127.0.0.1" "plain neg-h2c 127.0.0.1" \
             "tls neg-h2 127.0.0.1" "tls neg-h3 127.0.0.1"; do
   set -- $case
+  if [[ $2 == *-h3 ]] && ! http3_enabled; then continue; fi
   log="$work/magnus-$1.log"
   # The flag is present, and the line still ends in the fixed
   # `latency_ms=<n> client_ip=<addr>` tail every existing reader anchors
@@ -413,6 +422,7 @@ done
 for case in "plain pos-h1 203.0.113.9" "plain pos-h2c 203.0.113.9" \
             "tls pos-h2 203.0.113.9" "tls pos-h3 203.0.113.9"; do
   set -- $case
+  if [[ $2 == *-h3 ]] && ! http3_enabled; then continue; fi
   log="$work/magnus-$1.log"
   # An unflagged line ends at client_ip, byte-identical to 2.45.0.
   grep -qE "^access request_id=[0-9a-f]{32} method=GET target=/fu-$2\.txt status=200 latency_ms=[0-9.]+ client_ip=$3$" \
@@ -433,6 +443,7 @@ done
 h2_total=$(curl --insecure --silent --http2 \
   "https://127.0.0.1:$tls_port/metrics" \
   | awk '/^magnus_forwarded_unresolved_total /{ print $2 }')
+if http3_enabled; then
 h3_total=$(QUIC_AUTHORITY=localhost "$h3_client" 127.0.0.1 "$quic_port" \
   /metrics - - - - - \
   | awk '/^magnus_forwarded_unresolved_total /{ print $2 }')
@@ -440,6 +451,7 @@ test -n "$h2_total" && test "$h2_total" = "$h3_total" || {
   echo "h2 and HTTP/3 disagree on the counter: '$h2_total' vs '$h3_total'" >&2
   exit 1
 }
+fi
 test "$h2_total" -gt 0 || {
   echo "TLS listener counter is still 0 after the negative cases" >&2
   exit 1

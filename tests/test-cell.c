@@ -269,7 +269,14 @@ test_cell_proto(void)
         assert(!magnus_cell_proto_check_log_batch(cr, PROTO_LEN(cr)));
         assert(!magnus_cell_proto_check_log_batch(good, 0));
         assert(!magnus_cell_proto_check_log_batch(NULL, 4));
+        /* cycle1031 RT-109: a batch must end with LF. Truncating the
+         * `good` record one byte short of its own LF is precisely the
+         * unterminated fragment the next batch would be spliced onto. */
+        assert(!magnus_cell_proto_check_log_batch(good,
+                                                  PROTO_LEN(good) - 1));
+        assert(!magnus_cell_proto_check_log_batch("a\tb", 3));
         memset(oversized, 'a', sizeof(oversized));
+        oversized[MAGNUS_CELL_PROTO_LOG_BATCH_MAX - 1] = '\n';
         assert(magnus_cell_proto_check_log_batch(
             oversized, MAGNUS_CELL_PROTO_LOG_BATCH_MAX));
         assert(!magnus_cell_proto_check_log_batch(oversized,
@@ -427,25 +434,39 @@ test_cell_proto(void)
         {
             char batch[MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1];
             memset(batch, 'x', sizeof(batch));
+            /* cycle1031 RT-109: every accepted length needs its own
+             * terminating LF, so the size boundary is exercised on a
+             * properly framed batch rather than on a fragment. */
+            batch[MAGNUS_CELL_PROTO_LOG_BATCH_MAX - 2] = '\n';
             assert(magnus_cell_proto_check_log_batch(
                 batch, MAGNUS_CELL_PROTO_LOG_BATCH_MAX - 1));
+            batch[MAGNUS_CELL_PROTO_LOG_BATCH_MAX - 1] = '\n';
             assert(magnus_cell_proto_check_log_batch(
                 batch, MAGNUS_CELL_PROTO_LOG_BATCH_MAX));
             assert(!magnus_cell_proto_check_log_batch(
                 batch, MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1));
+            /* A one-byte batch is now accepted only when that byte IS
+             * the terminator (cycle1031 RT-109) -- every other byte,
+             * however harmless, leaves an unterminated line. */
             for (unsigned b = 0; b < 256; b++) {
                 char single = (char) b;
-                /* cycle0631: a *lone* byte in 0x80..0x9F is now an
-                 * 8-bit C1 control and is rejected too -- it starts no
-                 * well-formed UTF-8 sequence, so it cannot be anything
-                 * else. Every other byte keeps exactly the cycle0231
-                 * verdict (a single 0xA0..0xFF byte is still accepted:
-                 * it is malformed UTF-8 but no terminal reads it as a
-                 * control introducer). */
+                assert(magnus_cell_proto_check_log_batch(&single, 1)
+                       == (b == '\n'));
+            }
+            /* The per-byte C0/C1/DEL policy itself, unchanged, now
+             * asserted on <byte> + LF so the framing rule cannot mask
+             * it. cycle0631: a *lone* byte in 0x80..0x9F is an 8-bit C1
+             * control and is rejected -- it starts no well-formed UTF-8
+             * sequence, so it cannot be anything else. Every other byte
+             * keeps exactly the cycle0231 verdict (a single 0xA0..0xFF
+             * byte is still accepted: it is malformed UTF-8 but no
+             * terminal reads it as a control introducer). */
+            for (unsigned b = 0; b < 256; b++) {
+                char framed[2] = { (char) b, '\n' };
                 bool expect = (b == '\n' || b == '\t'
                                || (b >= 0x20 && b != 0x7f))
                               && !(b >= 0x80 && b <= 0x9f);
-                assert(magnus_cell_proto_check_log_batch(&single, 1)
+                assert(magnus_cell_proto_check_log_batch(framed, 2)
                        == expect);
             }
         }
@@ -859,27 +880,32 @@ test_cell_log_c1(void)
     /* 9. Implementation vs oracle over every two- and three-byte
      * combination that can involve the C1 range at all, plus every
      * single byte. An exhaustive differential check, not samples. */
+    /* cycle1031 RT-109: each probe carries its own terminating LF, so
+     * this stays a differential check of the C1 *policy* and not of the
+     * framing rule (which section 5 above pins on its own). The oracle
+     * runs over the payload bytes only -- an LF is never a C1. */
     for (unsigned a = 0; a < 256; a++) {
-        unsigned char one[1] = { (unsigned char) a };
+        unsigned char one[2] = { (unsigned char) a, '\n' };
         if (a >= 0x20 && a != 0x7f)
-            assert(magnus_cell_proto_check_log_batch((const char *) one, 1)
+            assert(magnus_cell_proto_check_log_batch((const char *) one, 2)
                    == !reference_has_c1(one, 1));
         for (unsigned b = 0; b < 256; b++) {
-            unsigned char two[2] = { (unsigned char) a, (unsigned char) b };
+            unsigned char two[3] = { (unsigned char) a, (unsigned char) b,
+                                     '\n' };
             if ((a >= 0x20 && a != 0x7f) && (b >= 0x20 && b != 0x7f))
                 assert(magnus_cell_proto_check_log_batch((const char *) two,
-                                                         2)
+                                                         3)
                        == !reference_has_c1(two, 2));
         }
     }
     for (unsigned a = 0xC0; a < 0x100; a++) {
         for (unsigned b = 0x80; b < 0x100; b++) {
             for (unsigned c = 0x80; c < 0x100; c++) {
-                unsigned char three[3] = { (unsigned char) a,
+                unsigned char three[4] = { (unsigned char) a,
                                            (unsigned char) b,
-                                           (unsigned char) c };
+                                           (unsigned char) c, '\n' };
                 assert(magnus_cell_proto_check_log_batch((const char *) three,
-                                                         3)
+                                                         4)
                        == !reference_has_c1(three, 3));
             }
         }

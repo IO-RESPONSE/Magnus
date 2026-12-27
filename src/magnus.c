@@ -47,6 +47,21 @@
 #include <openssl/ssl.h>
 #include <nghttp2/nghttp2.h>
 
+/* nghttp2 1.60 introduced the portable signed-size APIs. EL9 uses
+ * ssize_t for both memory I/O and provider callbacks. Keep signed errors
+ * and consumed counts intact. Both providers have source/read_callback
+ * and use the same EOF and NO_END_STREAM flags for trailing HEADERS.
+ * Headers select the ABI at compile time. A binary using the new symbols
+ * needs a runtime exporting them (no dynamic fallback). */
+#if NGHTTP2_VERSION_NUM < 0x013c00
+typedef ssize_t nghttp2_ssize;
+typedef nghttp2_data_provider nghttp2_data_provider2;
+#define nghttp2_session_mem_recv2 nghttp2_session_mem_recv
+#define nghttp2_session_mem_send2 nghttp2_session_mem_send
+#define nghttp2_submit_request2 nghttp2_submit_request
+#define nghttp2_submit_response2 nghttp2_submit_response
+#endif
+
 /* ---------------------------------------------------------------------
  * Data-plane steady clock (cycle0831)
  *
@@ -1102,10 +1117,20 @@ typedef struct {
      * family-tagged (src/magnus_ipaddr.h): an IPv4 address, or the IPv6
      * address a trusted L4 balancer's PROXY preamble declared. */
     magnus_client_ip_t client_address;
-    /* The direct TCP peer, always IPv4 (every listener is an AF_INET
-     * socket), and the only thing a PROXY preamble is ever *accepted*
-     * from -- see magnus_accept_connections(). */
-    struct in_addr raw_peer_address;
+    /* The direct TCP peer, and the only thing a PROXY preamble is ever
+     * *accepted* from -- see magnus_accept_connections().
+     *
+     * cycle0831: family-tagged, because the listener itself can now be
+     * bound to an IPv6 address (`listen_address`), so accept4() really
+     * does return AF_INET6 peers. It used to be a bare `struct in_addr`
+     * on the grounds that every listener was AF_INET; keeping that
+     * would have meant an IPv6 peer's accept-time trust question being
+     * asked about 0.0.0.0 -- i.e. a `0.0.0.0/0` trusted_proxies entry
+     * silently trusting every IPv6 client on the box. A dual-stack
+     * listener's IPv4 peer (::ffff:a.b.c.d) normalizes back to a plain
+     * IPv4 identity here, so every existing IPv4 rule judges it
+     * unchanged. */
+    magnus_client_ip_t raw_peer_address;
     /* Connection-scoped base address: raw TCP peer at accept, updated only
      * when a trusted proxy's validated PROXY v1/v2 preamble resolves an IPv4
      * source. Every HTTP/1.1 request and HTTP/2 stream resets its effective
@@ -2525,6 +2550,36 @@ static int magnus_ready_fd = -1;
  * binds its listener(s) changes. */
 static bool magnus_reuseport;
 
+/* `listen_address = <literal>` / `--listen-address <literal>`
+ * (cycle0831: the direct IPv6 listener). Unset by default, which is the
+ * historical listener exactly: AF_INET bound to INADDR_ANY (or
+ * INADDR_LOOPBACK for the port-0 plain-CLI default, unchanged). When set
+ * it is the already-validated bind address of the primary HTTP
+ * listener -- magnus_create_listener() opens that family's socket, sets
+ * IPV6_V6ONLY explicitly from `magnus_listen_bind.v6only` for an IPv6
+ * address, and binds it.
+ *
+ * Restart-only, like `port`: a SIGHUP reload never rebinds the
+ * listener, and the zero-downtime handoff carries the already-bound fd
+ * over SCM_RIGHTS, so the successor inherits the *socket* rather than
+ * re-deriving the address -- which is why --inherit-fd needs no
+ * knowledge of this at all. Scoped to the primary HTTP listener: the
+ * L4 stream/UDP passthrough listeners and the QUIC/H3 UDP listener keep
+ * their own AF_INET bind (see magnus_create_listener()'s `bind`
+ * parameter, which those call sites pass NULL for). */
+static magnus_bind_addr_t magnus_listen_bind;
+static bool magnus_listen_bind_set;
+/* The `listen_address` literal exactly as the config file spelled it
+ * (empty in plain-CLI mode and when the key is absent), kept only so
+ * magnus_handle_reload() can refuse a SIGHUP that changes it -- the same
+ * restart-only gate `port`, `admin_socket`, `stream_listen`,
+ * `udp_listen` and `quic_listen` each already have. Compared as text
+ * rather than as a parsed address so that a respelling is still reported
+ * as the listener change the operator meant it to be, matching
+ * magnusd's own replace_worker() gate. */
+static char magnus_listen_address_text[64];
+static bool magnus_listen_v6only_active;
+
 /* Kept only so magnus_quic_init() (called once, at startup, after
  * magnus_parse_options() returns -- see main()) has the actual
  * certificate/key file paths to build its own separate QUIC-specific
@@ -3163,14 +3218,44 @@ magnus_access_log_flush(void)
      * reader. Dropping log bytes beats stalling the event loop;
      * dropped bytes are counted, not silently lost. */
     if (magnus_access_log_fd < 0) {
-        magnus_access_log_fd = dup(STDERR_FILENO);
-        if (magnus_access_log_fd >= 0) {
-            int fd_flags = fcntl(magnus_access_log_fd, F_GETFD, 0);
-            if (fd_flags >= 0)
-                fcntl(magnus_access_log_fd, F_SETFD, fd_flags | FD_CLOEXEC);
-            int flags = fcntl(magnus_access_log_fd, F_GETFL, 0);
-            if (flags >= 0)
-                fcntl(magnus_access_log_fd, F_SETFL, flags | O_NONBLOCK);
+        /* cycle1031 RT-109. dup() shares the *open file description*, so
+         * the O_NONBLOCK below is not private to this fd: it lands on
+         * STDERR_FILENO itself and on every other process holding the
+         * same description -- which, under magnusd, is magnusd and both
+         * sibling cells. Measured: `magnus --config ...` with stderr on a
+         * pipe flipped the spawning process's own write end to
+         * non-blocking after the first flush. Another writer on that pipe
+         * (magnusd's diagnostics, an operator's `2>&1` pipeline) then
+         * takes EAGAIN or a short write it never asked for, and a stdio
+         * writer loses the tail of its line without noticing -- the same
+         * truncated-record class RT-107 removed from this very path,
+         * exported to writers that never opted into it.
+         *
+         * A pipe can be reopened through /proc/self/fd to get an
+         * INDEPENDENT description of the same pipe, which is where
+         * O_NONBLOCK belongs. Restricted to S_ISFIFO on purpose: a
+         * regular file would be reopened at a different offset (or need
+         * O_APPEND, which changes how it interleaves with the original
+         * description's writes), and a socket cannot be reopened this way
+         * at all. Those are exactly the cases where O_NONBLOCK is either
+         * a no-op (regular file) or where the dup is the only option, so
+         * they keep the old path. Any failure falls through to it too --
+         * never worse than before. */
+        struct stat stderr_stat;
+        if (fstat(STDERR_FILENO, &stderr_stat) == 0
+            && S_ISFIFO(stderr_stat.st_mode))
+            magnus_access_log_fd = open("/proc/self/fd/2",
+                                        O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (magnus_access_log_fd < 0) {
+            magnus_access_log_fd = dup(STDERR_FILENO);
+            if (magnus_access_log_fd >= 0) {
+                int fd_flags = fcntl(magnus_access_log_fd, F_GETFD, 0);
+                if (fd_flags >= 0)
+                    fcntl(magnus_access_log_fd, F_SETFD, fd_flags | FD_CLOEXEC);
+                int flags = fcntl(magnus_access_log_fd, F_GETFL, 0);
+                if (flags >= 0)
+                    fcntl(magnus_access_log_fd, F_SETFL, flags | O_NONBLOCK);
+            }
         }
     }
     if (magnus_access_log_fd < 0) {
@@ -3180,11 +3265,51 @@ magnus_access_log_flush(void)
     }
     ssize_t written = write(magnus_access_log_fd, magnus_access_log_buffer,
                             magnus_access_log_length);
-    if (written < 0)
-        magnus_access_log_dropped_bytes += magnus_access_log_length;
-    else if ((size_t) written < magnus_access_log_length)
-        magnus_access_log_dropped_bytes +=
-            magnus_access_log_length - (size_t) written;
+    /* cycle0631 RT-107: a batch is a stream of LF-terminated records, and
+     * this fd is O_NONBLOCK, so a short write is routine -- a pipe with
+     * partial room takes what fits and reports a short count (POSIX only
+     * promises atomicity up to PIPE_BUF, 4096, and this buffer is 8192).
+     * Dropping the unwritten remainder, which is what this did, cuts the
+     * batch at whatever byte offset the pipe happened to stop at -- almost
+     * never a record boundary -- and the NEXT flush then starts writing
+     * immediately after that fragment. The consumer reads one line made of
+     * record A's head spliced onto record B, e.g.
+     *
+     *   access request_id=dacfb80999512614c6access request_id=d527a779... \
+     *       method=- target=- status=414 latency_ms=0.00 client_ip=127.0.0.1
+     *
+     * i.e. a forged record carrying A's id prefix and B's fields, with A
+     * lost and nothing marking either as damaged (measured: 6 such lines in
+     * 286 over an 8 KiB pipe read 1500 B at a time). This is the same
+     * defect class magnus_build_metrics() fixes by publishing only whole
+     * Prometheus lines, in the other output path.
+     *
+     * The fix is to keep what the kernel did not take instead of dropping
+     * it, so the byte stream stays exact and in order and the cut record is
+     * completed by the next flush. There is exactly one writer, so no other
+     * output can interleave into the gap. The no-stall contract above is
+     * untouched: still one non-blocking write() per sweep, never a retry
+     * loop. Records are still dropped under a stalled consumer -- but at the
+     * append site below, whole and counted, instead of mid-field here.
+     *
+     * A hard write error is treated the same way, and deliberately: nothing
+     * left the buffer, so there is no reason to discard records that are
+     * still intact, and if an earlier short write already half-emitted the
+     * record at the head of the buffer, discarding its tail is precisely the
+     * splice above. A permanently broken consumer therefore parks a full
+     * buffer here and every later record is dropped and counted at the
+     * append site, which is the same drop volume with the records kept
+     * whole. (The parked bytes are not themselves counted as dropped: they
+     * have not been given up on, and only the final flush at exit can
+     * actually lose them.) */
+    if (written < 0) return;
+    if ((size_t) written < magnus_access_log_length) {
+        memmove(magnus_access_log_buffer,
+                magnus_access_log_buffer + (size_t) written,
+                magnus_access_log_length - (size_t) written);
+        magnus_access_log_length -= (size_t) written;
+        return;
+    }
     magnus_access_log_length = 0;
 }
 
@@ -3281,15 +3406,37 @@ magnus_access_log(const char *request_id, magnus_client_ip_t client_address,
     if (written < 0) return;
     if ((size_t) written >= sizeof(magnus_access_log_buffer)
                             - magnus_access_log_length) {
+        /* cycle0631 RT-107: this record does not fit, so flush and retry --
+         * but at whatever offset the flush actually left, NOT unconditionally
+         * at offset 0. magnus_access_log_flush() now parks the bytes a short
+         * or failed write could not deliver (see its own comment: dropping
+         * them is what spliced two records into one forged line), so offset 0
+         * can hold undelivered records, including the tail of one already
+         * half-emitted to the consumer. Overwriting that tail reintroduces
+         * exactly the splice from the other end.
+         *
+         * If there is still no room -- a consumer that is not draining at
+         * all -- this record is dropped WHOLE and counted, which is the drop
+         * policy the fd's own comment describes, now at record granularity.
+         * (The old code's `written >= sizeof(buffer)` arm dropped such a
+         * record silently, without counting it; a record is at most ~1.7 KiB
+         * against an 8 KiB buffer, so that arm was only ever reachable this
+         * way.) */
+        size_t record_bytes = (size_t) written;
         magnus_access_log_flush();
-        written = snprintf(magnus_access_log_buffer,
-            sizeof(magnus_access_log_buffer),
+        written = snprintf(magnus_access_log_buffer + magnus_access_log_length,
+            sizeof(magnus_access_log_buffer) - magnus_access_log_length,
             "access request_id=%s method=%s target=%s status=%u "
             "latency_ms=%.2f %sclient_ip=%s%s\n", request_id, safe_method,
             safe_target, status, latency_ms, grpc_field, client_ip,
             forwarded_field);
-        if (written > 0 && (size_t) written < sizeof(magnus_access_log_buffer))
-            magnus_access_log_length = (size_t) written;
+        if (written < 0
+            || (size_t) written >= sizeof(magnus_access_log_buffer)
+                                   - magnus_access_log_length) {
+            magnus_access_log_dropped_bytes += record_bytes;
+            return;
+        }
+        magnus_access_log_length += (size_t) written;
         return;
     }
     magnus_access_log_length += (size_t) written;
@@ -6139,9 +6286,15 @@ magnus_open_static(const char *target, struct stat *metadata,
      * here means it stopped being one (removed/permissions changed)
      * since then, not a config bug -- treated the same as any other
      * open() failure below, a clean -1/404. */
-    directory = root_override != NULL
-        ? open(root_override, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        : dup(magnus_root_fd);
+    if (root_override != NULL) {
+        /* Walk every path component from '/' with O_DIRECTORY | O_NOFOLLOW
+         * via the common root opener so neither a final symlink nor an
+         * intermediate-component symlink swap (post-startup TOCTOU) can
+         * escape the configured route root. */
+        directory = magnus_config_open_root_dir(root_override);
+    } else {
+        directory = dup(magnus_root_fd);
+    }
     if (directory < 0) return -1;
     part = strtok_r(path, "/", &state);
     while (part != NULL) {
@@ -7727,7 +7880,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
     if (connection->h2_in_mem_recv) {
         if (stream->method_overflow || stream->path_overflow
             || stream->headers_overflow || stream->bad_request
-            || stream->parsed.target[0] == '\0' || connection->gate_only) {
+            || stream->parsed.target[0] == '\0') {
             stream->pending_immediate_dispatch = true;
             connection->h2_pending_immediate_dispatch = true;
             return;
@@ -7738,7 +7891,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
                                               normalized, sizeof(normalized))
                 || !magnus_route_decide(&stream->parsed,
                                         stream->effective_client_address,
-                                        false, &decision)) {
+                                        connection->gate_only, &decision)) {
                 stream->pending_immediate_dispatch = true;
                 connection->h2_pending_immediate_dispatch = true;
                 return;
@@ -7749,7 +7902,8 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
         {
             bool is_get_or_head = (strcmp(stream->parsed.method, "GET") == 0
                                    || strcmp(stream->parsed.method, "HEAD") == 0);
-            bool route_consumes_body = !is_get_or_head
+            bool route_consumes_body = !connection->gate_only
+                && !is_get_or_head
                 && !decision.route_denied
                 && magnus_http_method_allowed(stream->parsed.method)
                 && !is_healthz_path
@@ -7892,20 +8046,23 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
     is_healthz_path = strcmp(stream->parsed.target, "/healthz") == 0;
     is_metrics_path = strcmp(stream->parsed.target, "/metrics") == 0;
 
-    if (!connection->gate_only) {
+    {
         /* Immediate body rejection (H3 2.35 parity): only non-GET/HEAD allowed
-         * methods on non-denied proxy/gRPC routes (outside /healthz and
-         * /metrics) ever consume a request body over HTTP/2. For GET/HEAD and
-         * every body-ignoring route/method (static, denied, disallowed method,
-         * FastCGI/SCGI/uWSGI 505, /healthz, /metrics), the first non-empty
-         * DATA byte or a declared `content-length: > 0` commits dispatch
-         * immediately without waiting for END_STREAM, never buffering the
-         * payload, and magnus_h2_on_frame_send() emits RFC 9113 8.1
+         * methods on non-denied proxy/gRPC routes (outside /healthz, /metrics,
+         * and gate_only) ever consume a request body over HTTP/2. For GET/HEAD
+         * and every body-ignoring route/method (static, denied, disallowed
+         * method, FastCGI/SCGI/uWSGI 505, /healthz, /metrics, gate_only), the
+         * first non-empty DATA byte or a declared `content-length: > 0` commits
+         * dispatch immediately without waiting for END_STREAM, never buffering
+         * the payload, and magnus_h2_on_frame_send() emits RFC 9113 8.1
          * RST_STREAM(NO_ERROR) right after the response's END_STREAM frame
-         * goes out. */
+         * goes out. Running this for gate_only too keeps TLS+ALPN h2 gate
+         * probes consistent with HTTP/1.1 gate_only (rejecting GET/HEAD with
+         * a body or content-length > 0 as 400 instead of answering 200). */
         bool is_get_or_head = (strcmp(stream->parsed.method, "GET") == 0
                                || strcmp(stream->parsed.method, "HEAD") == 0);
-        bool route_consumes_body = !is_get_or_head
+        bool route_consumes_body = !connection->gate_only
+            && !is_get_or_head
             && !decision.route_denied
             && magnus_http_method_allowed(stream->parsed.method)
             && !is_healthz_path
@@ -8043,9 +8200,19 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
     }
 
     if (connection->gate_only) {
-        if (is_healthz_path
-            && (strcmp(stream->parsed.method, "GET") == 0
-                || strcmp(stream->parsed.method, "HEAD") == 0)) {
+        bool is_get_or_head = (strcmp(stream->parsed.method, "GET") == 0
+                               || strcmp(stream->parsed.method, "HEAD") == 0);
+        if (is_get_or_head
+            && (stream->body_length > 0 || stream->body_overflow
+                || stream->request_body_received
+                || stream->content_length_declared)) {
+            /* RFC 9110 9.3.1/9.3.2 parity with H1 gate_only and public
+             * H2/H3: any GET/HEAD carrying a body or content-length > 0 is
+             * 400 Bad Request, regardless of target path. */
+            magnus_h2_submit_status(connection, stream, "400");
+            return;
+        }
+        if (is_healthz_path && is_get_or_head) {
             bool h2_head = strcmp(stream->parsed.method, "HEAD") == 0;
             if (magnus_draining) {
                 magnus_h2_submit_text(connection, stream, "503", "text/plain",
@@ -8298,6 +8465,12 @@ magnus_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
         }
         if (all_digits && non_zero) stream->content_length_declared = true;
     }
+    /* Pre-RFC 9113 libraries deliver edge whitespace to this callback.
+     * Never relay a padded credential, even if its interior is valid. */
+    if (namelen == 13 && memcmp(name, "authorization", 13) == 0 && valuelen
+        && (value[0] == ' ' || value[0] == '\t'
+            || value[valuelen - 1] == ' ' || value[valuelen - 1] == '\t'))
+        stream->parsed.proxy_invalid = stream->parsed.auth_invalid = true;
     magnus_proxy_field(&stream->parsed, (const char *) name, namelen,
                        (const char *) value, valuelen);
     /* Cycle1031 H-2: identical to HTTP/1.1's and HTTP/3's own handling --
@@ -8835,7 +9008,9 @@ magnus_h2_mem_recv(magnus_connection_t *connection,
     connection->h2_in_mem_recv = true;
     consumed = nghttp2_session_mem_recv2(connection->h2_session, data, length);
     connection->h2_in_mem_recv = false;
-    if (consumed < 0) return -1;
+    /* Neither API may pause here: no receive callback returns PAUSE.
+     * The caller releases the entire input buffer after this call. */
+    if (consumed < 0 || (size_t) consumed != length) return -1;
     if (connection->h2_pending_immediate_dispatch) {
         connection->h2_pending_immediate_dispatch = false;
         /* Drain any control frames nghttp2 itself queued during mem_recv2()
@@ -11509,7 +11684,8 @@ magnus_grpc_conn_drain_recv(magnus_grpc_conn_t *conn, bool *out_peer_eof,
             nghttp2_ssize consumed = nghttp2_session_mem_recv2(
                 conn->session, recv_buffer, (size_t) received);
             conn->last_activity = magnus_steady_seconds();
-            if (consumed < 0) {
+            /* Same full-consumption contract as magnus_h2_mem_recv. */
+            if (consumed < 0 || consumed != received) {
                 *out_recv_error = true;
                 break;
             }
@@ -12256,8 +12432,8 @@ magnus_prepare_response(magnus_connection_t *connection, unsigned status,
  * 1e-4), and the HTTP/3 one (magnus_quic.c, roadmap 4c -- declared
  * non-static in magnus_static.h for exactly that reuse) so no protocol
  * can drift into reporting different numbers for the same process. */
-void
-magnus_build_metrics(char *out, size_t out_capacity)
+static void
+magnus_format_metrics(char *out, size_t out_capacity)
 {
     size_t written;
     size_t healthy = 0;
@@ -12299,6 +12475,18 @@ magnus_build_metrics(char *out, size_t out_capacity)
         "# TYPE magnus_upstream_endpoints gauge\n"
         "magnus_upstream_endpoints_total %zu\n"
         "magnus_upstream_endpoints_healthy %zu\n"
+        /* cycle0231 RT-98: the one line that says whether the three
+         * magnus_quic_* series below this can ever be non-zero in this
+         * process at all. See MAGNUS_HTTP3_SUPPORTED's own comment in
+         * src/magnus_quic.h for why a flat zero on all three was not a
+         * sufficient answer once the packaging started shipping an
+         * HTTP3=off and an HTTP3=on binary set behind a single systemd
+         * unit. 1 = the real ngtcp2/nghttp3 transport is linked in,
+         * 0 = src/magnus_quic_stub.c is (Makefile HTTP3=off), in which
+         * case quic_listen/quic_max_connections/--quic-port are all
+         * refused outright and the three counters stay 0 forever. */
+        "# TYPE magnus_http3_supported gauge\n"
+        "magnus_http3_supported %d\n"
         "# TYPE magnus_quic_retry_total counter\n"
         "magnus_quic_retry_total %llu\n"
         "# TYPE magnus_quic_migration_total counter\n"
@@ -12318,6 +12506,7 @@ magnus_build_metrics(char *out, size_t out_capacity)
         (unsigned long long) magnus_dns_cell.failures,
         (unsigned long long) magnus_health_cell.failures,
         magnus_cluster.count, healthy,
+        MAGNUS_HTTP3_SUPPORTED,
         magnus_quic_retry_total(), magnus_quic_migration_total(),
         magnus_quic_active_connections());
     for (size_t index = 0; index < magnus_cluster.count
@@ -12542,6 +12731,18 @@ magnus_build_metrics(char *out, size_t out_capacity)
         if (line > 0 && (size_t) line < out_capacity - written)
             written += (size_t) line;
     }
+}
+
+void
+magnus_build_metrics(char *out, size_t out_capacity)
+{
+    if (out_capacity == 0) return;
+    magnus_format_metrics(out, out_capacity);
+    /* snprintf leaves a partial final sample on exhaustion (e.g. 128
+     * SNI endpoints). Publish only complete Prometheus lines. */
+    char *last = strrchr(out, '\n');
+    if (last != NULL) last[1] = '\0';
+    else out[0] = '\0';
 }
 
 /* Tears down just the current connect/upstream attempt -- fd, epoll
@@ -16621,10 +16822,15 @@ magnus_accept_connections(int epoll_fd, int listener, magnus_accept_mode_t mode)
     bool unix_socket = (admin || gate);
 
     for (;;) {
-        struct sockaddr_in peer_address = {0};
+        /* sockaddr_storage, not sockaddr_in (cycle0831): the primary
+         * listener may be AF_INET6, and accepting an AF_INET6 peer into
+         * a 16-byte sockaddr_in would have the kernel truncate it to the
+         * first 16 bytes of the sockaddr_in6 -- i.e. the first 4 bytes
+         * of the IPv6 address read as an IPv4 one. */
+        struct sockaddr_storage peer_address;
         socklen_t peer_length = sizeof(peer_address);
         /* Admin and replacement-gate listeners are Unix domain sockets:
-         * they have no IPv4 peer address, and access is enforced by both
+         * they have no IP peer address, and access is enforced by both
          * 0700 socket permissions and SO_PEERCRED verification below. */
         int client = unix_socket
             ? accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)
@@ -16753,18 +16959,33 @@ magnus_accept_connections(int epoll_fd, int listener, magnus_accept_mode_t mode)
         connection->scgi_upstream_fd = -1;
         /* uwsgi dispatch (roadmap 5c-1): same lesson. */
         connection->uwsgi_upstream_fd = -1;
-        /* An AF_INET listener, so the peer is IPv4 by construction (the
-         * admin/gate Unix listeners pass a zeroed sin_addr); an IPv6
-         * client can only ever enter this process through a trusted
-         * balancer's PROXY preamble, which magnus_proxy_proto_check()
-         * applies below. An IPv6 `trusted_proxies` entry (cycle0031)
-         * therefore never decides the accept-time gate just below --
-         * that gate asks about this direct peer -- but it does decide
-         * whether the IPv6 *client* such a preamble declares may have
-         * its forwarded headers believed. */
-        connection->client_address
-            = magnus_client_ip_from_v4(peer_address.sin_addr);
-        connection->raw_peer_address = peer_address.sin_addr;
+        /* The direct peer's identity, read from whichever sockaddr
+         * family this listener produced (cycle0831:
+         * magnus_client_ip_from_sockaddr(), src/magnus_ipaddr.h).
+         *
+         *   - AF_INET listener -> an IPv4 identity, exactly as before.
+         *   - AF_INET6, dual-stack, IPv4 peer -> ::ffff:a.b.c.d, which
+         *     normalizes back to that IPv4 identity, so every IPv4
+         *     trusted_proxies/source_cidr/rate-limit/log decision is
+         *     bit-for-bit what the AF_INET listener produced.
+         *   - AF_INET6, IPv6 peer -> an IPv6 identity, which the
+         *     accept-time trust gate below now really does ask about
+         *     (it is judged against IPv6 `trusted_proxies` prefixes,
+         *     cycle0031, and against nothing else -- an IPv4 prefix,
+         *     `0.0.0.0/0` included, never matches it).
+         *   - the admin/gate Unix listeners pass NULL to accept4() and
+         *     so land on the unspecified 0.0.0.0 identity, exactly the
+         *     zeroed sin_addr they carried before.
+         *
+         * An IPv6 client can therefore now arrive two ways -- directly,
+         * or through a trusted balancer's PROXY preamble, which
+         * magnus_proxy_proto_check() applies below -- and both end up
+         * in the same family-tagged field. */
+        connection->raw_peer_address
+            = unix_socket
+                ? magnus_client_ip_from_v4((struct in_addr) {0})
+                : magnus_client_ip_from_sockaddr(&peer_address, peer_length);
+        connection->client_address = connection->raw_peer_address;
         connection->base_client_address = connection->client_address;
         connection->admin_only = admin;
         connection->gate_only = gate;
@@ -16779,11 +17000,17 @@ magnus_accept_connections(int epoll_fd, int listener, magnus_accept_mode_t mode)
          * other connection (untrusted peer, or the feature simply unused)
          * a zero-cost no-op: proxy_proto_done is already true before the
          * dispatch loop ever sees this connection. Never applies to the
-         * admin or gate Unix listeners, which have no IPv4 peer address. */
+         * admin or gate Unix listeners, which have no IP peer address.
+         *
+         * cycle0831: asked through magnus_realip_is_trusted_client(),
+         * the family-tagged entry point, rather than the IPv4-only
+         * magnus_realip_is_trusted() -- a direct IPv6 peer is now
+         * possible and must be matched against IPv6 prefixes, not
+         * against a zeroed `v4` that `0.0.0.0/0` would have trusted. */
         connection->proxy_proto_done = unix_socket
-            || !magnus_realip_is_trusted(magnus_trusted_proxies,
-                                         magnus_trusted_proxy_count,
-                                         connection->raw_peer_address);
+            || !magnus_realip_is_trusted_client(magnus_trusted_proxies,
+                                                magnus_trusted_proxy_count,
+                                                connection->raw_peer_address);
         /* No TLS on the admin channel: it is a local Unix socket, already
          * confidential and access-controlled by filesystem permissions,
          * and keeping it TLS-free keeps the isolation story simple (one
@@ -18388,14 +18615,42 @@ magnus_udp_expire_idle(int epoll_fd, magnus_steady_t now)
     }
 }
 
+/* Opens, binds and listens on one TCP listener.
+ *
+ * `bind` is the configured bind address (cycle0831: `listen_address`),
+ * or NULL for the historical AF_INET behaviour -- INADDR_ANY, or
+ * INADDR_LOOPBACK for the plain-CLI port-0 default. The L4 stream
+ * passthrough listener and the post-handoff rebind in main() are the
+ * callers that pass it; the stream listener passes NULL, because
+ * `stream_listen` is a bare port with no address key of its own and
+ * must not silently inherit the HTTP listener's family.
+ *
+ * IPV6_V6ONLY is set *explicitly* on every IPv6 listener, never left to
+ * the host's net.ipv6.bindv6only sysctl, so the same config produces the
+ * same socket on every box -- see magnus_bind_addr_t
+ * (src/magnus_ipaddr.h) for the full policy and for why a dual-stack
+ * listener's IPv4 peer still gets IPv4 semantics end to end. */
 static int
-magnus_create_listener(unsigned port)
+magnus_create_listener(unsigned port, const magnus_bind_addr_t *bind_address)
 {
     int listener;
     int enabled = 1;
-    struct sockaddr_in address = {0};
+    struct sockaddr_storage address;
+    socklen_t address_length;
+    magnus_bind_addr_t legacy;
+    int family;
 
-    listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (bind_address == NULL) {
+        memset(&legacy, 0, sizeof(legacy));
+        legacy.v4.s_addr = htonl(port ? INADDR_ANY : INADDR_LOOPBACK);
+        bind_address = &legacy;
+    }
+    family = bind_address->is_ipv6 ? AF_INET6 : AF_INET;
+    address_length = magnus_bind_addr_sockaddr(bind_address, port, &address);
+    if (address_length == 0) {
+        return -1;
+    }
+    listener = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0) {
         return -1;
     }
@@ -18415,10 +18670,20 @@ magnus_create_listener(unsigned port)
         close(listener);
         return -1;
     }
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(port ? INADDR_ANY : INADDR_LOOPBACK);
-    address.sin_port = htons((uint16_t) port);
-    if (bind(listener, (struct sockaddr *) &address, sizeof(address)) < 0
+    if (bind_address->is_ipv6) {
+        /* Set unconditionally, in both directions: a host with
+         * bindv6only=1 would otherwise refuse IPv4 peers on a `::`
+         * listener this config asked to be dual-stack, and a host with
+         * bindv6only=0 would otherwise hand mapped peers to a listener
+         * an operator scoped to IPv6 alone. */
+        int v6only = bind_address->v6only ? 1 : 0;
+        if (setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                       sizeof(v6only)) < 0) {
+            close(listener);
+            return -1;
+        }
+    }
+    if (bind(listener, (struct sockaddr *) &address, address_length) < 0
         || listen(listener, SOMAXCONN) < 0) {
         close(listener);
         return -1;
@@ -18850,8 +19115,7 @@ magnus_apply_config(const magnus_config_t *config)
     size_t index;
 
     if (config->has_root) {
-        new_root_fd = open(config->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC
-                           | O_NOFOLLOW);
+        new_root_fd = magnus_config_open_root_dir(config->root);
         if (new_root_fd < 0) return -1;
     }
     if (config->has_tls) {
@@ -19294,6 +19558,16 @@ magnus_handle_reload(void)
                         "has %u)\n", magnus_listen_port, config.port);
         return;
     }
+    /* cycle0831: the listening socket is bound once, in main(), and a
+     * reload never rebinds it -- so a changed bind address could only be
+     * silently ignored while the reload reported success. */
+    if (config.has_listen_address != magnus_listen_bind_set
+        || config.listen_v6only != magnus_listen_v6only_active
+        || strcmp(config.listen_address, magnus_listen_address_text) != 0) {
+        fprintf(stderr, "magnus: reload rejected: changing listen_address/"
+                        "listen_v6only requires a restart\n");
+        return;
+    }
     if (config.has_admin_socket != magnus_admin_enabled
         || (config.has_admin_socket
             && strcmp(config.admin_socket, magnus_admin_socket_path) != 0)) {
@@ -19368,6 +19642,25 @@ magnus_parse_options(int argc, char **argv)
         }
         strcpy(magnus_config_path, argv[2]);
         magnus_config_mode = true;
+        /* cycle0831: the listener's bind address. Restart-only, like
+         * `port` itself, so it is read here (once, at startup) and
+         * never from magnus_handle_reload()'s own magnus_apply_config()
+         * -- the same shape admin_socket/stream_listen/udp_listen/
+         * quic_listen already have just below. magnus_config_load()
+         * already proved the literal parses, so this cannot fail; the
+         * check is kept anyway rather than ignoring a return value. */
+        if (config.has_listen_address) {
+            if (!magnus_bind_addr_parse(config.listen_address,
+                                        config.listen_v6only,
+                                        &magnus_listen_bind)) {
+                fprintf(stderr, "magnus: config: listen_address '%s' is not "
+                                "a bindable address\n", config.listen_address);
+                exit(2);
+            }
+            magnus_listen_bind_set = true;
+            strcpy(magnus_listen_address_text, config.listen_address);
+        }
+        magnus_listen_v6only_active = config.listen_v6only;
         gate_hash = magnus_config_hash(&config);
         if (magnus_apply_config(&config) != 0) {
             fprintf(stderr, "magnus: config: a referenced root/tls "
@@ -19511,6 +19804,25 @@ magnus_parse_options(int argc, char **argv)
             fprintf(stderr, "magnus: --gate-fd requires --gate-socket\n");
             exit(2);
         }
+        if (gate_fd < 0 && magnus_gate_socket_path[0] != '\0') {
+            fprintf(stderr, "magnus: --gate-socket requires --gate-fd\n");
+            exit(2);
+        }
+        /* cycle2042 RT-92: a gate candidate also needs the
+         * --upgrade-socket magnusd hands every child it spawns
+         * (magnusd_spawn_child_from() passes it unconditionally, ahead
+         * of --gate-fd/--gate-socket). The reactor's own gate arming
+         * below already refuses to send the hello without an upgrade
+         * listener, but it did so *after* creating the 0700 gate
+         * socket, as a bare exit status 1 with no diagnostic at all --
+         * the supervisor saw only "candidate startup failed" and the
+         * operator saw nothing. Checked here with the other two gate
+         * argument rules so the contract fails loudly, before any
+         * socket is created or any existing path unlinked. */
+        if (gate_fd >= 0 && magnus_upgrade_socket_path[0] == '\0') {
+            fprintf(stderr, "magnus: --gate-fd requires --upgrade-socket\n");
+            exit(2);
+        }
         if (gate_fd >= 0 && magnus_ready_fd == gate_fd) {
             fprintf(stderr, "magnus: --ready-fd collides with --gate-fd\n");
             exit(2);
@@ -19519,6 +19831,9 @@ magnus_parse_options(int argc, char **argv)
     }
     const char *certificate = NULL;
     const char *private_key = NULL;
+    /* Applied to magnus_listen_bind after the option loop: --listen-v6only
+     * may legally appear either side of --listen-address. */
+    bool listen_v6only = false;
     magnus_cluster_init(&magnus_cluster, MAGNUS_CLUSTER_FAILURE_THRESHOLD,
                         MAGNUS_CLUSTER_COOLDOWN_MS, MAGNUS_LB_ROUND_ROBIN);
     /* The gRPC cluster's own policy is never exposed to config/CLI in
@@ -19546,9 +19861,34 @@ magnus_parse_options(int argc, char **argv)
             if (!magnus_config_parse_uint(argv[index + 1], 1, 65535, &value))
                 break;
             port = (unsigned) value;
+        } else if (strcmp(argv[index], "--listen-address") == 0) {
+            /* The plain-CLI twin of the `listen_address` config key
+             * (cycle0831). Unlike most flags in this loop a bad value
+             * exits rather than `break`ing out of option parsing: a
+             * silently-ignored bind address would start the server on
+             * INADDR_ANY, i.e. on a wider surface than the operator
+             * asked for -- the one failure mode a listener flag must
+             * not have. `--listen-v6only` may follow this flag, so the
+             * v6only choice is applied after the whole loop. */
+            if (!magnus_bind_addr_parse(argv[index + 1], false,
+                                        &magnus_listen_bind)) {
+                fprintf(stderr, "magnus: --listen-address: expected an IPv4 "
+                                "or IPv6 literal (optionally bracketed), got "
+                                "'%s'\n", argv[index + 1]);
+                exit(2);
+            }
+            magnus_listen_bind_set = true;
+        } else if (strcmp(argv[index], "--listen-v6only") == 0) {
+            if (strcmp(argv[index + 1], "on") == 0) {
+                listen_v6only = true;
+            } else if (strcmp(argv[index + 1], "off") == 0) {
+                listen_v6only = false;
+            } else {
+                fprintf(stderr, "magnus: --listen-v6only: expected on/off\n");
+                exit(2);
+            }
         } else if (strcmp(argv[index], "--root") == 0) {
-            magnus_root_fd = open(argv[index + 1], O_RDONLY | O_DIRECTORY
-                                  | O_CLOEXEC | O_NOFOLLOW);
+            magnus_root_fd = magnus_config_open_root_dir(argv[index + 1]);
             if (magnus_root_fd < 0) {
                 perror("magnus: root");
                 exit(2);
@@ -19724,12 +20064,17 @@ magnus_parse_options(int argc, char **argv)
             magnus_udp_port = (unsigned) udp_port;
             magnus_udp_enabled = true;
         } else if (strcmp(argv[index], "--quic-port") == 0) {
+#ifdef MAGNUS_NO_HTTP3
+            fprintf(stderr, "magnus: --quic-port unsupported in this build (HTTP3=off)\n");
+            exit(2);
+#else
             unsigned long quic_port;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 65535,
                                           &quic_port))
                 break;
             magnus_quic_port = (unsigned) quic_port;
             magnus_quic_enabled = true;
+#endif
         } else if (strcmp(argv[index], "--udp-upstream") == 0) {
             magnus_config_upstream_t upstream;
             if (!magnus_config_parse_upstream(argv[index + 1], &upstream, false)
@@ -19899,6 +20244,21 @@ magnus_parse_options(int argc, char **argv)
                                     route_error, sizeof(route_error))) {
                 fprintf(stderr, "magnus: --route: %s\n", route_error);
                 exit(2);
+            }
+            /* `root=` validation (CLI/config parity with magnus_config.c):
+             * magnus_route_parse() stays filesystem-free, so plain-flag mode
+             * applies the same absolute/non-root/non-symlink directory check
+             * at startup as --config. */
+            if (magnus_routes[magnus_route_count].root_set) {
+                const char *route_root
+                    = magnus_routes[magnus_route_count].root;
+                if (!magnus_config_route_root_valid(route_root)) {
+                    fprintf(stderr,
+                            "magnus: --route: 'root' must be an existing "
+                            "non-symlink absolute directory (not '/'): "
+                            "'%s'\n", route_root);
+                    exit(2);
+                }
             }
             /* Duplicate `name=` (cycle2031 auth follow-up): the same
              * rejection magnus_config.c applies to a config file, applied
@@ -20099,6 +20459,11 @@ magnus_parse_options(int argc, char **argv)
     }
     /* Deliberately no "--udp-listen must differ from --port/--stream-
      * listen" check -- see magnus_config_t's own comment on why. */
+    /* cycle0831: --listen-v6only is order-independent relative to
+     * --listen-address, so the IPV6_V6ONLY choice is folded in here,
+     * after the whole option loop, rather than inside either branch. */
+    if (magnus_listen_bind_set && magnus_listen_bind.is_ipv6)
+        magnus_listen_bind.v6only = listen_v6only;
     if (index == argc && port != 0
         && ((certificate == NULL && private_key == NULL)
             || (certificate != NULL && private_key != NULL))) {
@@ -20185,9 +20550,13 @@ magnus_parse_options(int argc, char **argv)
                     "[--udp-lb-policy round_robin|least_conn|ip_hash] "
                     "[--udp-session-idle <seconds>] "
                     "[--udp-max-sessions <n>] "
+#ifndef MAGNUS_NO_HTTP3
                     "[--quic-port <1-65535>] "
+#endif
                     "[--route <spec> ...] "
                     "[--reuseport on|off] "
+                    "[--listen-address <ipv4|ipv6|[ipv6]>] "
+                    "[--listen-v6only on|off] "
                     "| %s --config <path> | %s --version\n",
             argv[0], argv[0], argv[0]);
     exit(2);
@@ -20420,7 +20789,9 @@ main(int argc, char **argv)
                             "instead\n", magnus_inherit_fd_path);
         }
     }
-    if (listener < 0) listener = magnus_create_listener(port);
+    if (listener < 0)
+        listener = magnus_create_listener(port, magnus_listen_bind_set
+                                                 ? &magnus_listen_bind : NULL);
     int epoll_fd;
     struct epoll_event listener_event;
     struct epoll_event events[MAGNUS_MAX_EVENTS];
@@ -20542,7 +20913,8 @@ main(int argc, char **argv)
     }
     if (magnus_stream_enabled) {
         struct epoll_event stream_event;
-        magnus_stream_listener = magnus_create_listener(magnus_stream_port);
+        magnus_stream_listener = magnus_create_listener(magnus_stream_port,
+                                                       NULL);
         if (magnus_stream_listener < 0) {
             perror("magnus: stream-listen");
             if (magnus_admin_listener >= 0) close(magnus_admin_listener);
@@ -20632,7 +21004,28 @@ main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     /* Active-health probe fd slots were already reset to -1 before
      * magnus_parse_options() -- see that call site's own comment. */
-    fprintf(stderr, "magnus: native engine listening on 0.0.0.0:%u\n", port);
+    /* cycle0831: the banner reports the address actually bound, not a
+     * hard-coded 0.0.0.0 -- an operator who set `listen_address = [::1]`
+     * and read "0.0.0.0" here had no way to tell a working IPv6 bind
+     * from a silently-ignored key. IPv6 prints bracketed, so the whole
+     * string is pasteable as a URL authority. */
+    {
+        char bound[INET6_ADDRSTRLEN + 2] = "0.0.0.0";
+        if (magnus_listen_bind_set)
+            magnus_bind_addr_text(&magnus_listen_bind, bound, sizeof(bound));
+        /* The dual-stack annotation is only meaningful for the IPv6
+         * wildcard: IPV6_V6ONLY is set on every IPv6 listener, but only
+         * `::` could ever have accepted the other family in the first
+         * place, so printing it for `[::1]` would claim a reachability
+         * that does not exist. */
+        bool wildcard = magnus_listen_bind_set && magnus_listen_bind.is_ipv6
+            && IN6_IS_ADDR_UNSPECIFIED(&magnus_listen_bind.v6);
+        fprintf(stderr, "magnus: native engine listening on %s:%u%s\n",
+                bound, port,
+                wildcard ? (magnus_listen_bind.v6only
+                                ? " (IPv6 only)" : " (dual-stack)")
+                         : "");
+    }
     /* Roadmap 5e-1: the readiness signal magnusd_upgrade() actually
      * waits on -- see magnus_ready_fd's own doc comment for why a
      * shared-port /healthz poll alone cannot safely stand in for this
@@ -20663,14 +21056,32 @@ main(int argc, char **argv)
          * reactor below never runs a turn and control lands directly
          * in main()'s cleanup tail, which unlinks the gate socket
          * (and everything else) on its way out. */
-        if (magnus_upgrade_listener < 0
-            || magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, gate_fd, &ev)) {
+        /* cycle2042 RT-92: every one of these three ways to fail used
+         * to end the generation with a bare status 1 and not a single
+         * byte on stderr, so a candidate that never sent its hello was
+         * indistinguishable from one that crashed -- the same gap the
+         * gate-socket perror() above closed (cycle0431 L-3). The
+         * argument check in magnus_parse_options() now rejects a
+         * missing --upgrade-socket outright, so reaching the first
+         * branch here means the upgrade listener failed to bind, which
+         * is non-fatal for an ordinary generation but not for a gate
+         * candidate: it would commit into a generation no later
+         * UPGRADE could hand a listener off from. */
+        if (magnus_upgrade_listener < 0) {
+            fprintf(stderr, "magnus: gate candidate has no upgrade listener "
+                            "('%s'); refusing to signal readiness\n",
+                            magnus_upgrade_socket_path);
+            magnus_exit_status = 1;
+            magnus_running = 0;
+        } else if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, gate_fd, &ev)) {
+            perror("magnus: gate-fd magnus_ep_ctl");
             magnus_exit_status = 1;
             magnus_running = 0;
         } else {
             uint64_t hello = gate_hash;
             if (send(gate_fd, &hello, sizeof(hello), MSG_NOSIGNAL)
                 != sizeof(hello)) {
+                perror("magnus: gate hello");
                 magnus_exit_status = 1;
                 magnus_running = 0;
             }
@@ -20783,7 +21194,10 @@ main(int argc, char **argv)
                 }
                 int next = magnus_inherit_fd_path[0]
                     ? magnus_upgrade_receive_listener(magnus_inherit_fd_path)
-                    : magnus_create_listener(port);
+                    : magnus_create_listener(port,
+                                             magnus_listen_bind_set
+                                                 ? &magnus_listen_bind
+                                                 : NULL);
                 if (next < 0 || magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, next,
                                           &listener_event)) {
                     magnus_exit_status = 1;

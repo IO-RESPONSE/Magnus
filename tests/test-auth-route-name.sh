@@ -43,6 +43,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 blocking_binary="$project_dir/build/magnus-phase-block"
 plain_binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
@@ -51,6 +52,7 @@ port=${MAGNUS_ROUTE_NAME_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 310))
 tls_port=$((port + 311))
 quic_port=$((port + 312))
+set_quic_args "$quic_port"
 
 work=$(mktemp -d)
 web_root="$work/root"
@@ -113,7 +115,7 @@ start_pair() {
   plain_pid=$!
   "$binary" --port "$tls_port" --root "$web_root" \
     --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-    --quic-port "$quic_port" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
+    "${quic_args[@]}" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
   tls_pid=$!
   local attempt
   for attempt in $(seq 1 15); do
@@ -180,7 +182,8 @@ expect() {
   esac
 }
 
-protocols=(reply_h1 reply_h2c reply_h2 reply_h3)
+protocols=(reply_h1 reply_h2c reply_h2)
+if http3_enabled; then protocols+=(reply_h3); fi
 
 # ---- 1-3) order A: the name decides, the index is the fallback -------
 start_pair "$blocking_binary" "${order_a[@]}"
@@ -189,7 +192,9 @@ test "$(curl --silent --insecure --output /dev/null \
   "https://127.0.0.1:$tls_port/hello.txt")" = 2
 test "$(curl --silent --output /dev/null --write-out '%{http_version}' \
   --http2-prior-knowledge "http://127.0.0.1:$plain_port/hello.txt")" = 2
-test "$(reply_h3 /hello.txt | awk '{ print $1 }')" = 200
+if http3_enabled; then
+  test "$(reply_h3 /hello.txt | awk '{ print $1 }')" = 200
+fi
 
 for fn in "${protocols[@]}"; do
   expect "A/$fn" "$fn" /phase-deny-auth-name/named.txt 403 forbidden

@@ -1,5 +1,266 @@
 # Changelog
 
+## 2.56.0
+
+### Fixed
+
+- **magnusctl reload rollback through a symlinked live config (RT-109A).**
+  Staging followed the symlink but rollback replaced the symlink itself,
+  leaving the rejected config in the real target file. Rollback now
+  resolves the staged target with realpath() so both halves of the
+  transaction touch the same file.
+- **Log-cell record framing (RT-109B).** A same-UID peer could splice a
+  forged fragment onto the next client's real access-log record. Log
+  batches must now end with LF and the log cell terminates a cut sink
+  fragment with LF before relaying the next record.
+- **Route-condition trailing OWS (RT-109C).** A header route condition
+  such as `header:x-admin=1; action=deny` could be evaded with one
+  trailing space on H1/H2/H3. Header values are OWS-trimmed at parse and
+  route matching.
+- **stderr fallback O_NONBLOCK leak (RT-109D).** dup() shared the open
+  file description, so setting O_NONBLOCK truncated other processes'
+  stderr. Pipe stderr is reopened via /proc/self/fd/2 for a private
+  description.
+
+### Added
+
+- **Cross red-team test RT-109** (pentest 133/133) covering the four
+  sibling variants above plus negative controls.
+- **Performance regression harness** under tools/ (bench.py, bench.js,
+  bench-summary.py). 2.55.0 baseline vs the 2.19-era reference: H1
+  15,483 req/s (102.5%), H2 19,514 req/s (93.0%), proxy delta 57.2us,
+  TLS idle 40.7 KiB/connection; no throughput below 90% and no p99 above
+  120% of reference.
+
+## 2.55.0
+
+### Fixed
+
+- **Control-socket accept backlog (RT-91/RT-94 EAGAIN root cause).**
+  magnusd listened with backlog 16 while its control client table holds
+  32, so the kernel refused bursts the table was designed to absorb
+  before the eviction policy could run. Backlog is now
+  `MAGNUSD_CTL_BACKLOG` (64) with a static assert keeping it at least
+  twice the table size; the pentest harness retries only the
+  non-blocking-connect EAGAIN (assertions unchanged). Reproduction went
+  from 5/40 failing runs to 0/40.
+- **Access-log record splicing (RT-107).** A partial write could splice
+  the next record onto the previous fragment; fixed so log lines stay
+  intact (6 spliced lines to 0 in the regression scenario).
+- **Credential header trailing OWS (RT-108).** H1 Authorization/Cookie
+  values with trailing optional whitespace are now trimmed in
+  `magnus_proxy_field` instead of being forwarded verbatim.
+- **magnusctl reload staging alias.** Staging a config that is the same
+  file as the live config (same path or hard link) truncated the input
+  before reading it. The reload now compares device/inode and rejects
+  the alias before opening the destination, leaving both files intact.
+
+### Added
+
+- **Cross red-team tests RT-105..108** (pentest 132/132), including
+  %postun quic-key detection variants (RT-106, no bypass found).
+- **Static-analysis sweep**: gcc -fanalyzer over all 25 src/*.c files;
+  three baseline warnings triaged as false positives with reasoning
+  recorded, one real defect (the magnusctl alias above) fixed with
+  regression tests in test-core.sh.
+
+## 2.54.0
+
+### Fixed
+
+- **Packaging defects PKG-1..6.** The RPM spec `Version` now follows the
+  tree `MAGNUS_VERSION` and `packaging/check-assets.sh` fails on
+  spec/tree/binary version drift instead of trusting a hardcoded string.
+  `Source0` points at the snapshot tarball `prepare-sources.sh` actually
+  writes (no release tag exists yet), and the snapshot now includes the
+  untracked-but-required sources (e.g. `src/magnus_quic_stub.c`) with a
+  post-generation contents check. `magnus-http3` gains a `%post`
+  (daemon-reload + try-restart) and a `%postun` that restarts onto the
+  base binary on final removal only when no `quic_*` keys remain; with
+  QUIC keys present it warns and leaves the running service up rather
+  than failing package removal, and never edits the operator config.
+  The base unit no longer masks a missing config as success
+  (`ConditionPathExists` removed; `ExecStartPre` failure is a failure).
+- **H2 Authorization field with leading/trailing SP/HTAB (RT-102).**
+  Under nghttp2 1.43 such a field reached the header callback and could
+  be forwarded; it is now rejected (400) and never forwarded. Newer
+  nghttp2 strips the field, keeping the existing anonymous handling.
+  Internal single spaces in the value are unchanged.
+- **Metrics buffer tail (RT-104).** A truncated final metrics line left
+  by `snprintf` at the 16 KiB buffer boundary is now dropped instead of
+  emitted incomplete.
+
+### Added
+
+- **Compatibility regression tests RT-101..104**: nghttp2 1.59/1.60
+  compat-alias boundary, header/runtime library version mismatch
+  behaviour (compile-time mapping; a modern-API binary needs a runtime
+  exporting the modern symbols), partial-consumption rejection on the
+  H2/gRPC receive paths, and `magnus_http3_supported` gauge consistency
+  across H1/H2/H3 including the metrics buffer boundary. Pentest grows
+  to 128/128. The F-6 rate-limit scenario now uses 0.5 rps so a refill
+  boundary cannot flake the third-request expectation.
+
+## 2.53.0
+
+### Added
+
+- **nghttp2 1.43 compatibility layer** for EL9 system headers (the EPEL
+  base-package prerequisite). Below nghttp2 1.60 the H2 receive/send and
+  submit calls map to the equivalent pre-1.60 API with identical
+  semantics; the modern path is unchanged. Verified by building and
+  passing `make test` with `HTTP3=off` against the system
+  libnghttp2 1.43.0 as well as the local 1.72.0. One behavioural
+  difference is the library's own: 1.43 passes a whitespace-only
+  Authorization field through (Magnus rejects it, 400) where newer
+  nghttp2 strips it (200); the credential is never forwarded either way.
+- **`magnus_http3_supported` metrics gauge** (1 for `HTTP3=on`, 0 for
+  `HTTP3=off`) so monitoring can distinguish "HTTP/3 idle" from
+  "HTTP/3 not compiled in" when the `magnus-http3` subpackage is
+  removed. The existing `magnus_quic_*` series are unchanged.
+- **HTTP3=off runtime test suite** (`tests/test-http3-off.sh`, driven
+  from `test-core.sh` under `off`): linkage, metrics, config/CLI/
+  SIGHUP/magnusd rejection of QUIC keys, drain behaviour, crash
+  rollback clearing a planted QUIC key, and residual-process sweep.
+  Pentest grows to 124/124 with RT-98/RT-99.
+
+### Fixed
+
+- **Silent fail-closed stub paths (RT-98).** The `HTTP3=off` stub's
+  `magnus_quic_init()`/listener refusal now prints an explicit
+  diagnostic instead of returning -1 with nothing on stderr.
+- **Translation-unit/macro mismatch (RT-98).** Compiling the stub
+  without `-DMAGNUS_NO_HTTP3` (or the real QUIC unit with it) is now a
+  compile-time `#error` instead of producing a binary whose config
+  parser and linked transport disagree about HTTP/3 support.
+
+## 2.52.0
+
+### Added
+
+- **Makefile `HTTP3=on|off` build axis** for RPM/EPEL packaging. The
+  default (`on`) is unchanged. `HTTP3=off` links
+  `src/magnus_quic_stub.c` instead of the QUIC implementation, drops
+  `-lngtcp2 -lngtcp2_crypto_ossl -lnghttp3`, and rejects `quic_listen`,
+  `quic_max_connections` and `--quic-port` with an explicit
+  "unsupported in this build (HTTP3=off)" diagnostic instead of silently
+  ignoring them. Both modes pass `make test`; H3-only suites report SKIP
+  under `off` (the pentest suite is skipped wholesale under `off`
+  because its harness configures a QUIC listener).
+- **RPM/EPEL packaging assets** under `packaging/`: `magnus.spec`
+  (base package `HTTP3=off`, `magnus-http3` subpackage `HTTP3=on`),
+  a single `magnusd.service` unit with an HTTP3 drop-in, sysusers and
+  tmpfiles entries, a default `magnus.conf`, and asset-check scripts.
+  Known blockers recorded in `packaging/README.md`: EL9 CRB nghttp2
+  1.43 headers lack `nghttp2_session_mem_recv2`, and no EL package
+  provides libnghttp3 yet.
+
+### Fixed
+
+- **H3 Shadow QPACK unidirectional-stream slot exhaustion (RT-93).**
+  The shadow observer had 4 pending slots for split stream-type
+  varints while `initial_max_streams_uni` allows 8; a peer pinning 5
+  streams with a partial non-minimal varint latched `shadow_failed`
+  and downgraded forwarded-header attribution for the whole
+  connection (fail-closed, but a trusted proxy's legitimate
+  `Forwarded` was ignored, skewing `source_cidr`, rate limits and
+  `client_ip`). Slot count now derives from the same constant as the
+  stream cap. Cross red-team RT-93..97 grows the pentest suite to
+  122/122; the other four axes (control-socket poll saturation,
+  `root=` spelling siblings, `gate_only` path spelling, sanitize RSS
+  override product defaults) held under negative controls.
+
+## 2.51.0
+
+### Fixed
+
+- **Sanitizer sweep coverage (ASan/UBSan).** Full instrumented run found
+  zero product memory/UB defects (in-process 38/38, shell suites 26/27,
+  pentest 115/117 under ASan, extended fuzz 70/70). The one build defect
+  it exposed: the ASan runtime adds ~5 MiB residency to every cell, over
+  magnusd's 16 MiB kill line, so an instrumented supervisor recycled all
+  three cells in a loop and the control-plane suite could not run under
+  ASan at all. The three cell RSS constants are now `#ifndef`-guarded and
+  only the `sanitize` target overrides them (32/40/48 MiB); product
+  defaults stay 12/14/16 MiB. The kill audit reason now formats the
+  build's own kill line instead of a hard-coded string.
+  `tests/test-sanitize-target.sh` and
+  `tests/test-wallclock-jitter-preload.sh` pin both halves.
+- **Documentation fact corrections for 2.50.0** in
+  `docs/ARCHITECTURE.md` and `docs/auth-phase.md`.
+
+## 2.50.0
+
+### Fixed
+
+- **H3 invalid-header silent-drop boundary (Shadow QPACK).** libnghttp3
+  silently drops invalid header fields (e.g. an OWS-only `Forwarded`)
+  before the application callback, so a forged `X-Forwarded-For` could be
+  adopted on HTTP/3 while H1/H2 failed closed (measured 403 vs 200). A
+  shadow QPACK decoder now mirrors the header block and fails closed on
+  any field libnghttp3 would drop. `tests/test-h3-shadow-qpack.sh` pins
+  the boundary; RT-76 expectations updated to the closed behavior.
+- **Cross red-team of 2.49.0 (RT-88..92).** magnusd shutdown-race
+  siblings (SIGHUP during startup, mid-upgrade/cell-restart SIGTERM,
+  multi-worker crash), global `root=`/CLI `--root` unified validation
+  parity with route `root=`, intermediate-path symlink rejection via
+  component-wise `openat(O_NOFOLLOW)`, magnusd control socket moved to a
+  non-blocking multi-client poll table (32 slots, whole-line 2s deadline,
+  fail-closed EOF/NUL/overflow) so slow-drip connections cannot head-of-
+  line block supervision, and `gate_only` sibling paths (H3, admin_only,
+  dangling gate socket). Pentest suite grows to 117/117.
+
+## 2.49.0
+
+### Fixed
+
+- **magnusd shutdown race.** A SIGTERM/SIGINT arriving during magnusd
+  startup (before, between or after cell spawns) could orphan the log,
+  DNS and health cells plus the worker (measured 10/30 runs, 40 orphans;
+  10/10 in the 2-200ms window). Signal handlers are now installed before
+  the first fork, each startup stage re-checks the running flag and
+  unwinds only what was spawned, fork windows block signals so a pending
+  signal is not swallowed by exec, and cells/workers get
+  `PR_SET_PDEATHSIG(SIGTERM)` (the magnus data-plane child is
+  deliberately excluded). `tests/test-shutdown-race.sh` sweeps 60
+  early-signal runs with zero orphans; normal stop, restart and upgrade
+  paths are unchanged.
+- **Cross red-team of 2.48.0 (RT-83..87).** `gate_only` H2 body
+  rejection is now path-independent 400 like H1, static route `root=`
+  rejects relative paths, `/`, and symlinks at config/CLI validation and
+  opens with `O_NOFOLLOW` at runtime (TOCTOU), and the magnusd control
+  socket fails closed on unterminated EOF and slow-drip partial commands
+  (2s whole-line monotonic deadline). Pentest suite grows to 112/112.
+
+## 2.48.0
+
+### Added
+
+- **IPv6 direct listener.** The new `listen_address` config key
+  (`--listen-address`) binds the main HTTP/HTTPS listener to an IPv4 or
+  IPv6 literal (bracketed `[::1]` accepted; hostnames, zone indexes and
+  `address:port` composites rejected). Without the key the listener is
+  byte-identical to before (`AF_INET`/`INADDR_ANY`). Dual-stack policy
+  is explicit: `IPV6_V6ONLY` is always set on IPv6 listeners, default
+  `listen_v6only = off` (one `::` listener serves both families),
+  `listen_v6only = on` for IPv6-only. Mapped `::ffff:a.b.c.d` peers
+  normalise to IPv4, and the direct TCP peer now carries a
+  family-tagged identity, so `trusted_proxies`, `source_cidr`,
+  rate limiting, AUTH, the access log and `REMOTE_ADDR` judge IPv6
+  peers consistently. Like `port`, the bind address is restart-only
+  (refused on reload/upgrade, since the successor inherits the socket).
+  QUIC/H3 UDP, L4 TCP stream and UDP passthrough listeners remain
+  IPv4-only for now.
+
+### Fixed
+
+- **Cross red-team of 2.47.0 (RT-80..82).** `gate_only` TLS/H2 body
+  handling now returns a uniform 400, H3 gRPC method/protocol parity
+  (405/505) matches H2, CLI `--route root=` is validated like the
+  config path, and the magnusd control socket rejects NUL bytes,
+  over-long lines and trailing arguments instead of truncating them.
+  Pentest suite grows to 107/107.
+
 ## 2.47.0
 
 ### Added

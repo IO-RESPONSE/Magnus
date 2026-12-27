@@ -68,6 +68,18 @@ static const char *const magnus_fuzz_configs[] = {
     "fastcgi_upstream = 127.0.0.1:9000\nfastcgi_root = /tmp\n"
     "scgi_upstream = 127.0.0.1:9001\nscgi_root = /tmp\n"
     "uwsgi_upstream = 127.0.0.1:9002\nuwsgi_root = /tmp\n",
+    /* cycle0831: the listener bind address. Seeded in every family and
+     * spelling the parser accepts, plus the bracketed and zoned shapes
+     * it must refuse -- mutation then walks the whole neighbourhood of
+     * those (a bracket cut off, a zone index cut off, a colon turned
+     * into the composite "address:port" form the grammar deliberately
+     * does not take) against the one parser the listener itself uses. */
+    "port = 8080\nlisten_address = ::\nlisten_v6only = on\n",
+    "port = 8080\nlisten_address = [2001:db8::1]\nlisten_v6only = off\n",
+    "port = 8080\nlisten_address = ::ffff:127.0.0.1\n"
+    "trusted_proxies = ::1/128\n",
+    "port = 8080\nlisten_address = fe80::1%eth0\n",
+    "port = 8080\nlisten_address = [::1]:8080\nlisten_v6only = maybe\n",
     "port = -18446744073709551536\nrate_limit_rps = inf\n",
     "port = 8080\nrate_limit_rps = 0x1p4\ntrusted_proxies = 10.0.0.0/-18446744073709551608\n",
     "===bad===\n\n# only comment\n",

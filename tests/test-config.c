@@ -1,9 +1,11 @@
 #include "magnus_config.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static char scratch_dir[] = "/tmp/magnus-config-test-XXXXXX";
@@ -127,10 +129,14 @@ main(void)
             "cache_max_bytes = 134217728\n"
             "cache_max_entry_bytes = 16777216\n"
             "max_body_bytes = 2097152\n"
+#ifndef MAGNUS_NO_HTTP3
             "quic_max_connections = 1024\n"
+#endif
             "pool_max_idle_per_endpoint = 32\n"
             "grpc_pool_max_conns_per_endpoint = 16\n"
+#ifndef MAGNUS_NO_HTTP3
             "quic_listen = 9093\n"
+#endif
             "admin_socket = %s/admin.sock\n",
             scratch_dir, cert_path, key_path, cert_path, scratch_dir);
         write_file(config_path, content);
@@ -145,8 +151,10 @@ main(void)
     assert(config.has_tls);
     assert(strcmp(config.tls_cert, cert_path) == 0);
     assert(strcmp(config.tls_key, key_path) == 0);
+#ifndef MAGNUS_NO_HTTP3
     assert(config.has_quic_listen);
     assert(config.quic_listen_port == 9093);
+#endif
     assert(config.upstream_count == 3);
     assert(strcmp(config.upstreams[0].address, "10.0.0.1") == 0);
     assert(!config.upstreams[0].is_hostname);
@@ -205,7 +213,9 @@ main(void)
     assert(config.cache_max_bytes == 134217728);
     assert(config.cache_max_entry_bytes == 16777216);
     assert(config.max_body_bytes == 2097152);
+#ifndef MAGNUS_NO_HTTP3
     assert(config.quic_max_connections == 1024);
+#endif
     assert(config.pool_max_idle_per_endpoint == 32);
     assert(config.grpc_pool_max_conns_per_endpoint == 16);
 
@@ -557,10 +567,20 @@ main(void)
             "port = 8080\ntls_cert = %s\ntls_key = %s\nquic_listen = 9093\n",
             cert_path, key_path);
         write_file(config_path, content);
+#ifndef MAGNUS_NO_HTTP3
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_OK);
         assert(config.has_quic_listen);
         assert(config.quic_listen_port == 9093);
+#else
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "quic_listen") && strstr(error, "HTTP3=off"));
+        write_file(config_path, "port = 8080\nquic_max_connections = 256\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "quic_max_connections") && strstr(error, "HTTP3=off"));
+#endif
         snprintf(content, sizeof(content),
             "port = 8080\ntls_cert = %s\ntls_key = %s\nquic_listen = 0\n",
             cert_path, key_path);
@@ -744,6 +764,75 @@ main(void)
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "route") != NULL);
+
+        /* Relative paths, filesystem root '/', lexical escapes to '/', and
+         * symlinks (with or without trailing '/') must all be rejected. */
+        write_file(config_path,
+                   "port = 8080\nroute = action=static; root=.\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path,
+                   "port = 8080\nroute = action=static; root=/\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path,
+                   "port = 8080\nroute = action=static; root=/tmp/..\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        {
+            char link_path[256];
+            char sub_dir[256];
+            char mid_path[300];
+            snprintf(link_path, sizeof(link_path), "%s/route-root-symlink",
+                     scratch_dir);
+            snprintf(sub_dir, sizeof(sub_dir), "%s/sub-dir", scratch_dir);
+            assert(mkdir(sub_dir, 0755) == 0 || errno == EEXIST);
+            unlink(link_path);
+            assert(symlink(scratch_dir, link_path) == 0);
+            snprintf(content, sizeof(content),
+                     "port = 8080\nroute = action=static; root=%s\n",
+                     link_path);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            snprintf(content, sizeof(content),
+                     "port = 8080\nroute = action=static; root=%s/\n",
+                     link_path);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            /* Intermediate-path symlink in both route root= and global root=. */
+            snprintf(mid_path, sizeof(mid_path), "%s/sub-dir", link_path);
+            snprintf(content, sizeof(content),
+                     "port = 8080\nroute = action=static; root=%s\n",
+                     mid_path);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            snprintf(content, sizeof(content),
+                     "port = 8080\nroot = %s\n", link_path);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            snprintf(content, sizeof(content),
+                     "port = 8080\nroot = %s/\n", link_path);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            snprintf(content, sizeof(content),
+                     "port = 8080\nroot = %s\n", mid_path);
+            write_file(config_path, content);
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            write_file(config_path, "port = 8080\nroot = /\n");
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            write_file(config_path, "port = 8080\nroot = .\n");
+            assert(magnus_config_load(config_path, &config, error,
+                                      sizeof(error)) == MAGNUS_CONFIG_ERROR);
+            unlink(link_path);
+            rmdir(sub_dir);
+        }
 
         /* A route with no root= at all is unaffected -- no directory to
          * validate, action=static alone is enough (roadmap 1b's own

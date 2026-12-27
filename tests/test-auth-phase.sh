@@ -78,6 +78,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 blocking_binary="$project_dir/build/magnus-phase-block"
 plain_binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
@@ -86,6 +87,7 @@ port=${MAGNUS_AUTH_PHASE_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 260))
 tls_port=$((port + 261))
 quic_port=$((port + 262))
+set_quic_args "$quic_port"
 
 work=$(mktemp -d)
 web_root="$work/root"
@@ -202,7 +204,7 @@ start_pair() {
   plain_pid=$!
   env "$@" "$binary" --port "$tls_port" --root "$web_root" \
     --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-    --quic-port "$quic_port" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
+    "${quic_args[@]}" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
   tls_pid=$!
   local attempt
   for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
@@ -367,12 +369,16 @@ test "$(curl --silent --insecure --output /dev/null \
   "https://127.0.0.1:$tls_port/hello.txt")" = 2
 test "$(curl --silent --output /dev/null --write-out '%{http_version}' \
   --http2-prior-knowledge "http://127.0.0.1:$plain_port/hello.txt")" = 2
-test "$(status_via reply_h3 /hello.txt)" = 200
+if http3_enabled; then
+  test "$(status_via reply_h3 /hello.txt)" = 200
+fi
 
 check_protocol 'H1' reply_h1
 check_protocol 'h2c' reply_h2c
 check_protocol 'h2' reply_h2
-check_protocol 'H3' reply_h3
+if http3_enabled; then
+  check_protocol 'H3' reply_h3
+fi
 
 # (1b) A denied request with a body is denied before the body can be
 # relayed either -- the POST reaches no upstream at all. HTTP/1.1 only:
@@ -403,8 +409,10 @@ test "$(hits_for /phase-deny-auth-403/post)" = "$before" \
 stop_pair
 denied_403=$(cat "$work"/magnus-plain.log "$work"/magnus-tls.log \
   | grep -c 'target=/phase-deny-auth-403/x status=403' || true)
-test "$denied_403" = 8 \
-  || { echo "expected 8 access-log lines for the 403 denial, got" \
+protocol_count=3
+if http3_enabled; then protocol_count=4; fi
+test "$denied_403" = "$((2 * protocol_count))" \
+  || { echo "expected $((2 * protocol_count)) access-log lines for the 403 denial, got" \
             "$denied_403" >&2
        exit 1; }
 for pattern in 'target=/phase-deny-auth-401/x status=401' \
@@ -414,7 +422,7 @@ for pattern in 'target=/phase-deny-auth-401/x status=401' \
     | grep -c "$pattern" || true)
   case "$pattern" in
     *post*) want=1;;
-    *) want=4;;
+    *) want=$protocol_count;;
   esac
   test "$count" = "$want" \
     || { echo "expected $want access-log lines for '$pattern', got $count" >&2
@@ -427,7 +435,7 @@ done
 # ... and there is at least one such line to have checked, so the
 # assertion above cannot pass by matching nothing.
 test "$(cat "$work"/magnus-plain.log "$work"/magnus-tls.log \
-  | grep -cE 'status=(401|403) ')" -ge 12
+  | grep -cE 'status=(401|403) ')" -ge "$((3 * protocol_count))"
 
 # ---- 2) deny everything: no path is exempt from a phase --------------
 # Rate limiting exempts /healthz and /metrics; phases never do. With the
@@ -436,13 +444,14 @@ test "$(cat "$work"/magnus-plain.log "$work"/magnus-tls.log \
 # carve-outs rather than inheriting the limiter's.
 start_pair "$blocking_binary" MAGNUS_PHASE_AUTH_DENY_ALL=1
 for fn in reply_h1 reply_h2c reply_h2 reply_h3; do
+  if [[ $fn == *h3 ]] && ! http3_enabled; then continue; fi
   for path in /healthz /metrics /hello.txt /auth-allow/x; do
     got=$(status_via "$fn" "$path")
     test "$got" = 403 \
       || { echo "deny-all $fn $path: expected 403, got $got" >&2; exit 1; }
   done
 done
-test "$(hits_for /auth-allow/x)" = 4 \
+test "$(hits_for /auth-allow/x)" = "$protocol_count" \
   || { echo "deny-all: upstream was reached" >&2; exit 1; }
 stop_pair
 
@@ -452,6 +461,7 @@ stop_pair
 # the phase existed, on all four entry points.
 start_pair "$plain_binary"
 for fn in reply_h1 reply_h2c reply_h2 reply_h3; do
+  if [[ $fn == *h3 ]] && ! http3_enabled; then continue; fi
   for path in /phase-deny-auth-403/x /phase-deny-auth-401/x \
               /phase-deny-auth-500/x /auth-allow/x; do
     reply=$("$fn" "$path" -)

@@ -3,7 +3,10 @@
 
 /* The magnusd <-> magnusctl control protocol: one command per line over a
  * connected Unix domain stream socket, one response line back, then the
- * connection closes. Kept deliberately tiny (magnusd owns the config file
+ * connection closes. Embedded NUL bytes, lines exceeding the command buffer,
+ * and unexpected trailing arguments on bare-keyword commands (STATUS, RELOAD,
+ * DRAIN, SHUTDOWN) are rejected fail-closed with `ERROR ...` rather than
+ * truncated or ignored. Kept deliberately tiny (magnusd owns the config file
  * and the magnus child directly; magnusctl is a thin remote control, not
  * a general RPC client) -- see src/magnusd.c's file header for the wider
  * design. */

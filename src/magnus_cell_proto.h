@@ -140,8 +140,38 @@ bool magnus_cell_proto_parse_health_reply(
  * to stderr, so a batch is a parsing surface even though it has no
  * fields. Accepts a non-empty batch of at most
  * MAGNUS_CELL_PROTO_LOG_BATCH_MAX bytes containing no NUL, no C0
- * control other than LF and HTAB, no DEL, and (cycle0631) nothing that
- * decodes to a C1 control.
+ * control other than LF and HTAB, no DEL, (cycle0631) nothing that
+ * decodes to a C1 control, and (cycle1031 RT-109) a final LF.
+ *
+ * --- why the final LF is part of the contract (cycle1031 RT-109) ----
+ *
+ * A batch is a stream of LF-terminated access-log records, and the log
+ * cell relays it to stderr verbatim with no framing of its own. So a
+ * batch whose last byte is not LF leaves an unterminated fragment on
+ * the sink, and the very next batch -- from this peer or from any
+ * other client the cell is serving -- is written immediately after it,
+ * glued onto the same output line. Measured on 2.55.0 against
+ * `magnusd --log-cell`, one rogue peer and one genuine worker:
+ *
+ *   access request_id=deadbeefdeadbeefaccess request_id=0123456789abc\
+ *       def method=GET target=/admin/delete status=200 \
+ *       latency_ms=1.00 client_ip=10.0.0.9
+ *
+ * i.e. the attacker chose the request_id prefix, the genuine
+ * /admin/delete request lost its own line entirely, and nothing marks
+ * either as damaged -- byte for byte the forged record cycle0631
+ * RT-107 removed from the worker's own stderr path, reachable here
+ * through the cell path instead (the path magnusd actually uses). A
+ * log pipeline keyed on request_id sees an id that was never issued
+ * and never sees the one that was.
+ *
+ * It is the same threat model this check already serves: a peer with
+ * filesystem access to the socket and the cell's own UID, which is
+ * what the NUL/escape-sequence rules above exist for. magnus's own
+ * formatter cannot produce an unterminated batch (every record is
+ * appended whole, LF included, and the buffer is only ever flushed at
+ * a record boundary), so rejecting one costs no legitimate traffic and
+ * fails closed on the rest.
  *
  * --- the C1 policy (cycle0631) -------------------------------------
  *

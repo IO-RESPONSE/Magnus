@@ -58,6 +58,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 binary="$project_dir/build/magnus"
 blocking_binary="$project_dir/build/magnus-phase-block"
 h3_client="$project_dir/build/quic-handshake-check"
@@ -66,6 +67,7 @@ port=${MAGNUS_IPV6_CIDR_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 330))
 tls_port=$((port + 331))
 quic_port=$((port + 332))
+set_quic_args "$quic_port"
 reject_port=$((port + 333))
 
 work=$(mktemp -d)
@@ -270,7 +272,7 @@ route_args=(
 plain_pid=$!
 "$blocking_binary" --port "$tls_port" --root "$web_root" \
   --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-  --quic-port "$quic_port" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
+  "${quic_args[@]}" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
 tls_pid=$!
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
   plain_code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
@@ -396,10 +398,12 @@ expect_h3() { # <label> <path> <want>
     exit 1
   }
 }
+if http3_enabled; then
 expect_h3 "h3 v4 deny loopback"  /deny-v4/x.txt     403
 expect_h3 "h3 mapped deny"       /deny-mapped/x.txt 403
 expect_h3 "h3 v6 deny vs v4"     /deny-v6/x.txt     200
 expect_h3 "h3 v6 any vs v4"      /deny-v6-any/x.txt 200
+fi
 
 # ---- 7. malformed spellings are startup errors ------------------------
 # Not truncated, not silently unmatchable: magnus refuses to start, and

@@ -34,16 +34,9 @@
 #
 #   1. Duplicate Authorization        -> 400, zero upstream hits.
 #   2. Empty Authorization            -> 400, zero upstream hits.
-#   3. OWS-only Authorization         -> 400 on HTTP/1.1. On h2/h2c/H3 the
-#      field never reaches this gateway at all: RFC 9113 8.2.1 and RFC
-#      9114 4.1.2 make a field value with leading/trailing whitespace
-#      malformed, and nghttp2/nghttp3 drop such a field before our own
-#      header callback runs (NGHTTP3_ERR_REMOVE_HTTP_HEADER and
-#      nghttp2's default on_invalid_header behaviour). So on those three
-#      the request arrives carrying no Authorization whatsoever and is
-#      served normally -- pinned here as the measured, deliberate
-#      asymmetry it is, together with the assertion that matters either
-#      way: no Authorization is forwarded upstream.
+#   3. OWS-only Authorization -> 400 on H1 and legacy h2/h2c (EL9).
+#      RFC 9113-aware nghttp2 and nghttp3 remove the malformed field
+#      before credential collection. No path may forward credentials.
 #   4. The two controls that must NOT change: no Authorization at all,
 #      and one single well-formed Authorization. Both behave exactly as
 #      they did before -- same status, same body, same upstream hit, and
@@ -71,6 +64,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 port=${MAGNUS_CRED_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 
 work=$(mktemp -d)
@@ -89,6 +83,7 @@ up_port = base_port + 303
 shipped = os.path.join(project_dir, "build", "magnus")
 blocking = os.path.join(project_dir, "build", "magnus-phase-block")
 h3_client = os.path.join(project_dir, "build", "quic-handshake-check")
+http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 
 root = os.path.join(work, "root")
 os.makedirs(os.path.join(root, "cred"), exist_ok=True)
@@ -200,7 +195,7 @@ def start(binary):
     t = subprocess.Popen([binary, "--port", str(tls_port),
                           "--tls-cert", os.path.join(work, "c.pem"),
                           "--tls-key", os.path.join(work, "k.pem"),
-                          "--quic-port", str(quic_port)] + common,
+                          *(["--quic-port", str(quic_port)] if http3 else [])] + common,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(80):
         try:
@@ -401,7 +396,9 @@ def h3(path, kind):
             return line.split(": ", 1)[1]
     return "NOSTATUS"
 
-PROTOCOLS = [("H1", h1), ("h2c", h2c), ("h2", h2), ("H3", h3)]
+PROTOCOLS = [("H1", h1), ("h2c", h2c), ("h2", h2)]
+if http3:
+    PROTOCOLS.append(("H3", h3))
 ROUTE_KINDS = [
     ("static", "/cred/static.txt"),
     ("proxy", "/cred/proxy/x"),
@@ -423,21 +420,26 @@ try:
                 check(f"shipped {label} {kind} {defect} upstream hits",
                       hit_count() - before, 0)
 
-    # (3) OWS-only: 400 on HTTP/1.1; removed by nghttp2/nghttp3 on the
-    # others, so the request is served as though it carried no
-    # Authorization -- and in particular forwards none.
+    # Probe the running gateway's library, since Python may resolve a
+    # different libnghttp2 via its own search path. The RFC 9113 validator
+    # is absent on EL9 1.43, which passes OWS to Magnus for rejection.
+    import ctypes
+    with open(f"/proc/{pair[0].pid}/maps") as maps:
+        library = next(line.split(None, 5)[5].strip() for line in maps
+                       if "/libnghttp2.so." in line)
+    strict_ws = hasattr(ctypes.CDLL(library), "nghttp2_check_header_value_rfc9113")
     check("shipped H1 static ows", h1("/cred/static.txt", "ows"), 400)
     check("shipped H1 proxy ows", h1("/cred/proxy/x", "ows"), 400)
     before = hit_count()
     check("shipped H1 proxy ows upstream hits", hit_count() - before, 0)
-    for label, fn in (("h2c", h2c), ("h2", h2), ("H3", h3)):
-        check(f"shipped {label} static ows (library-removed field)",
-              fn("/cred/static.txt", "ows"), 200)
+    for label, fn in PROTOCOLS[1:]:
+        expected = 200 if label == "H3" or strict_ws else 400
+        check(f"shipped {label} static ows", fn("/cred/static.txt", "ows"), expected)
         before = hit_count()
-        check(f"shipped {label} proxy ows (library-removed field)",
-              fn("/cred/proxy/x", "ows"), 200)
+        check(f"shipped {label} proxy ows", fn("/cred/proxy/x", "ows"), expected)
         with hits_lock:
             forwarded = hits[before:]
+        check(f"shipped {label} proxy ows hits", len(forwarded), int(expected == 200))
         if any(auth for auth in forwarded):
             failures.append(f"shipped {label} proxy ows forwarded "
                             f"Authorization upstream: {forwarded!r}")

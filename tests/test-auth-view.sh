@@ -89,6 +89,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 blocking_binary="$project_dir/build/magnus-phase-block"
 plain_binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
@@ -97,6 +98,7 @@ port=${MAGNUS_AUTH_VIEW_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 270))
 tls_port=$((port + 271))
 quic_port=$((port + 272))
+set_quic_args "$quic_port"
 
 work=$(mktemp -d)
 web_root="$work/root"
@@ -163,7 +165,7 @@ start_pair() {
   plain_pid=$!
   env "$@" "$binary" --port "$tls_port" --root "$web_root" \
     --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-    --quic-port "$quic_port" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
+    "${quic_args[@]}" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
   tls_pid=$!
   local attempt
   for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
@@ -299,12 +301,16 @@ test "$(curl --silent --insecure --output /dev/null \
   "https://127.0.0.1:$tls_port/hello.txt")" = 2
 test "$(curl --silent --output /dev/null --write-out '%{http_version}' \
   --http2-prior-knowledge "http://127.0.0.1:$plain_port/hello.txt")" = 2
-test "$(reply_h3 /hello.txt - - | awk '{ print $1 }')" = 200
+if http3_enabled; then
+  test "$(reply_h3 /hello.txt - - | awk '{ print $1 }')" = 200
+fi
 
 check_protocol 'H1' reply_h1
 check_protocol 'h2c' reply_h2c
 check_protocol 'h2' reply_h2
-check_protocol 'H3' reply_h3
+if http3_enabled; then
+  check_protocol 'H3' reply_h3
+fi
 stop_pair
 
 # ---- 2) shipped build: the new fields change nothing by default ------
@@ -313,6 +319,7 @@ stop_pair
 # exactly as it was before these fields existed.
 start_pair "$plain_binary"
 for fn in reply_h1 reply_h2c reply_h2 reply_h3; do
+  if [[ $fn == *h3 ]] && ! http3_enabled; then continue; fi
   for spec in "/phase-deny-auth-host/x.txt deny.example - HOST-BODY" \
               "/phase-deny-auth-peer/x.txt - 203.0.113.9 PEER-BODY" \
               "/phase-deny-auth-route/first.txt - - ROUTE-FIRST-BODY" \

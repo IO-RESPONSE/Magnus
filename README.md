@@ -102,10 +102,22 @@ independently by IORESPONSE.
   the resolved address feeds `source_cidr` route matching, rate limiting,
   and access logging alike, always trusted against the connection's real
   direct TCP peer so a spoofed hop can never forge trust for the next.
-  The listeners are IPv4-only, but a PROXY `TCP6`/`AF_INET6` preamble can
-  still declare an IPv6 client: that client is carried as an IPv6
+  The HTTP/HTTPS listener binds an IPv6 address on request
+  (`listen_address=`/`--listen-address`, taking an IPv4 literal, an IPv6
+  literal or a bracketed `[::1]`; omitted it is the historical
+  `AF_INET`/`INADDR_ANY` socket, bit for bit), and a PROXY
+  `TCP6`/`AF_INET6` preamble can declare an IPv6 client over an IPv4
+  connection as before -- either way that client is carried as an IPv6
   identity (access log, AUTH view, `REMOTE_ADDR`, a /64 rate-limit
-  bucket, its own `ip_hash` key). Both `trusted_proxies` and route
+  bucket, its own `ip_hash` key). `IPV6_V6ONLY` is always set
+  explicitly, never inherited from the host's `net.ipv6.bindv6only`:
+  `listen_v6only=`/`--listen-v6only` defaults to `off`, so `::` is one
+  dual-stack listener and an IPv4 peer arriving on it as
+  `::ffff:a.b.c.d` normalizes straight back to that IPv4 identity. The
+  bind address is restart-only, like `port` (a reload or zero-downtime
+  upgrade inherits the already-bound socket and so refuses a change
+  rather than ignoring it). The L4 TCP stream, UDP passthrough and
+  QUIC/H3 listeners remain IPv4-only. Both `trusted_proxies` and route
   `source_cidr=` take IPv6 prefixes as well as IPv4 ones
   (`2001:db8::/32`, `::1/128`, `::/0`, and `::ffff:a.b.c.d/N` normalized
   to the IPv4 range it denotes), so an IPv6 balancer can be named as
@@ -643,6 +655,25 @@ and `docs/ROADMAP.md`.
 - `Magnus Module ABI`: native extension interface per phase (early API)
 
 ## Build and verify
+
+HTTP/3 is enabled by default (`make HTTP3=on`). Use `make HTTP3=off` and
+`make HTTP3=off test` to build and test without ngtcp2, ngtcp2_crypto_ossl
+or nghttp3. Specify the mode on each invocation. Switching modes in one
+tree does not require cleaning. The off build rejects `quic_listen`,
+`quic_max_connections` and `--quic-port` -- on the command line, in a
+config file, in `magnusctl check`, in a SIGHUP reload and in a `magnusd`
+`RELOAD`/`UPGRADE`, each naming the offending key and the axis. The three
+`magnus_quic_*` metrics are still published and remain zero; `/metrics`
+additionally carries `magnus_http3_supported` (`1` for an HTTP3=on build,
+`0` for an HTTP3=off one), which is the only surface that tells "HTTP/3
+traffic went to zero" apart from "these are the HTTP3=off binaries".
+Mixed tests skip HTTP/3 cases. The pentest suite requires a shared QUIC
+listener and runs only in the default mode; `tests/test-http3-off.sh`
+(driven by `tests/test-core.sh`'s own off branch) carries the off axis's
+dedicated drain/shutdown/metrics/reload/`magnusd` coverage instead.
+Compiling `src/magnus_quic_stub.c` without `-DMAGNUS_NO_HTTP3`, or
+`src/magnus_quic.c` with it, is a compile error: the translation unit and
+the macro are one decision, and every QUIC refusal keys off the macro.
 
 ```bash
 ./scripts/check.sh

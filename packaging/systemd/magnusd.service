@@ -1,0 +1,122 @@
+# Magnus Web Engine -- supervised deployment (the only unit this package ships).
+#
+# Why a single unit, and why it runs magnusd and not `magnus`:
+#   magnusd is the supervisor. It forks and watches the log/dns/health cells
+#   (re-executing itself as `magnusd --log-cell|--dns-cell|--health-cell`),
+#   starts the `magnus` data-plane worker given by --magnus-binary, restarts it
+#   from the last-good config snapshot after a crash, and owns the control
+#   socket that `magnusctl reload|status|drain|upgrade|shutdown` talks to
+#   (src/magnusd.c). All of that lives in ONE process tree under ONE magnusd
+#   PID, so ONE unit is the correct granularity: a separate magnus.service
+#   would start an unsupervised worker with no cells, no rollback and no
+#   control socket, and two units would fight over the same listen port.
+#   Hence there is deliberately no magnus.service.
+#
+# Type=simple: magnusd stays in the foreground, does not daemonize and does not
+#   speak sd_notify (verified: no fork-and-exit, no NOTIFY_SOCKET in src/magnusd.c).
+#   Its stderr (and the log cell's access-log batches, which the log cell writes
+#   to stderr) goes to the journal. KillMode stays at the default control-group:
+#   magnusd's --workers launcher puts each worker in its own process group, and
+#   the whole cgroup is the correct unit to stop.
+#
+# Paths (all must match packaging/magnus.spec and packaging/tmpfiles.d):
+#   config        /etc/magnus/magnus.conf
+#   control sock  /run/magnus/magnusd.sock   (+ .log .dns .health .upgrade .gate.<pid>)
+#   audit log     /var/log/magnus/audit.log
+#   rollback copy /var/lib/magnus/magnus.conf.last-good
+#
+# Product constraints that shape the hardening below (each was checked in the
+# source, not assumed):
+#   * Control-socket peers must have the same uid as magnusd (SO_PEERCRED,
+#     magnusd.c). `magnusctl status|reload|...` therefore only works when run as
+#     the `magnus` user, e.g.:  runuser -u magnus -- magnusctl status --socket /run/magnus/magnusd.sock
+#     (root is rejected). ExecReload= already runs as User=magnus.
+#   * magnusd rewrites the config file in place, atomically (mkstemp in the same
+#     directory + rename), when it restores the last-good snapshot after a failed
+#     reload or a worker crash. /etc/magnus must therefore be writable by the
+#     service user even under ProtectSystem=strict (ReadWritePaths= below).
+#   * A missing/unreadable config must be a FAILURE, not a skipped start: hence
+#     no ConditionPathExists= in [Unit] and a real parser in ExecStartPre=.
+#   * magnusd never drops privileges itself and has no setuid/chown calls, so the
+#     unit runs unprivileged from the start and only keeps CAP_NET_BIND_SERVICE
+#     (ambient) so that `port = 80/443` works without root.
+
+[Unit]
+Description=Magnus Web Engine (magnusd supervisor: worker + log/dns/health cells)
+Documentation=https://github.com/IO-RESPONSE/Magnus
+After=network.target
+# Deliberately NO ConditionPathExists=/etc/magnus/magnus.conf: an unmet
+# condition makes `systemctl start` succeed (rc 0) and leaves the unit
+# `inactive (dead)`, i.e. a missing or renamed config would be reported as
+# success while nothing is served. This product fails loudly on a bad config
+# instead -- ExecStartPre= below runs the real parser, so a missing config is a
+# failed unit with the reason in the journal.
+
+[Service]
+Type=simple
+User=magnus
+Group=magnus
+UMask=0077
+
+# Directories (owner = User=, created at start; see also tmpfiles.d/magnus.conf).
+RuntimeDirectory=magnus
+RuntimeDirectoryMode=0750
+StateDirectory=magnus
+StateDirectoryMode=0750
+LogsDirectory=magnus
+LogsDirectoryMode=0750
+
+# Refuse to start on a config the real parser rejects (and surface the reason in
+# the journal). Runs as User=magnus inside the same sandbox, so unreadable
+# certificate/key paths are caught here too.
+ExecStartPre=/usr/sbin/magnusctl check /etc/magnus/magnus.conf
+# Absolute magnusd path is required: cells re-exec argv[0] via execlp().
+ExecStart=/usr/sbin/magnusd \
+    --config /etc/magnus/magnus.conf \
+    --magnus-binary /usr/sbin/magnus \
+    --socket /run/magnus/magnusd.sock \
+    --audit-log /var/log/magnus/audit.log \
+    --rollback-path /var/lib/magnus/magnus.conf.last-good
+# Validates the on-disk config, starts a replacement worker, health-gates it and
+# rolls back on failure (exit status != 0 unless the reload was applied).
+ExecReload=/usr/sbin/magnusctl reload --socket /run/magnus/magnusd.sock --config /etc/magnus/magnus.conf
+
+Restart=on-failure
+RestartSec=2s
+# drain_timeout_seconds defaults to 30 (max 3600); leave headroom over the default.
+TimeoutStopSec=60s
+# One fd per client connection plus upstream/file fds; the data plane does not
+# raise RLIMIT_NOFILE itself.
+LimitNOFILE=65536
+
+# ---- Hardening -------------------------------------------------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+# magnusd rewrites /etc/magnus/magnus.conf (rollback) -- see header.
+# Relax ProtectHome= (read-only|no) if `root`/certificates live under /home.
+ReadWritePaths=/etc/magnus
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

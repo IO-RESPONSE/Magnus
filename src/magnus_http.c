@@ -83,6 +83,51 @@ void
 magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
                    const char *v, size_t len)
 {
+    /* RFC 9110 5.5: "A field value does not include leading or trailing
+     * whitespace" -- the same rule magnus_http_parse() already states and
+     * applies to `Host`, applied here to every value this function
+     * re-emits on an upstream socket.
+     *
+     * cycle0631 RT-108. Before this, the three protocols did not agree on
+     * what an OWS-padded credential means, and HTTP/1.1 was the odd one
+     * out in the only direction that reaches a backend. Measured, with
+     * `authorization: Bearer sample` padded, against a byte-exact upstream:
+     *
+     *   HTTP/3  nghttp3 drops the field outright -> upstream sees NO
+     *           authorization header at all (status 200, header absent).
+     *   HTTP/2  nghttp2 rejects the request (400) or likewise drops the
+     *           field -- never forwards it padded (tests RT-102).
+     *   HTTP/1.1  magnus_http_parse() stripped LEADING OWS only, so the
+     *           upstream received `Authorization: Bearer sample ` -- the
+     *           trailing SP/HTAB intact, i.e. a credential whose bytes
+     *           differ from the canonical form of the very same
+     *           credential, on the one protocol that forwards it.
+     *
+     * That is a request-normalization split: the gateway and whatever sits
+     * behind it can disagree on whether two requests carry the same
+     * credential (an exact-match API-key allowlist, a per-credential rate
+     * limit or auth cache keyed on the raw header, a second proxy in the
+     * chain that does strip). Normalizing is the right answer rather than
+     * a 400: unlike HTTP/2 and HTTP/3, where leading/trailing SP/HTAB in a
+     * field value makes the request malformed, on HTTP/1.1 the OWS is
+     * simply not part of the value, so a padded credential is a valid
+     * request that must be understood, not refused.
+     *
+     * Placed in this function because all three protocols funnel through
+     * it (magnus_http_parse(), magnus_h2_header_callback() in magnus.c and
+     * magnus_quic_http_header() in magnus_quic.c), so one trim covers them
+     * all -- this codebase's standing "one place, every protocol" rule for
+     * the credential contract. Deliberately NOT done in magnus_http_parse()
+     * itself: that would also relax `Content-Length: 5 `, which this
+     * product refuses outright (400) as a smuggling-surface decision, and
+     * trailing OWS is the only part of that refusal RFC 9110 would excuse.
+     *
+     * The OWS-only cases are unchanged: trimming leaves len == 0, which is
+     * exactly the empty-value state magnus_http_has_credential() already
+     * fails closed on, so `authorization: "   "` is still 400. */
+    while (len > 0 && (*v == ' ' || *v == '\t')) { v++; len--; }
+    while (len > 0 && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+
     if (magnus_equal_ci(name, n, "authorization")) {
         bool has_non_ows = false;
         bool has_invalid = false;
@@ -566,8 +611,18 @@ magnus_http_forwarded_quote_unbalanced(const char *value, size_t value_length)
 /* Joins one more occurrence of a comma-separated list field (Forwarded /
  * X-Forwarded-For) onto `destination`, preserving empty/OWS-only occurrences
  * as explicit empty list elements per RFC 9110 5.3 so a trailing or middle
- * empty header cannot be silently dropped before right-to-left hop walking. */
-static bool
+ * empty header cannot be silently dropped before right-to-left hop walking.
+ *
+ * Cycle1831 exported it (it was static until then) for HTTP/3's Shadow
+ * QPACK observer (magnus_quic_shadow_note_field(), src/magnus_quic.c),
+ * which has to rebuild a split X-Forwarded-For chain in wire order --
+ * including the empty elements standing in for fields libnghttp3 1.9.0
+ * dropped before magnus_quic_http_recv_header() could see them -- into a
+ * buffer of its own rather than into a magnus_http_request_t. Sharing
+ * this one function is what keeps that reconstruction byte-identical to
+ * the chain magnus_http_collect_field() builds on HTTP/1.1 and HTTP/2,
+ * separator and overflow rule included. */
+bool
 magnus_http_append_list_field(char *destination, size_t capacity, bool *seen,
                               const char *value, size_t value_length)
 {
@@ -772,6 +827,45 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         for (const char *scan = value; scan < line_end; scan++)
             if (((unsigned char) *scan < 0x20 && *scan != '\t') || *scan == 0x7f)
                 return MAGNUS_HTTP_BAD_REQUEST;
+        /* RFC 9110 5.5: "A field value does not include leading or
+         * trailing whitespace." The leading half came off just above and
+         * always has; `value_end` is where the trailing half comes off.
+         *
+         * cycle1031 RT-109, the sibling of cycle0631 RT-108's upstream
+         * credential trim. RT-108 normalized the values magnus *re-emits*
+         * (magnus_proxy_field()); the values magnus *decides on* -- the
+         * per-field copies in request->headers[] and the combined
+         * Cookie/XFF/Forwarded buffers -- still carried the trailing OWS,
+         * and the route matcher compares them exactly. Measured on 2.55.0,
+         * against the very rule magnus_route.h calls out as "the shape
+         * that matters":
+         *
+         *   route = header:x-admin=1; action=deny
+         *     `X-Admin: 1`     -> 403   (the rule fires)
+         *     `X-Admin: 1 `    -> 200   (one trailing SP walks past it)
+         *     `X-Admin: 1<TAB>`-> 200
+         *   route = cookie:role=admin; action=deny
+         *     `Cookie: role=admin`  -> 403
+         *     `Cookie: role=admin ` -> 200
+         *
+         * The padded request is the *same request* to everything behind
+         * the gateway -- the OWS is not part of the value, so the upstream
+         * and the application framework both read `1` -- so an operator's
+         * deny rule was evadable with a single space. Same split RT-108
+         * described, on the side that denies rather than the side that
+         * forwards.
+         *
+         * Deliberately NOT applied to the three fields parsed below from
+         * `line_end`: `Content-Length: 5 ` stays a 400 (a smuggling-surface
+         * refusal this product makes on purpose, see magnus_proxy_field()),
+         * Connection does its own OWS-tolerant token walk, and any
+         * Transfer-Encoding is refused outright. Host already trimmed its
+         * own tail for magnus_http_set_authority()'s sake and now shares
+         * this one. */
+        const char *value_end = line_end;
+        while (value_end > value
+               && (value_end[-1] == ' ' || value_end[-1] == '\t'))
+            value_end--;
         magnus_proxy_field(request, cursor, name_length, value,
                            (size_t) (line_end - value));
         /* Cycle1031 H-2: the whole value of Cookie/X-Forwarded-For/
@@ -779,7 +873,7 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
          * 191-byte slot below -- and fail closed rather than keep a
          * prefix when it no longer fits. */
         if (!magnus_http_collect_field(request, cursor, name_length, value,
-                                       (size_t) (line_end - value)))
+                                       (size_t) (value_end - value)))
             return MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE;
         /* Cycle1031 H-2: a request with more fields than can be retained
          * is rejected, never served with the remainder invisible to
@@ -789,7 +883,7 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         {
             magnus_http_header_t *stored
                 = &request->headers[request->header_count];
-            size_t value_length = (size_t) (line_end - value);
+            size_t value_length = (size_t) (value_end - value);
             size_t stored_name_length = name_length < sizeof(stored->name) - 1
                 ? name_length : sizeof(stored->name) - 1;
             size_t stored_value_length
@@ -809,10 +903,7 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
              * off here, because magnus_http_set_authority() now rejects
              * whitespace *inside* an authority on every protocol and must
              * not see `Host: example.com ` as carrying any. */
-            const char *host_end = line_end;
-            while (host_end > value
-                   && (host_end[-1] == ' ' || host_end[-1] == '\t'))
-                host_end--;
+            const char *host_end = value_end;
             if (host_end == value
                 || !magnus_http_set_authority(request,
                                               (const uint8_t *) value,

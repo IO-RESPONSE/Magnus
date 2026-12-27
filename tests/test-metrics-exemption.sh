@@ -56,6 +56,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
 base_port=${MAGNUS_METRICS_EXEMPTION_PORT:-${MAGNUS_TEST_PORT:-19080}}
@@ -197,6 +198,7 @@ stop_all
 # ---------------------------------------------------------------------
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
   -keyout "$work_dir/server.key" -out "$work_dir/server.crt" >/dev/null 2>&1
+if http3_enabled; then
 admin_socket_quic="$work_dir/admin-quic.sock"
 : >"$log_quic"
 "$binary" --port "$tls_port" --root "$work_dir" \
@@ -218,6 +220,7 @@ drain_h3 "$udp_port"
 expect 'C/h3 metrics rate limited' 429 "$(code_h3 "$udp_port" /metrics)"
 expect 'C/h3 healthz still exempt' 200 "$(code_h3 "$udp_port" /healthz)"
 stop_all
+fi
 
 # ---------------------------------------------------------------------
 # 3) F) No admin socket: /metrics IS served here, so it stays exempt.

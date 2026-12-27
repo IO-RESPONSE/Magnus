@@ -145,7 +145,35 @@ void magnus_turn_compress_charge(size_t bytes);
  * shared string constant and this was the simplest way to give magnus.c
  * and magnus_quic.c one shared definition instead of two that could
  * drift. */
-#define MAGNUS_VERSION "2.47.0"
+#define MAGNUS_VERSION "2.56.0"
+
+/* Whether this build links the real QUIC/HTTP3 transport
+ * (src/magnus_quic.c) or the fail-closed stub (src/magnus_quic_stub.c,
+ * Makefile HTTP3=off). Published verbatim as the /metrics
+ * `magnus_http3_supported` gauge (magnus_build_metrics(), src/magnus.c).
+ *
+ * cycle0231 RT-98: the three magnus_quic_* series next to it in
+ * /metrics are a lifetime Retry counter, a lifetime migration counter
+ * and a live-connection gauge -- every one of which an HTTP3=off build
+ * reports as a flat 0 that is byte-for-byte identical to what an
+ * HTTP3=on build reports while its clients simply are not speaking
+ * HTTP/3. With both binary sets now shipped side by side (packaging/:
+ * base package HTTP3=off in /usr/sbin, magnus-http3 HTTP3=on in
+ * /usr/libexec, swapped under one systemd unit by a drop-in that an
+ * ordinary `dnf remove magnus-http3` takes away again), "HTTP/3 traffic
+ * went to zero" had no observable difference anywhere on any status
+ * surface from "the HTTP/3 binaries were removed from under us": not on
+ * /metrics, not on /healthz, not in `magnusctl status`, not in
+ * `magnus --version`. This gauge is that difference, and it is a build
+ * property rather than a runtime one on purpose -- it answers "can this
+ * process ever serve HTTP/3", not "is quic_listen configured right
+ * now", so it stays truthful on a binary that was built HTTP3=on and
+ * started without a quic_listen directive. */
+#ifdef MAGNUS_NO_HTTP3
+#define MAGNUS_HTTP3_SUPPORTED 0
+#else
+#define MAGNUS_HTTP3_SUPPORTED 1
+#endif
 
 /* One-time global setup: builds the QUIC-specific SSL_CTX (TLS 1.3
  * only, ALPN "h3", the same server certificate/key the HTTPS listener

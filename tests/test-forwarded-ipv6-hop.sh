@@ -64,6 +64,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
 port=${MAGNUS_IPV6_HOP_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
@@ -71,6 +72,7 @@ port=${MAGNUS_IPV6_HOP_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 360))
 tls_port=$((port + 361))
 quic_port=$((port + 362))
+set_quic_args "$quic_port"
 rate_port=$((port + 363))
 
 work=$(mktemp -d)
@@ -139,7 +141,7 @@ route_args=(
 plain_pid=$!
 "$binary" --port "$tls_port" --root "$web_root" \
   --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-  --quic-port "$quic_port" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
+  "${quic_args[@]}" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
 tls_pid=$!
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
   plain_code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
@@ -239,6 +241,7 @@ log_client_ip() { # <logfile> <target>
 expect_client_ip_on() { # <protos> <label> <forwarded> <xff> <want>
   local protos="$1" label="$2" fwd="$3" xff="$4" want="$5" proto target got
   for proto in $protos; do
+    if [[ $proto == h3 ]] && ! http3_enabled; then continue; fi
     target=$(new_target)
     "send_$proto" "$fwd" "$xff" "$target" >/dev/null || true
     got=$(log_client_ip "$(log_of "$proto")" "$target")
@@ -393,6 +396,7 @@ for case in "h1 2001:db8:dead::1 403" "h1 2001:db8:beef::1 200" \
             "h2 2001:db8:dead::1 403" "h2 2001:db8:beef::1 200" \
             "h3 2001:db8:dead::1 403" "h3 2001:db8:beef::1 200"; do
   set -- $case
+  if [[ $1 == h3 ]] && ! http3_enabled; then continue; fi
   got=$("send_$1" "for=\"[$2]\"" '' /v6deny/x.txt)
   test "$got" = "$3" || {
     echo "source_cidr [$1]: client $2 expected $3, got $got" >&2

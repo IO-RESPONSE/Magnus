@@ -54,6 +54,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 blocking_binary="$project_dir/build/magnus-phase-block"
 plain_binary="$project_dir/build/magnus"
 h3_client="$project_dir/build/quic-handshake-check"
@@ -64,6 +65,7 @@ web_root=$(mktemp -d)
 plain_port=$((port + 180))
 tls_port=$((port + 181))
 quic_port=$((port + 182))
+set_quic_args "$quic_port"
 
 cleanup() {
   local status=$?
@@ -105,7 +107,7 @@ start_pair() {
   plain_pid=$!
   "$binary" --port "$tls_port" --root "$web_root" \
     --tls-cert "$web_root/server.crt" --tls-key "$web_root/server.key" \
-    --quic-port "$quic_port" 2>>"$log" &
+    "${quic_args[@]}" 2>>"$log" &
   tls_pid=$!
   local attempt
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -219,12 +221,16 @@ test "$(curl --silent --insecure --output /dev/null \
   "https://127.0.0.1:$tls_port/healthz")" = 2
 test "$(curl --silent --output /dev/null --write-out '%{http_version}' \
   --http2-prior-knowledge "http://127.0.0.1:$plain_port/healthz")" = 2
-test "$(status_h3 /healthz)" = 200
+if http3_enabled; then
+  test "$(status_h3 /healthz)" = 200
+fi
 
 check_protocol 'H1' status_h1 500
 check_protocol 'h2c' status_h2c 500
 check_protocol 'h2' status_h2 500
-check_protocol 'H3' status_h3 500
+if http3_enabled; then
+  check_protocol 'H3' status_h3 500
+fi
 stop_pair
 
 # ---- 2) shipped build: unchanged behaviour on all four ---------------
@@ -234,6 +240,7 @@ stop_pair
 # static dispatch), never a 500.
 start_pair "$plain_binary"
 for fn in status_h1 status_h2c status_h2 status_h3; do
+  if [[ $fn == *h3 ]] && ! http3_enabled; then continue; fi
   for path in /phase-block-ingress /phase-block-route /phase-block-response; do
     got=$("$fn" "$path")
     test "$got" = 404 \
@@ -271,6 +278,7 @@ import http.server, os, re, socket, socketserver, struct, subprocess, sys, threa
 
 bin_block = sys.argv[1]
 h3_client = sys.argv[2]
+http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 web_root = sys.argv[3]
 base_port = int(sys.argv[4])
 
@@ -441,7 +449,7 @@ try:
     start_magnus("tls", [
         "--port", str(tls_port), "--root", web_root,
         "--tls-cert", f"{web_root}/server.crt", "--tls-key", f"{web_root}/server.key",
-        "--quic-port", str(quic_port), "--access-log", "on",
+        *(["--quic-port", str(quic_port)] if http3 else []), "--access-log", "on",
         "--upstream", f"127.0.0.1:{up_port}",
         "--grpc-upstream", f"127.0.0.1:{grpc_port}",
         "--route", "path_prefix=/phase-block-response/grpc; action=grpc",
@@ -462,7 +470,7 @@ try:
     start_magnus("dead_tls", [
         "--port", str(dead_tls_port), "--root", web_root,
         "--tls-cert", f"{web_root}/server.crt", "--tls-key", f"{web_root}/server.key",
-        "--quic-port", str(dead_quic_port), "--access-log", "on",
+        *(["--quic-port", str(dead_quic_port)] if http3 else []), "--access-log", "on",
         "--upstream", "127.0.0.1:1",
         "--route", "path_prefix=/phase-block-response/dead; action=proxy",
     ])
@@ -497,11 +505,12 @@ try:
         st, hdrs, body = parse_http_resp(subprocess.check_output(cmd).decode())
         assert st == 500 and body == "", f"{label} st={st} body={body!r}"
 
-    st, hdrs, body = parse_h3_resp(
-        subprocess.check_output([h3_client, "127.0.0.1", str(quic_port), "/phase-block-response.txt"], env=env_h3).decode()
-    )
-    assert st == 500 and hdrs.get("content-length") == "12" and body == "phase error\n", (st, hdrs, body)
-    assert len(hdrs.get("x-magnus-request-id", "")) == 32
+    if http3:
+        st, hdrs, body = parse_h3_resp(
+            subprocess.check_output([h3_client, "127.0.0.1", str(quic_port), "/phase-block-response.txt"], env=env_h3).decode()
+        )
+        assert st == 500 and hdrs.get("content-length") == "12" and body == "phase error\n", (st, hdrs, body)
+        assert len(hdrs.get("x-magnus-request-id", "")) == 32
 
     # (B) H2 delayed proxy compression block -> 500 body + 5xx counter + access-log status=500 + no cache poison
     m0 = get_metrics(f"https://127.0.0.1:{tls_port}/metrics", ("-k",))
@@ -523,21 +532,22 @@ try:
     ]).decode())
     assert st_f == 200 and "x-cache" not in hdrs_f, f"H2 blocked response poisoned cache: {hdrs_f}"
 
-    # (C) H3 delayed proxy compression block -> 500 body + 5xx counter + no cache poison
-    m2 = get_metrics(f"https://127.0.0.1:{tls_port}/metrics", ("-k",))
-    st, hdrs, body = parse_h3_resp(subprocess.check_output(
-        [h3_client, "127.0.0.1", str(quic_port), "/phase-block-response/proxy/h3delayed", "gzip"], env=env_h3
-    ).decode())
-    m3 = get_metrics(f"https://127.0.0.1:{tls_port}/metrics", ("-k",))
-    assert st == 500 and hdrs.get("content-length") == "12" and body == "phase error\n", (st, hdrs, body)
-    h3_delayed_rid = hdrs.get("x-magnus-request-id", "")
-    assert len(h3_delayed_rid) == 32
-    assert m3["magnus_responses_5xx_total"] == m2["magnus_responses_5xx_total"] + 1, (m2, m3)
+    if http3:
+        # (C) H3 delayed proxy compression block -> 500 body + 5xx counter + no cache poison
+        m2 = get_metrics(f"https://127.0.0.1:{tls_port}/metrics", ("-k",))
+        st, hdrs, body = parse_h3_resp(subprocess.check_output(
+            [h3_client, "127.0.0.1", str(quic_port), "/phase-block-response/proxy/h3delayed", "gzip"], env=env_h3
+        ).decode())
+        m3 = get_metrics(f"https://127.0.0.1:{tls_port}/metrics", ("-k",))
+        assert st == 500 and hdrs.get("content-length") == "12" and body == "phase error\n", (st, hdrs, body)
+        h3_delayed_rid = hdrs.get("x-magnus-request-id", "")
+        assert len(h3_delayed_rid) == 32
+        assert m3["magnus_responses_5xx_total"] == m2["magnus_responses_5xx_total"] + 1, (m2, m3)
 
-    st_f3, hdrs_f3, _ = parse_h3_resp(subprocess.check_output(
-        [h3_client, "127.0.0.1", str(quic_port), "/x/../phase-block-response/proxy/h3delayed"], env=env_h3
-    ).decode())
-    assert st_f3 == 200 and "x-cache" not in hdrs_f3, f"H3 blocked response poisoned cache: {hdrs_f3}"
+        st_f3, hdrs_f3, _ = parse_h3_resp(subprocess.check_output(
+            [h3_client, "127.0.0.1", str(quic_port), "/x/../phase-block-response/proxy/h3delayed"], env=env_h3
+        ).decode())
+        assert st_f3 == 200 and "x-cache" not in hdrs_f3, f"H3 blocked response poisoned cache: {hdrs_f3}"
 
     # (C2) Streaming-compression proxy (>256 KiB) blocked cleanly on H1, H2, H3
     st, hdrs, body = parse_http_resp(subprocess.check_output([
@@ -551,11 +561,12 @@ try:
     ]).decode())
     assert st == 500 and body == "phase error\n", (st, hdrs, body)
     h2_stream_rid = hdrs["x-magnus-request-id"]
-    st, hdrs, body = parse_h3_resp(subprocess.check_output(
-        [h3_client, "127.0.0.1", str(quic_port), "/phase-block-response/proxy/stream", "gzip"], env=env_h3
-    ).decode())
-    assert st == 500 and hdrs.get("content-length") == "12" and body == "phase error\n", (st, hdrs, body)
-    h3_stream_rid = hdrs["x-magnus-request-id"]
+    if http3:
+        st, hdrs, body = parse_h3_resp(subprocess.check_output(
+            [h3_client, "127.0.0.1", str(quic_port), "/phase-block-response/proxy/stream", "gzip"], env=env_h3
+        ).decode())
+        assert st == 500 and hdrs.get("content-length") == "12" and body == "phase error\n", (st, hdrs, body)
+        h3_stream_rid = hdrs["x-magnus-request-id"]
 
     # (D) Upstream 302 redirect blocked on H1, H2, H3 (never leaks Location/302)
     for label, cmd in [
@@ -564,10 +575,11 @@ try:
     ]:
         st, hdrs, body = parse_http_resp(subprocess.check_output(cmd).decode())
         assert st == 500 and body == "phase error\n" and "location" not in hdrs, (label, st, hdrs, body)
-    st, hdrs, body = parse_h3_resp(subprocess.check_output(
-        [h3_client, "127.0.0.1", str(quic_port), "/phase-block-response/proxy/redir"], env=env_h3
-    ).decode())
-    assert st == 500 and body == "phase error\n", (st, hdrs, body)
+    if http3:
+        st, hdrs, body = parse_h3_resp(subprocess.check_output(
+            [h3_client, "127.0.0.1", str(quic_port), "/phase-block-response/proxy/redir"], env=env_h3
+        ).decode())
+        assert st == 500 and body == "phase error\n", (st, hdrs, body)
 
     # (E) Pre-header proxy failure (dead upstream) blocked on H1, h2c, h2, H3 + HEAD
     dead_rids = {}
@@ -583,11 +595,12 @@ try:
         "curl", "-s", "--http1.1", "-I", f"http://127.0.0.1:{dead_plain_port}/phase-block-response/dead"
     ]).decode())
     assert st == 500 and body == "", (st, hdrs, body)
-    st, hdrs, body = parse_h3_resp(subprocess.check_output(
-        [h3_client, "127.0.0.1", str(dead_quic_port), "/phase-block-response/dead"], env=env_h3
-    ).decode())
-    assert st == 500 and body == "phase error\n", (st, hdrs, body)
-    dead_rids["H3-dead"] = hdrs["x-magnus-request-id"]
+    if http3:
+        st, hdrs, body = parse_h3_resp(subprocess.check_output(
+            [h3_client, "127.0.0.1", str(dead_quic_port), "/phase-block-response/dead"], env=env_h3
+        ).decode())
+        assert st == 500 and body == "phase error\n", (st, hdrs, body)
+        dead_rids["H3-dead"] = hdrs["x-magnus-request-id"]
 
     # (F) H1 keep-alive latch reset: admitted req 1 followed by blocked req 2 on same TCP socket
     s = socket.create_connection(("127.0.0.1", plain_port), timeout=3)
@@ -661,14 +674,17 @@ def assert_logged(log_name, rid, expect_status):
     assert f" status={expect_status} " in matches[0], f"{log_name}: expected status={expect_status}, got {matches[0]}"
 
 assert_logged("tls", h2_delayed_rid, 500)
-assert_logged("tls", h3_delayed_rid, 500)
+if http3:
+    assert_logged("tls", h3_delayed_rid, 500)
 assert_logged("tls", h2_stream_rid, 500)
-assert_logged("tls", h3_stream_rid, 500)
+if http3:
+    assert_logged("tls", h3_stream_rid, 500)
 assert_logged("tls", grpc_rid, 500)
 assert_logged("dead_plain", dead_rids["H1-dead"], 500)
 assert_logged("dead_plain", dead_rids["h2c-dead"], 500)
 assert_logged("dead_tls", dead_rids["H2-dead"], 500)
-assert_logged("dead_tls", dead_rids["H3-dead"], 500)
+if http3:
+    assert_logged("dead_tls", dead_rids["H3-dead"], 500)
 for rid in rl_rids:
     assert_logged("rl", rid, 500)
 PY

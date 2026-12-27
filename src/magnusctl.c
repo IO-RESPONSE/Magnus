@@ -11,6 +11,7 @@
 #include "magnusd_protocol.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -193,6 +194,55 @@ magnusctl_write_file_atomic(const char *path, const char *content,
     return true;
 }
 
+/* The path a staged-reload rollback has to write, given the --config path
+ * the operator named.
+ *
+ * cycle1031 RT-109, the sibling of cycle2031 F-11's rollback snapshot. The
+ * two halves of a staged reload disagreed about what a symlinked config
+ * path means, and in opposite directions:
+ *
+ *   staging   fopen(config_path, "wb") FOLLOWS the symlink -- the staged
+ *             bytes land in the link's target, which is exactly what an
+ *             operator who symlinks /etc/magnus/magnus.conf at a
+ *             version-controlled file expects.
+ *   rollback  magnusctl_write_file_atomic() rename()s a temporary file
+ *             over `path`, and rename() REPLACES the symlink itself; the
+ *             !has_previous arm's unlink() likewise removes the link, not
+ *             its target.
+ *
+ * So a reload that failed -- the one case that is supposed to be a
+ * no-op -- used to leave two kinds of damage behind. Measured with
+ * `live.conf -> real.conf` and a magnusd that never answered:
+ *   - live.conf came back as a *regular file* carrying the old config,
+ *     the operator's symlink silently gone, and
+ *   - real.conf kept the REJECTED staged config, so the on-disk file at
+ *     the real path claimed a config magnusd never applied -- precisely
+ *     the out-of-step state F-11's snapshot exists to prevent, which it
+ *     simply did not survive a symlinked config path. The next reload
+ *     then snapshots the new regular file, making the drift permanent
+ *     and invisible.
+ *
+ * Resolving the path makes the rollback follow the symlink exactly as the
+ * staging write did, so the pair is symmetric by construction. realpath()
+ * resolves every component (final one included) and ../ spellings with
+ * it, which is the same "compare the file, not its name" rule the
+ * staged-equals-live inode check already applies.
+ *
+ * On failure (realpath() needs the file to exist, and PATH_MAX is a
+ * ceiling) the operator's own path is returned unchanged: that is the
+ * pre-existing behaviour, never worse than it was. */
+static const char *
+magnusctl_resolve_staged_target(const char *config_path, char *buffer,
+                                size_t capacity)
+{
+    char resolved[PATH_MAX];
+    if (capacity < sizeof(resolved)) return config_path;
+    if (realpath(config_path, resolved) == NULL) return config_path;
+    if (strlen(resolved) >= capacity) return config_path;
+    memcpy(buffer, resolved, strlen(resolved) + 1);
+    return buffer;
+}
+
 static bool
 magnusctl_restore_config(const char *config_path, bool has_previous,
                          const char *previous_content, size_t previous_length)
@@ -212,6 +262,11 @@ magnusctl_reload(int argc, char **argv)
     const char *stage_path = NULL;
     char response[256];
     static char previous_content[MAGNUSCTL_SNAPSHOT_MAX];
+    /* The path a rollback must actually write back to. Normally
+     * `config_path` itself; see magnusctl_resolve_staged_target() for the
+     * symlinked-config case this exists for (cycle1031 RT-109). */
+    static char restore_buffer[PATH_MAX];
+    const char *restore_path = config_path;
     size_t previous_length = 0;
     bool has_previous = false;
     bool staged_over_config = false;
@@ -233,6 +288,7 @@ magnusctl_reload(int argc, char **argv)
     if (stage_path != NULL) {
         magnus_config_t staged;
         char error[192];
+        struct stat live_stat, stage_stat;
         FILE *previous;
         FILE *source;
         FILE *dest;
@@ -257,7 +313,7 @@ magnusctl_reload(int argc, char **argv)
         if (previous != NULL) {
             size_t read_length = fread(previous_content, 1,
                                        sizeof(previous_content), previous);
-            int read_error = ferror(previous);
+            int read_error = ferror(previous) || fstat(fileno(previous), &live_stat) != 0;
             fclose(previous);
             if (read_error) {
                 fprintf(stderr, "magnusctl: reload: failed to read '%s' for "
@@ -280,14 +336,40 @@ magnusctl_reload(int argc, char **argv)
             return 1;
         }
         source = fopen(stage_path, "rb");
-        dest = source != NULL ? fopen(config_path, "wb") : NULL;
-        if (source == NULL || dest == NULL) {
+        if (source == NULL) {
+            fprintf(stderr, "magnusctl: reload: cannot stage '%s': %s\n",
+                    stage_path, strerror(errno));
+            return 1;
+        }
+        /* Opening the destination with "wb" would truncate the input
+         * before the first read, including through a hard link. */
+        if (has_previous) {
+            if (fstat(fileno(source), &stage_stat) != 0) {
+                fprintf(stderr, "magnusctl: reload: cannot stat '%s': %s\n",
+                        stage_path, strerror(errno));
+                fclose(source);
+                return 1;
+            }
+            if (live_stat.st_dev == stage_stat.st_dev
+                && live_stat.st_ino == stage_stat.st_ino) {
+                fprintf(stderr, "magnusctl: reload: staged and live configs are the same file\n");
+                fclose(source);
+                return 1;
+            }
+        }
+        dest = fopen(config_path, "wb");
+        if (dest == NULL) {
             fprintf(stderr, "magnusctl: reload: cannot stage '%s' into "
                             "'%s': %s\n", stage_path, config_path,
                     strerror(errno));
-            if (source != NULL) fclose(source);
+            fclose(source);
             return 1;
         }
+        /* Resolved *after* the open above, so it also names the file a
+         * dangling-symlink config_path just created. */
+        restore_path = magnusctl_resolve_staged_target(config_path,
+                                                       restore_buffer,
+                                                       sizeof(restore_buffer));
         while ((byte = fgetc(source)) != EOF) {
             if (fputc(byte, dest) == EOF) break;
         }
@@ -298,7 +380,7 @@ magnusctl_reload(int argc, char **argv)
             if (!io_ok || !close_ok) {
                 fprintf(stderr, "magnusctl: reload: failed staging '%s' into "
                                 "'%s'\n", stage_path, config_path);
-                (void) magnusctl_restore_config(config_path, has_previous,
+                (void) magnusctl_restore_config(restore_path, has_previous,
                                                 previous_content,
                                                 previous_length);
                 return 1;
@@ -311,7 +393,7 @@ magnusctl_reload(int argc, char **argv)
                            sizeof(response))) {
         fprintf(stderr, "magnusctl: reload: no response from magnusd\n");
         if (staged_over_config
-            && !magnusctl_restore_config(config_path, has_previous,
+            && !magnusctl_restore_config(restore_path, has_previous,
                                          previous_content, previous_length)) {
             fprintf(stderr, "magnusctl: reload: warning: could not restore "
                             "'%s' after lost connection\n", config_path);
@@ -327,7 +409,7 @@ magnusctl_reload(int argc, char **argv)
      * other non-OK reply (REJECTED, ERROR, or unexpected output) must
      * restore the local pre-stage snapshot (cycle2031 F-11). */
     if (staged_over_config && !is_ok && !is_rolled_back) {
-        if (!magnusctl_restore_config(config_path, has_previous,
+        if (!magnusctl_restore_config(restore_path, has_previous,
                                       previous_content, previous_length)) {
             fprintf(stderr, "magnusctl: reload: warning: could not restore "
                             "'%s' after a %s response\n", config_path,

@@ -3,6 +3,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 binary="$project_dir/build/magnus"
 magnusctl_bin="$project_dir/build/magnusctl"
 port=${MAGNUS_TEST_PORT:-19080}
@@ -126,6 +127,26 @@ cleanup() {
   rm -rf "$web_root"
 }
 trap cleanup EXIT
+
+# Reload must reject aliases before truncating the staging input.
+(
+  cd "$web_root"
+  printf 'port = 19080\nroot = %s\n' "$web_root" > expected.conf
+  cp expected.conf live.conf
+  ln live.conf stage.conf
+  for candidate in live.conf stage.conf; do
+    if "$magnusctl_bin" reload --socket missing.sock --config live.conf "$candidate" 2>reload.err; then
+      exit 1
+    fi
+    grep -q 'same file' reload.err
+    cmp expected.conf live.conf
+    cmp expected.conf stage.conf
+  done
+  unlink live.conf
+  unlink stage.conf
+  unlink expected.conf
+  unlink reload.err
+)
 
 "$binary" --version | grep -q 'native C17/epoll'
 printf '%s\n' 'magnus static file' >"$web_root/hello.txt"
@@ -5313,6 +5334,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -days 1 -subj '/CN=localhost' \
   -keyout "$web_root/quic-server.key" -out "$web_root/quic-server.crt" \
   2>>"$log"
+if http3_enabled; then
 printf '%s\n' 'magnus quic static file' >"$web_root/quic-hello.txt"
 # Position-dependent content, not a repeated byte -- this is the exact
 # shape that caught a real bug the hard way (magnus_quic.c's own
@@ -6464,6 +6486,9 @@ kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=
 echo "quic: handshake + HTTP/3 static/healthz/metrics GET/404, admin isolation, proxy dispatch GET/404/502 + byte-exact streamed payloads, static-file gzip compression, route table proxy/deny/grpc-505 dispatch, connect-failure retry, cookie-based session affinity, reverse-proxy response caching, upstream connection pooling, retry-based stateless address validation, connection migration/reactive path validation, proxy dispatch response compression, Real-IP-aware source_cidr matching ok (Phase 4b/4c/4d/4e/4f/4g/4h/4i/4j/4k/4l/2a-4/2b, see src/magnus_quic.h)"
+else
+  echo "SKIP QUIC (HTTP3=off)"
+fi
 
 # TLS-upstream connections (1a-2): Magnus originating TLS itself while
 # proxying to a "https://"-marked upstream endpoint, not merely
@@ -6667,6 +6692,7 @@ wait "$backend_pid" 2>/dev/null || true
 backend_pid=
 echo "health-check tls-awareness: active probe against a TLS-marked upstream finds it dead, then recovers it, purely via periodic probing (2f, see CHANGELOG.md 2.2.0)"
 
+if http3_enabled; then
 # H3 parity regression: action=deny precedes /metrics and /healthz, shared
 # H1/H3 rate-limit bucket (429, /healthz exempt), draining /healthz 503,
 # H3 access logs + request/4xx/5xx/rate-limit counters, and TLS-marked
@@ -6890,6 +6916,9 @@ kill -TERM "$backend_pid"
 wait "$backend_pid" 2>/dev/null || true
 backend_pid=
 echo "h3-parity: deny-before-metrics/healthz, shared rate-limit 429, drain 503, access-log/counters, and TLS-upstream enforcement ok"
+else
+  echo "SKIP H3 parity (HTTP3=off)"
+fi
 
 # =============================================================================
 # cycle1930: route/dispatch path-security regressions
@@ -6950,7 +6979,7 @@ port = $port_pathsec
 root = $pathsec_root
 tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
-quic_listen = $port_pathsec_udp
+$(quic_config "$port_pathsec_udp")
 upstream = 127.0.0.1:$pathsec_upstream
 route = path_prefix=/admin/; action=deny
 route = path_prefix=/proxy/admin; action=deny
@@ -7041,6 +7070,7 @@ done
 test "$(curl -k --path-as-is --http2 --fail --silent \
   "https://127.0.0.1:$port_pathsec/hello.txt")" = 'pathsec static ok'
 
+if http3_enabled; then
 # HTTP/3 (QUIC): same again, via this repo's own HTTP/3 client -- the
 # matcher and the admission check are shared across all three protocols,
 # so a bypass can never be reopened by switching protocol.
@@ -7056,15 +7086,20 @@ for bad in '/../etc/passwd' '/%zz' '/%00' ; do
 done
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_pathsec_udp" \
   /hello.txt | grep -qE '^status: 200$'
+fi
 
 # Literal mount admission and directory-prefix matching on all transports.
 pathsec_check() {
   test "$(pathsec_status "$1")" = "$2"
   test "$(pathsec_h2_status "$1")" = "$2"
+  if http3_enabled; then
   response=$("$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_pathsec_udp" "$1")
   printf '%s\n' "$response" | grep -Fxq "status: $2"
+  fi
   if test "$#" = 3; then
-    printf '%s\n' "$response" | grep -Fxq "upstream-saw path=$3"
+    if http3_enabled; then
+      printf '%s\n' "$response" | grep -Fxq "upstream-saw path=$3"
+    fi
     for protocol in --http1.1 --http2; do
       test "$(curl -ks --path-as-is "$protocol" "https://127.0.0.1:$port_pathsec$1")" = "upstream-saw path=$3"
     done
@@ -7331,7 +7366,7 @@ port = $port_fallthrough
 root = $fallthrough_root
 tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
-quic_listen = $port_fallthrough_udp
+$(quic_config "$port_fallthrough_udp")
 fastcgi_upstream = 127.0.0.1:$fallthrough_dead
 fastcgi_root = $fallthrough_cgi_root
 scgi_upstream = 127.0.0.1:$fallthrough_dead
@@ -7369,18 +7404,22 @@ for script in /app/config.php /sapp/config.php /uapp/config.php ; do
     "https://127.0.0.1:$port_fallthrough$script")
   ! printf '%s' "$h2_body" | grep -q 'FALLTHROUGH-LEAKED-SECRET'
   printf '%s' "$h2_body" | grep -q 'require HTTP/1.1'
+  if http3_enabled; then
   # HTTP/3: likewise.
   h3_out=$("$project_dir/build/quic-handshake-check" 127.0.0.1 \
     "$port_fallthrough_udp" "$script")
   printf '%s' "$h3_out" | grep -qE '^status: 505$'
   ! printf '%s' "$h3_out" | grep -q 'FALLTHROUGH-LEAKED-SECRET'
+  fi
 done
 # The 505 is scoped to matched routes: a path matching none of them still
 # gets ordinary static dispatch on both protocols.
 test "$(curl -k --path-as-is --http2 --fail --silent \
   "https://127.0.0.1:$port_fallthrough/plain.txt")" = 'fallthrough static ok'
+if http3_enabled; then
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_fallthrough_udp" \
   /plain.txt | grep -qE '^status: 200$'
+fi
 kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=
@@ -7659,6 +7698,7 @@ echo "h2: an h2 session idle past MAGNUS_HEADER_TIMEOUT_SECONDS is no longer clo
 # cycle2231: drain completeness (F-4) and observability parity (F-5, F-6)
 # =============================================================================
 
+if http3_enabled; then
 # ---------------------------------------------------------------------------
 # F-4a: HTTP/3 (QUIC) drain completeness -- in-flight slow H3 request finishes
 # even with zero TCP connections, new H3 connections are refused during drain,
@@ -7765,6 +7805,9 @@ kill -TERM "$backend_pid" 2>/dev/null || true
 wait "$backend_pid" 2>/dev/null || true
 backend_pid=
 echo "drain-completeness (F-4a): in-flight H3 completes across SIGUSR1 with 0 TCP clients, new H3 refused, active gauge accurate, clean exit ok"
+else
+  echo "SKIP H3 drain (HTTP3=off)"
+fi
 
 # ---------------------------------------------------------------------------
 # F-4b: L4 TCP stream drain completeness -- active L4 stream keeps magnus
@@ -8060,6 +8103,7 @@ echo "h2-observability (F-5): H2 200/403/429/404/proxy all increment counters ex
 # record access log lines across HTTP/1.1, HTTP/2, and HTTP/3 while keeping
 # 400 rejection semantics intact.
 # ---------------------------------------------------------------------------
+trap 'echo "F-6 failed at line $LINENO: $BASH_COMMAND" >&2; cat "$f6_log" >&2' ERR
 port_f6_srv=$((port + 175))
 port_f6_udp=$((port + 176))
 f6_log="$web_root/f6-gate400.log"
@@ -8069,9 +8113,9 @@ port = $port_f6_srv
 root = $tls_upstream_root
 tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
-quic_listen = $port_f6_udp
+$(quic_config "$port_f6_udp")
 access_log = on
-rate_limit_rps = 1
+rate_limit_rps = 0.5
 rate_limit_burst = 2
 EOF
 "$binary" --config "$web_root/f6-gate400.conf" 2>"$f6_log" &
@@ -8081,6 +8125,8 @@ for attempt in 1 2 3 4 5; do
   sleep 1
 done
 
+# The limiter uses whole seconds. At 0.5 rps a single clock tick during
+# a burst cannot refill a token. Allow four ticks plus margin between bursts.
 # HTTP/1.1 burst of 3 bad targets (burst=2): 400, 400, then 429 (rate-limited).
 test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-1.hdr" \
   --output /dev/null --write-out '%{http_code}' \
@@ -8098,16 +8144,24 @@ test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-3
 grep -qiE '^X-Magnus-Request-Id: [0-9a-f]{32}' "$web_root/f6-h1-3.hdr"
 
 # Wait for refill, then verify H2 + H3 gate 400 share rate-limit and log.
-sleep 3
+sleep 5
 test "$(curl -k --http2 --path-as-is --silent --dump-header "$web_root/f6-h2-1.hdr" \
   --output /dev/null --write-out '%{http_code}' \
   "https://127.0.0.1:$port_f6_srv/%zz")" = '400'
 grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f6-h2-1.hdr"
 
-"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
-  '/%zz' | grep -qE '^status: 400$'
-"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
-  '/%zz' | grep -qE '^status: 429$'
+if http3_enabled; then
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
+    '/%zz' | grep -qE '^status: 400$'
+  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
+    '/%zz' | grep -qE '^status: 429$'
+else
+  # Exhaust the same bucket over H2 and retain the exact log/counter checks.
+  for expected in 400 429; do
+    test "$(curl -k --http2 --path-as-is --silent --output /dev/null \
+      --write-out '%{http_code}' "https://127.0.0.1:$port_f6_srv/%zz")" = "$expected"
+  done
+fi
 
 f6_metrics=$(curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f6_srv/metrics")
 f6_4xx=$(printf '%s\n' "$f6_metrics" | sed -n 's/^magnus_responses_4xx_total //p')
@@ -8123,6 +8177,7 @@ server_pid=
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/%zz status=400 ' "$f6_log")" -eq 3
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/\.\./etc/passwd status=400 ' "$f6_log")" -eq 1
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/%zz status=429 ' "$f6_log")" -eq 2
+trap - ERR
 echo "gate400-observability (F-6): ingress gate 400 enforces rate-limit, emits X-Magnus-Request-Id, increments counters, and writes access logs across H1/H2/H3 ok"
 
 # ---------------------------------------------------------------------------
@@ -8654,7 +8709,7 @@ backend_pid=$!
 
 cat > "$web_root/h2m4.conf" <<EOF
 port = $port_h2m4
-quic_listen = $port_h2m4_udp
+$(quic_config "$port_h2m4_udp")
 tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
 root = $h2m4_root
@@ -8693,6 +8748,7 @@ import sys
 tls_port = int(sys.argv[1])
 udp_port = int(sys.argv[2])
 h3_client = sys.argv[3]
+http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 STATIC_STATUS = {
@@ -8929,8 +8985,9 @@ for path in ("/hello.txt", "/api/ok"):
     if path.startswith("/api/"):
         assert f"upstream-host={host_255}" in body, body
 
-    st, body = send_h3(path, authority=host_255)
-    assert st == 200, f"H3 255-byte :authority on {path}: got {st}"
+    if http3:
+        st, body = send_h3(path, authority=host_255)
+        assert st == 200, f"H3 255-byte :authority on {path}: got {st}"
     if path.startswith("/api/"):
         assert f"upstream-host={host_255}" in body, body
 
@@ -8953,11 +9010,12 @@ for bad_host in (host_256, host_300):
         ])
         assert st == 400, f"H2 {len(bad_host)}-byte host fallback on {path}: got {st}"
 
-        st, _ = send_h3(path, authority=bad_host)
-        assert st == 400, f"H3 {len(bad_host)}-byte :authority on {path}: got {st}"
+        if http3:
+            st, _ = send_h3(path, authority=bad_host)
+            assert st == 400, f"H3 {len(bad_host)}-byte :authority on {path}: got {st}"
 
-        st, _ = send_h3(path, omit_authority=True, host=bad_host)
-        assert st == 400, f"H3 {len(bad_host)}-byte host fallback on {path}: got {st}"
+            st, _ = send_h3(path, omit_authority=True, host=bad_host)
+            assert st == 400, f"H3 {len(bad_host)}-byte host fallback on {path}: got {st}"
 
 # 3. H3 :authority-absent `host` header fallback matches H2 identically (M-4):
 #    host-based deny routes cannot be bypassed, proxy forwards the host
@@ -8969,8 +9027,9 @@ for path in ("/hello.txt", "/api/secret"):
     ])
     assert st == 403, f"H2 host fallback deny on {path}: got {st}"
 
-    st, _ = send_h3(path, omit_authority=True, host="denied.example")
-    assert st == 403, f"H3 host fallback deny on {path}: got {st}"
+    if http3:
+        st, _ = send_h3(path, omit_authority=True, host="denied.example")
+        assert st == 403, f"H3 host fallback deny on {path}: got {st}"
 
 st, body = send_h2([
     (":method", "GET"), (":scheme", "https"),
@@ -8978,8 +9037,9 @@ st, body = send_h2([
 ])
 assert st == 200 and "upstream-host=allowed.example" in body, (st, body)
 
-st, body = send_h3("/api/echo", omit_authority=True, host="allowed.example")
-assert st == 200 and "upstream-host=allowed.example" in body, (st, body)
+if http3:
+    st, body = send_h3("/api/echo", omit_authority=True, host="allowed.example")
+    assert st == 200 and "upstream-host=allowed.example" in body, (st, body)
 
 # 4. cycle1031 H-3: an :authority that DISAGREES with a `host` field is a
 #    host-confusion primitive (route on one, upstream reads the other), so
@@ -8996,9 +9056,10 @@ st, _ = send_h2([
 ])
 assert st == 400, f"H2 :authority/host conflict not rejected: {st}"
 
-st, _ = send_h3("/hello.txt", authority="primary.example",
-                host="denied.example", allow_error=True)
-assert st == 400, f"H3 :authority/host conflict not rejected: {st}"
+if http3:
+    st, _ = send_h3("/hello.txt", authority="primary.example",
+                    host="denied.example", allow_error=True)
+    assert st == 400, f"H3 :authority/host conflict not rejected: {st}"
 
 st, _ = send_h2([
     (":method", "GET"), (":scheme", "https"),
@@ -9007,8 +9068,9 @@ st, _ = send_h2([
 ])
 assert st == 200, f"H2 agreeing :authority/host rejected: {st}"
 
-st, _ = send_h3("/hello.txt", authority="allowed.example", host="Allowed.Example")
-assert st == 200, f"H3 agreeing :authority/host rejected: {st}"
+if http3:
+    st, _ = send_h3("/hello.txt", authority="allowed.example", host="Allowed.Example")
+    assert st == 200, f"H3 agreeing :authority/host rejected: {st}"
 
 st, body = send_h2([
     (":method", "GET"), (":scheme", "https"),
@@ -9033,9 +9095,10 @@ st, _ = send_h2([
 ])
 assert rejected(st), f"H2 duplicate host not rejected: {st}"
 
-st, _ = send_h3("/hello.txt", omit_authority=True, host="allowed.example",
-                allow_error=True)
-assert st == 200, f"H3 single host fallback regressed: {st}"
+if http3:
+    st, _ = send_h3("/hello.txt", omit_authority=True, host="allowed.example",
+                    allow_error=True)
+    assert st == 200, f"H3 single host fallback regressed: {st}"
 
 st, _ = send_h1_raw(
     "GET /hello.txt HTTP/1.1\r\nHost: bad host\r\n"
@@ -9053,9 +9116,10 @@ st, _ = send_h2([
 ])
 assert rejected(st), f"H2 host with interior space not rejected: {st}"
 
-st, _ = send_h3("/hello.txt", omit_authority=True, host="bad host",
-                allow_error=True)
-assert rejected(st), f"H3 host with interior space not rejected: {st}"
+if http3:
+    st, _ = send_h3("/hello.txt", omit_authority=True, host="bad host",
+                    allow_error=True)
+    assert rejected(st), f"H3 host with interior space not rejected: {st}"
 
 # Leading/trailing OWS is framing, not value (RFC 9110 5.5): still served,
 # so the interior-whitespace rejection above cannot misfire.
@@ -9095,11 +9159,12 @@ st, _ = send_h1_raw(
     + h1_fill_ok + "Connection: close\r\n\r\n")
 assert st == 200, f"H1 20 extra fields should still be served: {st}"
 
-st, _ = send_h3("/hello.txt", authority="allowed.example", fill_headers=20)
-assert st == 200, f"H3 20 extra fields should still be served: {st}"
+if http3:
+    st, _ = send_h3("/hello.txt", authority="allowed.example", fill_headers=20)
+    assert st == 200, f"H3 20 extra fields should still be served: {st}"
 
-st, _ = send_h3("/hello.txt", authority="allowed.example", fill_headers=64)
-assert st == 431, f"H3 field-count overflow: expected 431, got {st}"
+    st, _ = send_h3("/hello.txt", authority="allowed.example", fill_headers=64)
+    assert st == 431, f"H3 field-count overflow: expected 431, got {st}"
 
 # 7. cycle1031 H-2: a route condition on a header cannot be evaded by
 #    sending that header a second time -- `header:x-admin=1; action=deny`
@@ -9390,7 +9455,7 @@ backend_pid=$!
 
 cat > "$web_root/c1031.conf" <<EOF
 port = $port_c1031
-quic_listen = $port_c1031_udp
+$(quic_config "$port_c1031_udp")
 tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
 root = $c1031_root
@@ -9425,6 +9490,7 @@ import os, socket, ssl, struct, subprocess, sys
 tls_port = int(sys.argv[1])
 udp_port = int(sys.argv[2])
 h3_client = sys.argv[3]
+http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 STATIC_STATUS = {8: 200, 9: 204, 10: 206, 11: 304, 12: 400, 13: 404, 14: 500}
 
@@ -9600,17 +9666,18 @@ assert st_h2_ok == 200 and "version=HTTP/1.0 host=h2.example" in body_h2_ok, (st
 st_h2_missing, _ = send_h2([(":method", "GET"), (":scheme", "https"), (":path", "/c1031-api/proto")])
 assert st_h2_missing == ("rst", 1), st_h2_missing
 
-st_h3_ok, body_h3_ok = send_h3("/c1031-api/proto", authority="h3.example")
-assert st_h3_ok == 200 and "version=HTTP/1.0 host=h3.example" in body_h3_ok, (st_h3_ok, body_h3_ok)
+if http3:
+    st_h3_ok, body_h3_ok = send_h3("/c1031-api/proto", authority="h3.example")
+    assert st_h3_ok == 200 and "version=HTTP/1.0 host=h3.example" in body_h3_ok, (st_h3_ok, body_h3_ok)
 
-st_h3_host, body_h3_host = send_h3("/c1031-api/proto", omit_authority=True, host="fallback.example")
-assert st_h3_host == 200 and "version=HTTP/1.0 host=fallback.example" in body_h3_host, (st_h3_host, body_h3_host)
-assert "host=localhost" not in body_h3_host, body_h3_host
+    st_h3_host, body_h3_host = send_h3("/c1031-api/proto", omit_authority=True, host="fallback.example")
+    assert st_h3_host == 200 and "version=HTTP/1.0 host=fallback.example" in body_h3_host, (st_h3_host, body_h3_host)
+    assert "host=localhost" not in body_h3_host, body_h3_host
 
-# M-1 defense-in-depth: rogue upstream sending Transfer-Encoding: chunked to H3
-# must fail closed with 502 instead of relaying raw chunk framing bytes.
-st_chunk, body_chunk = send_h3("/c1031-api/chunked")
-assert st_chunk == 502, (st_chunk, body_chunk)
+    # M-1 defense-in-depth: rogue upstream sending Transfer-Encoding: chunked to H3
+    # must fail closed with 502 instead of relaying raw chunk framing bytes.
+    st_chunk, body_chunk = send_h3("/c1031-api/chunked")
+    assert st_chunk == 502, (st_chunk, body_chunk)
 
 # M-4: multiple Cache-Control / Vary headers and overflow never poison cache.
 for uncacheable in (
@@ -9726,9 +9793,10 @@ for p in "$port_m36_up0" "$port_m36_up1"; do
   done
 done
 
+set_quic_args "$port_m36_udp"
 "$binary" --port "$port_m36_tls" --root "$m36_root" \
   --tls-cert "$web_root/server.crt" --tls-key "$web_root/server.key" \
-  --quic-port "$port_m36_udp" \
+  "${quic_args[@]}" \
   --upstream "127.0.0.1:$port_m36_up0" \
   --upstream "127.0.0.1:$port_m36_up1" \
   --route 'path_prefix=/m36-api; action=proxy' 2>>"$log" &
@@ -9739,6 +9807,7 @@ for _ in $(seq 1 40); do
   sleep 0.05
 done
 
+if http3_enabled; then
 # M-3a: single QUIC/H3 connection completes 110 requests (>100 initial_max_streams_bidi),
 # pausing once at 60 to stay under MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND=100.
 m3a_out=$(QUIC_REPEAT=110 QUIC_PAUSE_AT=60 QUIC_PAUSE_MS=1100 QUIC_DEADLINE_SECONDS=10 \
@@ -9899,6 +9968,9 @@ printf '%s\n' "$c0431_flood" | grep -qE '^closed: app 0x107$'
 
 # (k) The listener is still healthy after all of the above.
 "$c0431_client" 127.0.0.1 "$port_m36_udp" /healthz | grep -qE '^status: 200$'
+else
+  echo "SKIP H3 stream limits and request bodies (HTTP3=off)"
+fi
 
 # M-6(1) proxy_invalid -> 400 across H1/H2/H3 + M-6(3) H2 second cookie affinity.
 python3 - "$port_m36_tls" "$port_m36_udp" "$project_dir/build/quic-handshake-check" "$m36_hits_file" <<'PY'
@@ -9907,6 +9979,7 @@ import os, socket, ssl, struct, subprocess, sys
 tls_port = int(sys.argv[1])
 udp_port = int(sys.argv[2])
 h3_client = sys.argv[3]
+http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 hits_file = sys.argv[4]
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -10083,8 +10156,9 @@ st_h2_auth, _, _ = send_h2([
 ])
 assert st_h2_auth == 400, f"H2 dup Authorization expected 400, got {st_h2_auth}"
 
-st_h3_auth = send_h3("/m36-api/dup-auth", extra_env={"QUIC_DUP_AUTH": "1"}, auth="Bearer a")
-assert st_h3_auth == 400, f"H3 dup Authorization expected 400, got {st_h3_auth}"
+if http3:
+    st_h3_auth = send_h3("/m36-api/dup-auth", extra_env={"QUIC_DUP_AUTH": "1"}, auth="Bearer a")
+    assert st_h3_auth == 400, f"H3 dup Authorization expected 400, got {st_h3_auth}"
 
 # Duplicate Content-Type on H1 / H2 / H3
 st_h1_ct, _, _ = send_h1(
@@ -10100,8 +10174,9 @@ st_h2_ct, _, _ = send_h2([
 ])
 assert st_h2_ct == 400, f"H2 dup Content-Type expected 400, got {st_h2_ct}"
 
-st_h3_ct = send_h3("/m36-api/dup-ct", extra_env={"QUIC_DUP_CONTENT_TYPE": "1"})
-assert st_h3_ct == 400, f"H3 dup Content-Type expected 400, got {st_h3_ct}"
+if http3:
+    st_h3_ct = send_h3("/m36-api/dup-ct", extra_env={"QUIC_DUP_CONTENT_TYPE": "1"})
+    assert st_h3_ct == 400, f"H3 dup Content-Type expected 400, got {st_h3_ct}"
 
 # None of the proxy_invalid requests may touch an upstream or bump 5xx!
 with open(hits_file) as f:
@@ -10229,5 +10304,21 @@ test "$(grep -cE '^access request_id=[0-9a-f]{32} method=- target=- status=431 '
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=- target=- status=429 ' "$m36_rl_log")" -eq 1
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=POST target=/upload status=429 ' "$m36_rl_log")" -eq 1
 
+if http3_enabled; then
 echo "cycle1231 (M-3+M-6): H3 110-req single-conn credit replenishment + 100/s stream & 50/s reset/stop-sending H3_EXCESSIVE_LOAD close, proxy_invalid 400 parity (H1/H2/H3), H1 parse-stage 400/414/505/413/431 rate-limit+access-log, H2 second-cookie affinity ok"
 echo "cycle0431 (H3 un-FINed GET/HEAD body): 400 at the first non-empty DATA byte and at header-stage content-length>0, request read aborted (STOP_SENDING), 0-byte DATA/content-length:0/POST 405 unchanged, 110-req credit replenishment + 115-req 100/s H3_EXCESSIVE_LOAD intact ok"
+fi
+
+# cycle0231 (RT-98..RT-100, HTTP3=off half): the off axis's own coverage.
+# `make test` skips tests/test-pentest.sh, test-h3-connection-close.sh and
+# test-h3-shadow-qpack.sh entirely when HTTP3=off (each needs a real QUIC
+# listener), which left the drain/shutdown/metrics/reload/magnusd behaviour of
+# a build with NO QUIC in it asserted nowhere beyond one `--quic-port`
+# rejection in the Makefile's own off branch. Driven from here rather than
+# from the Makefile because the Makefile is owned by a parallel change this
+# cycle; tests/test-http3-off.sh also runs standalone and skips itself (rc 0)
+# if build/http3.stamp does not say "off", so this invocation is safe to move
+# into the Makefile's off branch later without touching the script.
+if ! http3_enabled; then
+  "$project_dir/tests/test-http3-off.sh"
+fi

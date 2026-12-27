@@ -15,13 +15,25 @@
  *
  * Asked of a plain `struct in_addr`, so it answers only the IPv4
  * question: an IPv6 entry in the list can never match here (cycle0031;
- * see magnus_cidr_t in src/magnus_ipaddr.h). Its remaining caller is
+ * see magnus_cidr_t in src/magnus_ipaddr.h).
+ *
+ * cycle0831 left it with no production caller at all. Its last one was
  * the accept-time trust decision for the connection's own direct TCP
- * peer (magnus_accept_connections() in src/magnus.c), which is IPv4 by
- * construction on an AF_INET listener. Everything that asks about a
- * *client* asks the family-tagged question instead -- including, since
- * cycle0631, the forwarded-hop walk below, whose hops are no longer
- * IPv4 by grammar. */
+ * peer (magnus_accept_connections() in src/magnus.c), which was IPv4 by
+ * construction while every listener was AF_INET; now that the HTTP
+ * listener can be bound to an IPv6 address (`listen_address`,
+ * magnus_bind_addr_t in src/magnus_ipaddr.h) that peer can be IPv6, so
+ * the gate asks magnus_realip_is_trusted_client() below instead --
+ * asking this one would have compared an IPv6 peer's zeroed `v4`
+ * against the IPv4 prefixes and trusted every IPv6 client on a box
+ * whose trusted_proxies contained `0.0.0.0/0`.
+ *
+ * It stays exported as the IPv4-only differential oracle
+ * tests/test-realip.c and tests/test-ipv6-cidr.c check the
+ * family-tagged matcher against; everything that asks about a *client*
+ * asks the family-tagged question -- including, since cycle0631, the
+ * forwarded-hop walk below, whose hops are no longer IPv4 by
+ * grammar. */
 bool magnus_realip_is_trusted(const magnus_cidr_t *trusted, size_t count,
                               struct in_addr ip);
 
@@ -110,7 +122,10 @@ bool magnus_realip_is_trusted_client(const magnus_cidr_t *trusted, size_t count,
  * than silently dropped by libnghttp2) already fails closed this way, and
  * this makes every other non-yielding shape agree with it. (On HTTP/3,
  * libnghttp3 1.9.0 has no invalid-header callback and drops fields with
- * leading/trailing OWS or CTLs before recv_header; see src/magnus_quic.c.)
+ * leading/trailing OWS or CTLs before recv_header; since cycle1831 a
+ * Shadow QPACK decoder recovers them and latches the same way HTTP/2
+ * does -- see magnus_quic_shadow_observe() in src/magnus_quic.c -- so
+ * the latch below is reached identically on all three protocols.)
  *
  * Rejecting the request (or refusing to resolve at all) on a
  * Forwarded/XFF disagreement was considered and deliberately not done:

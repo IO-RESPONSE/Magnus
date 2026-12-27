@@ -369,6 +369,9 @@ main(void)
             accepted++;
             /* Accepted means no byte the cell must not relay. */
             assert(length > 0 && length <= MAGNUS_CELL_PROTO_LOG_BATCH_MAX);
+            /* ...and (cycle1031 RT-109) a terminating LF, so the next
+             * batch the cell relays cannot be spliced onto this one. */
+            assert(packet[length - 1] == '\n');
             for (size_t i = 0; i < length; i++) {
                 unsigned char byte = (unsigned char) packet[i];
                 assert(byte == '\n' || byte == '\t'
@@ -385,7 +388,8 @@ main(void)
          * the rule is accounted for. */
         {
             bool c0_clean = length > 0
-                && length <= MAGNUS_CELL_PROTO_LOG_BATCH_MAX;
+                && length <= MAGNUS_CELL_PROTO_LOG_BATCH_MAX
+                && packet[length - 1] == '\n';
             for (size_t i = 0; c0_clean && i < length; i++) {
                 unsigned char byte = (unsigned char) packet[i];
                 if (byte != '\n' && byte != '\t'
@@ -408,7 +412,7 @@ main(void)
          * rests on: magnus's own batch must never be droppable. */
         {
             char field[MAGNUS_FUZZ_MAX_PACKET + 1];
-            char escaped[3 * (MAGNUS_FUZZ_MAX_PACKET + 1)];
+            char escaped[3 * (MAGNUS_FUZZ_MAX_PACKET + 1) + 2];
             size_t field_length = 0;
             bool loggable = true;
             /* Take the packet up to its first NUL as a field value. */
@@ -424,9 +428,18 @@ main(void)
                                                       sizeof(escaped)));
             assert(!magnus_fuzz_has_c1((const unsigned char *) escaped,
                                        strlen(escaped)));
-            if (loggable && escaped[0] != '\0')
+            if (loggable && escaped[0] != '\0') {
+                /* cycle1031 RT-109: the batch magnus actually sends is
+                 * the record plus its LF, so the "the sender's own
+                 * batch is never droppable" invariant is checked on the
+                 * framed form -- which is also what the new final-LF
+                 * rule is about. */
+                size_t escaped_length = strlen(escaped);
+                escaped[escaped_length] = '\n';
+                escaped[escaped_length + 1] = '\0';
                 assert(magnus_cell_proto_check_log_batch(
-                    escaped, strlen(escaped)));
+                    escaped, escaped_length + 1));
+            }
         }
 
         /* Every parser must also survive a degenerate call. */

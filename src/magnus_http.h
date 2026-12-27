@@ -221,6 +221,23 @@ bool magnus_http_collect_field(magnus_http_request_t *request,
                                const char *name, size_t name_length,
                                const char *value, size_t value_length);
 
+/* The one list-field join magnus_http_collect_field() uses for
+ * `Forwarded` and `X-Forwarded-For`, exposed on its own (cycle1831) for
+ * HTTP/3's Shadow QPACK observer. That observer rebuilds a split
+ * X-Forwarded-For chain -- valid occurrences verbatim, plus an explicit
+ * empty element wherever libnghttp3 1.9.0 dropped an RFC-invalid one
+ * before magnus_quic_http_recv_header() ran -- into a plain char buffer,
+ * not into a magnus_http_request_t, so it cannot go through
+ * magnus_http_collect_field() itself. `*seen` carries the "at least one
+ * occurrence has been joined" state the ", " separator and the
+ * empty-first-element case both depend on; it must start false. Returns
+ * false on overflow or an embedded NUL, exactly as
+ * magnus_http_collect_field() does, and the caller must then fail the
+ * request closed (431) rather than keep the prefix that fit. */
+bool magnus_http_append_list_field(char *destination, size_t capacity,
+                                   bool *seen, const char *value,
+                                   size_t value_length);
+
 /* Finds `name=value` within a `Cookie:` header's value (";"-separated
  * pairs, optional leading space after each ";") and copies `value` into
  * `out`. Returns false if the cookie is absent or its value does not fit

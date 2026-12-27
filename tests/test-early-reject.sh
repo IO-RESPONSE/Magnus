@@ -18,6 +18,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 plain_binary="$project_dir/build/magnus"
 blocking_binary="$project_dir/build/magnus-phase-block"
 h3_client="$project_dir/build/quic-handshake-check"
@@ -83,13 +84,14 @@ stop_all() {
   pids=()
 }
 
+set_quic_args "$h3_udp_port"
 # ---- 1) H2 (TLS+ALPN) & H3 (QUIC) rate-limit, observability, stream isolation ----
 # Shared server with rate-limit 4 req/s + access-log on (both TLS/H2 and QUIC/H3
 # share the exact same per-IP rate-limit table and metrics counters).
 : >"$log_rl"
 "$plain_binary" --port "$h2_tls_port" --root "$work_dir" \
   --tls-cert "$work_dir/server.crt" --tls-key "$work_dir/server.key" \
-  --quic-port "$h3_udp_port" --upstream 127.0.0.1:1 \
+  "${quic_args[@]}" --upstream 127.0.0.1:1 \
   --rate-limit 4 --access-log on 2>"$log_rl" &
 pids+=($!)
 wait_http "https://127.0.0.1:$h2_tls_port/healthz" "-k"
@@ -415,6 +417,7 @@ def run_h3(path, authority="localhost", host=None, fill_headers=None,
 
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 recorded = []  # list of (status, rid)
+http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 
 # ---- Phase A: H2 single-connection stream-level early rejections + rate limit ----
 h2 = H2Conn(tls_port, use_tls=True)
@@ -467,8 +470,15 @@ assert st == 429 and HEX32.match(rid), f"H2 #5 expected 429, got {st} {rid}"
 recorded.append((st, rid))
 
 # 6. Cross-protocol shared bucket: H3 431 overflow in SAME second must ALSO hit 429!
-st, rid = run_h3("/hello.txt", fill_headers=60)
-assert st == 429 and HEX32.match(rid), f"H3 cross-protocol expected 429, got {st} {rid}"
+if http3:
+    st, rid = run_h3("/hello.txt", fill_headers=60)
+else:
+    # Keep the same bucket and counter expectations without QUIC.
+    st, rid, _ = h2.request([
+        (":method", "GET"), (":scheme", "https"),
+        (":authority", "localhost"), (":path", "/hello.txt"),
+    ] + fill60)
+assert st == 429 and HEX32.match(rid), f"shared bucket expected 429, got {st} {rid}"
 recorded.append((st, rid))
 
 # Connection still alive for /healthz (exempt) on SAME H2 connection!
@@ -484,73 +494,74 @@ assert after_h2["magnus_requests_total"] - before["magnus_requests_total"] == 8,
 assert after_h2["magnus_responses_4xx_total"] - before["magnus_responses_4xx_total"] == 6, (before, after_h2)
 assert after_h2["magnus_rate_limited_total"] - before["magnus_rate_limited_total"] == 2, (before, after_h2)
 
-# ---- Phase B: H3 early rejections (431, 414, 405, 400) + rate-limit (429) ----
-align_window()
-before_h3 = fetch_metrics(h2)
+if http3:
+    # ---- Phase B: H3 early rejections (431, 414, 405, 400) + rate-limit (429) ----
+    align_window()
+    before_h3 = fetch_metrics(h2)
 
-# 1. H3 431 header overflow on /healthz (must NOT bypass rate-limit)
-st, rid = run_h3("/healthz", fill_headers=60)
-assert st == 431 and HEX32.match(rid), f"H3 #1 431 on /healthz failed: {st} {rid}"
-recorded.append((st, rid))
-
-# 2. H3 414 path overflow
-st, rid = run_h3("/" + "b" * 300)
-assert st == 414 and HEX32.match(rid), f"H3 #2 414 failed: {st} {rid}"
-recorded.append((st, rid))
-
-# 3. H3 405 method overflow
-st, rid = run_h3("/hello.txt", method="OVERFLOWM")
-assert st == 405 and HEX32.match(rid), f"H3 #3 405 failed: {st} {rid}"
-recorded.append((st, rid))
-
-# 4. H3 400 :authority/host mismatch
-st, rid = run_h3("/hello.txt", authority="a.example", host="b.example")
-assert st == 400 and HEX32.match(rid), f"H3 #4 400 mismatch failed: {st} {rid}"
-recorded.append((st, rid))
-
-# Bucket of 4 exhausted -> 5th & 6th H3 early rejects MUST be 429!
-st, rid = run_h3("/hello.txt", fill_headers=60)
-assert st == 429 and HEX32.match(rid), f"H3 #5 expected 429, got {st} {rid}"
-recorded.append((st, rid))
-
-st, rid = run_h3("/hello.txt", cookie="c=" + "x" * 5000)
-assert st == 429 and HEX32.match(rid), f"H3 #6 cookie overflow expected 429, got {st} {rid}"
-recorded.append((st, rid))
-
-after_h3 = fetch_metrics(h2)
-# 6 H3 requests + 1 /metrics = 7
-assert after_h3["magnus_requests_total"] - before_h3["magnus_requests_total"] == 7, (before_h3, after_h3)
-assert after_h3["magnus_responses_4xx_total"] - before_h3["magnus_responses_4xx_total"] == 6, (before_h3, after_h3)
-assert after_h3["magnus_rate_limited_total"] - before_h3["magnus_rate_limited_total"] == 2, (before_h3, after_h3)
-
-# ---- Phase C: H3 single-connection multi-stream 431 -> 429 isolation ----
-# Proves a single QUIC connection stays alive across stream-level 431s and
-# transitions cleanly from 431 (streams 1..4) to 429 (streams 5..6).
-align_window()
-before_h3_multi = fetch_metrics(h2)
-
-env = os.environ.copy()
-env["QUIC_FILL_HEADERS"] = "60"
-env["QUIC_REPEAT"] = "6"
-env["QUIC_PRINT_EACH_STATUS"] = "1"
-res = subprocess.run(
-    [h3_client, "127.0.0.1", str(udp_port), "/hello.txt"],
-    env=env, capture_output=True, text=True, timeout=10, check=True,
-)
-multi_rows = []
-for ln in res.stdout.splitlines():
-    m = re.match(r"^req: (\d+) status=(\d+) request_id=([0-9a-f]{32})$", ln)
-    if m:
-        multi_rows.append((int(m.group(1)), int(m.group(2)), m.group(3)))
-assert len(multi_rows) == 6, res.stdout
-assert [r[1] for r in multi_rows] == [431, 431, 431, 431, 429, 429], multi_rows
-for _, st, rid in multi_rows:
+    # 1. H3 431 header overflow on /healthz (must NOT bypass rate-limit)
+    st, rid = run_h3("/healthz", fill_headers=60)
+    assert st == 431 and HEX32.match(rid), f"H3 #1 431 on /healthz failed: {st} {rid}"
     recorded.append((st, rid))
 
-after_h3_multi = fetch_metrics(h2)
-assert after_h3_multi["magnus_requests_total"] - before_h3_multi["magnus_requests_total"] == 7, (before_h3_multi, after_h3_multi)
-assert after_h3_multi["magnus_responses_4xx_total"] - before_h3_multi["magnus_responses_4xx_total"] == 6, (before_h3_multi, after_h3_multi)
-assert after_h3_multi["magnus_rate_limited_total"] - before_h3_multi["magnus_rate_limited_total"] == 2, (before_h3_multi, after_h3_multi)
+    # 2. H3 414 path overflow
+    st, rid = run_h3("/" + "b" * 300)
+    assert st == 414 and HEX32.match(rid), f"H3 #2 414 failed: {st} {rid}"
+    recorded.append((st, rid))
+
+    # 3. H3 405 method overflow
+    st, rid = run_h3("/hello.txt", method="OVERFLOWM")
+    assert st == 405 and HEX32.match(rid), f"H3 #3 405 failed: {st} {rid}"
+    recorded.append((st, rid))
+
+    # 4. H3 400 :authority/host mismatch
+    st, rid = run_h3("/hello.txt", authority="a.example", host="b.example")
+    assert st == 400 and HEX32.match(rid), f"H3 #4 400 mismatch failed: {st} {rid}"
+    recorded.append((st, rid))
+
+    # Bucket of 4 exhausted -> 5th & 6th H3 early rejects MUST be 429!
+    st, rid = run_h3("/hello.txt", fill_headers=60)
+    assert st == 429 and HEX32.match(rid), f"H3 #5 expected 429, got {st} {rid}"
+    recorded.append((st, rid))
+
+    st, rid = run_h3("/hello.txt", cookie="c=" + "x" * 5000)
+    assert st == 429 and HEX32.match(rid), f"H3 #6 cookie overflow expected 429, got {st} {rid}"
+    recorded.append((st, rid))
+
+    after_h3 = fetch_metrics(h2)
+    # 6 H3 requests + 1 /metrics = 7
+    assert after_h3["magnus_requests_total"] - before_h3["magnus_requests_total"] == 7, (before_h3, after_h3)
+    assert after_h3["magnus_responses_4xx_total"] - before_h3["magnus_responses_4xx_total"] == 6, (before_h3, after_h3)
+    assert after_h3["magnus_rate_limited_total"] - before_h3["magnus_rate_limited_total"] == 2, (before_h3, after_h3)
+
+    # ---- Phase C: H3 single-connection multi-stream 431 -> 429 isolation ----
+    # Proves a single QUIC connection stays alive across stream-level 431s and
+    # transitions cleanly from 431 (streams 1..4) to 429 (streams 5..6).
+    align_window()
+    before_h3_multi = fetch_metrics(h2)
+
+    env = os.environ.copy()
+    env["QUIC_FILL_HEADERS"] = "60"
+    env["QUIC_REPEAT"] = "6"
+    env["QUIC_PRINT_EACH_STATUS"] = "1"
+    res = subprocess.run(
+        [h3_client, "127.0.0.1", str(udp_port), "/hello.txt"],
+        env=env, capture_output=True, text=True, timeout=10, check=True,
+    )
+    multi_rows = []
+    for ln in res.stdout.splitlines():
+        m = re.match(r"^req: (\d+) status=(\d+) request_id=([0-9a-f]{32})$", ln)
+        if m:
+            multi_rows.append((int(m.group(1)), int(m.group(2)), m.group(3)))
+    assert len(multi_rows) == 6, res.stdout
+    assert [r[1] for r in multi_rows] == [431, 431, 431, 431, 429, 429], multi_rows
+    for _, st, rid in multi_rows:
+        recorded.append((st, rid))
+
+    after_h3_multi = fetch_metrics(h2)
+    assert after_h3_multi["magnus_requests_total"] - before_h3_multi["magnus_requests_total"] == 7, (before_h3_multi, after_h3_multi)
+    assert after_h3_multi["magnus_responses_4xx_total"] - before_h3_multi["magnus_responses_4xx_total"] == 6, (before_h3_multi, after_h3_multi)
+    assert after_h3_multi["magnus_rate_limited_total"] - before_h3_multi["magnus_rate_limited_total"] == 2, (before_h3_multi, after_h3_multi)
 
 # ---- Phase D: H2 cookie-overflow (431), HEADERS(no END_STREAM)+DATA(END_STREAM)
 #      no-double-count, and H2/H3 proxy_invalid (400) + rate-limit (429) ----
@@ -585,8 +596,16 @@ assert st == 400 and HEX32.match(rid), f"H2 proxy_invalid failed: {st} {rid}"
 recorded.append((st, rid))
 
 # 4. H3 proxy_invalid (duplicate authorization on /proxy/x) -> 400
-st, rid = run_h3("/proxy/x", auth="Bearer one", dup_auth=True)
-assert st == 400 and HEX32.match(rid), f"H3 proxy_invalid failed: {st} {rid}"
+if http3:
+    st, rid = run_h3("/proxy/x", auth="Bearer one", dup_auth=True)
+else:
+    # Keep the same bucket and counter expectations without QUIC.
+    st, rid, _ = h2.request([
+        (":method", "GET"), (":scheme", "https"),
+        (":authority", "localhost"), (":path", "/proxy/x"),
+        ("authorization", "Bearer one"), ("authorization", "Bearer two"),
+    ])
+assert st == 400 and HEX32.match(rid), f"proxy_invalid failed: {st} {rid}"
 recorded.append((st, rid))
 
 # 5. Bucket of 4 exhausted -> H2 proxy_invalid MUST now hit 429!
@@ -617,7 +636,7 @@ stop_all
 # Verify access log: every single recorded request_id appears EXACTLY ONCE with
 # its exact status (proves zero double logging / zero double counting).
 python3 - "$log_rl" "$log_rl.expected" <<'PY'
-import re, sys
+import os, re, sys
 
 log_path, exp_path = sys.argv[1], sys.argv[2]
 with open(log_path) as f:
@@ -633,7 +652,8 @@ for ln in lines:
 with open(exp_path) as f:
     expected = [tuple(ln.split()) for ln in f if ln.strip()]
 
-assert len(expected) == 23, len(expected)
+expected_count = 23 if os.environ["MAGNUS_TEST_HTTP3"] == "on" else 11
+assert len(expected) == expected_count, len(expected)
 for st_s, rid in expected:
     st = int(st_s)
     got = by_rid.get(rid, [])
@@ -732,9 +752,12 @@ test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt 
 "$blocking_binary" --port "$phase_plain_port" --root "$work_dir" \
   --access-log on 2>"$log_phase_plain" &
 pids+=($!)
+set_quic_args "$phase_udp_port"
+h3=0
+if http3_enabled; then h3=1; fi
 "$blocking_binary" --port "$phase_tls_port" --root "$work_dir" \
   --tls-cert "$work_dir/server.crt" --tls-key "$work_dir/server.key" \
-  --quic-port "$phase_udp_port" --access-log on 2>"$log_phase_tls" &
+  "${quic_args[@]}" --access-log on 2>"$log_phase_tls" &
 pids+=($!)
 wait_http "http://127.0.0.1:$phase_plain_port/healthz"
 wait_http "https://127.0.0.1:$phase_tls_port/healthz" "-k"
@@ -744,6 +767,7 @@ import os, socket, ssl, struct, subprocess, sys
 
 plain_port, tls_port, udp_port = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 h3_client = sys.argv[4]
+http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 
 def h3_status(path, authority="localhost", host=None, fill_headers=None):
     env = os.environ.copy()
@@ -764,11 +788,12 @@ def h3_status(path, authority="localhost", host=None, fill_headers=None):
     raise AssertionError(res.stdout)
 
 # H3: INGRESS block (/phase-block-ingress) MUST beat both 431 and 400!
-assert h3_status("/phase-block-ingress", fill_headers=60) == 500
-assert h3_status("/phase-block-ingress", authority="a.example", host="b.example") == 500
-# Non-blocked path still returns 431 / 400
-assert h3_status("/hello.txt", fill_headers=60) == 431
-assert h3_status("/hello.txt", authority="a.example", host="b.example") == 400
+if http3:
+    assert h3_status("/phase-block-ingress", fill_headers=60) == 500
+    assert h3_status("/phase-block-ingress", authority="a.example", host="b.example") == 500
+    # Non-blocked path still returns 431 / 400
+    assert h3_status("/hello.txt", fill_headers=60) == 431
+    assert h3_status("/hello.txt", authority="a.example", host="b.example") == 400
 
 # H2 (TLS) and h2c (plain) via curl --http2 / --http2-prior-knowledge with 60 headers
 hdr_args = []
@@ -799,9 +824,9 @@ test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/phase-block
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt status=431 ' "$log_phase_plain")" -eq 1
 
 # TLS+QUIC server handled: H3(500,500,431,400) + H2(500,431) => 3x500, 2x431, 1x400
-test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/phase-block-ingress status=500 ' "$log_phase_tls")" -eq 3
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/phase-block-ingress status=500 ' "$log_phase_tls")" -eq $((1 + 2 * h3))
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/phase-block-ingress status=(431|400) ' "$log_phase_tls")" -eq 0
-test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt status=431 ' "$log_phase_tls")" -eq 2
-test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt status=400 ' "$log_phase_tls")" -eq 1
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt status=431 ' "$log_phase_tls")" -eq $((1 + h3))
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/hello\.txt status=400 ' "$log_phase_tls")" -eq $((h3))
 
 echo "test-early-reject: ok"

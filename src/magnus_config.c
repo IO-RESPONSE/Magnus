@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void
 magnus_config_set_error(char *error, size_t error_capacity, int line_number,
@@ -151,6 +153,108 @@ magnus_config_cgi_root_acceptable(const char *path)
         depth++;
     }
     return depth > 0;
+}
+
+int
+magnus_config_open_root_dir(const char *path)
+{
+    size_t length;
+    int dir_fd;
+    const char *cursor;
+    size_t segments = 0;
+
+    if (path == NULL || path[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    length = strlen(path);
+    if (length == 0 || length >= MAGNUS_CONFIG_PATH_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) path[i];
+        if (c < 0x20 || c == 0x7f) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    if (!magnus_config_cgi_root_acceptable(path)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+#ifdef O_PATH
+    dir_fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+#else
+    dir_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+    if (dir_fd < 0) return -1;
+
+    cursor = path;
+    while (*cursor != '\0') {
+        char segment[MAGNUS_CONFIG_PATH_MAX];
+        const char *seg_start;
+        const char *after;
+        size_t seg_len;
+        int flags;
+        int next_fd;
+
+        while (*cursor == '/') cursor++;
+        if (*cursor == '\0') break;
+        seg_start = cursor;
+        while (*cursor != '\0' && *cursor != '/') cursor++;
+        seg_len = (size_t) (cursor - seg_start);
+        if (seg_len == 0 || seg_len >= sizeof(segment)) {
+            close(dir_fd);
+            errno = EINVAL;
+            return -1;
+        }
+        /* Reject '.' and '..' components outright: a canonical root path
+         * never needs them, and forbidding them prevents any path component
+         * from climbing back out of a traversed subtree. */
+        if ((seg_len == 1 && seg_start[0] == '.')
+            || (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.')) {
+            close(dir_fd);
+            errno = EINVAL;
+            return -1;
+        }
+        memcpy(segment, seg_start, seg_len);
+        segment[seg_len] = '\0';
+
+        after = cursor;
+        while (*after == '/') after++;
+        /* Intermediate components use O_PATH (requires only +x search
+         * permission on parent directories while still enforcing O_DIRECTORY
+         * and O_NOFOLLOW); the final component is opened O_RDONLY so the
+         * returned fd is directly usable as a document-root directory fd. */
+#ifdef O_PATH
+        flags = (*after == '\0' ? O_RDONLY : O_PATH)
+            | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+#else
+        flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+#endif
+        next_fd = openat(dir_fd, segment, flags);
+        close(dir_fd);
+        if (next_fd < 0) return -1;
+        dir_fd = next_fd;
+        segments++;
+    }
+    if (segments == 0) {
+        close(dir_fd);
+        errno = EINVAL;
+        return -1;
+    }
+    return dir_fd;
+}
+
+bool
+magnus_config_route_root_valid(const char *path)
+{
+    int fd = magnus_config_open_root_dir(path);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
 }
 
 /* Lenient on purpose: rejects what is clearly not hostname syntax at all
@@ -383,6 +487,15 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
             return MAGNUS_CONFIG_ERROR;
         }
 
+#ifdef MAGNUS_NO_HTTP3
+        if (strcmp(key, "quic_listen") == 0 ||
+            strcmp(key, "quic_max_connections") == 0) {
+            magnus_config_set_error(error, error_capacity, line_number,
+                                    "'%s' unsupported in this build (HTTP3=off)", key);
+            fclose(file);
+            return MAGNUS_CONFIG_ERROR;
+        }
+#endif
         if (strcmp(key, "port") == 0) {
             unsigned long port;
             if (!magnus_config_parse_uint(value, 1, 65535, &port)) {
@@ -394,18 +507,51 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
             }
             config->port = (unsigned) port;
             port_seen = true;
+        } else if (strcmp(key, "listen_address") == 0) {
+            /* cycle0831: validated here, at load time, with exactly the
+             * parser the listener itself will use -- so "the config
+             * loaded" means "this address can be bound", and a typo is
+             * a startup error rather than a listener silently on
+             * INADDR_ANY. The literal is kept as written (the parsed
+             * form is derived again by the one consumer that binds);
+             * `listen_v6only` may legally appear after this line, which
+             * is why the v6only flag is not folded in here. */
+            magnus_bind_addr_t probe;
+            if (*value == '\0' || strlen(value) >= sizeof(config->listen_address)
+                || !magnus_bind_addr_parse(value, false, &probe)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'listen_address' must be an IPv4 or "
+                                        "IPv6 literal (optionally bracketed), "
+                                        "got '%s'", value);
+                fclose(file);
+                return MAGNUS_CONFIG_ERROR;
+            }
+            strcpy(config->listen_address, value);
+            config->has_listen_address = true;
+        } else if (strcmp(key, "listen_v6only") == 0) {
+            if (strcmp(value, "on") == 0) {
+                config->listen_v6only = true;
+            } else if (strcmp(value, "off") == 0) {
+                config->listen_v6only = false;
+            } else {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'listen_v6only' must be 'on' or "
+                                        "'off', got '%s'", value);
+                fclose(file);
+                return MAGNUS_CONFIG_ERROR;
+            }
         } else if (strcmp(key, "root") == 0) {
-            struct stat metadata;
             if (*value == '\0' || strlen(value) >= sizeof(config->root)) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'root' path too long or empty");
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
             }
-            if (stat(value, &metadata) != 0 || !S_ISDIR(metadata.st_mode)) {
+            if (!magnus_config_route_root_valid(value)) {
                 magnus_config_set_error(error, error_capacity, line_number,
-                                        "'root' is not a directory: '%s'",
-                                        value);
+                                        "'root' must be an existing "
+                                        "non-symlink absolute directory "
+                                        "(not '/'): '%s'", value);
                 fclose(file);
                 return MAGNUS_CONFIG_ERROR;
             }
@@ -1202,19 +1348,17 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
             }
             /* `root=` (roadmap 1b): magnus_route_parse() itself stays
              * filesystem-free (tests/fuzz-route.c fuzzes it directly), so
-             * the directory-existence check every other root-like key
-             * (root/fastcgi_root/scgi_root/uwsgi_root, all just above)
-             * already gets happens here instead, same stat()+S_ISDIR
-             * check, same error style. */
+             * the directory/symlink/non-root validation happens here via
+             * magnus_config_route_root_valid() (shared with CLI `--route`). */
             if (config->routes[config->route_count].root_set) {
-                struct stat metadata;
                 const char *route_root
                     = config->routes[config->route_count].root;
-                if (stat(route_root, &metadata) != 0
-                    || !S_ISDIR(metadata.st_mode)) {
+                if (!magnus_config_route_root_valid(route_root)) {
                     magnus_config_set_error(error, error_capacity, line_number,
-                                            "'route': 'root' is not a "
-                                            "directory: '%s'", route_root);
+                                            "'route': 'root' must be an "
+                                            "existing non-symlink absolute "
+                                            "directory (not '/'): '%s'",
+                                            route_root);
                     fclose(file);
                     return MAGNUS_CONFIG_ERROR;
                 }

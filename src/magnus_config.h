@@ -99,6 +99,41 @@ typedef struct {
  * (e.g. tls_cert/tls_key both-or-neither) themselves. */
 typedef struct {
     unsigned port;
+    /* Listener bind address (cycle0831: the direct IPv6 listener).
+     *
+     * Why a separate scalar key rather than a combined `listen =
+     * [::1]:8080`: `port` is already its own required scalar, and every
+     * other listener in this file (`stream_listen`, `udp_listen`,
+     * `quic_listen`) is a bare port number too. A combined form would
+     * give the HTTP port two sources of truth -- `port = 8080` plus the
+     * port half of `listen` -- and every such pair needs a precedence
+     * rule, a conflict diagnostic and a reload story. One address key
+     * beside the port key needs none of that, and a config that never
+     * mentions it binds exactly what it always did.
+     *
+     * `has_listen_address` false (the default) means the historical
+     * behaviour, bit for bit: AF_INET bound to INADDR_ANY. Otherwise
+     * `listen_address` is the literal as written -- IPv4, IPv6 or
+     * bracketed IPv6, parsed and validated by
+     * magnus_bind_addr_parse() (src/magnus_ipaddr.h) at load time, so a
+     * consumer may re-parse it without re-checking it.
+     *
+     * `listen_v6only` is the IPV6_V6ONLY value for an IPv6
+     * `listen_address`; it defaults to false (dual-stack: one `::`
+     * listener serves both families, an IPv4 peer arriving as
+     * ::ffff:a.b.c.d and normalizing straight back to an IPv4
+     * identity). Set it `on` for the nginx-style "this listener is IPv6
+     * and only IPv6" posture. It is always applied explicitly, so the
+     * host's own net.ipv6.bindv6only sysctl never decides it. Ignored,
+     * but still accepted, for an IPv4 listen_address -- an operator
+     * flipping `listen_address` between families must not have to
+     * remember to delete the other key.
+     *
+     * Restart-only, exactly like `port` itself: the listening socket is
+     * fixed for the process lifetime. */
+    bool has_listen_address;
+    char listen_address[64];
+    bool listen_v6only;
     bool has_root;
     char root[MAGNUS_CONFIG_PATH_MAX];
     bool has_tls;
@@ -361,7 +396,13 @@ typedef enum {
  *     1-MAGNUS_POOL_MAX_IDLE_PER_ENDPOINT_CEILING (magnus.c, 128),
  *     grpc_pool_max_conns_per_endpoint is
  *     1-MAGNUS_GRPC_POOL_MAX_CONNS_PER_ENDPOINT_CEILING (magnus.c, 64))
- *   - `port` is required; access_log defaults to "on" and
+ *   - `listen_address` must be an IPv4 literal, an IPv6 literal or a
+ *     bracketed IPv6 literal (magnus_bind_addr_parse(),
+ *     src/magnus_ipaddr.h -- no hostnames, no zone indices, no
+ *     "address:port" form); `listen_v6only` is 'on'/'off'
+ *   - `port` is required; `listen_address` is optional (omitted = the
+ *     historical AF_INET/INADDR_ANY listener) and `listen_v6only`
+ *     defaults to "off" (a `::` listener is dual-stack); access_log defaults to "on" and
  *     access_log_sample defaults to 1 (log every request) when omitted;
  *     lb_policy defaults to "round_robin" when omitted; health_check_path
  *     defaults to "/", health_check_expected_status to 200,
@@ -417,6 +458,22 @@ bool magnus_config_looks_like_hostname(const char *text);
  * `magnusctl check` and magnusd's own spawn path run -- reach the same
  * verdict from one implementation instead of two that can drift. */
 bool magnus_config_cgi_root_acceptable(const char *path);
+
+/* Opens a static document root directory (`root =`, `--root`, or an
+ * action=static route's `root=`) without following any symlink at ANY path
+ * component (neither intermediate nor final, even with a trailing '/').
+ * Rejects relative paths, "/", ".", "..", control bytes, non-directories,
+ * and symlinks anywhere in the path by walking from "/" with openat() +
+ * O_DIRECTORY | O_NOFOLLOW (using O_PATH on intermediate directories so
+ * search-only parent directories stay traversable). Returns a readable
+ * O_CLOEXEC directory fd on success, or -1 on failure. */
+int magnus_config_open_root_dir(const char *path);
+
+/* Validates a static document root directory (`root =` or an action=static
+ * route's `root=`): delegates directly to magnus_config_open_root_dir() so
+ * `magnusctl check`, `magnus --config`, SIGHUP reload, CLI `--root`/`--route`,
+ * and runtime `magnus_open_static()` reach the exact same verdict. */
+bool magnus_config_route_root_valid(const char *path);
 
 /* Strict unsigned integer, positive decimal floating-point, and upstream
  * specification parsers exposed so CLI flags in magnus.c share the exact

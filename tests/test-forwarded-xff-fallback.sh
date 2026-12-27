@@ -67,6 +67,7 @@ set -euo pipefail
 [ -n "${TRACE:-}" ] && set -x
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source "$project_dir/tests/http3-mode.sh"
 blocking_binary="$project_dir/build/magnus-phase-block"
 h3_client="$project_dir/build/quic-handshake-check"
 port=${MAGNUS_FWD_XFF_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
@@ -74,6 +75,7 @@ port=${MAGNUS_FWD_XFF_TEST_PORT:-${MAGNUS_TEST_PORT:-19080}}
 plain_port=$((port + 340))
 tls_port=$((port + 341))
 quic_port=$((port + 342))
+set_quic_args "$quic_port"
 
 work=$(mktemp -d)
 web_root="$work/root"
@@ -123,7 +125,7 @@ route_args=(
 plain_pid=$!
 "$blocking_binary" --port "$tls_port" --root "$web_root" \
   --tls-cert "$work/server.crt" --tls-key "$work/server.key" \
-  --quic-port "$quic_port" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
+  "${quic_args[@]}" "${route_args[@]}" 2>>"$work/magnus-tls.log" &
 tls_pid=$!
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
   plain_code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
@@ -202,6 +204,7 @@ status_h3() { # <forwarded> <xff>
 check() { # <label> <forwarded> <xff> <want>
   local label="$1" fwd="$2" xff="$3" want="$4" proto got
   for proto in h1 h2c h2 h3; do
+    if [[ $proto == h3 ]] && ! http3_enabled; then continue; fi
     got=$("status_$proto" "$fwd" "$xff")
     test "$got" = "$want" || {
       echo "$label [$proto]: expected $want, got '${got:-no status}'" \

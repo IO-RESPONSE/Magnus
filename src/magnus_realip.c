@@ -977,8 +977,10 @@ magnus_proxy_proto_build(magnus_proxy_protocol_mode_t mode,
      * no inbound PROXY preamble of its own, so its peer is always a
      * direct IPv4 TCP peer. There is no code path by which an IPv6
      * client reaches this function, and a TCP6/AF_INET6 emitter would be
-     * unreachable code; the HTTP listeners, which *can* learn an IPv6
-     * client from an inbound preamble, do not emit PROXY protocol. */
+     * unreachable code; the HTTP listeners, which *can* carry an IPv6
+     * client (from an inbound preamble, or -- since cycle0831 --
+     * directly, on an IPv6 `listen_address` listener), do not emit
+     * PROXY protocol. */
     if (mode == MAGNUS_PROXY_PROTOCOL_V1) {
         /* "PROXY TCP4 " (11) + up to 15 + " " + up to 15 + " " + up to 5
          * + " " + up to 5 + "\r\n" (2) = 56 bytes worst case, well under

@@ -25,7 +25,20 @@ LDFLAGS ?= -Wl,-z,relro,-z,now
 # only the encoder is linked, never the decoder (libbrotlidec), since
 # Magnus only ever compresses, never decompresses, a response body.
 LDLIBS ?= -lssl -lcrypto -lpthread -lnghttp2 -lz -lzstd -lbrotlienc \
-          -lbrotlicommon -lngtcp2 -lngtcp2_crypto_ossl -lnghttp3
+          -lbrotlicommon $(HTTP3_LIBS)
+
+# HTTP3=off needs neither QUIC headers nor libraries, including for make test.
+HTTP3 ?= on
+ifeq ($(HTTP3),on)
+HTTP3_LIBS := -lngtcp2 -lngtcp2_crypto_ossl -lnghttp3
+HTTP3_SOURCE := src/magnus_quic.c
+HTTP3_CLIENT := build/quic-handshake-check
+else ifeq ($(HTTP3),off)
+override CPPFLAGS += -DMAGNUS_NO_HTTP3
+HTTP3_SOURCE := src/magnus_quic_stub.c
+else
+$(error HTTP3 must be on or off)
+endif
 
 SOURCES := src/magnus.c src/magnus_base64.c src/magnus_cache.c \
            src/magnus_cell.c src/magnus_cell_proto.c src/magnus_epoll.c \
@@ -33,7 +46,7 @@ SOURCES := src/magnus.c src/magnus_base64.c src/magnus_cache.c \
            src/magnus_config.c src/magnus_dns.c src/magnus_fastcgi.c \
            src/magnus_h2.c \
            src/magnus_http.c src/magnus_phase.c src/magnus_policy.c \
-           src/magnus_proxy.c src/magnus_quic.c src/magnus_realip.c \
+           src/magnus_proxy.c $(HTTP3_SOURCE) src/magnus_realip.c \
            src/magnus_route.c src/magnus_scgi.c src/magnus_sni.c \
            src/magnus_uwsgi.c src/magnus_ws.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
@@ -94,6 +107,15 @@ build/profile.stamp: FORCE
 	@printf '%s\n' '$(PROFILE)' | cmp -s - $@ || printf '%s\n' '$(PROFILE)' >$@
 build/magnus.o: build/profile.stamp
 
+# Recompile every consumer of the HTTP3 flag on a mode switch.
+build/http3.stamp: FORCE
+	@mkdir -p build
+	@printf '%s\n' '$(HTTP3)' | cmp -s - $@ || printf '%s\n' '$(HTTP3)' >$@
+build/magnus.o build/magnus_config.o build/magnusd build/magnusctl \
+build/magnus-phase-block.o build/magnus-phase-block-required.o \
+build/magnus-profile-required.o build/magnus-profile-off.o \
+build/test-config build/fuzz-config: build/http3.stamp
+
 # Full test suite built with ASan+UBSan instead of the normal optimized
 # build. Enforce -O1 -g and -fno-sanitize-recover=all with halt_on_error
 # so any ASan/LSan/UBSan finding immediately aborts the run (non-zero rc)
@@ -102,11 +124,32 @@ SANITIZE_ASAN_OPTIONS ?= detect_leaks=1:detect_stack_use_after_return=1:check_in
 SANITIZE_UBSAN_OPTIONS ?= print_stacktrace=1:halt_on_error=1:report_error_type=1
 TSAN_OPTIONS ?= halt_on_error=1:second_deadlock_stack=1:history_size=7
 
+# cycle2042: the one -D this target MUST add. magnusd polices each cell's
+# RSS against a 12/14/16 MiB budget (MAGNUSD_CELL_RSS_*_KB in
+# src/magnusd.c), and the AddressSanitizer runtime plus its shadow map
+# add ~5 MiB of residency to every process before any cell code runs --
+# measured 16.7-17.0 MiB for the log/dns/health cells here against a
+# 16 MiB kill line. Without this override a `make sanitize` watches
+# magnusd kill and respawn all three cells in a loop, and
+# tests/test-control-plane.sh fails inside the log-cell kill -9 section
+# ("kill: No such process") because the supervisor replaced the pid
+# under it -- an artifact of the instrumentation, not a finding. The
+# three constants are #ifndef-guarded for exactly this; the product
+# build's defaults are untouched (a plain `make` still compiles
+# 12/14/16 MiB), and the budget is still enforced here, just at a floor
+# that leaves room for the runtime. tests/test-sanitize-target.sh pins
+# the pairing so neither half can drift away from the other.
+SANITIZE_CELL_RSS_CPPFLAGS ?= \
+	-DMAGNUSD_CELL_RSS_WARN_KB="(32 * 1024)" \
+	-DMAGNUSD_CELL_RSS_HARD_KB="(40 * 1024)" \
+	-DMAGNUSD_CELL_RSS_KILL_KB="(48 * 1024)"
+
 sanitize:
 	$(MAKE) clean
 	ASAN_OPTIONS="$(SANITIZE_ASAN_OPTIONS)" \
 	UBSAN_OPTIONS="$(SANITIZE_UBSAN_OPTIONS)" \
 	$(MAKE) test \
+		CPPFLAGS="$(CPPFLAGS) $(SANITIZE_CELL_RSS_CPPFLAGS)" \
 		CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -std=c17 -Wall -Wextra -Wpedantic" \
 		LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined"
 
@@ -388,9 +431,10 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/test-route build/test-dns build/test-ws build/test-h2 \
 		build/test-base64 build/test-compression build/test-realip \
 		build/test-ipv6-identity build/test-ipv6-cidr \
+		build/test-ipv6-listener \
 		build/test-cache build/test-sni build/test-fastcgi build/test-scgi \
 		build/test-uwsgi \
-		build/quic-handshake-check \
+		$(HTTP3_CLIENT) \
 		build/fuzz-http build/fuzz-route build/fuzz-ws build/fuzz-h2 \
 		build/fuzz-base64 build/fuzz-compression build/fuzz-realip \
 		build/fuzz-sni build/fuzz-fastcgi build/fuzz-scgi build/fuzz-uwsgi \
@@ -540,6 +584,32 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -cE '^[^*]*nghttp3_err_infer_quic_app_error_code' src/magnus_quic.c)" = 1
 	test "$$(grep -c '"h3 stream error"' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_quic_send_connection_close(' src/magnus_quic.c)" = 2
+# Cycle1831: the HTTP/3 Shadow QPACK decoder that closes libnghttp3
+# 1.9.0's invalid-header silent-drop boundary (docs/ARCHITECTURE.md,
+# magnus_quic_shadow_observe()). Four source invariants it cannot work
+# without, each enforced here because none of them fails loudly:
+#   1. Exactly ONE merge point. magnus_quic_shadow_apply() must run at
+#      the top of magnus_quic_http_dispatch() -- ahead of the
+#      headers_overflow 431 check and of
+#      magnus_realip_resolve_headers_observed(), the two things it feeds.
+#      A second call site would double-apply (and free) a stream's latch.
+#   2. The shadow is fed only bytes the real decoder already accepted,
+#      i.e. from one site inside magnus_quic_recv_stream_data() after
+#      nghttp3_conn_read_stream(), so every existing libnghttp3
+#      connection error code and diagnostic is unchanged.
+#   3. SETTINGS_QPACK_BLOCKED_STREAMS stays 0. A blocked stream is
+#      a field section replayed out of wire order, which a single-pass
+#      shadow cannot mirror; the pre-cycle1831 value of 100 would
+#      silently reopen the hole for any encoder that used it.
+#   4. The valid/invalid verdict comes from libnghttp3's own
+#      nghttp3_check_header_value() -- the predicate
+#      nghttp3_http_on_header() applies -- and from nowhere else, so no
+#      parser differential can open up against the library actually
+#      serving the request.
+	test "$$(grep -c 'magnus_quic_shadow_apply(connection, stream);' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'magnus_quic_shadow_observe(connection, stream_id, offset, data,' src/magnus_quic.c)" = 1
+	test "$$(grep -c 'settings.qpack_blocked_streams = 0;' src/magnus_quic.c)" = 1
+	test "$$(grep -cE '^[^*]*nghttp3_check_header_value' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_INGRESS' src/magnus.c)" = 3
 	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_ROUTE' src/magnus.c)" = 2
 	test "$$(grep -c 'magnus_phase_admit(MAGNUS_PHASE_AUTH' src/magnus.c)" = 2
@@ -574,12 +644,46 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -c 'nghttp2_submit_response2(connection->h2_session' src/magnus.c)" = 2
 	test "$$(grep -c 'nghttp3_conn_submit_response(connection->http3_conn' src/magnus_quic.c)" = 2
 	! grep -n 'magnus_phase_run[[:space:]]*(' src/magnus.c src/magnus_quic.c
+# Cycle0831: the direct IPv6 listener's three load-bearing invariants,
+# each invisible on a run that never binds an IPv6 socket.
+#   1. The accept-time PROXY-protocol trust gate asks the FAMILY-TAGGED
+#      question. magnus_realip_is_trusted() (the IPv4-only entry point)
+#      must have no caller left in the data plane at all: asked about an
+#      IPv6 peer it would compare that peer's deliberately-zeroed `v4`,
+#      so a `trusted_proxies` containing 0.0.0.0/0 would trust every IPv6
+#      client on the box and believe its X-Forwarded-For. The `^[^*]*`
+#      prefix excludes the prose in src/magnus_realip.h that names it.
+#   2. The HTTP accept buffer stays a sockaddr_storage. Accepting an
+#      AF_INET6 peer into a 16-byte sockaddr_in has the kernel truncate
+#      it, and the first four bytes of an IPv6 address then read as an
+#      IPv4 one -- a wrong *identity* rather than a failure, which is how
+#      it would survive a test run. Pinned as a count pair rather than a
+#      ban, because the OTHER accept loop in this file
+#      (magnus_stream_accept(), the L4 passthrough listener) is still
+#      AF_INET by design and legitimately keeps its sockaddr_in: 1 of
+#      each, and giving the stream listener a bind address of its own
+#      later must move the number deliberately.
+#   3. IPV6_V6ONLY is set explicitly, exactly once, in
+#      magnus_create_listener(). Dropping the setsockopt leaves the
+#      dual-stack policy to the host's net.ipv6.bindv6only sysctl, so the
+#      same config would serve both families on one box and refuse IPv4
+#      on the next. The `^[^*]*` prefix excludes the four comment blocks
+#      that name the flag while explaining the policy.
+# tests/test-ipv6-listener.sh and tests/test-ipv6-listener.c carry the
+# behavioural halves.
+	! grep -En '^[^*]*magnus_realip_is_trusted[[:space:]]*\(' src/magnus.c \
+		src/magnus_quic.c src/magnus_static.h
+	test "$$(grep -cE 'struct sockaddr_storage[[:space:]]+peer_address' src/magnus.c)" = 1
+	test "$$(grep -cE 'struct sockaddr_in[[:space:]]+peer_address' src/magnus.c)" = 1
+	test "$$(grep -cE '^[^*]*IPV6_V6ONLY' src/magnus.c)" = 1
+	test "$$(grep -c 'magnus_client_ip_from_sockaddr(&peer_address' src/magnus.c)" = 1
 # Cycle0031 item 1: in a cached-response builder the malloc()ed header
 # `copy` must outlive the submit call that reads every headers[].value
 # straight out of it. A source check rather than a wire test because
 # the branch that got it wrong in 2.31.0 is unreachable from the
 # network (the cache is GET-only) -- see the script's own header.
 	./tests/test-cached-response-lifetime.sh
+	./tests/test-sanitize-target.sh
 	./build/test-epoll
 	./build/test-dispatch
 	./build/test-cell
@@ -589,6 +693,10 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	./build/test-policy
 	./build/test-proxy
 	./build/test-config
+ifeq ($(HTTP3),off)
+	@if ./build/magnus --quic-port 9093 >build/quic-cli.log 2>&1; then exit 1; fi
+	grep -F -- '--quic-port unsupported in this build (HTTP3=off)' build/quic-cli.log
+endif
 	./build/test-route
 	./build/test-dns
 	./build/test-ws
@@ -598,6 +706,7 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	./build/test-realip
 	./build/test-ipv6-identity
 	./build/test-ipv6-cidr
+	./build/test-ipv6-listener
 	./build/test-cache
 	./build/test-sni
 	./build/test-fastcgi
@@ -630,16 +739,34 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	./tests/test-metrics-exemption.sh
 	./tests/test-h2c-upgrade-tokens.sh
 	./tests/test-ws-upgrade-tokens.sh
+ifeq ($(HTTP3),on)
 	./tests/test-h3-connection-close.sh
+else
+	@echo "SKIP test-h3-connection-close.sh (requires HTTP/3)"
+endif
 	./tests/test-ipv6-realip.sh
 	./tests/test-forwarded-xff-fallback.sh
 	./tests/test-forwarded-unresolved.sh
 	./tests/test-forwarded-ipv6-hop.sh
+ifeq ($(HTTP3),on)
+	./tests/test-h3-shadow-qpack.sh
+else
+	@echo "SKIP test-h3-shadow-qpack.sh (requires HTTP/3)"
+endif
+	./tests/test-wallclock-jitter-preload.sh
 	./tests/test-ipv6-cidr.sh
+	./tests/test-ipv6-listener.sh
+# Only the compatibility subset runs without the QUIC fixture.
 	./tests/test-pentest.sh
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
 	./tests/test-workers-lifecycle.sh
+# cycle1631: SIGINT/SIGTERM delivered *during* magnusd startup -- before,
+# between and after the cell forks, and during the startup health wait --
+# must leave no orphaned cell, magnus child or worker tree behind. The
+# handlers are installed before the first fork() for exactly this; the
+# script sweeps the whole startup window 60 times and asserts 0 orphans.
+	./tests/test-shutdown-race.sh
 
 build/test-epoll build/test-dispatch: build/test-%: tests/test-%.c src/magnus_epoll.c src/magnus_epoll.h
 	mkdir -p build
@@ -809,6 +936,17 @@ build/test-ipv6-cidr: tests/test-ipv6-cidr.c src/magnus_realip.c \
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-ipv6-cidr.c \
 		src/magnus_realip.c src/magnus_route.c src/magnus_http.c \
+		$(LDFLAGS) -o $@
+
+# cycle0831: the direct IPv6 listener's bind-address grammar, the
+# mapped-bind normalization and the accept-time peer conversion. Header-
+# only (magnus_ipaddr.h), so it links nothing: that is the point -- the
+# three functions a listener's family decision rests on are checkable
+# without a listener, and group 6 then drives them against a real
+# bind()/accept4() round trip on loopback.
+build/test-ipv6-listener: tests/test-ipv6-listener.c src/magnus_ipaddr.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-ipv6-listener.c \
 		$(LDFLAGS) -o $@
 
 build/fuzz-realip: tests/fuzz-realip.c src/magnus_realip.c src/magnus_realip.h \

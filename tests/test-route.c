@@ -297,6 +297,14 @@ main(void)
                                &route, error, sizeof(error)));
     assert(!magnus_route_parse("path_prefix=/; action=static; root=",
                                &route, error, sizeof(error)));
+    assert(!magnus_route_parse("path_prefix=/; action=static; root=rel/dir",
+                               &route, error, sizeof(error)));
+    assert(!magnus_route_parse("path_prefix=/; action=static; root=./alt",
+                               &route, error, sizeof(error)));
+    assert(!magnus_route_parse("path_prefix=/; action=static; root=../alt",
+                               &route, error, sizeof(error)));
+    assert(!magnus_route_parse("path_prefix=/; action=static; root=/srv/\x01alt",
+                               &route, error, sizeof(error)));
     assert(!magnus_route_parse(
         "path_prefix=/; action=static; root=/a; root=/b", &route, error,
         sizeof(error)));

@@ -1,3 +1,15 @@
+/* cycle0231 RT-98: the mirror image of src/magnus_quic_stub.c's own
+ * guard. This is the HTTP3=on translation unit; compiling it with
+ * -DMAGNUS_NO_HTTP3 would link the real ngtcp2/nghttp3 transport into a
+ * binary whose configuration parser and CLI refuse every way of ever
+ * reaching it (quic_listen, quic_max_connections, --quic-port), i.e. a
+ * build that carries the whole QUIC dependency chain and can never
+ * serve a single HTTP/3 byte. Exactly one of the two files is compiled
+ * per build and the macro must agree with which one. */
+#ifdef MAGNUS_NO_HTTP3
+#error "magnus_quic.c is the HTTP3=on translation unit: it must NOT be compiled with -DMAGNUS_NO_HTTP3 (that macro selects src/magnus_quic_stub.c instead)."
+#endif
+
 #include "magnus_epoll.h"
 #include "magnus_phase.h"
 #include "magnus_quic.h"
@@ -97,6 +109,45 @@
 #define MAGNUS_H3_MAX_NEW_STREAMS_PER_SECOND 100
 #define MAGNUS_H3_MAX_RESETS_PER_SECOND 50
 
+/* How many remote unidirectional streams a peer may open at all
+ * (ngtcp2_transport_params::initial_max_streams_uni, set in
+ * magnus_quic_accept_new()). RFC 9114 6.2 needs three of them -- control,
+ * QPACK encoder, QPACK decoder -- and the rest is headroom for the
+ * GREASE/reserved stream types a client may add; the credit is
+ * deliberately never extended (no ngtcp2_conn_extend_max_streams_uni()
+ * call exists in this file), so this is a hard per-connection ceiling for
+ * the connection's whole life, not a rate. */
+#define MAGNUS_QUIC_MAX_UNI_STREAMS 8
+
+/* Cycle1831 -- how many remote unidirectional streams may simultaneously
+ * have an incomplete stream-type varint pending in the Shadow QPACK
+ * observer (see magnus_quic_connection_t::shadow_uni_pending). A QUIC
+ * varint is 1-8 bytes and HTTP/3's own stream types encode in one, so a
+ * slot is claimed only by a peer that deliberately splits that varint
+ * across STREAM frames.
+ *
+ * cycle0031 RT-93: this is MAGNUS_QUIC_MAX_UNI_STREAMS, not a smaller
+ * number of its own. Running out of slots is handled fail-closed (every
+ * later request on the connection is attributed to the raw QUIC peer
+ * instead of to its `Forwarded`/X-Forwarded-For hop), and the comment
+ * here used to claim the 8-stream cap made that unreachable -- but with
+ * only 4 slots it was reachable with FIVE streams, measured: a peer that
+ * opens five unidirectional streams and stops one byte into an 8-byte
+ * stream-type varint on each pinned all four slots and silently
+ * downgraded Real-IP resolution for the rest of that connection, taking
+ * source_cidr matching, per-client rate limiting and the access log's
+ * client_ip with it. Nothing could be *spoofed* that way (the degraded
+ * mode refuses forwarding headers rather than trusting them), but a
+ * trusted HTTP/3 proxy's own legitimate `Forwarded` stopped being
+ * honoured. Sizing the table at the stream ceiling makes the
+ * "unreachable" claim structurally true instead of merely intended: a
+ * ninth unidirectional stream is refused by ngtcp2's own stream limit
+ * before it reaches this code, so no peer can ever need a ninth slot.
+ * Pinned by tests/test-pentest.sh RT-93 at 7 pinned streams (the most a
+ * peer can pin and still have a control stream left to make SETTINGS,
+ * and therefore a dispatchable request, at all). */
+#define MAGNUS_QUIC_SHADOW_UNI_PENDING MAGNUS_QUIC_MAX_UNI_STREAMS
+
 /* Proxy dispatch (roadmap 4d) -- deliberately independent of magnus.c's
  * own MAGNUS_PROXY_BUFFER/MAGNUS_PROXY_CONNECT_TIMEOUT_SECONDS/
  * MAGNUS_PROXY_READ_TIMEOUT_SECONDS, same reasoning as
@@ -133,6 +184,10 @@
  * MAGNUS_MAX_FDS so every fd this process could ever open has a slot. */
 
 TAILQ_HEAD(stream_list, quic_stream);
+/* Cycle1831 -- per-request-stream Shadow QPACK observation state,
+ * defined further down (magnus_quic_shadow_stream_t) next to the code
+ * that drives it; only a pointer to it is needed here. */
+struct magnus_quic_shadow_stream;
 typedef struct quic_connection {
     struct stream_list streams, ready;
     TAILQ_ENTRY(quic_connection) link;
@@ -171,6 +226,50 @@ typedef struct quic_connection {
     uint64_t pending_app_close_error;
     const char *pending_app_close_reason;
     bool has_pending_immediate_dispatch;
+    /* Cycle1831 -- Shadow QPACK decoder. libnghttp3 1.9.0 has no
+     * invalid-header callback (the HTTP/2 side registers libnghttp2's
+     * on_invalid_header via magnus_h2_on_invalid_header(), src/magnus.c),
+     * and silently drops an RFC 9114 4.2 / RFC 9110 5.5-invalid regular
+     * field with NGHTTP3_ERR_REMOVE_HTTP_HEADER before
+     * magnus_quic_http_recv_header() runs. `shadow_qdec` is a SECOND,
+     * independent QPACK decoder -- the very same decoder implementation
+     * libnghttp3 uses internally, reached through its public
+     * nghttp3_qpack_decoder_* API -- fed the same wire bytes in the same
+     * order from magnus_quic_recv_stream_data(), so the dropped fields
+     * can be observed at full fidelity (static table, dynamic table and
+     * Huffman included) without reimplementing QPACK. See
+     * magnus_quic_shadow_feed_request() for the full contract.
+     *
+     * `shadow_qenc_stream_id` is the peer's QPACK encoder stream (RFC
+     * 9114 6.2.1 type 0x02) once its stream-type varint has been read,
+     * -1 before that: its instructions must be mirrored into
+     * `shadow_qdec` or a dynamic-table reference in a later field
+     * section would not decode. `shadow_uni_pending[]` only exists for
+     * the pathological case of that one varint being split across QUIC
+     * STREAM frames (every remote unidirectional stream's type sits at
+     * offset 0, so a slot is claimed only while one is incomplete). It
+     * has one slot per unidirectional stream the peer may open at all --
+     * see MAGNUS_QUIC_SHADOW_UNI_PENDING, and cycle0031 RT-93 for why a
+     * smaller table was a reachable, remotely triggered Real-IP
+     * downgrade rather than the unreachable corner it was taken for.
+     *
+     * `shadow_failed` latches any unexpected Shadow-side failure (OOM, a
+     * QPACK error on bytes libnghttp3 itself accepted, decoder-stream
+     * overflow). It is fail-CLOSED, not fail-open: every subsequent
+     * request on the connection is then treated as carrying an invalid
+     * `Forwarded` (magnus_quic_shadow_apply()), so X-Forwarded-For is
+     * never adopted and the client stays attributed to the raw QUIC peer
+     * -- 2.45.0's own rule for "a Forwarded field resolved nothing". */
+    nghttp3_qpack_decoder *shadow_qdec;
+    struct magnus_quic_shadow_stream *shadow_streams;
+    int64_t shadow_qenc_stream_id;
+    bool shadow_failed;
+    struct {
+        int64_t stream_id;
+        uint8_t buf[8];
+        uint8_t len;
+        uint8_t need;
+    } shadow_uni_pending[MAGNUS_QUIC_SHADOW_UNI_PENDING];
 } magnus_quic_connection_t;
 
 /* One HTTP/3 request stream. Deliberately not pooled/bounded the way
@@ -841,6 +940,579 @@ static void release_capture(magnus_quic_stream_t *stream)
     }
 }
 
+/* --- Cycle1831: HTTP/3 Shadow QPACK invalid-header observation ------
+ *
+ * WHY THIS EXISTS. HTTP/2 closes the "silently dropped Forwarded /
+ * X-Forwarded-For field" hole with libnghttp2's own on_invalid_header
+ * callback (magnus_h2_on_invalid_header(), src/magnus.c): a regular
+ * field libnghttp2 rejects under RFC 9113 8.2.1 (leading/trailing SP or
+ * HTAB, OWS-only value, forbidden CTLs such as VT/FF/DEL/NUL/CR/LF) is
+ * still reported to the application, which latches
+ * `forwarded_seen`/`forwarded_invalid` for `forwarded` and an explicit
+ * empty list element for `x-forwarded-for`. Without that, an invalid
+ * `Forwarded` vanishes without a trace and Real-IP resolution falls back
+ * to a client-controlled `X-Forwarded-For` -- i.e. a client behind a
+ * trusted proxy can choose its own identity.
+ *
+ * libnghttp3 1.9.0 has NO equivalent callback and no setting to disable
+ * the drop: nghttp3_http_on_header() returns
+ * NGHTTP3_ERR_REMOVE_HTTP_HEADER (-106) for such a field and
+ * conn_decode_headers() then skips the recv_header callback entirely and
+ * frees the name/value buffers. Up to 2.49.0 that left HTTP/3 with the
+ * hole HTTP/2 had closed, recorded as a known boundary in
+ * docs/ARCHITECTURE.md. Upstream releases through v1.20.0 add no such
+ * callback either, so upgrading does not fix it.
+ *
+ * WHAT THIS DOES. Rather than reimplement QPACK (a parser differential
+ * against the library actually serving the request would be a worse bug
+ * than the one being fixed), this uses the SAME decoder libnghttp3 uses
+ * internally, reached through the public nghttp3_qpack_decoder_* API
+ * that 1.9.0 already exports, as a second "shadow" decoder:
+ *
+ *   - magnus_quic_recv_stream_data() hands every byte libnghttp3 just
+ *     accepted (nghttp3_conn_read_stream() returned >= 0) to
+ *     magnus_quic_shadow_observe(), in the same order, BEFORE any
+ *     dispatch can run (dispatch is deferred to
+ *     magnus_quic_flush_pending_dispatches(), after ngtcp2_conn_read_pkt()
+ *     returns 0).
+ *   - The peer's QPACK encoder stream (RFC 9114 6.2.1, stream type 0x02)
+ *     is mirrored into the shadow decoder with
+ *     nghttp3_qpack_decoder_read_encoder(), so dynamic-table references
+ *     resolve identically to the real decoder's.
+ *   - On a client-initiated bidirectional (request) stream, a minimal
+ *     RFC 9114 7.1 frame scanner skips unknown/GREASE frames and decodes
+ *     exactly the FIRST HEADERS frame's field section with
+ *     nghttp3_qpack_decoder_read_request(). Trailers and DATA are never
+ *     touched -- the same request-headers-only scope HTTP/2 gets from
+ *     NGHTTP2_HCAT_REQUEST.
+ *   - Each decoded field's value is judged by nghttp3_check_header_value(),
+ *     the exact predicate nghttp3_http_on_header() itself uses, so
+ *     "would libnghttp3 have dropped this?" is answered by libnghttp3.
+ *   - magnus_quic_shadow_apply(), called once at the top of
+ *     magnus_quic_http_dispatch(), merges the result into the stream's
+ *     magnus_http_request_t, producing byte-identical state to what
+ *     HTTP/2's on_invalid_header path produces.
+ *
+ * COST AND SCOPE. The second decode covers the request field section
+ * only (never DATA, never trailers): the scanner latches DONE the moment
+ * the first HEADERS frame ends, and the per-stream state is freed right
+ * there unless something was actually latched. No IPC, no syscall and no
+ * blocking work is added to the request path -- it is pure in-process
+ * QPACK decoding of bytes already in cache.
+ *
+ * FAIL-CLOSED. Any unexpected shadow-side failure latches
+ * `connection->shadow_failed`, after which every request on that
+ * connection is treated as carrying an unresolvable `Forwarded`: the
+ * X-Forwarded-For fallback is refused and the client stays attributed to
+ * the raw QUIC peer. That is 2.45.0's own rule for a `Forwarded` field
+ * that resolved nothing, so the degraded mode is a documented,
+ * already-tested behaviour rather than a new one.
+ *
+ * SETTINGS. magnus_quic_setup_http3() advertises
+ * SETTINGS_QPACK_BLOCKED_STREAMS = 0 (RFC 9204's own initial value, and
+ * nghttp3_settings_default()'s) instead of 100 so a field section can
+ * never be decoded out of wire order: with blocked streams allowed, the
+ * real decoder could park a section until the encoder stream caught up
+ * and replay it later, which the shadow -- a strict single pass over the
+ * wire -- could not mirror. Encoders (browsers, curl, nghttp3's own)
+ * honour the setting; one that ignores it is failed by libnghttp3 itself
+ * with QPACK_DECOMPRESSION_FAILED before the shadow is ever reached. */
+
+/* RFC 9114 7.2.2 HEADERS frame type and 6.2.1 QPACK encoder stream type.
+ * libnghttp3 1.9.0 keeps its own copies of both in private headers
+ * (lib/nghttp3_frame.h, lib/nghttp3_stream.h), not in nghttp3.h, so the
+ * two wire constants this scanner needs are spelled out here rather than
+ * reached for through a private include. */
+#define MAGNUS_QUIC_H3_FRAME_HEADERS 0x01
+#define MAGNUS_QUIC_H3_STREAM_TYPE_QPACK_ENCODER 0x02
+
+enum magnus_quic_shadow_state {
+    MAGNUS_QUIC_SHADOW_FRAME_TYPE = 0, /* reading a frame type varint */
+    MAGNUS_QUIC_SHADOW_FRAME_LEN,      /* reading a frame length varint */
+    MAGNUS_QUIC_SHADOW_HEADERS,        /* inside the first HEADERS payload */
+    MAGNUS_QUIC_SHADOW_SKIP,           /* skipping a non-HEADERS payload */
+    MAGNUS_QUIC_SHADOW_DONE            /* first field section finished */
+};
+
+typedef struct magnus_quic_shadow_stream {
+    struct magnus_quic_shadow_stream *next;
+    int64_t stream_id;
+    nghttp3_qpack_stream_context *sctx;
+    uint64_t frame_type;
+    uint64_t payload_left;
+    uint8_t state;
+    uint8_t varint_len;  /* bytes of the in-progress varint collected */
+    uint8_t varint_need; /* its total length, from the 2-bit prefix */
+    uint8_t varint_buf[8];
+    /* An RFC-invalid `forwarded` was dropped on this stream. */
+    bool forwarded_invalid;
+    /* At least one RFC-invalid `x-forwarded-for` was dropped, so `xff`
+     * below (not stream->parsed.x_forwarded_for, which is missing those
+     * occurrences) is the authoritative chain for this request. */
+    bool xff_invalid;
+    /* magnus_http_append_list_field()'s own "an occurrence has been
+     * joined" state for `xff`, and its overflow verdict (-> 431). */
+    bool xff_seen;
+    bool xff_overflow;
+    /* The full X-Forwarded-For chain in wire order: every valid
+     * occurrence verbatim, an empty list element wherever libnghttp3
+     * dropped an invalid one. Same buffer size and same join rule as
+     * magnus_http_request_t::x_forwarded_for. */
+    char xff[MAGNUS_HTTP_FORWARDED_MAX];
+} magnus_quic_shadow_stream_t;
+
+/* QUIC varint (RFC 9000 16): the top two bits of the first byte give the
+ * encoded length, the remaining 62 bits the value. */
+static size_t
+magnus_quic_varint_length(uint8_t first_byte)
+{
+    return (size_t) 1 << (first_byte >> 6);
+}
+
+static uint64_t
+magnus_quic_varint_value(const uint8_t *buf, size_t length)
+{
+    uint64_t value = buf[0] & 0x3f;
+    for (size_t i = 1; i < length; i++) value = (value << 8) | buf[i];
+    return value;
+}
+
+/* Empties the shadow decoder's pending decoder-stream output (Section
+ * Acknowledgment / Stream Cancellation / Insert Count Increment). Those
+ * bytes would go to the peer on a real decoder stream; the real
+ * nghttp3_conn already sends its own, so the shadow's copy is discarded
+ * -- but it MUST be discarded, because nghttp3 reports
+ * NGHTTP3_ERR_QPACK_FATAL once that internal buffer overflows. Called
+ * after every nghttp3_qpack_decoder_* call that can append to it. */
+static void
+magnus_quic_shadow_drain_decoder(magnus_quic_connection_t *connection)
+{
+    uint8_t stack_scratch[512];
+    nghttp3_buf dbuf;
+    uint8_t *scratch = stack_scratch;
+    size_t pending;
+
+    if (connection->shadow_qdec == NULL) return;
+    pending = nghttp3_qpack_decoder_get_decoder_streamlen(
+        connection->shadow_qdec);
+    if (pending == 0) return;
+    if (pending > sizeof(stack_scratch)) {
+        scratch = malloc(pending);
+        if (scratch == NULL) {
+            connection->shadow_failed = true;
+            return;
+        }
+    }
+    dbuf.begin = scratch;
+    dbuf.pos = scratch;
+    dbuf.last = scratch;
+    dbuf.end = scratch + (scratch == stack_scratch ? sizeof(stack_scratch)
+                                                   : pending);
+    nghttp3_qpack_decoder_write_decoder(connection->shadow_qdec, &dbuf);
+    if (scratch != stack_scratch) free(scratch);
+}
+
+static magnus_quic_shadow_stream_t *
+magnus_quic_shadow_find(magnus_quic_connection_t *connection,
+                        int64_t stream_id)
+{
+    magnus_quic_shadow_stream_t *shadow;
+    for (shadow = connection->shadow_streams; shadow != NULL;
+         shadow = shadow->next) {
+        if (shadow->stream_id == stream_id) return shadow;
+    }
+    return NULL;
+}
+
+/* Frees `shadow` and everything it owns. `cancel` additionally tells the
+ * shadow decoder that a field section it had started will never finish
+ * (RFC 9204 4.4.2 Stream Cancellation) -- needed on an abandoned stream
+ * so the decoder does not keep per-stream state for it forever. */
+static void
+magnus_quic_shadow_stream_destroy(magnus_quic_connection_t *connection,
+                                  magnus_quic_shadow_stream_t *shadow,
+                                  bool cancel)
+{
+    magnus_quic_shadow_stream_t **link = &connection->shadow_streams;
+
+    while (*link != NULL && *link != shadow) link = &(*link)->next;
+    if (*link == shadow) *link = shadow->next;
+    if (shadow->sctx != NULL) {
+        nghttp3_qpack_stream_context_del(shadow->sctx);
+        shadow->sctx = NULL;
+        if (cancel && connection->shadow_qdec != NULL) {
+            (void) nghttp3_qpack_decoder_cancel_stream(connection->shadow_qdec,
+                                                       shadow->stream_id);
+            magnus_quic_shadow_drain_decoder(connection);
+        }
+    }
+    free(shadow);
+}
+
+/* Drops any shadow state still held for `stream_id`. Called from
+ * magnus_quic_http_stream_free() (every normal and abnormal per-stream
+ * teardown path funnels through it) so a peer that opens streams,
+ * sends one byte of a HEADERS frame and resets them cannot accumulate
+ * shadow state. */
+static void
+magnus_quic_shadow_stream_release(magnus_quic_connection_t *connection,
+                                  int64_t stream_id)
+{
+    magnus_quic_shadow_stream_t *shadow
+        = magnus_quic_shadow_find(connection, stream_id);
+    if (shadow != NULL)
+        magnus_quic_shadow_stream_destroy(connection, shadow, true);
+}
+
+/* Teardown half of magnus_quic_setup_http3()'s own shadow setup, called
+ * from magnus_quic_slot_free() for both the clean and the mid-flight
+ * connection teardown path. */
+static void
+magnus_quic_shadow_teardown(magnus_quic_connection_t *connection)
+{
+    while (connection->shadow_streams != NULL)
+        magnus_quic_shadow_stream_destroy(connection,
+                                          connection->shadow_streams, false);
+    if (connection->shadow_qdec != NULL) {
+        nghttp3_qpack_decoder_del(connection->shadow_qdec);
+        connection->shadow_qdec = NULL;
+    }
+}
+
+/* One decoded field of the first HEADERS section. Mirrors
+ * magnus_h2_on_invalid_header()'s two cases exactly, with
+ * nghttp3_check_header_value() standing in for libnghttp2's own
+ * rejection -- it is the predicate nghttp3_http_on_header() applies, so
+ * this asks the library itself "would you have dropped this field?".
+ *
+ * An empty value (`valuelen == 0`) is VALID to nghttp3 and reaches
+ * magnus_quic_http_recv_header() normally, so it is treated as valid
+ * here too and must not be double-counted.
+ *
+ * Field names are matched by QPACK token first and by literal lowercase
+ * bytes second, the same belt-and-braces magnus_quic_http_recv_header()
+ * already uses for `host`/`content-length`: nghttp3 assigns the token by
+ * name lookup (for literal names too), and the memcmp keeps this
+ * independent of that. No case folding is needed -- an uppercase field
+ * name is an RFC 9114 4.2 malformed-header CONNECTION error
+ * (NGHTTP3_ERR_MALFORMED_HTTP_HEADER, -105) that fails
+ * nghttp3_conn_read_stream() itself, so the shadow never sees one. */
+static void
+magnus_quic_shadow_note_field(magnus_quic_shadow_stream_t *shadow,
+                              const nghttp3_qpack_nv *nv)
+{
+    nghttp3_vec n = nghttp3_rcbuf_get_buf(nv->name);
+    nghttp3_vec v = nghttp3_rcbuf_get_buf(nv->value);
+    bool value_valid;
+
+    if (n.len == 0 || n.base[0] == ':') return; /* pseudo-header */
+    value_valid = v.len == 0
+        || nghttp3_check_header_value(v.base, v.len) != 0;
+    if (nv->token == NGHTTP3_QPACK_TOKEN_FORWARDED
+        || (n.len == 9 && memcmp(n.base, "forwarded", 9) == 0)) {
+        /* Presence of an invalid `Forwarded` is itself the signal: keep
+         * Real-IP resolution fail-closed on the raw peer instead of
+         * letting it reach a client-supplied X-Forwarded-For. The valid
+         * occurrences of a split chain are still collected normally by
+         * magnus_quic_http_recv_header(). */
+        if (!value_valid) shadow->forwarded_invalid = true;
+        return;
+    }
+    if (nv->token == NGHTTP3_QPACK_TOKEN_X_FORWARDED_FOR
+        || (n.len == 15 && memcmp(n.base, "x-forwarded-for", 15) == 0)) {
+        /* Rebuild the WHOLE chain, valid occurrences included, so the
+         * empty element standing in for a dropped occurrence lands at its
+         * real wire position -- a trailing or middle dropped hop must
+         * stop the right-to-left walk exactly there, and that is a
+         * property of order, not of count. */
+        const char *value = value_valid ? (const char *) v.base : "";
+        size_t value_length = value_valid ? v.len : 0;
+        if (!value_valid) shadow->xff_invalid = true;
+        if (!magnus_http_append_list_field(shadow->xff, sizeof(shadow->xff),
+                                           &shadow->xff_seen, value,
+                                           value_length))
+            shadow->xff_overflow = true;
+    }
+}
+
+/* Feeds one QUIC STREAM frame's worth of request-stream bytes through
+ * the RFC 9114 7.1 frame scanner and, inside the first HEADERS frame,
+ * through the shadow QPACK decoder. Incremental by construction: both
+ * varints and the field-section payload may be split across any number
+ * of STREAM frames. */
+static void
+magnus_quic_shadow_feed_request(magnus_quic_connection_t *connection,
+                                magnus_quic_shadow_stream_t *shadow,
+                                const uint8_t *data, size_t datalen)
+{
+    while (datalen > 0 && shadow->state != MAGNUS_QUIC_SHADOW_DONE) {
+        if (shadow->state == MAGNUS_QUIC_SHADOW_FRAME_TYPE
+            || shadow->state == MAGNUS_QUIC_SHADOW_FRAME_LEN) {
+            uint64_t value;
+            if (shadow->varint_len == 0)
+                shadow->varint_need
+                    = (uint8_t) magnus_quic_varint_length(data[0]);
+            while (shadow->varint_len < shadow->varint_need && datalen > 0) {
+                shadow->varint_buf[shadow->varint_len++] = *data++;
+                datalen--;
+            }
+            if (shadow->varint_len < shadow->varint_need) return;
+            value = magnus_quic_varint_value(shadow->varint_buf,
+                                             shadow->varint_need);
+            shadow->varint_len = 0;
+            shadow->varint_need = 0;
+            if (shadow->state == MAGNUS_QUIC_SHADOW_FRAME_TYPE) {
+                shadow->frame_type = value;
+                shadow->state = MAGNUS_QUIC_SHADOW_FRAME_LEN;
+                continue;
+            }
+            shadow->payload_left = value;
+            if (shadow->frame_type != MAGNUS_QUIC_H3_FRAME_HEADERS) {
+                /* DATA, SETTINGS-on-the-wrong-stream, GREASE, anything
+                 * else: skip its payload. libnghttp3 has already ruled on
+                 * whether the frame was legal here at all. */
+                shadow->state = shadow->payload_left > 0
+                    ? MAGNUS_QUIC_SHADOW_SKIP : MAGNUS_QUIC_SHADOW_FRAME_TYPE;
+                continue;
+            }
+            if (shadow->payload_left == 0) {
+                /* A zero-length field section cannot carry QPACK's own
+                 * required prefix; libnghttp3 rejects it before this runs. */
+                shadow->state = MAGNUS_QUIC_SHADOW_DONE;
+                continue;
+            }
+            if (shadow->sctx == NULL
+                && nghttp3_qpack_stream_context_new(
+                       &shadow->sctx, shadow->stream_id,
+                       nghttp3_mem_default()) != 0) {
+                connection->shadow_failed = true;
+                shadow->state = MAGNUS_QUIC_SHADOW_DONE;
+                continue;
+            }
+            shadow->state = MAGNUS_QUIC_SHADOW_HEADERS;
+            continue;
+        }
+        if (shadow->state == MAGNUS_QUIC_SHADOW_SKIP) {
+            size_t take = datalen < shadow->payload_left
+                ? datalen : (size_t) shadow->payload_left;
+            data += take;
+            datalen -= take;
+            shadow->payload_left -= take;
+            if (shadow->payload_left == 0)
+                shadow->state = MAGNUS_QUIC_SHADOW_FRAME_TYPE;
+            continue;
+        }
+        /* MAGNUS_QUIC_SHADOW_HEADERS */
+        {
+            size_t take = datalen < shadow->payload_left
+                ? datalen : (size_t) shadow->payload_left;
+            /* `fin` means "this buffer reaches the end of the field
+             * section", exactly as libnghttp3's own conn_decode_headers()
+             * computes it, and is constant for the whole loop below. */
+            int fin = (uint64_t) take == shadow->payload_left ? 1 : 0;
+            const uint8_t *p = data;
+            size_t left = take;
+            while (left > 0) {
+                nghttp3_qpack_nv nv;
+                uint8_t flags = NGHTTP3_QPACK_DECODE_FLAG_NONE;
+                nghttp3_ssize nread = nghttp3_qpack_decoder_read_request(
+                    connection->shadow_qdec, shadow->sctx, &nv, &flags, p,
+                    left, fin);
+                if (nread < 0) {
+                    /* libnghttp3 itself accepted these very bytes, so a
+                     * shadow-side failure here means the two decoders
+                     * disagree: fail closed rather than trust the
+                     * now-unverified field section. */
+                    connection->shadow_failed = true;
+                    shadow->state = MAGNUS_QUIC_SHADOW_DONE;
+                    break;
+                }
+                p += nread;
+                left -= (size_t) nread;
+                if (flags & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
+                    magnus_quic_shadow_note_field(shadow, &nv);
+                    nghttp3_rcbuf_decref(nv.name);
+                    nghttp3_rcbuf_decref(nv.value);
+                }
+                if (flags & NGHTTP3_QPACK_DECODE_FLAG_BLOCKED) {
+                    /* Unreachable with SETTINGS_QPACK_BLOCKED_STREAMS = 0
+                     * (see this block's own top comment): libnghttp3 fails
+                     * such a section before the shadow is reached. Fail
+                     * closed if it ever becomes reachable. */
+                    connection->shadow_failed = true;
+                    shadow->state = MAGNUS_QUIC_SHADOW_DONE;
+                    break;
+                }
+                if (flags & NGHTTP3_QPACK_DECODE_FLAG_FINAL) break;
+                if (nread == 0) break; /* no progress: wait for more bytes */
+            }
+            magnus_quic_shadow_drain_decoder(connection);
+            if (shadow->state == MAGNUS_QUIC_SHADOW_DONE) break;
+            data += take;
+            datalen -= take;
+            shadow->payload_left -= take;
+            /* Only the FIRST HEADERS frame is the request field section;
+             * trailers (and everything after) are out of scope, matching
+             * HTTP/2's NGHTTP2_HCAT_REQUEST-only invalid-header handling. */
+            if (shadow->payload_left == 0)
+                shadow->state = MAGNUS_QUIC_SHADOW_DONE;
+        }
+    }
+    if (shadow->state == MAGNUS_QUIC_SHADOW_DONE && shadow->sctx != NULL) {
+        nghttp3_qpack_stream_context_del(shadow->sctx);
+        shadow->sctx = NULL;
+    }
+}
+
+/* Mirrors the peer's QPACK encoder-stream instructions into the shadow
+ * decoder so its dynamic table tracks the real decoder's byte for byte.
+ * Identifying that stream needs only its leading stream-type varint,
+ * which sits at stream offset 0 -- ngtcp2 delivers stream data in order,
+ * so the first magnus_quic_recv_stream_data() call for a stream is the
+ * one with `offset == 0`. Later data on a stream that turned out NOT to
+ * be the encoder stream arrives with `offset > 0` and is ignored without
+ * any per-stream bookkeeping at all; a slot in shadow_uni_pending[] is
+ * claimed only while that one varint is still incomplete. */
+static void
+magnus_quic_shadow_observe_uni(magnus_quic_connection_t *connection,
+                               int64_t stream_id, uint64_t offset,
+                               const uint8_t *data, size_t datalen)
+{
+    size_t slot;
+    size_t free_slot = MAGNUS_QUIC_SHADOW_UNI_PENDING;
+    uint64_t type;
+
+    if (stream_id == connection->shadow_qenc_stream_id) {
+        if (datalen > 0
+            && nghttp3_qpack_decoder_read_encoder(connection->shadow_qdec,
+                                                  data, datalen) < 0)
+            connection->shadow_failed = true;
+        magnus_quic_shadow_drain_decoder(connection);
+        return;
+    }
+    for (slot = 0; slot < MAGNUS_QUIC_SHADOW_UNI_PENDING; slot++) {
+        if (connection->shadow_uni_pending[slot].need == 0) {
+            if (free_slot == MAGNUS_QUIC_SHADOW_UNI_PENDING) free_slot = slot;
+            continue;
+        }
+        if (connection->shadow_uni_pending[slot].stream_id == stream_id) break;
+    }
+    if (slot == MAGNUS_QUIC_SHADOW_UNI_PENDING) {
+        /* Not a stream whose type is already known or pending. Only the
+         * very first bytes of a stream can carry that type. */
+        if (offset != 0 || datalen == 0) return;
+        if (free_slot == MAGNUS_QUIC_SHADOW_UNI_PENDING) {
+            connection->shadow_failed = true;
+            return;
+        }
+        slot = free_slot;
+        connection->shadow_uni_pending[slot].stream_id = stream_id;
+        connection->shadow_uni_pending[slot].len = 0;
+        connection->shadow_uni_pending[slot].need
+            = (uint8_t) magnus_quic_varint_length(data[0]);
+    }
+    while (connection->shadow_uni_pending[slot].len
+               < connection->shadow_uni_pending[slot].need
+           && datalen > 0) {
+        connection->shadow_uni_pending[slot]
+            .buf[connection->shadow_uni_pending[slot].len++] = *data++;
+        datalen--;
+    }
+    if (connection->shadow_uni_pending[slot].len
+        < connection->shadow_uni_pending[slot].need)
+        return; /* split stream-type varint: keep the slot and wait */
+    type = magnus_quic_varint_value(connection->shadow_uni_pending[slot].buf,
+                                    connection->shadow_uni_pending[slot].need);
+    connection->shadow_uni_pending[slot].need = 0; /* release the slot */
+    if (type != MAGNUS_QUIC_H3_STREAM_TYPE_QPACK_ENCODER) return;
+    connection->shadow_qenc_stream_id = stream_id;
+    if (datalen > 0
+        && nghttp3_qpack_decoder_read_encoder(connection->shadow_qdec, data,
+                                              datalen) < 0)
+        connection->shadow_failed = true;
+    magnus_quic_shadow_drain_decoder(connection);
+}
+
+/* The single entry point magnus_quic_recv_stream_data() calls, once per
+ * accepted QUIC STREAM frame. */
+static void
+magnus_quic_shadow_observe(magnus_quic_connection_t *connection,
+                           int64_t stream_id, uint64_t offset,
+                           const uint8_t *data, size_t datalen)
+{
+    magnus_quic_shadow_stream_t *shadow;
+
+    if (connection->shadow_qdec == NULL || connection->shadow_failed) return;
+    if (ngtcp2_conn_is_local_stream(connection->conn, stream_id)) return;
+    if (!ngtcp2_is_bidi_stream(stream_id)) {
+        magnus_quic_shadow_observe_uni(connection, stream_id, offset, data,
+                                       datalen);
+        return;
+    }
+    if (datalen == 0) return;
+    shadow = magnus_quic_shadow_find(connection, stream_id);
+    if (shadow == NULL) {
+        /* Offset 0 is the only place a request stream's first frame
+         * header can start; a stream already past it with no shadow state
+         * is one whose first field section is already accounted for. */
+        if (offset != 0) return;
+        shadow = calloc(1, sizeof(*shadow));
+        if (shadow == NULL) {
+            connection->shadow_failed = true;
+            return;
+        }
+        shadow->stream_id = stream_id;
+        shadow->state = MAGNUS_QUIC_SHADOW_FRAME_TYPE;
+        shadow->next = connection->shadow_streams;
+        connection->shadow_streams = shadow;
+    }
+    magnus_quic_shadow_feed_request(connection, shadow, data, datalen);
+    /* Keep the node only while it still has something to say: either the
+     * field section is unfinished, or a latch is waiting for dispatch. */
+    if (shadow->state == MAGNUS_QUIC_SHADOW_DONE && !shadow->forwarded_invalid
+        && !shadow->xff_invalid)
+        magnus_quic_shadow_stream_destroy(connection, shadow, false);
+}
+
+/* Merges this stream's shadow verdict into the protocol-independent
+ * request view, once, at the top of magnus_quic_http_dispatch() -- ahead
+ * of the headers_overflow 431 check and of
+ * magnus_realip_resolve_headers_observed(), the two things it feeds.
+ * Produces exactly the state magnus_h2_on_invalid_header() produces on
+ * HTTP/2 for the same request. */
+static void
+magnus_quic_shadow_apply(magnus_quic_connection_t *connection,
+                         magnus_quic_stream_t *stream)
+{
+    magnus_quic_shadow_stream_t *shadow;
+
+    if (connection->shadow_failed) {
+        /* The field section could not be verified at all: refuse the
+         * X-Forwarded-For fallback for this (and every later) request on
+         * the connection rather than risk honouring a forged one. */
+        stream->parsed.forwarded_seen = true;
+        stream->parsed.forwarded_invalid = true;
+    }
+    shadow = magnus_quic_shadow_find(connection, stream->stream_id);
+    if (shadow == NULL) return;
+    if (shadow->forwarded_invalid) {
+        stream->parsed.forwarded_seen = true;
+        stream->parsed.forwarded_invalid = true;
+    }
+    if (shadow->xff_invalid) {
+        if (shadow->xff_overflow) {
+            /* Same verdict magnus_http_collect_field()'s own overflow gets
+             * on every protocol: 431, never a silently truncated chain. */
+            stream->headers_overflow = true;
+        } else {
+            memcpy(stream->parsed.x_forwarded_for, shadow->xff,
+                   sizeof(stream->parsed.x_forwarded_for));
+            stream->parsed.xff_seen = shadow->xff_seen;
+        }
+    }
+    magnus_quic_shadow_stream_destroy(connection, shadow, false);
+}
+
 /* Unmaps whatever magnus_quic_http_dispatch_static() mapped (if
  * anything -- a HEAD request or a zero-length file never map one) and
  * frees `stream` itself. The one place both the normal-completion path
@@ -854,6 +1526,12 @@ magnus_quic_http_stream_free(magnus_quic_stream_t *stream)
     dequeue(stream);
     TAILQ_REMOVE(&stream->owner->streams, stream, active);
     release_capture(stream);
+    /* Cycle1831: any Shadow QPACK state still held for this stream (a
+     * field section the peer never finished, or a verdict no dispatch
+     * ever collected) goes with it -- this function is the single
+     * per-stream release point both the clean and the mid-flight
+     * teardown path reach. */
+    magnus_quic_shadow_stream_release(stream->owner, stream->stream_id);
     if (stream->file_fd >= 0) {
         open_files--;
         stream->owner->files--;
@@ -904,6 +1582,11 @@ magnus_quic_slot_free(int slot)
     magnus_quic_cid_remove_slot(slot);
     while (!TAILQ_EMPTY(&connection->streams))
         magnus_quic_http_stream_free(TAILQ_FIRST(&connection->streams));
+    /* Cycle1831: after the per-stream sweep above (each stream release
+     * drops its own shadow node), so this only has to catch nodes for
+     * streams that never reached magnus_quic_http_begin_headers() -- a
+     * peer that sent a partial HEADERS frame and nothing else. */
+    magnus_quic_shadow_teardown(connection);
     if (connection->http3_conn) {
         nghttp3_conn_del(connection->http3_conn);
     }
@@ -1031,7 +1714,6 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
                              void *user_data, void *stream_user_data)
 {
     magnus_quic_connection_t *connection = user_data;
-    (void) offset;
     (void) stream_user_data;
     if (connection->http3_conn) {
         nghttp3_ssize consumed = nghttp3_conn_read_stream(
@@ -1088,6 +1770,18 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
             }
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
+        /* Cycle1831: mirror the bytes libnghttp3 has just accepted into
+         * the Shadow QPACK decoder, so an RFC-invalid `forwarded` /
+         * `x-forwarded-for` it dropped internally (no invalid-header
+         * callback exists in 1.9.0) is still observed. Deliberately
+         * AFTER nghttp3_conn_read_stream(): every existing libnghttp3
+         * connection error code and operator diagnostic keeps coming
+         * from the real decoder, unchanged, and the shadow never sees
+         * bytes the real decoder rejected. Still well before any
+         * dispatch, which is deferred to
+         * magnus_quic_flush_pending_dispatches() below. */
+        magnus_quic_shadow_observe(connection, stream_id, offset, data,
+                                   datalen);
         /* Shut down the request read side (STOP_SENDING) immediately once
          * nghttp3_conn_read_stream() has accepted this STREAM frame cleanly,
          * so any subsequent STREAM frame for the SAME stream (either later in
@@ -3826,6 +4520,16 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
     const char *forward_path;
     magnus_client_ip_t client_ip;
 
+    /* Cycle1831: fold in what the Shadow QPACK decoder saw that
+     * libnghttp3 1.9.0 dropped before magnus_quic_http_recv_header()
+     * could -- an RFC-invalid `forwarded` (latched fail-closed) or a
+     * dropped `x-forwarded-for` occurrence (chain rebuilt in wire order
+     * with an empty element in its place). Must run before the
+     * headers_overflow 431 check and before
+     * magnus_realip_resolve_headers_observed() just below, which are the
+     * two things it feeds. */
+    magnus_quic_shadow_apply(connection, stream);
+
     if (stream->started_ms == 0) stream->started_ms = magnus_now_ms_local();
     if (stream->request_id[0] == '\0')
         magnus_generate_request_id(stream->request_id);
@@ -4090,11 +4794,13 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
         bool builtin_readonly = is_healthz_path;
         if (is_metrics_path && !magnus_admin_enabled) builtin_readonly = true;
         if (strcmp(stream->parsed.method, "GET") != 0 && !stream->head_only
-            && (builtin_readonly || !is_cgi_family_route)) {
+            && (builtin_readonly
+                || (!is_cgi_family_route && !decision.is_grpc_route))) {
             /* /healthz and active built-in /metrics are read-only even if a
-             * catch-all CGI-family route matches the path (H1/H2 parity);
-             * non-built-in CGI-family routes stay excluded here so they answer
-             * 505 uniformly across methods instead of 405 on POST and 505 on GET. */
+             * catch-all CGI-family or gRPC route matches the path (H1/H2
+             * parity); non-built-in CGI-family and gRPC routes stay excluded
+             * here so they answer 505 uniformly across methods instead of 405
+             * on POST and 505 on GET. */
             magnus_quic_http_submit_status(connection, stream, "405");
             return;
         }
@@ -4357,14 +5063,23 @@ magnus_quic_http_begin_headers(nghttp3_conn *conn, int64_t stream_id,
  * request's own combined buffers by magnus_http_collect_field().
  *
  * Library boundary (libnghttp3 1.9.0): unlike libnghttp2 (which exposes
- * `on_invalid_header_callback` used by magnus_h2_on_invalid_header() in
+ * `on_invalid_header_callback`, used by magnus_h2_on_invalid_header() in
  * src/magnus.c), libnghttp3 1.9.0 has no invalid-header callback and
  * internally drops regular header fields whose values violate RFC 9114
  * 4.2 / RFC 9110 5.5 (leading/trailing SP or HTAB, CTLs) with
  * NGHTTP3_ERR_REMOVE_HTTP_HEADER before this callback runs. Uppercase
  * field names and unknown pseudo-headers are still rejected by nghttp3
  * itself, and empty (`valuelen == 0`) or RFC-valid `forwarded` fields
- * reach this callback normally and suppress X-Forwarded-For. */
+ * reach this callback normally and suppress X-Forwarded-For.
+ *
+ * Cycle1831 closed what that drop cost: the Shadow QPACK decoder
+ * (magnus_quic_shadow_observe() and friends above) decodes the same
+ * request field section a second time straight off the wire and
+ * magnus_quic_shadow_apply() folds the dropped `forwarded` /
+ * `x-forwarded-for` occurrences back into stream->parsed before
+ * dispatch, so this callback deliberately still sees only the fields
+ * libnghttp3 chose to deliver -- nothing here needs to change, and the
+ * drop is no longer a security boundary. */
 static int
 magnus_quic_http_recv_header(nghttp3_conn *conn, int64_t stream_id,
                              int32_t token, nghttp3_rcbuf *name,
@@ -4635,7 +5350,21 @@ magnus_quic_setup_http3(magnus_quic_connection_t *connection)
 
     nghttp3_settings_default(&settings);
     settings.qpack_max_dtable_capacity = 4096;
-    settings.qpack_blocked_streams = 100;
+    /* Cycle1831: 0, not 100 (RFC 9204 5's own initial value, and what
+     * nghttp3_settings_default() already sets). A blocked stream is one
+     * whose field section references dynamic-table entries that have not
+     * arrived yet; libnghttp3 would park such a section and replay it
+     * once the encoder stream catches up, which the Shadow QPACK decoder
+     * -- a strict single pass over the wire, in wire order -- cannot
+     * mirror. Advertising 0 makes the peer's encoder not produce them
+     * (browsers, curl and nghttp3's own encoder all honour the setting);
+     * a peer that ignores it is failed by libnghttp3 itself with
+     * NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED (0x0200) before the shadow
+     * is reached, so the shadow never silently diverges. Dynamic-table
+     * compression itself is untouched: qpack_max_dtable_capacity stays
+     * 4096 and insertions still work, they just cannot be referenced
+     * before the server has acknowledged them. */
+    settings.qpack_blocked_streams = 0;
 
     rv = nghttp3_conn_server_new(&connection->http3_conn, &callbacks,
                                  &settings, NULL, connection);
@@ -4644,6 +5373,38 @@ magnus_quic_setup_http3(magnus_quic_connection_t *connection)
                nghttp3_strerror(rv));
         magnus_quic_arm_h3_error(connection, rv);
         return -1;
+    }
+
+    /* Cycle1831: the Shadow QPACK decoder, created with exactly the
+     * parameters nghttp3_conn_server_new() just gave its own internal
+     * decoder, so the two stay in lockstep over the same wire bytes.
+     * Failing to create it is fail-closed by construction: with
+     * shadow_qdec NULL and shadow_failed latched, every request on this
+     * connection is treated as carrying an unresolvable `Forwarded`
+     * (magnus_quic_shadow_apply()) instead of trusting an unverified
+     * X-Forwarded-For. */
+    connection->shadow_qenc_stream_id = -1;
+    /* nghttp3_mem_default(), not NULL: unlike nghttp3_conn_server_new()
+     * (which substitutes the default allocator for a NULL `mem` itself),
+     * the standalone QPACK entry points in 1.9.0 dereference `mem`
+     * directly -- found by this crashing on the first HTTP/3 connection,
+     * not by reading the header, whose prose does not distinguish the
+     * two. The same allocator must be used for the stream contexts and
+     * is what the nghttp3_rcbuf objects handed back by
+     * nghttp3_qpack_decoder_read_request() reference, so it has to
+     * outlive them: a process-lifetime static inside libnghttp3 does. */
+    if (nghttp3_qpack_decoder_new(&connection->shadow_qdec,
+                                  settings.qpack_max_dtable_capacity,
+                                  settings.qpack_blocked_streams,
+                                  nghttp3_mem_default()) != 0) {
+        fprintf(stderr, "magnus: quic shadow qpack decoder setup failed; "
+                        "http/3 real-ip resolution degraded to peer "
+                        "address\n");
+        connection->shadow_qdec = NULL;
+        connection->shadow_failed = true;
+    } else {
+        nghttp3_qpack_decoder_set_max_concurrent_streams(
+            connection->shadow_qdec, MAGNUS_QUIC_MAX_BIDI_STREAMS);
     }
 
     params = ngtcp2_conn_get_local_transport_params(connection->conn);
@@ -5276,7 +6037,7 @@ magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
     params.initial_max_stream_data_bidi_local = 1u << 16;
     params.initial_max_stream_data_bidi_remote = 1u << 16;
     params.initial_max_streams_bidi = MAGNUS_QUIC_MAX_BIDI_STREAMS;
-    params.initial_max_streams_uni = 8;
+    params.initial_max_streams_uni = MAGNUS_QUIC_MAX_UNI_STREAMS;
     params.initial_max_stream_data_uni = 1u << 16;
     params.max_idle_timeout = MAGNUS_QUIC_MAX_IDLE_TIMEOUT_NS;
     /* Mandatory for a server connection (RFC 9000 18.2): the client's
