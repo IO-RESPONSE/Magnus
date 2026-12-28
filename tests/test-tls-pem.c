@@ -1,0 +1,1721 @@
+/* Unit coverage for src/magnus_tls_pem.c (cycle2231 RT-117).
+ *
+ * The three functions under test replace the three OpenSSL *_file()
+ * loaders this tree used to name its certificate, chain, key and CA
+ * bundle to. The point of the replacement is that the bytes are read
+ * ONCE, finitely, from an fd this tree opened with O_NONBLOCK and
+ * fstat()ed itself -- so there is no stat/open window for anyone to
+ * swap a FIFO into -- and the point of THIS file is that nothing else
+ * about the load changed. Every positive case below therefore asserts
+ * PARITY against the OpenSSL loader it replaced, built from the same
+ * bytes into a second SSL_CTX and compared in DER:
+ *
+ *   - the leaf is the leaf (not the first CA in the file),
+ *   - the chain is the rest of the file IN FILE ORDER, same length,
+ *   - the key installs and SSL_CTX_check_private_key() still pairs,
+ *   - the CA bundle lands in the verify store, cert for cert.
+ *
+ * The test binary is allowed to call the *_file() loaders for that
+ * comparison; the Makefile's RT-117 guard forbids them under src/ only.
+ *
+ * The negative cases pin the failure CLASSES the call sites
+ * distinguish: MAGNUS_TLS_PEM_FILE (could not be read as a finite
+ * regular file -- reported to the operator as a path problem, OpenSSL's
+ * error queue untouched), MAGNUS_TLS_PEM_PARSE (read fine, OpenSSL
+ * refused the contents -- the error queue holds the detail the call
+ * sites print, exactly as it did before) and, from cycle0031 RT-118,
+ * MAGNUS_TLS_PEM_ENCRYPTED (read fine, it is PEM, and it is locked).
+ *
+ * Sections G, H and I are RT-118's own:
+ *
+ *   G. an encrypted private key is refused as _ENCRYPTED in both PEM
+ *      spellings, with no passphrase callback of any kind consulted
+ *      except the refusal -- and a context that DOES install a
+ *      passphrase callback still loads the same key, so fail-closed is
+ *      the default rather than a wall.
+ *   H. a CA bundle must carry a certificate anchor; CRLs alongside
+ *      anchors are still accepted and both halves still reach the
+ *      store.
+ *   I. the ceilings: certificate/key at MAGNUS_TLS_PEM_MATERIAL_MAX, CA
+ *      bundle at MAGNUS_TLS_PEM_BUNDLE_MAX, each exact-boundary-accept
+ *      and one-byte-over-refuse, and a bundle between the two ceilings
+ *      loading fine -- which is what "separated from the config
+ *      ceiling" actually means.
+ *
+ * Section I is cycle0231 RT-119's: magnus_tls_pem_check_config(), the
+ * config-time verdict `magnusctl check` reaches through these same
+ * loaders. It pins the three things that make it worth having -- it
+ * refuses what the worker refuses, it accepts what the worker accepts
+ * (including a CA bundle the worker never opens, which is the failure
+ * mode of a check that is too eager), and the reason it reports names
+ * the config key at fault.
+ *
+ * Section J is cycle0431 RT-120's: the validity report that same call
+ * now fills. It pins what the report SAYS (expired, not yet valid,
+ * expiring inside the notice window, each with the absolute dates and
+ * the distance from now, per certificate in the presented chain and
+ * named by depth) and, just as deliberately, what it stays SILENT
+ * about -- a healthy long-lived certificate, and a short-lived one
+ * that is close to notAfter but whose whole lifetime is shorter than
+ * the notice window, because a notice that fires from issuance to
+ * expiry on every run is what teaches an operator to skip warnings.
+ * Throughout J the return value stays MAGNUS_TLS_PEM_OK: an expired
+ * certificate is something the worker serves, so `check` reports it
+ * and does not refuse it. */
+#include "magnus_tls_pem.h"
+#include "magnus_config.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+static char scratch_dir[] = "/tmp/magnus-tls-pem-XXXXXX";
+
+static char *
+path_in_scratch(const char *name)
+{
+    char *path = malloc(512);
+    assert(path != NULL);
+    snprintf(path, 512, "%s/%s", scratch_dir, name);
+    return path;
+}
+
+static void
+write_bytes(const char *path, const void *data, size_t length)
+{
+    FILE *file = fopen(path, "wb");
+    assert(file != NULL);
+    if (length > 0) assert(fwrite(data, 1, length, file) == length);
+    assert(fclose(file) == 0);
+}
+
+static void
+write_text(const char *path, const char *text)
+{
+    write_bytes(path, text, strlen(text));
+}
+
+/* --- a small certificate factory ---------------------------------- */
+
+static long next_serial = 1000;
+
+static EVP_PKEY *
+make_key(void)
+{
+    EVP_PKEY *key = EVP_EC_gen("prime256v1");
+    assert(key != NULL);
+    return key;
+}
+
+/* Self-signed when `issuer_cert` is NULL. */
+static X509 *
+make_cert(const char *common_name, EVP_PKEY *subject_key, X509 *issuer_cert,
+          EVP_PKEY *issuer_key, bool is_ca)
+{
+    X509 *cert = X509_new();
+    X509_NAME *subject = X509_NAME_new();
+    X509_EXTENSION *extension;
+
+    assert(cert != NULL && subject != NULL);
+    assert(X509_set_version(cert, 2) == 1);
+    assert(ASN1_INTEGER_set(X509_get_serialNumber(cert), next_serial++) == 1);
+    assert(X509_gmtime_adj(X509_getm_notBefore(cert), 0) != NULL);
+    assert(X509_gmtime_adj(X509_getm_notAfter(cert), 86400) != NULL);
+    assert(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                      (const unsigned char *) common_name,
+                                      -1, -1, 0) == 1);
+    assert(X509_set_subject_name(cert, subject) == 1);
+    assert(X509_set_issuer_name(cert, issuer_cert != NULL
+                                      ? X509_get_subject_name(issuer_cert)
+                                      : subject) == 1);
+    assert(X509_set_pubkey(cert, subject_key) == 1);
+    extension = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints,
+                                    is_ca ? "critical,CA:TRUE"
+                                          : "critical,CA:FALSE");
+    assert(extension != NULL);
+    assert(X509_add_ext(cert, extension, -1) == 1);
+    X509_EXTENSION_free(extension);
+    assert(X509_sign(cert, issuer_key, EVP_sha256()) > 0);
+    X509_NAME_free(subject);
+    return cert;
+}
+
+/* Section J's factory: the same certificate, with notBefore/notAfter
+ * placed by hand relative to now. Offsets are seconds; negative is in
+ * the past. Self-signed when `issuer_cert` is NULL. */
+static X509 *
+make_cert_window(const char *common_name, EVP_PKEY *subject_key,
+                 X509 *issuer_cert, EVP_PKEY *issuer_key, bool is_ca,
+                 long before_offset, long after_offset)
+{
+    X509 *cert = X509_new();
+    X509_NAME *subject = X509_NAME_new();
+    X509_EXTENSION *extension;
+
+    assert(cert != NULL && subject != NULL);
+    assert(X509_set_version(cert, 2) == 1);
+    assert(ASN1_INTEGER_set(X509_get_serialNumber(cert), next_serial++) == 1);
+    assert(X509_gmtime_adj(X509_getm_notBefore(cert), before_offset) != NULL);
+    assert(X509_gmtime_adj(X509_getm_notAfter(cert), after_offset) != NULL);
+    assert(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                      (const unsigned char *) common_name,
+                                      -1, -1, 0) == 1);
+    assert(X509_set_subject_name(cert, subject) == 1);
+    assert(X509_set_issuer_name(cert, issuer_cert != NULL
+                                      ? X509_get_subject_name(issuer_cert)
+                                      : subject) == 1);
+    assert(X509_set_pubkey(cert, subject_key) == 1);
+    extension = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints,
+                                    is_ca ? "critical,CA:TRUE"
+                                          : "critical,CA:FALSE");
+    assert(extension != NULL);
+    assert(X509_add_ext(cert, extension, -1) == 1);
+    X509_EXTENSION_free(extension);
+    assert(X509_sign(cert, issuer_key, EVP_sha256()) > 0);
+    X509_NAME_free(subject);
+    return cert;
+}
+
+static char *
+pem_of_cert(X509 *cert)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    char *data = NULL;
+    long length;
+    char *out;
+
+    assert(bio != NULL);
+    assert(PEM_write_bio_X509(bio, cert) == 1);
+    length = BIO_get_mem_data(bio, &data);
+    assert(length > 0);
+    out = malloc((size_t) length + 1);
+    assert(out != NULL);
+    memcpy(out, data, (size_t) length);
+    out[length] = '\0';
+    BIO_free(bio);
+    return out;
+}
+
+static char *
+pem_of_key(EVP_PKEY *key)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    char *data = NULL;
+    long length;
+    char *out;
+
+    assert(bio != NULL);
+    assert(PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL) == 1);
+    length = BIO_get_mem_data(bio, &data);
+    assert(length > 0);
+    out = malloc((size_t) length + 1);
+    assert(out != NULL);
+    memcpy(out, data, (size_t) length);
+    out[length] = '\0';
+    BIO_free(bio);
+    return out;
+}
+
+/* cycle0031 RT-118. Both PEM spellings an encrypted key comes in:
+ *
+ *   PKCS#8      "-----BEGIN ENCRYPTED PRIVATE KEY-----", the modern
+ *               form `openssl pkcs8 -topk8` writes, where the cipher
+ *               lives in the ASN.1 and the PEM has no extra headers.
+ *   traditional "-----BEGIN EC PRIVATE KEY-----" plus the RFC 1421
+ *               "Proc-Type: 4,ENCRYPTED" / "DEK-Info:" header pair,
+ *               which `openssl ec -aes256` still writes by default.
+ *
+ * They go down different OpenSSL code paths (the decoder's own
+ * passphrase plumbing vs. PEM_do_header()), so both have to be refused,
+ * and the test below checks the PEM text really does have the shape it
+ * is named for before trusting the result. */
+static char *
+pem_of_key_encrypted(EVP_PKEY *key, const char *passphrase, bool traditional)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    char *data = NULL;
+    long length;
+    char *out;
+    int written;
+
+    assert(bio != NULL);
+    if (traditional)
+        written = PEM_write_bio_PrivateKey_traditional(
+            bio, key, EVP_aes_256_cbc(), NULL, 0, NULL,
+            (void *) (uintptr_t) passphrase);
+    else
+        written = PEM_write_bio_PrivateKey(
+            bio, key, EVP_aes_256_cbc(), NULL, 0, NULL,
+            (void *) (uintptr_t) passphrase);
+    assert(written == 1);
+    length = BIO_get_mem_data(bio, &data);
+    assert(length > 0);
+    out = malloc((size_t) length + 1);
+    assert(out != NULL);
+    memcpy(out, data, (size_t) length);
+    out[length] = '\0';
+    BIO_free(bio);
+    return out;
+}
+
+/* An empty CRL issued by `issuer_cert`: enough to be a real
+ * X509_CRL object in a bundle, which is all section H needs. */
+static X509_CRL *
+make_crl(X509 *issuer_cert, EVP_PKEY *issuer_key)
+{
+    X509_CRL *crl = X509_CRL_new();
+    ASN1_TIME *now = ASN1_TIME_set(NULL, time(NULL));
+    ASN1_TIME *later = ASN1_TIME_adj(NULL, time(NULL), 1, 0);
+
+    assert(crl != NULL && now != NULL && later != NULL);
+    assert(X509_CRL_set_version(crl, 1) == 1);
+    assert(X509_CRL_set_issuer_name(crl, X509_get_subject_name(issuer_cert))
+           == 1);
+    assert(X509_CRL_set1_lastUpdate(crl, now) == 1);
+    assert(X509_CRL_set1_nextUpdate(crl, later) == 1);
+    assert(X509_CRL_sign(crl, issuer_key, EVP_sha256()) > 0);
+    ASN1_TIME_free(now);
+    ASN1_TIME_free(later);
+    return crl;
+}
+
+static char *
+pem_of_crl(X509_CRL *crl)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    char *data = NULL;
+    long length;
+    char *out;
+
+    assert(bio != NULL);
+    assert(PEM_write_bio_X509_CRL(bio, crl) == 1);
+    length = BIO_get_mem_data(bio, &data);
+    assert(length > 0);
+    out = malloc((size_t) length + 1);
+    assert(out != NULL);
+    memcpy(out, data, (size_t) length);
+    out[length] = '\0';
+    BIO_free(bio);
+    return out;
+}
+
+/* The passphrase callback section G installs to show that the refusal
+ * is a DEFAULT and not a wall: with a real source of the passphrase
+ * wired onto the SSL_CTX, magnus_tls_pem_use_private_key() loads the
+ * very same encrypted key. Mirrors what a future config/file/agent
+ * passphrase source would install. */
+static int
+supply_passphrase(char *buffer, int size, int rwflag, void *userdata)
+{
+    const char *passphrase = (const char *) userdata;
+    int length = (int) strlen(passphrase);
+
+    (void) rwflag;
+    assert(size >= length);
+    memcpy(buffer, passphrase, (size_t) length);
+    return length;
+}
+
+static bool
+same_cert(X509 *left, X509 *right)
+{
+    if (left == NULL || right == NULL) return left == right;
+    return X509_cmp(left, right) == 0;
+}
+
+static SSL_CTX *
+new_server_context(void)
+{
+    SSL_CTX *context = SSL_CTX_new(TLS_server_method());
+    assert(context != NULL);
+    return context;
+}
+
+int
+main(void)
+{
+    EVP_PKEY *root_key;
+    EVP_PKEY *intermediate_key;
+    EVP_PKEY *leaf_key;
+    EVP_PKEY *other_key;
+    X509 *root_cert;
+    X509 *intermediate_cert;
+    X509 *leaf_cert;
+    char *root_pem;
+    char *intermediate_pem;
+    char *leaf_pem;
+    char *leaf_key_pem;
+    char *other_key_pem;
+    char *enc_pkcs8_pem;
+    char *enc_traditional_pem;
+    char *crl_pem;
+    X509_CRL *crl;
+    char *chain_path;
+    char *leaf_only_path;
+    char *key_path;
+    char *other_key_path;
+    char *root_path;
+    char *bundle_path;
+    char *empty_path;
+    char *garbage_path;
+    char *trailing_path;
+    char *fifo_path;
+    char *absent_path;
+    char *huge_path;
+    char *bundle_huge_path;
+    char *enc_pkcs8_path;
+    char *enc_traditional_path;
+    char *crl_only_path;
+    char *cert_and_crl_path;
+    char reason[192];
+
+    assert(mkdtemp(scratch_dir) != NULL);
+
+    chain_path = path_in_scratch("chain.pem");
+    leaf_only_path = path_in_scratch("leaf.pem");
+    key_path = path_in_scratch("leaf.key");
+    other_key_path = path_in_scratch("other.key");
+    root_path = path_in_scratch("root.pem");
+    bundle_path = path_in_scratch("bundle.pem");
+    empty_path = path_in_scratch("empty.pem");
+    garbage_path = path_in_scratch("garbage.pem");
+    trailing_path = path_in_scratch("trailing.pem");
+    fifo_path = path_in_scratch("reader.fifo");
+    absent_path = path_in_scratch("absent.pem");
+    huge_path = path_in_scratch("huge.pem");
+    bundle_huge_path = path_in_scratch("huge-bundle.pem");
+    enc_pkcs8_path = path_in_scratch("encrypted-pkcs8.key");
+    enc_traditional_path = path_in_scratch("encrypted-traditional.key");
+    crl_only_path = path_in_scratch("crl-only.pem");
+    cert_and_crl_path = path_in_scratch("cert-and-crl.pem");
+
+    root_key = make_key();
+    intermediate_key = make_key();
+    leaf_key = make_key();
+    other_key = make_key();
+    root_cert = make_cert("rt117-root", root_key, NULL, root_key, true);
+    intermediate_cert = make_cert("rt117-intermediate", intermediate_key,
+                                  root_cert, root_key, true);
+    leaf_cert = make_cert("localhost", leaf_key, intermediate_cert,
+                          intermediate_key, false);
+    root_pem = pem_of_cert(root_cert);
+    intermediate_pem = pem_of_cert(intermediate_cert);
+    leaf_pem = pem_of_cert(leaf_cert);
+    leaf_key_pem = pem_of_key(leaf_key);
+    other_key_pem = pem_of_key(other_key);
+    enc_pkcs8_pem = pem_of_key_encrypted(leaf_key, "rt118-passphrase", false);
+    enc_traditional_pem = pem_of_key_encrypted(leaf_key, "rt118-passphrase",
+                                               true);
+    crl = make_crl(root_cert, root_key);
+    crl_pem = pem_of_crl(crl);
+    /* The fixtures really are the two shapes section G is about -- a
+     * test that silently wrote an unencrypted key twice would pass for
+     * the wrong reason. */
+    assert(strstr(enc_pkcs8_pem, "BEGIN ENCRYPTED PRIVATE KEY") != NULL);
+    assert(strstr(enc_pkcs8_pem, "Proc-Type") == NULL);
+    assert(strstr(enc_traditional_pem, "Proc-Type: 4,ENCRYPTED") != NULL);
+    assert(strstr(enc_traditional_pem, "DEK-Info:") != NULL);
+    assert(strstr(crl_pem, "BEGIN X509 CRL") != NULL);
+    write_text(enc_pkcs8_path, enc_pkcs8_pem);
+    write_text(enc_traditional_path, enc_traditional_pem);
+    write_text(crl_only_path, crl_pem);
+    {
+        size_t total = strlen(root_pem) + strlen(crl_pem);
+        char *both = malloc(total + 1);
+        assert(both != NULL);
+        snprintf(both, total + 1, "%s%s", root_pem, crl_pem);
+        write_text(cert_and_crl_path, both);
+        free(both);
+    }
+
+    {
+        /* leaf, then intermediate, then root -- the order a chain file
+         * is written in and the order the handshake must present. */
+        size_t total = strlen(leaf_pem) + strlen(intermediate_pem)
+                       + strlen(root_pem);
+        char *chain = malloc(total + 1);
+        assert(chain != NULL);
+        snprintf(chain, total + 1, "%s%s%s", leaf_pem, intermediate_pem,
+                 root_pem);
+        write_text(chain_path, chain);
+        free(chain);
+    }
+    write_text(leaf_only_path, leaf_pem);
+    write_text(key_path, leaf_key_pem);
+    write_text(other_key_path, other_key_pem);
+    write_text(root_path, root_pem);
+    {
+        size_t total = strlen(root_pem) + strlen(intermediate_pem);
+        char *bundle = malloc(total + 1);
+        assert(bundle != NULL);
+        snprintf(bundle, total + 1, "%s%s", root_pem, intermediate_pem);
+        write_text(bundle_path, bundle);
+        free(bundle);
+    }
+    write_text(empty_path, "");
+    write_text(garbage_path, "this is not PEM at all\nnor is this\n");
+    {
+        /* A well-formed leaf followed by something that is not PEM: the
+         * "trailing data after the certificate chain is not PEM" arm,
+         * which OpenSSL's own loader also treats as a failure rather
+         * than as a chain that simply ended early. */
+        size_t total = strlen(leaf_pem) + 64;
+        char *trailing = malloc(total + 1);
+        assert(trailing != NULL);
+        snprintf(trailing, total + 1,
+                 "%s-----BEGIN CERTIFICATE-----\nnot base64\n", leaf_pem);
+        write_text(trailing_path, trailing);
+        free(trailing);
+    }
+    unlink(fifo_path);
+    assert(mkfifo(fifo_path, 0600) == 0);
+    {
+        /* One byte past each of the two TLS ceilings (cycle0031 RT-118):
+         * the certificate/key loaders stop at
+         * MAGNUS_TLS_PEM_MATERIAL_MAX, the CA bundle loader at the
+         * larger MAGNUS_TLS_PEM_BUNDLE_MAX, and neither is
+         * MAGNUS_CONFIG_FILE_MAX any more. */
+        size_t length = (size_t) MAGNUS_TLS_PEM_BUNDLE_MAX + 1;
+        char *filler = malloc(length);
+        assert(filler != NULL);
+        memset(filler, 'x', length);
+        write_bytes(huge_path, filler, (size_t) MAGNUS_TLS_PEM_MATERIAL_MAX
+                                       + 1);
+        write_bytes(bundle_huge_path, filler, length);
+        free(filler);
+    }
+    /* The ceilings are distinct and in the right order, or sections D
+     * and I are testing one thing twice. */
+    assert((size_t) MAGNUS_TLS_PEM_MATERIAL_MAX
+           < (size_t) MAGNUS_TLS_PEM_BUNDLE_MAX);
+
+    /* --- A. chain parity with SSL_CTX_use_certificate_chain_file ---- */
+    {
+        SSL_CTX *memory_context = new_server_context();
+        SSL_CTX *file_context = new_server_context();
+        STACK_OF(X509) *memory_chain = NULL;
+        STACK_OF(X509) *file_chain = NULL;
+        int index;
+
+        reason[0] = '\0';
+        assert(magnus_tls_pem_use_certificate_chain(memory_context, chain_path,
+                                                    reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        /* A successful load leaves no stale error for the call site's
+         * own ERR_print_errors_fp() to print. */
+        assert(ERR_peek_error() == 0);
+        assert(SSL_CTX_use_certificate_chain_file(file_context, chain_path)
+               == 1);
+
+        /* The leaf is the FIRST object in the file, not the first CA. */
+        assert(same_cert(SSL_CTX_get0_certificate(memory_context), leaf_cert));
+        assert(same_cert(SSL_CTX_get0_certificate(memory_context),
+                         SSL_CTX_get0_certificate(file_context)));
+
+        assert(SSL_CTX_get0_chain_certs(memory_context, &memory_chain) == 1);
+        assert(SSL_CTX_get0_chain_certs(file_context, &file_chain) == 1);
+        assert(memory_chain != NULL && file_chain != NULL);
+        /* Two CAs behind the leaf, in file order, same as OpenSSL's. */
+        assert(sk_X509_num(memory_chain) == 2);
+        assert(sk_X509_num(file_chain) == sk_X509_num(memory_chain));
+        assert(same_cert(sk_X509_value(memory_chain, 0), intermediate_cert));
+        assert(same_cert(sk_X509_value(memory_chain, 1), root_cert));
+        for (index = 0; index < sk_X509_num(memory_chain); index++) {
+            assert(same_cert(sk_X509_value(memory_chain, index),
+                             sk_X509_value(file_chain, index)));
+        }
+        SSL_CTX_free(memory_context);
+        SSL_CTX_free(file_context);
+    }
+
+    /* A leaf with no CAs behind it is a chain of length zero, not a
+     * failure -- the single-certificate deployment. */
+    {
+        SSL_CTX *context = new_server_context();
+        STACK_OF(X509) *chain = NULL;
+        assert(magnus_tls_pem_use_certificate_chain(context, leaf_only_path,
+                                                    reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(same_cert(SSL_CTX_get0_certificate(context), leaf_cert));
+        assert(SSL_CTX_get0_chain_certs(context, &chain) == 1);
+        assert(chain == NULL || sk_X509_num(chain) == 0);
+        SSL_CTX_free(context);
+    }
+
+    /* Loading twice must replace the chain, never append to it -- the
+     * SSL_CTX_clear_chain_certs() step OpenSSL's loader also takes.
+     * Without it a SIGHUP reload onto the same context would grow the
+     * presented chain by one copy per reload. */
+    {
+        SSL_CTX *context = new_server_context();
+        STACK_OF(X509) *chain = NULL;
+        assert(magnus_tls_pem_use_certificate_chain(context, chain_path,
+                                                    reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(magnus_tls_pem_use_certificate_chain(context, chain_path,
+                                                    reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(SSL_CTX_get0_chain_certs(context, &chain) == 1);
+        assert(sk_X509_num(chain) == 2);
+        SSL_CTX_free(context);
+    }
+
+    /* --- B. private key parity ------------------------------------- */
+    {
+        SSL_CTX *memory_context = new_server_context();
+        SSL_CTX *file_context = new_server_context();
+
+        assert(magnus_tls_pem_use_certificate_chain(memory_context, chain_path,
+                                                    reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        reason[0] = '\0';
+        assert(magnus_tls_pem_use_private_key(memory_context, key_path, reason,
+                                              sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(ERR_peek_error() == 0);
+        assert(SSL_CTX_check_private_key(memory_context) == 1);
+
+        assert(SSL_CTX_use_certificate_chain_file(file_context, chain_path)
+               == 1);
+        assert(SSL_CTX_use_PrivateKey_file(file_context, key_path,
+                                           SSL_FILETYPE_PEM) == 1);
+        assert(EVP_PKEY_eq(SSL_CTX_get0_privatekey(memory_context),
+                           SSL_CTX_get0_privatekey(file_context)) == 1);
+        SSL_CTX_free(memory_context);
+        SSL_CTX_free(file_context);
+    }
+
+    /* A key that does not pair with the already-installed certificate is
+     * refused by SSL_CTX_use_PrivateKey() itself (it runs
+     * X509_check_private_key() internally), so it comes back as a PARSE
+     * failure with the detail in the error queue -- byte for byte the
+     * behaviour SSL_CTX_use_PrivateKey_file() had, which the second
+     * context here pins rather than assumes. The call sites' own
+     * SSL_CTX_check_private_key() is still there and still the backstop
+     * for the orders this does not cover (key first, certificate
+     * second). */
+    {
+        SSL_CTX *memory_context = new_server_context();
+        SSL_CTX *file_context = new_server_context();
+
+        assert(magnus_tls_pem_use_certificate_chain(memory_context, chain_path,
+                                                    reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        ERR_clear_error();
+        reason[0] = '\0';
+        assert(magnus_tls_pem_use_private_key(memory_context, other_key_path,
+                                              reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_PARSE);
+        /* cycle0231 RT-119: and it says WHICH of the two files to look
+         * at. "rejected by the TLS context" covered both an unusable
+         * key and a good key for another certificate, and those are
+         * opposite operator actions. */
+        assert(strcmp(reason, "private key does not match the certificate")
+               == 0);
+        assert(ERR_peek_error() != 0);
+        ERR_clear_error();
+
+        assert(SSL_CTX_use_certificate_chain_file(file_context, chain_path)
+               == 1);
+        assert(SSL_CTX_use_PrivateKey_file(file_context, other_key_path,
+                                           SSL_FILETYPE_PEM) != 1);
+        ERR_clear_error();
+        SSL_CTX_free(memory_context);
+        SSL_CTX_free(file_context);
+    }
+
+    /* The other order -- key installed first, mismatched certificate
+     * second -- is the one SSL_CTX_check_private_key() at the call site
+     * still has to catch, and does. Neither loader rejects it. */
+    {
+        SSL_CTX *context = new_server_context();
+        assert(magnus_tls_pem_use_private_key(context, other_key_path, reason,
+                                              sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(magnus_tls_pem_use_certificate_chain(context, chain_path,
+                                                    reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        ERR_clear_error();
+        assert(SSL_CTX_check_private_key(context) != 1);
+        ERR_clear_error();
+        SSL_CTX_free(context);
+    }
+
+    /* --- C. verify-store parity with SSL_CTX_load_verify_locations -- */
+    {
+        SSL_CTX *memory_context = SSL_CTX_new(TLS_client_method());
+        SSL_CTX *file_context = SSL_CTX_new(TLS_client_method());
+        STACK_OF(X509_OBJECT) *memory_objects;
+        STACK_OF(X509_OBJECT) *file_objects;
+        int index;
+        int memory_certs = 0;
+        int file_certs = 0;
+
+        assert(memory_context != NULL && file_context != NULL);
+        reason[0] = '\0';
+        assert(magnus_tls_pem_load_verify_file(memory_context, bundle_path,
+                                               reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(ERR_peek_error() == 0);
+        assert(SSL_CTX_load_verify_locations(file_context, bundle_path, NULL)
+               == 1);
+
+        memory_objects =
+            X509_STORE_get0_objects(SSL_CTX_get_cert_store(memory_context));
+        file_objects =
+            X509_STORE_get0_objects(SSL_CTX_get_cert_store(file_context));
+        for (index = 0; index < sk_X509_OBJECT_num(memory_objects); index++) {
+            X509 *cert = X509_OBJECT_get0_X509(
+                sk_X509_OBJECT_value(memory_objects, index));
+            if (cert != NULL) memory_certs++;
+        }
+        for (index = 0; index < sk_X509_OBJECT_num(file_objects); index++) {
+            X509 *cert = X509_OBJECT_get0_X509(
+                sk_X509_OBJECT_value(file_objects, index));
+            if (cert != NULL) file_certs++;
+        }
+        /* Both anchors in the bundle reached the store, and the same
+         * number of them OpenSSL's own loader put there. */
+        assert(memory_certs == 2);
+        assert(memory_certs == file_certs);
+        SSL_CTX_free(memory_context);
+        SSL_CTX_free(file_context);
+    }
+
+    /* The loaded anchors actually verify the chain they were issued
+     * for: the store is usable, not merely populated. */
+    {
+        SSL_CTX *context = SSL_CTX_new(TLS_client_method());
+        X509_STORE_CTX *verify = X509_STORE_CTX_new();
+        STACK_OF(X509) *untrusted = sk_X509_new_null();
+
+        assert(context != NULL && verify != NULL && untrusted != NULL);
+        assert(magnus_tls_pem_load_verify_file(context, root_path, reason,
+                                               sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(sk_X509_push(untrusted, intermediate_cert) > 0);
+        assert(X509_STORE_CTX_init(verify, SSL_CTX_get_cert_store(context),
+                                   leaf_cert, untrusted) == 1);
+        assert(X509_verify_cert(verify) == 1);
+        X509_STORE_CTX_free(verify);
+        sk_X509_free(untrusted);
+        SSL_CTX_free(context);
+    }
+
+    /* --- D. MAGNUS_TLS_PEM_FILE: the path could not be read --------- */
+    {
+        struct {
+            const char *path;
+            const char *expected_reason;
+        } cases[] = {
+            { NULL, NULL },
+            { fifo_path, "not a regular file" },
+            { scratch_dir, "not a regular file" },
+            { "/dev/zero", "not a regular file" },
+            { absent_path, NULL },
+        };
+        size_t index;
+
+        for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+            const char *path = cases[index].path == NULL ? absent_path
+                                                         : cases[index].path;
+            SSL_CTX *context = new_server_context();
+            SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+
+            assert(client != NULL);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_certificate_chain(context, path, reason,
+                                                        sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            /* The operator sees a path problem, and OpenSSL's error
+             * queue stays empty: the call site reports `reason` here and
+             * the queue only for a parse failure. */
+            assert(ERR_peek_error() == 0);
+            if (cases[index].expected_reason != NULL)
+                assert(strcmp(reason, cases[index].expected_reason) == 0);
+            else
+                assert(strcmp(reason, strerror(ENOENT)) == 0);
+
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context, path, reason,
+                                                  sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(ERR_peek_error() == 0);
+            reason[0] = '\0';
+            assert(magnus_tls_pem_load_verify_file(client, path, reason,
+                                                   sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(ERR_peek_error() == 0);
+            SSL_CTX_free(context);
+            SSL_CTX_free(client);
+        }
+        /* An empty path is refused without touching the filesystem. */
+        {
+            SSL_CTX *context = new_server_context();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_certificate_chain(context, "", reason,
+                                                        sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(magnus_tls_pem_use_private_key(context, NULL, reason,
+                                                  sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            SSL_CTX_free(context);
+        }
+        /* ...and a NULL context is a caller bug, not a file problem. */
+        assert(magnus_tls_pem_use_certificate_chain(NULL, chain_path, reason,
+                                                    sizeof(reason))
+               == MAGNUS_TLS_PEM_PARSE);
+        assert(magnus_tls_pem_use_private_key(NULL, key_path, reason,
+                                              sizeof(reason))
+               == MAGNUS_TLS_PEM_PARSE);
+        assert(magnus_tls_pem_load_verify_file(NULL, root_path, reason,
+                                               sizeof(reason))
+               == MAGNUS_TLS_PEM_PARSE);
+        /* A NULL reason buffer is allowed on every entry point. */
+        {
+            SSL_CTX *context = new_server_context();
+            assert(magnus_tls_pem_use_certificate_chain(context, fifo_path,
+                                                        NULL, 0)
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(magnus_tls_pem_use_certificate_chain(context, chain_path,
+                                                        NULL, 0)
+                   == MAGNUS_TLS_PEM_OK);
+            SSL_CTX_free(context);
+        }
+    }
+
+    /* --- E. MAGNUS_TLS_PEM_PARSE: read fine, OpenSSL refused -------- */
+    {
+        /* empty, not PEM at all, a good leaf with unparseable trailing
+         * PEM behind it, and a private key where a certificate belongs. */
+        const char *paths[4];
+        size_t index;
+
+        paths[0] = empty_path;
+        paths[1] = garbage_path;
+        paths[2] = trailing_path;
+        paths[3] = key_path;
+
+        for (index = 0; index < 4; index++) {
+            SSL_CTX *context = new_server_context();
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_certificate_chain(context, paths[index],
+                                                        reason,
+                                                        sizeof(reason))
+                   == MAGNUS_TLS_PEM_PARSE);
+            /* The detail the call site prints is in the error queue,
+             * exactly where the *_file() loader left it. */
+            assert(ERR_peek_error() != 0);
+            assert(reason[0] != '\0');
+            ERR_clear_error();
+            SSL_CTX_free(context);
+        }
+
+        /* ...and the mirror image: a certificate where a key belongs,
+         * plus the same unparseable inputs. */
+        paths[3] = leaf_only_path;
+        for (index = 0; index < 4; index++) {
+            SSL_CTX *context = new_server_context();
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context, paths[index],
+                                                  reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_PARSE);
+            assert(ERR_peek_error() != 0);
+            assert(reason[0] != '\0');
+            ERR_clear_error();
+            SSL_CTX_free(context);
+        }
+
+        /* A CA bundle with no certificate in it is a failure, not a
+         * store that silently trusts nothing -- which under
+         * SSL_VERIFY_PEER would reject every upstream instead. */
+        {
+            SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+            assert(client != NULL);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_load_verify_file(client, empty_path, reason,
+                                                   sizeof(reason))
+                   == MAGNUS_TLS_PEM_PARSE);
+            assert(strcmp(reason, "no PEM certificate or CRL in file") == 0);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_load_verify_file(client, garbage_path,
+                                                   reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_PARSE);
+            ERR_clear_error();
+            SSL_CTX_free(client);
+        }
+    }
+
+    /* --- F. an encrypted key is refused, not prompted for ----------- */
+    /* cycle0031 RT-118 residual risk 3. On the 2.62.0 baseline these
+     * two files reached OpenSSL's PEM_def_callback, which opens
+     * /dev/tty and read(2)s it: under a controlling terminal magnus
+     * printed "Enter PEM pass phrase:" and never returned (measured --
+     * tests/test-pentest.sh RT-118 A carries that half, which needs a
+     * pty and a process). Here: the grade, the reason, and the fact
+     * that an ordinary bad file is still _PARSE rather than swept into
+     * the new grade. */
+    {
+        const char *encrypted[2];
+        size_t index;
+
+        encrypted[0] = enc_pkcs8_path;
+        encrypted[1] = enc_traditional_path;
+        for (index = 0; index < 2; index++) {
+            SSL_CTX *context = new_server_context();
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context, encrypted[index],
+                                                  reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_ENCRYPTED);
+            /* The reason names the cause -- an operator who sees only
+             * this line has to be able to tell a locked key from a
+             * corrupt one. */
+            assert(strstr(reason, "encrypted") != NULL);
+            assert(strstr(reason, "passphrase") != NULL);
+            /* No key was installed: fail-closed, not "loaded something
+             * and complained". */
+            assert(SSL_CTX_get0_privatekey(context) == NULL);
+            ERR_clear_error();
+            SSL_CTX_free(context);
+        }
+
+        /* ...and the grade is not a catch-all: the inputs section E
+         * already pins as _PARSE stay _PARSE, so a caller branching on
+         * _ENCRYPTED is branching on something real. */
+        {
+            SSL_CTX *context = new_server_context();
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context, garbage_path,
+                                                  reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_PARSE);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context, leaf_only_path,
+                                                  reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_PARSE);
+            ERR_clear_error();
+            SSL_CTX_free(context);
+        }
+
+        /* Fail-closed is the DEFAULT, not a wall: a context carrying a
+         * passphrase callback of its own still loads the same key, so
+         * the day magnus grows a passphrase source it lands on this
+         * seam and these loaders do not change. */
+        {
+            SSL_CTX *context = new_server_context();
+            char secret[] = "rt118-passphrase";
+
+            SSL_CTX_set_default_passwd_cb(context, supply_passphrase);
+            SSL_CTX_set_default_passwd_cb_userdata(context, secret);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context, enc_pkcs8_path,
+                                                  reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_OK);
+            assert(SSL_CTX_get0_privatekey(context) != NULL);
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context,
+                                                  enc_traditional_path,
+                                                  reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_OK);
+            /* The leaf this key belongs to still pairs with it, so what
+             * was decrypted is the real key and not a lookalike. */
+            assert(magnus_tls_pem_use_certificate_chain(context,
+                                                        leaf_only_path,
+                                                        reason,
+                                                        sizeof(reason))
+                   == MAGNUS_TLS_PEM_OK);
+            assert(SSL_CTX_check_private_key(context) == 1);
+            ERR_clear_error();
+            SSL_CTX_free(context);
+        }
+
+        /* A combined certificate + ENCRYPTED key file -- a common
+         * deployment shape -- still loads its certificates: the chain
+         * reader checks the PEM type before decrypting, so it skips the
+         * key without asking anyone for a passphrase. A regression here
+         * would turn the refusal into an outage for configs that work
+         * today. */
+        {
+            SSL_CTX *context = new_server_context();
+            char *combined_path = path_in_scratch("combined.pem");
+            size_t total = strlen(leaf_pem) + strlen(enc_pkcs8_pem);
+            char *combined = malloc(total + 1);
+
+            assert(combined != NULL);
+            snprintf(combined, total + 1, "%s%s", leaf_pem, enc_pkcs8_pem);
+            write_text(combined_path, combined);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_certificate_chain(context,
+                                                        combined_path, reason,
+                                                        sizeof(reason))
+                   == MAGNUS_TLS_PEM_OK);
+            assert(same_cert(SSL_CTX_get0_certificate(context), leaf_cert));
+            ERR_clear_error();
+            free(combined);
+            unlink(combined_path);
+            free(combined_path);
+            SSL_CTX_free(context);
+        }
+    }
+
+    /* --- G. a CA bundle needs an anchor, not merely an object ------- */
+    /* cycle0031 RT-118 residual risk 4. A CRL-only bundle is a
+     * non-empty, well-formed file that OpenSSL's by_file_ctrl() and
+     * RT-117's own zero-object rule both accept, and that anchors
+     * nothing -- so under SSL_VERIFY_PEER it rejects every upstream.
+     * Measured on the 2.62.0 baseline: `magnusctl check` said OK, the
+     * worker started, and every proxied request was a 502. */
+    {
+        SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+        STACK_OF(X509_OBJECT) *objects;
+        int index;
+        int certs = 0;
+        int crls = 0;
+
+        assert(client != NULL);
+        ERR_clear_error();
+        reason[0] = '\0';
+        assert(magnus_tls_pem_load_verify_file(client, crl_only_path, reason,
+                                               sizeof(reason))
+               == MAGNUS_TLS_PEM_PARSE);
+        assert(strcmp(reason, "no certificate anchor in CA bundle "
+                              "(CRL-only bundles verify nothing)") == 0);
+        ERR_clear_error();
+        SSL_CTX_free(client);
+
+        /* ...and the CRL half is still welcome when an anchor comes
+         * with it: both objects reach the store, which is the whole
+         * reason X509_load_cert_crl_file() reads one file for two kinds
+         * of object. */
+        client = SSL_CTX_new(TLS_client_method());
+        assert(client != NULL);
+        reason[0] = '\0';
+        assert(magnus_tls_pem_load_verify_file(client, cert_and_crl_path,
+                                               reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(ERR_peek_error() == 0);
+        objects = X509_STORE_get0_objects(SSL_CTX_get_cert_store(client));
+        for (index = 0; index < sk_X509_OBJECT_num(objects); index++) {
+            X509_OBJECT *object = sk_X509_OBJECT_value(objects, index);
+            if (X509_OBJECT_get0_X509(object) != NULL) certs++;
+            if (X509_OBJECT_get0_X509_CRL(object) != NULL) crls++;
+        }
+        assert(certs == 1);
+        assert(crls == 1);
+        /* The anchor is usable, not merely counted. */
+        {
+            X509_STORE_CTX *verify = X509_STORE_CTX_new();
+            STACK_OF(X509) *untrusted = sk_X509_new_null();
+
+            assert(verify != NULL && untrusted != NULL);
+            assert(sk_X509_push(untrusted, intermediate_cert) > 0);
+            assert(X509_STORE_CTX_init(verify,
+                                       SSL_CTX_get_cert_store(client),
+                                       leaf_cert, untrusted) == 1);
+            assert(X509_verify_cert(verify) == 1);
+            X509_STORE_CTX_free(verify);
+            sk_X509_free(untrusted);
+        }
+        SSL_CTX_free(client);
+    }
+
+    /* --- H. the two ceilings, and that they are not the config one --- */
+    {
+        struct stat metadata;
+
+        /* H1. Exactly MAGNUS_TLS_PEM_MATERIAL_MAX still loads: the
+         * refusal below is the ceiling, not "large files do not load".
+         * PEM readers skip anything before the first BEGIN line, so the
+         * padding goes in front. */
+        {
+            SSL_CTX *context = new_server_context();
+            char *padded_path = path_in_scratch("padded.pem");
+            size_t leaf_length = strlen(leaf_pem);
+            size_t total = (size_t) MAGNUS_TLS_PEM_MATERIAL_MAX;
+            char *blob = malloc(total);
+
+            assert(blob != NULL && leaf_length < total);
+            memset(blob, '\n', total - leaf_length);
+            memcpy(blob + (total - leaf_length), leaf_pem, leaf_length);
+            write_bytes(padded_path, blob, total);
+            assert(stat(padded_path, &metadata) == 0);
+            assert(metadata.st_size == (off_t) total);
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_certificate_chain(context, padded_path,
+                                                        reason,
+                                                        sizeof(reason))
+                   == MAGNUS_TLS_PEM_OK);
+            assert(same_cert(SSL_CTX_get0_certificate(context), leaf_cert));
+            free(blob);
+            unlink(padded_path);
+            free(padded_path);
+            SSL_CTX_free(context);
+        }
+
+        /* H2. One byte over is refused, and the refusal NAMES the TLS
+         * ceiling rather than the config one -- the message is the only
+         * way an operator learns which limit they hit. */
+        {
+            SSL_CTX *context = new_server_context();
+            char expected[64];
+
+            snprintf(expected, sizeof(expected), "larger than %lu bytes",
+                     (unsigned long) MAGNUS_TLS_PEM_MATERIAL_MAX);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_certificate_chain(context, huge_path,
+                                                        reason,
+                                                        sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(strcmp(reason, expected) == 0);
+            assert(ERR_peek_error() == 0);
+            reason[0] = '\0';
+            assert(magnus_tls_pem_use_private_key(context, huge_path, reason,
+                                                  sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(strcmp(reason, expected) == 0);
+            assert(ERR_peek_error() == 0);
+            SSL_CTX_free(context);
+        }
+
+        /* H3. The CA bundle has a ceiling of its OWN, and it is the
+         * larger one: a bundle well past MAGNUS_TLS_PEM_MATERIAL_MAX --
+         * which is what a real public-trust store is, ~224 KiB on this
+         * host -- still loads. This is the half of "separate ceilings"
+         * that a single shared number cannot express. */
+        {
+            SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+            char *big_bundle_path = path_in_scratch("big-bundle.pem");
+            size_t root_length = strlen(root_pem);
+            size_t total = (size_t) MAGNUS_TLS_PEM_MATERIAL_MAX * 4;
+            char *blob = malloc(total);
+
+            assert(client != NULL);
+            assert(blob != NULL
+                   && total < (size_t) MAGNUS_TLS_PEM_BUNDLE_MAX);
+            memset(blob, '\n', total - root_length);
+            memcpy(blob + (total - root_length), root_pem, root_length);
+            write_bytes(big_bundle_path, blob, total);
+            reason[0] = '\0';
+            assert(magnus_tls_pem_load_verify_file(client, big_bundle_path,
+                                                   reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_OK);
+            /* ...and the same bytes are refused by the material
+             * loaders, so the two ceilings are demonstrably different
+             * numbers and not one number read twice. */
+            {
+                SSL_CTX *context = new_server_context();
+                reason[0] = '\0';
+                assert(magnus_tls_pem_use_certificate_chain(context,
+                                                            big_bundle_path,
+                                                            reason,
+                                                            sizeof(reason))
+                       == MAGNUS_TLS_PEM_FILE);
+                SSL_CTX_free(context);
+            }
+            free(blob);
+            unlink(big_bundle_path);
+            free(big_bundle_path);
+            SSL_CTX_free(client);
+        }
+
+        /* H4. ...but the bundle ceiling is still a ceiling. */
+        {
+            SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+            char expected[64];
+
+            assert(client != NULL);
+            snprintf(expected, sizeof(expected), "larger than %lu bytes",
+                     (unsigned long) MAGNUS_TLS_PEM_BUNDLE_MAX);
+            ERR_clear_error();
+            reason[0] = '\0';
+            assert(magnus_tls_pem_load_verify_file(client, bundle_huge_path,
+                                                   reason, sizeof(reason))
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(strcmp(reason, expected) == 0);
+            assert(ERR_peek_error() == 0);
+            SSL_CTX_free(client);
+        }
+
+        /* H5. The CONFIG ceiling is untouched at 1 MiB, and the config
+         * reader still enforces exactly it -- the point of RT-118's
+         * split is that TLS material got its own numbers, not that
+         * configs changed. Read through the same reader the loaders
+         * use, one entry point up. */
+        {
+            size_t length = 0;
+            char *buffer;
+
+            assert((size_t) MAGNUS_CONFIG_FILE_MAX == 1048576u);
+            reason[0] = '\0';
+            /* huge_path is MATERIAL_MAX+1 bytes: over the TLS ceiling,
+             * far under the config one, and therefore readable as
+             * config. */
+            buffer = magnus_config_read_file(huge_path, &length, reason,
+                                             sizeof(reason));
+            assert(buffer != NULL);
+            assert(length == (size_t) MAGNUS_TLS_PEM_MATERIAL_MAX + 1);
+            free(buffer);
+            /* ...while bundle_huge_path is BUNDLE_MAX+1 == the config
+             * ceiling + 1, so the config reader refuses it with the
+             * config number. */
+            reason[0] = '\0';
+            assert(magnus_config_read_file(bundle_huge_path, &length, reason,
+                                           sizeof(reason)) == NULL);
+            assert(strcmp(reason, "larger than 1048576 bytes") == 0);
+        }
+    }
+
+    /* --- I. the config-time verdict (cycle0231 RT-119) -------------- */
+    /* `magnusctl check` used to judge tls_cert, tls_key and
+     * upstream_tls_ca_file by stat() alone, so fifteen measured
+     * configurations passed it and then stopped the worker (see
+     * src/magnus_tls_pem.h and tests/test-pentest.sh RT-119 A for the
+     * enumeration). magnus_tls_pem_check_config() is what closed that,
+     * and the three properties below are what it has to keep. */
+    {
+        magnus_config_t config;
+
+        /* The parser is not involved here on purpose: this is the
+         * material pass in isolation, over a struct filled in by hand,
+         * so a failure points at the pass rather than at config
+         * parsing. tests/test-pentest.sh RT-119 runs the real
+         * magnusctl against real config files for the other half. */
+        const char *ca_bundle_path = cert_and_crl_path;
+
+#define RT119_RESET()                                                         do {                                                                          memset(&config, 0, sizeof(config));                                       config.port = 8080;                                                       config.upstream_tls_verify = true;                                    } while (0)
+#define RT119_SERVER(cert, key)                                               do {                                                                          snprintf(config.tls_cert, sizeof(config.tls_cert), "%s", (cert));         snprintf(config.tls_key, sizeof(config.tls_key), "%s", (key));            config.has_tls = true;                                                } while (0)
+#define RT119_CA(path)                                                        do {                                                                          snprintf(config.upstream_tls_ca_file,                                              sizeof(config.upstream_tls_ca_file), "%s", (path));              config.has_upstream_tls_ca_file = true;                               } while (0)
+#define RT119_TLS_UPSTREAM()                                                  do {                                                                          config.upstreams[0].tls = true;                                           config.upstreams[0].port = 443;                                           config.upstreams[0].weight = 1;                                            snprintf(config.upstreams[0].address,                                              sizeof(config.upstreams[0].address), "127.0.0.1");               config.upstream_count = 1;                                            } while (0)
+
+        /* I1. No TLS at all is a pass, and loads nothing. */
+        RT119_RESET();
+        reason[0] = '\0';
+        assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                           NULL)
+               == MAGNUS_TLS_PEM_OK);
+        assert(!magnus_tls_pem_config_has_tls_upstream(&config));
+        assert(!magnus_tls_pem_config_loads_ca_bundle(&config));
+
+        /* I2. The positive control: a real pair, and a real bundle
+         * behind a real https upstream, both load. Without this the
+         * refusals below would also pass for a function that refused
+         * everything. */
+        RT119_RESET();
+        RT119_SERVER(chain_path, key_path);
+        RT119_TLS_UPSTREAM();
+        RT119_CA(ca_bundle_path);
+        reason[0] = '\0';
+        assert(magnus_tls_pem_config_has_tls_upstream(&config));
+        assert(magnus_tls_pem_config_loads_ca_bundle(&config));
+        assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                           NULL)
+               == MAGNUS_TLS_PEM_OK);
+        assert(reason[0] == '\0');
+        /* ...and it leaves no error queue entry behind for a caller to
+         * misreport as its own failure. */
+        assert(ERR_peek_error() == 0);
+
+        /* I3. Every grade survives the trip, and `reason` names the key
+         * that failed -- the only thing that tells an operator which of
+         * three paths to go and look at. */
+        {
+            struct {
+                const char *cert;
+                const char *key;
+                int expected;
+                const char *expected_reason;
+            } server_cases[] = {
+                /* read fine, locked: its own grade since RT-118 */
+                { chain_path, enc_pkcs8_path, MAGNUS_TLS_PEM_ENCRYPTED,
+                  "tls_key: private key is encrypted and magnus has no "
+                  "passphrase source" },
+                { chain_path, enc_traditional_path, MAGNUS_TLS_PEM_ENCRYPTED,
+                  "tls_key: private key is encrypted and magnus has no "
+                  "passphrase source" },
+                /* could not be read as finite regular material */
+                { huge_path, key_path, MAGNUS_TLS_PEM_FILE,
+                  "tls_cert: larger than 65536 bytes" },
+                { chain_path, huge_path, MAGNUS_TLS_PEM_FILE,
+                  "tls_key: larger than 65536 bytes" },
+                { absent_path, key_path, MAGNUS_TLS_PEM_FILE, NULL },
+                /* read fine, OpenSSL refused the contents */
+                { empty_path, key_path, MAGNUS_TLS_PEM_PARSE,
+                  "tls_cert: no PEM certificate in file" },
+                { garbage_path, key_path, MAGNUS_TLS_PEM_PARSE,
+                  "tls_cert: no PEM certificate in file" },
+                { chain_path, empty_path, MAGNUS_TLS_PEM_PARSE,
+                  "tls_key: no PEM private key in file" },
+                /* each half valid, the PAIR wrong */
+                { chain_path, other_key_path, MAGNUS_TLS_PEM_PARSE,
+                  "tls_key: private key does not match the certificate" },
+            };
+            size_t index;
+
+            for (index = 0;
+                 index < sizeof(server_cases) / sizeof(server_cases[0]);
+                 index++) {
+                RT119_RESET();
+                RT119_SERVER(server_cases[index].cert,
+                             server_cases[index].key);
+                reason[0] = '\0';
+                assert(magnus_tls_pem_check_config(&config, reason,
+                                                   sizeof(reason), NULL)
+                       == server_cases[index].expected);
+                if (server_cases[index].expected_reason != NULL) {
+                    assert(strcmp(reason,
+                                  server_cases[index].expected_reason) == 0);
+                } else {
+                    /* The cause is the reader's own wording, which this
+                     * test does not own; the KEY prefix is this
+                     * function's and is what must be there. */
+                    assert(strncmp(reason, "tls_cert: ", 10) == 0);
+                }
+                ERR_clear_error();
+            }
+        }
+
+        /* I4. The CA bundle half, including the anchorless bundle
+         * RT-118 made refusable in the first place. */
+        RT119_RESET();
+        RT119_TLS_UPSTREAM();
+        RT119_CA(crl_only_path);
+        reason[0] = '\0';
+        assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                           NULL)
+               == MAGNUS_TLS_PEM_PARSE);
+        assert(strcmp(reason,
+                      "upstream_tls_ca_file: no certificate anchor in CA "
+                      "bundle (CRL-only bundles verify nothing)") == 0);
+        ERR_clear_error();
+
+        /* I5. The gating, which is the half that can only fail by being
+         * too STRICT -- and a check that rejects a config the worker
+         * starts on is worse than the divergence this closes. A worker
+         * opens upstream_tls_ca_file only when peer verification is on
+         * AND some upstream actually speaks https, so the very same
+         * unusable bundle must PASS in both of those states. (RT-119 A
+         * rows U6 and U7 are the same two cases end to end.) */
+        RT119_RESET();
+        RT119_TLS_UPSTREAM();
+        RT119_CA(crl_only_path);
+        config.upstream_tls_verify = false;
+        assert(!magnus_tls_pem_config_loads_ca_bundle(&config));
+        assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                           NULL)
+               == MAGNUS_TLS_PEM_OK);
+
+        RT119_RESET();
+        RT119_CA(crl_only_path);
+        config.upstreams[0].tls = false;
+        config.upstream_count = 1;
+        assert(!magnus_tls_pem_config_has_tls_upstream(&config));
+        assert(!magnus_tls_pem_config_loads_ca_bundle(&config));
+        assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                           NULL)
+               == MAGNUS_TLS_PEM_OK);
+
+        /* ...and the predicate finds an https upstream wherever it sits
+         * in the list, not just at index 0. */
+        RT119_RESET();
+        config.upstreams[0].tls = false;
+        config.upstreams[1].tls = true;
+        config.upstream_count = 2;
+        assert(magnus_tls_pem_config_has_tls_upstream(&config));
+
+        /* I6. A NULL config is refused rather than dereferenced: these
+         * are the predicates a future caller will reach for. */
+        assert(!magnus_tls_pem_config_has_tls_upstream(NULL));
+        assert(!magnus_tls_pem_config_loads_ca_bundle(NULL));
+        assert(magnus_tls_pem_check_config(NULL, reason, sizeof(reason), NULL)
+               == MAGNUS_TLS_PEM_PARSE);
+
+        /* I7. `reason` is optional on every entry point, the way it is
+         * for the three loaders. */
+        RT119_RESET();
+        RT119_SERVER(chain_path, enc_pkcs8_path);
+        assert(magnus_tls_pem_check_config(&config, NULL, 0, NULL)
+               == MAGNUS_TLS_PEM_ENCRYPTED);
+        ERR_clear_error();
+
+#undef RT119_RESET
+#undef RT119_SERVER
+#undef RT119_CA
+#undef RT119_TLS_UPSTREAM
+    }
+
+    /* --- J. the validity report (cycle0431 RT-120) ------------------
+     *
+     * RT-119's third residual risk: neither `magnusctl check` nor the
+     * worker looks at notBefore/notAfter, so a certificate every
+     * verifying client rejects passes both and is served. Measured on
+     * the 2.64.0 baseline in tests/test-pentest.sh RT-120 A; this
+     * section is the unit-level half -- what the report CONTAINS, and
+     * (just as important) what it stays silent about.
+     *
+     * The return value is MAGNUS_TLS_PEM_OK throughout J1-J7. That is
+     * the contract and not an oversight: an expired certificate is
+     * something a worker serves, so `check` reports it and keeps its
+     * rc. Turning it into a refusal would re-open the check/worker
+     * divergence RT-119 closed AND would make the gateway die at the
+     * moment the certificate went stale. */
+    {
+        magnus_tls_pem_validity_report_t report;
+        magnus_config_t config;
+        char reason[256];
+        EVP_PKEY *j_key = make_key();
+        EVP_PKEY *j_ca_key = make_key();
+        char *j_key_pem = pem_of_key(j_key);
+        char *j_key_path = path_in_scratch("rt120.key");
+        char *j_cert_path = path_in_scratch("rt120.pem");
+        char rendered[32];
+        struct tm parts;
+
+        write_text(j_key_path, j_key_pem);
+
+#define RT120_RESET()                                                         \
+        do {                                                                  \
+            memset(&config, 0, sizeof(config));                               \
+            config.port = 8080;                                               \
+            config.upstream_tls_verify = true;                                \
+            memset(&report, 0xA5, sizeof(report));                            \
+            reason[0] = '\0';                                                 \
+        } while (0)
+/* Writes `cert` (optionally followed by `extra`) as the chain and
+ * points the config at it plus RT-120's own key. */
+#define RT120_CHAIN(cert, extra)                                              \
+        do {                                                                  \
+            char *first = pem_of_cert(cert);                                  \
+            char *second = (extra) != NULL ? pem_of_cert(extra) : NULL;       \
+            size_t total = strlen(first)                                      \
+                           + (second != NULL ? strlen(second) : 0);           \
+            char *blob = malloc(total + 1);                                   \
+            assert(blob != NULL);                                             \
+            snprintf(blob, total + 1, "%s%s", first,                          \
+                     second != NULL ? second : "");                           \
+            write_text(j_cert_path, blob);                                    \
+            free(blob);                                                       \
+            free(first);                                                      \
+            free(second);                                                     \
+            snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",          \
+                     j_cert_path);                                            \
+            snprintf(config.tls_key, sizeof(config.tls_key), "%s",            \
+                     j_key_path);                                             \
+            config.has_tls = true;                                            \
+        } while (0)
+
+        /* J1. notAfter two days in the past. Reported as EXPIRED, at
+         * depth 0, with the magnitude the operator needs -- and the
+         * material still LOADS, so rc is unchanged. */
+        {
+            X509 *expired = make_cert_window("rt120-expired", j_key, NULL,
+                                             j_key, false,
+                                             -40 * 86400, -2 * 86400);
+            RT120_RESET();
+            RT120_CHAIN(expired, NULL);
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.examined == 1);
+            assert(report.flagged == 1 && report.stored == 1);
+            assert(report.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+            assert(report.certs[0].depth == 0);
+            assert(strstr(report.certs[0].subject, "rt120-expired") != NULL);
+            /* ~2 days ago, allowing for the seconds this test takes. */
+            assert(report.certs[0].seconds >= 2 * 86400 - 60);
+            assert(report.certs[0].seconds <= 2 * 86400 + 60);
+            /* The rendered strings are the certificate's own dates, not
+             * a re-derivation: compare against ASN1_TIME_to_tm() of the
+             * very same field. */
+            memset(&parts, 0, sizeof(parts));
+            assert(ASN1_TIME_to_tm(X509_get0_notAfter(expired), &parts) == 1);
+            snprintf(rendered, sizeof(rendered),
+                     "%04d-%02d-%02d %02d:%02d:%02d UTC",
+                     (parts.tm_year + 1900) % 10000, (parts.tm_mon + 1) % 100,
+                     parts.tm_mday % 100, parts.tm_hour % 100,
+                     parts.tm_min % 100, parts.tm_sec % 100);
+            assert(strcmp(report.certs[0].not_after, rendered) == 0);
+            assert(strstr(report.certs[0].not_before, "UTC") != NULL);
+            X509_free(expired);
+        }
+
+        /* J2. notBefore five days in the future -- the same rejection
+         * from the other side, and a different operator action (a
+         * clock, not a renewal), so it is a state of its own. */
+        {
+            X509 *future = make_cert_window("rt120-future", j_key, NULL,
+                                            j_key, false,
+                                            5 * 86400, 40 * 86400);
+            RT120_RESET();
+            RT120_CHAIN(future, NULL);
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.examined == 1 && report.flagged == 1);
+            assert(report.certs[0].state
+                   == MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID);
+            assert(report.certs[0].seconds >= 5 * 86400 - 60);
+            assert(report.certs[0].seconds <= 5 * 86400);
+            X509_free(future);
+        }
+
+        /* J3. The silence that makes the warning worth reading. The
+         * RT-117 chain is three certificates with 1-day windows -- the
+         * shape every TLS fixture in this tree has -- and the report
+         * must be EMPTY while still saying it looked at all three. */
+        {
+            RT120_RESET();
+            snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",
+                     chain_path);
+            snprintf(config.tls_key, sizeof(config.tls_key), "%s", key_path);
+            config.has_tls = true;
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.examined == 3);
+            assert(report.flagged == 0 && report.stored == 0);
+        }
+
+        /* J4. A 90-day certificate with 12 days left: inside the
+         * notice window, and long-lived enough for the notice to mean
+         * something. */
+        {
+            X509 *soon = make_cert_window("rt120-soon", j_key, NULL, j_key,
+                                          false, -78 * 86400, 12 * 86400);
+            RT120_RESET();
+            RT120_CHAIN(soon, NULL);
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.flagged == 1);
+            assert(report.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(report.certs[0].seconds <= 12 * 86400);
+            assert(report.certs[0].seconds >= 12 * 86400 - 60);
+            X509_free(soon);
+        }
+
+        /* J5. THE NOISE GATE, and the reason the notice has two
+         * conditions rather than one. A 20-day certificate with 5 days
+         * left is just as close to notAfter as J4 -- and says nothing,
+         * because its whole lifetime is shorter than the notice
+         * window, so the notice would fire from issuance to expiry on
+         * every single run and teach the operator to skip warning
+         * lines. Short-lived certificates are not hypothetical: ACME
+         * is standardising 6-day profiles and this tree's own fixtures
+         * are all `-days 1`. */
+        {
+            X509 *short_span = make_cert_window("rt120-shortspan", j_key,
+                                                NULL, j_key, false,
+                                                -15 * 86400, 5 * 86400);
+            RT120_RESET();
+            RT120_CHAIN(short_span, NULL);
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.examined == 1);
+            assert(report.flagged == 0 && report.stored == 0);
+            X509_free(short_span);
+        }
+
+        /* J6. The other half of the same gate: long-lived, and not
+         * close to notAfter. A one-year certificate on its first day
+         * must be silent -- otherwise every healthy deployment warns. */
+        {
+            X509 *healthy = make_cert_window("rt120-healthy", j_key, NULL,
+                                             j_key, false, -86400,
+                                             364 * 86400);
+            RT120_RESET();
+            RT120_CHAIN(healthy, NULL);
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.flagged == 0);
+            X509_free(healthy);
+        }
+
+        /* J7. The chain decision: each certificate judged on its own
+         * window, in file order. An EXPIRED INTERMEDIATE under a leaf
+         * that is perfectly in force is reported -- at depth 1, naming
+         * that certificate -- because a client without that
+         * intermediate cached fails the handshake exactly as it would
+         * on an expired leaf, and the file to fix is a different one.
+         * Reporting only the chain's intersected window would have
+         * said "expired" without saying WHICH. */
+        {
+            X509 *expired_ca = make_cert_window("rt120-expired-ca", j_ca_key,
+                                                NULL, j_ca_key, true,
+                                                -400 * 86400, -3 * 86400);
+            X509 *live_leaf = make_cert_window("localhost", j_key, expired_ca,
+                                               j_ca_key, false, 0, 86400);
+            RT120_RESET();
+            RT120_CHAIN(live_leaf, expired_ca);
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.examined == 2);
+            assert(report.flagged == 1 && report.stored == 1);
+            assert(report.certs[0].depth == 1);
+            assert(report.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+            assert(strstr(report.certs[0].subject, "rt120-expired-ca")
+                   != NULL);
+            X509_free(live_leaf);
+            X509_free(expired_ca);
+        }
+
+        /* J8. The report is zeroed on entry, so a caller may read it
+         * after ANY return -- including the ones where no chain was
+         * ever loaded. `examined == 0` is how "nothing was looked at"
+         * is told apart from "nothing was wrong". */
+        {
+            /* No tls_cert at all. */
+            RT120_RESET();
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(report.examined == 0 && report.flagged == 0
+                   && report.stored == 0);
+            /* An unreadable tls_cert: refused, and still readable. */
+            RT120_RESET();
+            snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",
+                     absent_path);
+            snprintf(config.tls_key, sizeof(config.tls_key), "%s", j_key_path);
+            config.has_tls = true;
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_FILE);
+            assert(report.examined == 0 && report.flagged == 0);
+            /* NULL config: the report is still zeroed before the
+             * refusal. */
+            RT120_RESET();
+            assert(magnus_tls_pem_check_config(NULL, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_PARSE);
+            assert(report.examined == 0 && report.flagged == 0);
+        }
+
+        /* J9. The report is filled BEFORE the key is judged, so a
+         * refusal on the key does not hide an expired certificate
+         * behind it -- the operator would otherwise fix the key only
+         * to find the expiry on the next run. */
+        {
+            X509 *expired = make_cert_window("rt120-expired-pair", j_key,
+                                             NULL, j_key, false,
+                                             -40 * 86400, -2 * 86400);
+            RT120_RESET();
+            RT120_CHAIN(expired, NULL);
+            /* ...with a key that belongs to something else. */
+            snprintf(config.tls_key, sizeof(config.tls_key), "%s",
+                     other_key_path);
+            assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
+                                               &report)
+                   == MAGNUS_TLS_PEM_PARSE);
+            assert(strstr(reason, "tls_key: ") == reason);
+            assert(strstr(reason, "match") != NULL);
+            assert(report.examined == 1 && report.flagged == 1);
+            assert(report.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+            ERR_clear_error();
+            X509_free(expired);
+        }
+
+        /* J10. `report` stays optional, like `reason`. */
+        {
+            X509 *expired = make_cert_window("rt120-optional", j_key, NULL,
+                                             j_key, false,
+                                             -40 * 86400, -2 * 86400);
+            RT120_RESET();
+            RT120_CHAIN(expired, NULL);
+            assert(magnus_tls_pem_check_config(&config, NULL, 0, NULL)
+                   == MAGNUS_TLS_PEM_OK);
+            X509_free(expired);
+        }
+
+#undef RT120_RESET
+#undef RT120_CHAIN
+        unlink(j_cert_path);
+        unlink(j_key_path);
+        free(j_cert_path);
+        free(j_key_path);
+        free(j_key_pem);
+        EVP_PKEY_free(j_key);
+        EVP_PKEY_free(j_ca_key);
+    }
+
+    unlink(chain_path);
+    unlink(leaf_only_path);
+    unlink(key_path);
+    unlink(other_key_path);
+    unlink(root_path);
+    unlink(bundle_path);
+    unlink(empty_path);
+    unlink(garbage_path);
+    unlink(trailing_path);
+    unlink(fifo_path);
+    unlink(huge_path);
+    unlink(bundle_huge_path);
+    unlink(enc_pkcs8_path);
+    unlink(enc_traditional_path);
+    unlink(crl_only_path);
+    unlink(cert_and_crl_path);
+    rmdir(scratch_dir);
+
+    free(chain_path);
+    free(leaf_only_path);
+    free(key_path);
+    free(other_key_path);
+    free(root_path);
+    free(bundle_path);
+    free(empty_path);
+    free(garbage_path);
+    free(trailing_path);
+    free(fifo_path);
+    free(absent_path);
+    free(huge_path);
+    free(bundle_huge_path);
+    free(enc_pkcs8_path);
+    free(enc_traditional_path);
+    free(crl_only_path);
+    free(cert_and_crl_path);
+    free(enc_pkcs8_pem);
+    free(enc_traditional_pem);
+    free(crl_pem);
+    X509_CRL_free(crl);
+    free(root_pem);
+    free(intermediate_pem);
+    free(leaf_pem);
+    free(leaf_key_pem);
+    free(other_key_pem);
+    X509_free(root_cert);
+    X509_free(intermediate_cert);
+    X509_free(leaf_cert);
+    EVP_PKEY_free(root_key);
+    EVP_PKEY_free(intermediate_key);
+    EVP_PKEY_free(leaf_key);
+    EVP_PKEY_free(other_key);
+
+    printf("test-tls-pem: ok\n");
+    return 0;
+}

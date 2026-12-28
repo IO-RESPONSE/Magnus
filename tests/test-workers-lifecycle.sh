@@ -17,6 +17,9 @@
 #   2. Those inherited fds included the test harness's flock(1) lock fd
 #      (flock deliberately does not set CLOEXEC), so one leaked grandchild
 #      blocked the next serialized `make test` run for as long as it lived.
+#      (cycle0631 RT-121 went further and now CLOSES the strays rather than
+#      marking them CLOEXEC, so the launcher process itself no longer holds
+#      them either; assertion 4 below was widened to cover it.)
 #
 # Asserted here, in order: a clean launcher SIGTERM leaves zero residue;
 # an abnormal worker death has its magnus/cell grandchildren swept while
@@ -147,17 +150,22 @@ tree_count=$(tree_pids | wc -l)
 test "$tree_count" -eq 11
 
 ###############################################################################
-# 4. No process *below* the launcher inherited this script's non-CLOEXEC fd 9.
-#    (Checked while the tree is up, before the shutdown assertions.)
-#    The launcher itself, being the process this script exec'd directly, does
-#    keep whatever fds it was handed -- magnusd marks them CLOEXEC rather than
-#    closing them, so propagation stops at the very first exec below it, which
-#    is where every process that can outlive this script lives.
+# 4. No process in the launcher tree -- the launcher INCLUDED -- inherited
+#    this script's non-CLOEXEC fd 9. (Checked while the tree is up, before
+#    the shutdown assertions.)
+#    cycle1431 W-1 only marked such strays CLOEXEC, which stopped the
+#    propagation at the first exec below the launcher but deliberately left
+#    the launcher itself holding them; cycle0631 RT-121 closes them instead,
+#    at the top of main(), so the launcher is no longer an exception -- see
+#    src/magnus_fdguard.h and tests/test-fd-inherit.sh, which carry that
+#    change's own dedicated coverage. The launcher is kept in this loop
+#    because it is the process a `flock -c` harness hands the lock to
+#    directly, i.e. the one whose residue blocked the next run for 22
+#    minutes.
 ###############################################################################
 holders=
 for pid in $(tree_pids); do
   [ "$pid" = "$$" ] && continue
-  [ "$pid" = "$launcher_pid" ] && continue
   for fd in /proc/"$pid"/fd/*; do
     [ -e "$fd" ] || continue
     target=$(readlink "$fd" 2>/dev/null || true)

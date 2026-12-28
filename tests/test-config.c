@@ -1321,6 +1321,150 @@ main(void)
         assert(strstr(error, "line too long") != NULL);
     }
 
+    /* cycle2031 RT-116: the finite reader every config and certificate
+     * read now goes through. Four properties, all of which the
+     * fopen()+fread() it replaced lacked:
+     *   - a FIFO is REFUSED rather than opened (open(2) of a FIFO for
+     *     reading waits for a writer, forever if none comes -- on the
+     *     supervisor, that was the whole process);
+     *   - so is a character device, including one that never ends;
+     *   - a regular file over MAGNUS_CONFIG_FILE_MAX is refused by
+     *     name rather than malloc()ed whole;
+     *   - a regular file is read byte-exactly, NULs included, which is
+     *     what lets magnus_config_load() keep rejecting a NUL line and
+     *     magnusd keep rejecting a NUL snapshot.
+     *
+     * Paths are built into local buffers rather than through
+     * path_in_scratch(), whose single static buffer every earlier
+     * caller in this file shares. */
+    {
+        char fifo_path[256];
+        char absent_path[256];
+        char probe_path[256];
+        char reason[128];
+        size_t length = 12345;
+        char *buffer;
+
+        snprintf(fifo_path, sizeof(fifo_path), "%s/reader.fifo", scratch_dir);
+        snprintf(absent_path, sizeof(absent_path), "%s/absent", scratch_dir);
+        snprintf(probe_path, sizeof(probe_path), "%s/probe.conf", scratch_dir);
+
+        unlink(fifo_path);
+        assert(mkfifo(fifo_path, 0600) == 0);
+        reason[0] = '\0';
+        assert(magnus_config_read_file(fifo_path, &length, reason,
+                                       sizeof(reason)) == NULL);
+        assert(strcmp(reason, "not a regular file") == 0);
+        assert(length == 0);
+        /* And the loader on top reports it the way it reports any other
+         * unopenable path, so `magnusctl check` and the audit detail=
+         * it feeds keep one shape. */
+        assert(magnus_config_load(fifo_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "cannot open") != NULL);
+        assert(strstr(error, "not a regular file") != NULL);
+        unlink(fifo_path);
+
+        reason[0] = '\0';
+        assert(magnus_config_read_file("/dev/zero", &length, reason,
+                                       sizeof(reason)) == NULL);
+        assert(strcmp(reason, "not a regular file") == 0);
+        reason[0] = '\0';
+        assert(magnus_config_read_file(scratch_dir, &length, reason,
+                                       sizeof(reason)) == NULL);
+        assert(strcmp(reason, "not a regular file") == 0);
+
+        /* A missing path still reports strerror(), byte-identically to
+         * the pre-RT-116 fopen() rendering. */
+        reason[0] = '\0';
+        assert(magnus_config_read_file(absent_path, &length, reason,
+                                       sizeof(reason)) == NULL);
+        assert(strcmp(reason, strerror(ENOENT)) == 0);
+        assert(magnus_config_read_file(NULL, &length, reason,
+                                       sizeof(reason)) == NULL);
+        assert(magnus_config_read_file("", &length, reason,
+                                       sizeof(reason)) == NULL);
+        /* NULL length/reason is the shape magnusd calls it with. */
+        assert(magnus_config_read_file(absent_path, NULL, NULL, 0) == NULL);
+
+        /* Byte-exact, embedded NUL included. */
+        {
+            FILE *raw = fopen(probe_path, "wb");
+            assert(raw != NULL);
+            assert(fwrite("ab\0cd", 1, 5, raw) == 5);
+            fclose(raw);
+        }
+        buffer = magnus_config_read_file(probe_path, &length, reason,
+                                         sizeof(reason));
+        assert(buffer != NULL);
+        assert(length == 5);
+        assert(memcmp(buffer, "ab\0cd", 5) == 0);
+        assert(buffer[5] == '\0');
+        free(buffer);
+
+        /* An empty regular file is a zero-length success, not an error:
+         * magnus_config_load() has always turned it into "'port' is
+         * required" rather than "cannot open". */
+        write_file(probe_path, "");
+        buffer = magnus_config_read_file(probe_path, &length, reason,
+                                         sizeof(reason));
+        assert(buffer != NULL && length == 0 && buffer[0] == '\0');
+        free(buffer);
+        assert(magnus_config_load(probe_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "'port' is required") != NULL);
+
+        /* The ceiling, from both sides of the boundary. */
+        {
+            FILE *raw = fopen(probe_path, "wb");
+            char filler[4096];
+            size_t written = 0;
+            assert(raw != NULL);
+            memset(filler, 'x', sizeof(filler));
+            while (written < (size_t) MAGNUS_CONFIG_FILE_MAX + 4096) {
+                assert(fwrite(filler, 1, sizeof(filler), raw)
+                       == sizeof(filler));
+                written += sizeof(filler);
+            }
+            fclose(raw);
+        }
+        reason[0] = '\0';
+        assert(magnus_config_read_file(probe_path, &length, reason,
+                                       sizeof(reason)) == NULL);
+        assert(strstr(reason, "larger than") != NULL);
+        assert(strstr(reason, "1048576") != NULL);
+        assert(magnus_config_load(probe_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strstr(error, "larger than 1048576 bytes") != NULL);
+        {
+            FILE *raw = fopen(probe_path, "wb");
+            char filler[4096];
+            size_t written = 0;
+            assert(raw != NULL);
+            memset(filler, 'x', sizeof(filler));
+            while (written + sizeof(filler) <= (size_t) MAGNUS_CONFIG_FILE_MAX) {
+                assert(fwrite(filler, 1, sizeof(filler), raw)
+                       == sizeof(filler));
+                written += sizeof(filler);
+            }
+            fclose(raw);
+            assert(written == (size_t) MAGNUS_CONFIG_FILE_MAX);
+        }
+        buffer = magnus_config_read_file(probe_path, &length, reason,
+                                         sizeof(reason));
+        assert(buffer != NULL);
+        assert(length == (size_t) MAGNUS_CONFIG_FILE_MAX);
+        free(buffer);
+
+        /* cycle2231 RT-117 retired magnus_config_readable_regular_file():
+         * the OpenSSL *_file() loaders it pre-flighted are gone, and the
+         * same guarantees are now a property of this reader itself (the
+         * FIFO/character-device/directory refusals above) because the
+         * TLS material goes through it too. tests/test-tls-pem.c covers
+         * the loaders built on top. */
+        unlink(probe_path);
+    }
+
     unlink(config_path);
     unlink(cert_path);
     unlink(key_path);

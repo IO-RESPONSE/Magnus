@@ -1,0 +1,482 @@
+#include "magnus_diag.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+
+static magnus_stderr_mode_t stderr_mode = MAGNUS_STDERR_UNPROBED;
+static int stderr_private_fd = -1;
+
+/* Identity of the description fd 2 pointed at when the mode above was
+ * decided. cycle1231 RT-110 adjudicated once and left "a future log
+ * rotation that swaps fd 2 would need re-adjudication" as residual
+ * risk 4; re-checking it costs one fstat() per emit (once per 1 Hz
+ * flush on the access-log path, once per message on this one), which
+ * is small enough that the risk is better closed by construction than
+ * documented. A swapped-in fd of the SAME kind still re-adjudicates
+ * correctly -- that is the point of comparing st_ino/st_dev/st_rdev
+ * rather than just the kind. */
+static bool stderr_identity_valid;
+static dev_t stderr_identity_dev;
+static ino_t stderr_identity_ino;
+static dev_t stderr_identity_rdev;
+static mode_t stderr_identity_mode;
+static int stderr_identity_access = -1;
+
+static void
+stderr_drop_private(void)
+{
+    if (stderr_private_fd >= 0) close(stderr_private_fd);
+    stderr_private_fd = -1;
+}
+
+/* What kind of thing fd 2 is, and therefore which no-stall mechanism
+ * writing to it needs. Moved here from src/magnus.c's access-log
+ * fallback in cycle1431 (RT-111) so there is one copy; the history
+ * and the measurements are cycle1231's (RT-110).
+ *
+ * THE LEAK. It used to be kept with O_NONBLOCK, set on a dup() of stderr.
+ * dup() shares the *open file description*, so the flag was never private to
+ * this process: it landed on STDERR_FILENO itself and on every other process
+ * holding the same description -- under magnusd that is magnusd and both
+ * sibling cells, and under a plain `magnus 2>&1 | logger` it is the
+ * operator's whole pipeline. Those writers then take an EAGAIN or a short
+ * write they never asked for, and a stdio writer loses its line's tail
+ * without noticing: the same truncated-record class RT-107 removed from this
+ * very path, exported to writers that never opted into it.
+ *
+ * cycle1031 RT-109 narrowed it by reopening a *pipe* through /proc/self/fd
+ * for an independent description -- but only a pipe. Measured on the 2.56.0
+ * tree (one logged request per kind, then F_GETFL read by the parent on its
+ * own descriptor for the same description):
+ *
+ *   pipe                   clean   (RT-109's reopen)
+ *   AF_UNIX stream socket  LEAK    (reopen fails ENXIO -> dup path)
+ *   AF_UNIX seqpacket      LEAK      "
+ *   regular file           LEAK    (reopen deliberately skipped)
+ *   tty                    LEAK      "
+ *
+ * Four of five, including the journald socket a systemd unit hands the
+ * worker and the terminal an operator runs the binary on. A socket cannot be
+ * reopened through /proc/self/fd at all, so widening that branch cannot
+ * close this.
+ *
+ * THE RULE NOW: no mechanism here may change a flag on a description this
+ * process did not create alone. There is then no flag left to leak on any
+ * kind of fd -- the leak is closed by construction rather than by a
+ * per-kind exception list. What replaces it has to be chosen per kind,
+ * because no single flag-free mechanism is no-stall on all of them.
+ *
+ *   S_ISFIFO -> poll(POLLOUT, timeout 0) + a write capped at PIPE_BUF.
+ *       Exact, not best-effort: Linux asserts POLLOUT on a pipe only while at
+ *       least PIPE_BUF bytes are free (measured: on a 65536-byte pipe POLLOUT
+ *       cleared with 61441 bytes queued, i.e. at exactly 4095 bytes of room),
+ *       and POSIX makes a write of <= PIPE_BUF atomic. So a write poll has
+ *       just admitted can neither block nor come back short. The second
+ *       property is a bonus for RT-107: on a pipe the short write whose
+ *       dropped remainder spliced two records together is now unreachable,
+ *       rather than routine.
+ *
+ *   S_ISSOCK -> send(MSG_DONTWAIT | MSG_NOSIGNAL).
+ *       Per-call non-blocking, so it needs no flag on the description at all
+ *       -- which is the whole reason the socket case, the one RT-109 could
+ *       not reach, is now covered. poll+cap is NOT usable here: a socket's
+ *       POLLOUT tracks send-buffer *memory accounting*, not free bytes
+ *       (unix_writable() wants sk_wmem_alloc * 4 <= sk_sndbuf), so it can be
+ *       asserted with far less than PIPE_BUF of room. Measured with
+ *       one-byte writes: POLLOUT cleared after 70 bytes on a default
+ *       SO_SNDBUF and after 2 bytes on a 2 KiB one, and a worker using
+ *       poll+PIPE_BUF against a stalled 2 KiB-sndbuf socket froze after 70
+ *       requests -- the contract broken by the mechanism meant to keep it.
+ *       This is the same call the log-cell branch above already makes, which
+ *       is where the pattern comes from.
+ *
+ *   S_ISREG -> a plain write().
+ *       A regular file never returns EAGAIN and POLLOUT on one is always
+ *       asserted, so O_NONBLOCK was a pure no-op here and there is nothing to
+ *       replace: dropping the flag removes the leak and changes nothing else.
+ *       (Disk I/O can still wait, but no flag or poll on any fd has ever
+ *       changed that.)
+ *
+ *   everything else (tty, character device, or fstat() failing) ->
+ *       /proc/self/fd/2 reopened O_WRONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC.
+ *       A tty is reachable through /proc/self/fd, so this yields an
+ *       INDEPENDENT description whose O_NONBLOCK is genuinely private --
+ *       RT-109's trick, now applied to the kind that needs it instead of the
+ *       kind that does not. It is needed because a tty line discipline
+ *       asserts POLLOUT on as little as one byte of room: measured, a worker
+ *       using poll+PIPE_BUF against a pty master nobody reads froze after 210
+ *       requests. O_NOCTTY matters -- the worker is a session leader under
+ *       magnusd and under the suite's own start_new_session, so opening a tty
+ *       without it would make that terminal its controlling terminal.
+ *       If the reopen fails, fall back to the poll+PIPE_BUF path, which is
+ *       still strictly better than the removed dup(): never a leak, and
+ *       no-stall for every fd kind whose POLLOUT means what a pipe's does.
+ *       Residual risk is recorded in docs/ARCHITECTURE.md.
+ *
+ *
+ * The two boundaries RT-110 left as residual risks -- the mode being
+ * adjudicated once and never revisited, and an fd 2 that cannot be
+ * written at all being treated as a slow consumer -- are closed in the
+ * body below and in magnus_stderr_try_write(); each carries its own
+ * comment there. */
+magnus_stderr_mode_t
+magnus_stderr_mode(void)
+{
+    struct stat info;
+    int access_mode;
+    int saved = errno;
+
+    if (fstat(STDERR_FILENO, &info) != 0) {
+        /* EBADF is the one case that is not a transient: fd 2 is not a
+         * descriptor, so there is nothing to reopen either (RT-110
+         * residual risk 5 -- the pre-cycle1431 code fell through to
+         * the poll path, where POLLNVAL made every write accept zero
+         * bytes forever and the caller parked a batch that was never
+         * counted as dropped). Not sticky: a later dup2() onto fd 2
+         * is picked up by the very next call. */
+        stderr_drop_private();
+        stderr_identity_valid = false;
+        stderr_mode = errno == EBADF ? MAGNUS_STDERR_DEAD
+                                     : MAGNUS_STDERR_POLL;
+        errno = saved;
+        return stderr_mode;
+    }
+    /* The access mode is part of the identity, and for a reason of its
+     * own: a stderr opened O_RDONLY -- `magnus 2</var/log/magnus.err`,
+     * or a pipe's read end handed over by mistake -- is as unusable as
+     * a closed one, and before cycle1431 it looked like a perfectly
+     * ordinary regular file or pipe whose consumer happened never to
+     * take a byte. Measured on 2.57.0: ten logged requests against an
+     * O_RDONLY regular-file stderr left 6.6 KB of records parked in the
+     * worker's batch buffer with magnus_access_log_dropped_bytes_total
+     * still reading 0 -- RT-110 residual risk 5's shape, reachable with
+     * one shell redirect rather than only through a closed fd. */
+    access_mode = fcntl(STDERR_FILENO, F_GETFL);
+    if (stderr_identity_valid
+        && stderr_mode != MAGNUS_STDERR_UNPROBED
+        && info.st_dev == stderr_identity_dev
+        && info.st_ino == stderr_identity_ino
+        && info.st_rdev == stderr_identity_rdev
+        && (info.st_mode & S_IFMT) == (stderr_identity_mode & S_IFMT)
+        && (access_mode & O_ACCMODE) == stderr_identity_access) {
+        errno = saved;
+        return stderr_mode;
+    }
+
+    stderr_drop_private();
+    if (S_ISSOCK(info.st_mode))      stderr_mode = MAGNUS_STDERR_SOCKET;
+    else if (S_ISREG(info.st_mode))  stderr_mode = MAGNUS_STDERR_REGULAR;
+    else if (S_ISFIFO(info.st_mode)) stderr_mode = MAGNUS_STDERR_POLL;
+    else                             stderr_mode = MAGNUS_STDERR_PRIVATE;
+
+    if (stderr_mode == MAGNUS_STDERR_PRIVATE) {
+        stderr_private_fd = open("/proc/self/fd/2",
+                                 O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        if (stderr_private_fd < 0) {
+            /* No /proc, or a pts that has been released. The poll path
+             * is the fallback: still never a flag on the shared
+             * description, and on a terminal that is genuinely stalled
+             * (flow stopped, master unread) the ldisc reports no room
+             * at all, so POLLOUT stays clear and nothing is written.
+             * A terminal that is merely slow can make a write here
+             * wait for the ldisc to drain -- the one residual case,
+             * recorded in docs/ARCHITECTURE.md. */
+            stderr_mode = MAGNUS_STDERR_POLL;
+        }
+    }
+    /* ...but only for the modes that write fd 2 itself. PRIVATE does
+     * not: /proc/self/fd/2 is reopened O_WRONLY, so a read-only tty is
+     * rescued by exactly the mechanism that mode exists for. */
+    if (stderr_mode != MAGNUS_STDERR_PRIVATE && access_mode >= 0
+        && (access_mode & O_ACCMODE) == O_RDONLY)
+        stderr_mode = MAGNUS_STDERR_DEAD;
+    stderr_identity_dev = info.st_dev;
+    stderr_identity_ino = info.st_ino;
+    stderr_identity_rdev = info.st_rdev;
+    stderr_identity_mode = info.st_mode;
+    stderr_identity_access = access_mode & O_ACCMODE;
+    stderr_identity_valid = true;
+    errno = saved;
+    return stderr_mode;
+}
+
+bool
+magnus_stderr_dead(void)
+{
+    return magnus_stderr_mode() == MAGNUS_STDERR_DEAD;
+}
+
+size_t
+magnus_stderr_try_write(const void *data, size_t length)
+{
+    const char *bytes = (const char *) data;
+    ssize_t written;
+    size_t sent = 0;
+    unsigned chunk;
+    int saved = errno;
+
+    if (length == 0) return 0;
+    switch (magnus_stderr_mode()) {
+    case MAGNUS_STDERR_DEAD:
+        errno = saved;
+        return 0;
+    case MAGNUS_STDERR_SOCKET:
+        written = send(STDERR_FILENO, bytes, length,
+                       MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written < 0 && errno == EBADF) stderr_mode = MAGNUS_STDERR_DEAD;
+        errno = saved;
+        return written > 0 ? (size_t) written : 0;
+    case MAGNUS_STDERR_REGULAR:
+        written = write(STDERR_FILENO, bytes, length);
+        if (written < 0 && errno == EBADF) stderr_mode = MAGNUS_STDERR_DEAD;
+        errno = saved;
+        return written > 0 ? (size_t) written : 0;
+    case MAGNUS_STDERR_PRIVATE:
+        written = write(stderr_private_fd, bytes, length);
+        if (written < 0 && errno == EBADF) {
+            /* The reopened description itself went bad (a released pts,
+             * say) while fd 2 still looks the same, so re-adjudication
+             * would not notice. Give it up rather than write into a
+             * descriptor that answers EBADF for the rest of the
+             * process's life. */
+            stderr_drop_private();
+            stderr_mode = MAGNUS_STDERR_DEAD;
+        }
+        errno = saved;
+        return written > 0 ? (size_t) written : 0;
+    default:
+        break;
+    }
+    /* The poll+cap path. A short write ends the attempt immediately: it
+     * means the room poll reported ran out, so the next write would be
+     * the one that waits. POLLNVAL/POLLERR mean fd 2 is unusable --
+     * force re-adjudication so the DEAD verdict above can be reached
+     * instead of silently accepting zero bytes for the rest of the
+     * process's life. */
+    for (chunk = 0; chunk < MAGNUS_STDERR_WRITE_CHUNKS; chunk++) {
+        struct pollfd probe;
+        size_t want = length - sent;
+        if (want == 0) break;
+        if (want > MAGNUS_STDERR_WRITE_MAX) want = MAGNUS_STDERR_WRITE_MAX;
+        probe.fd = STDERR_FILENO;
+        probe.events = POLLOUT;
+        probe.revents = 0;
+        if (poll(&probe, 1, 0) != 1) break;
+        if ((probe.revents & (POLLNVAL | POLLERR)) != 0) {
+            /* Not a consumer that is behind: fd 2 is unusable. Say so,
+             * so the callers that park an unwritten remainder give up
+             * on it and count it instead of holding it forever. The
+             * identity stays cached, so a dup2() of a DIFFERENT
+             * description onto fd 2 still re-adjudicates. */
+            stderr_mode = MAGNUS_STDERR_DEAD;
+            break;
+        }
+        if ((probe.revents & POLLOUT) == 0) break;
+        written = write(STDERR_FILENO, bytes + sent, want);
+        if (written <= 0) {
+            if (written < 0 && errno == EBADF) stderr_mode = MAGNUS_STDERR_DEAD;
+            break;
+        }
+        sent += (size_t) written;
+        if ((size_t) written < want) break;
+    }
+    errno = saved;
+    return sent;
+}
+
+/* ---- the diagnostic layer ------------------------------------------ */
+
+/* Large enough for the longest line any caller produces -- main()'s
+ * usage string is 1074 bytes -- and at most PIPE_BUF, so on a pipe a
+ * whole message either goes out in the one atomic write poll admitted
+ * or is not started at all. An over-long message cannot therefore be
+ * the thing that creates a fragment. */
+#define MAGNUS_DIAG_MAX ((size_t) PIPE_BUF)
+
+static bool diag_bounded;
+static char diag_park[MAGNUS_DIAG_MAX];
+static size_t diag_park_length;
+static unsigned long long diag_dropped;
+static unsigned long long diag_dropped_bytes;
+static unsigned long long diag_reported;
+
+void
+magnus_diag_set_bounded(bool bounded) { diag_bounded = bounded; }
+
+bool
+magnus_diag_is_bounded(void) { return diag_bounded; }
+
+unsigned long long
+magnus_diag_dropped_total(void) { return diag_dropped; }
+
+unsigned long long
+magnus_diag_dropped_bytes_total(void) { return diag_dropped_bytes; }
+
+/* Blocking, complete delivery -- the pre-loop contract, and byte for
+ * byte what fprintf(stderr, ...) did. Deliberately writes fd 2
+ * directly: never the O_NONBLOCK private description, and never a flag
+ * change. */
+static void
+diag_write_blocking(const char *bytes, size_t length)
+{
+    size_t sent = 0;
+    while (sent < length) {
+        ssize_t written = write(STDERR_FILENO, bytes + sent, length - sent);
+        if (written > 0) { sent += (size_t) written; continue; }
+        if (written < 0 && errno == EINTR) continue;
+        return;
+    }
+}
+
+static void diag_report_drops(void);
+
+bool
+magnus_diag_parked(void) { return diag_park_length > 0; }
+
+void
+magnus_diag_pump(void)
+{
+    while (diag_park_length > 0) {
+        size_t sent;
+        if (magnus_stderr_dead()) {
+            /* The tail can never leave; stop owing it and count it. */
+            diag_dropped++;
+            diag_dropped_bytes += diag_park_length;
+            diag_park_length = 0;
+            return;
+        }
+        sent = magnus_stderr_try_write(diag_park, diag_park_length);
+        if (sent == 0) {
+            /* try_write can discover DEAD on the spot (EBADF, POLLNVAL),
+             * so re-check after it rather than only before. */
+            if (magnus_stderr_dead()) {
+                diag_dropped++;
+                diag_dropped_bytes += diag_park_length;
+                diag_park_length = 0;
+            }
+            return;
+        }
+        diag_park_length -= sent;
+        if (diag_park_length > 0)
+            memmove(diag_park, diag_park + sent, diag_park_length);
+    }
+    /* The sink is taking bytes again. Say what was lost now, from the
+     * caller's sweep, rather than waiting for a process that may have
+     * nothing more to say to say it. */
+    if (diag_bounded) diag_report_drops();
+}
+
+/* One message, under the no-stall contract. Whole, parked whole, or
+ * dropped whole: a diagnostic that got half-written and then abandoned
+ * would let the NEXT message be spliced onto its tail, which is exactly
+ * the forged-record defect RT-107 removed from the access log. */
+static void
+diag_emit_bounded(const char *bytes, size_t length)
+{
+    size_t sent;
+
+    magnus_diag_pump();
+    if (diag_park_length > 0 || magnus_stderr_dead()) {
+        diag_dropped++;
+        diag_dropped_bytes += length;
+        return;
+    }
+    sent = magnus_stderr_try_write(bytes, length);
+    if (sent == 0) {
+        /* Nothing left the buffer, so there is no fragment to finish:
+         * a clean whole-message drop. */
+        diag_dropped++;
+        diag_dropped_bytes += length;
+        return;
+    }
+    if (sent < length) {
+        /* Only reachable on a SOCK_STREAM stderr (a pipe cannot short-
+         * write a <= PIPE_BUF buffer poll admitted, a seqpacket socket
+         * is all-or-nothing, a regular file does not come up short).
+         * The remainder is owed, not lost: it is finished by the next
+         * pump, and until then further messages are dropped and counted
+         * rather than glued onto it. */
+        diag_park_length = length - sent;
+        memcpy(diag_park, bytes + sent, diag_park_length);
+    }
+}
+
+/* As soon as the sink takes bytes again, say how much was given up on.
+ * This is the only drop observability magnusd and the cells have (the
+ * worker also exports the two counters on /metrics), and it is written
+ * through the same whole-or-nothing path, so a sink that is still
+ * stalled simply leaves the report for later. */
+static void
+diag_report_drops(void)
+{
+    char line[160];
+    int n;
+
+    if (diag_dropped <= diag_reported || diag_park_length > 0) return;
+    n = snprintf(line, sizeof(line),
+                 "magnus: diag: dropped %llu diagnostic message(s) / %llu "
+                 "byte(s) while stderr would not take them\n",
+                 diag_dropped - diag_reported, diag_dropped_bytes);
+    if (n <= 0 || (size_t) n >= sizeof(line)) return;
+    if (magnus_stderr_try_write(line, (size_t) n) == (size_t) n)
+        diag_reported = diag_dropped;
+}
+
+void
+magnus_diag_v(const char *format, va_list args)
+{
+    char message[MAGNUS_DIAG_MAX];
+    va_list copy;
+    int formatted;
+    int saved = errno;
+
+    va_copy(copy, args);
+    formatted = vsnprintf(message, sizeof(message), format, args);
+    if (formatted < 0) { va_end(copy); errno = saved; return; }
+    if ((size_t) formatted >= sizeof(message)) {
+        /* Longer than any current caller produces. Rather than publish a
+         * silently cut line, fall back to stdio -- which keeps the
+         * pre-2.58 behaviour (blocking, complete) for a case that does
+         * not exist in this tree and would otherwise be a new, invisible
+         * truncation bug the day someone adds a longer message. */
+        vfprintf(stderr, format, copy);
+        va_end(copy);
+        errno = saved;
+        return;
+    }
+    va_end(copy);
+    if (!diag_bounded) {
+        diag_write_blocking(message, (size_t) formatted);
+        errno = saved;
+        return;
+    }
+    magnus_diag_pump();          /* also publishes the catch-up line */
+    diag_emit_bounded(message, (size_t) formatted);
+    errno = saved;
+}
+
+void
+magnus_diag(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    magnus_diag_v(format, args);
+    va_end(args);
+}
+
+void
+magnus_diag_errno(const char *context)
+{
+    int saved = errno;
+    magnus_diag("%s: %s\n", context, strerror(saved));
+    errno = saved;
+}

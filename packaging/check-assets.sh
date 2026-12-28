@@ -8,6 +8,21 @@
 # Prints one line per check and exits non-zero if any check failed. Tools that
 # are missing (rpm python module, systemd-analyze) are reported as SKIP, not
 # silently passed.
+#
+# Two opt-in knobs, both off by default because they only make sense on
+# package-style input:
+#   CHECK_BASE_RPATH=1  run the spec's PACKAGE-only base-binary guards (no
+#                       RPATH/RUNPATH, and PIE + full RELRO + BIND_NOW) against
+#                       BIN_OFF_DIR. A development build legitimately fails
+#                       both: it may carry a private-prefix rpath and the plain
+#                       Makefile does not link -pie.
+#   CHECK_RPMBUILD=1    actually run `rpmbuild -bb` on the spec (needs
+#                       rpm-build; takes a couple of minutes), then check the
+#                       payload against %files, check the Requires carry no
+#                       QUIC libraries, and re-run the package-only guards on
+#                       the binaries unpacked from the RPM. This is the only
+#                       check here that compiles, installs and packages for
+#                       real; everything else is deliberately offline.
 set -u
 export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
@@ -136,10 +151,8 @@ esac
 # 4d. the spec's %build QUIC guards, extracted from the spec and run against the
 #     binaries given on the command line -- in BOTH directions, because a guard
 #     that cannot fire proves nothing. rpmbuild is not needed for this.
-#     The RPATH/RUNPATH loops are NOT run here: a development build legitimately
-#     carries -Wl,-rpath for libraries under the developer's prefix, while that
-#     guard is about what rpmbuild produces. Hence the spec keeps them in
-#     separate loops and marks the QUIC ones with BEGIN/END-GUARD.
+#     Set CHECK_BASE_RPATH=1 for a package-style off build. Development
+#     binaries may legitimately use a private library prefix.
 guard() { # $1 = guard name as marked in the spec
     awk -v b="# BEGIN-GUARD $1" -v e="# END-GUARD $1" '
         $0 == b { on = 1; next }
@@ -155,6 +168,26 @@ else
     run_guard() { sed "s|stage/$1/|$2/|g" "$3" > "$tmp/g.sh"; bash "$tmp/g.sh" >"$tmp/g.out" 2>&1; }
     if run_guard off "$off" "$guard_off"; then ok "%build HTTP3=off QUIC guard accepts the HTTP3=off binaries"
     else bad "%build HTTP3=off QUIC guard rejects the HTTP3=off binaries: $(cat "$tmp/g.out")"; fi
+    if [ "${CHECK_BASE_RPATH:-0}" = 1 ]; then
+        guard rpath-off > "$tmp/rpath-off.sh"
+        if [ ! -s "$tmp/rpath-off.sh" ]; then
+            bad "could not extract the base RPATH guard"
+        elif run_guard off "$off" "$tmp/rpath-off.sh"; then
+            ok "base binaries have no RPATH/RUNPATH"
+        else
+            bad "base RPATH guard failed: $(cat "$tmp/g.out")"
+        fi
+        # Same reason the RPATH guard is opt-in: PIE comes from
+        # redhat-rpm-config's %build_ldflags, which only a package build has.
+        guard hardening-off > "$tmp/hardening-off.sh"
+        if [ ! -s "$tmp/hardening-off.sh" ]; then
+            bad "could not extract the base link-hardening guard"
+        elif run_guard off "$off" "$tmp/hardening-off.sh"; then
+            ok "base binaries are PIE with full RELRO and BIND_NOW"
+        else
+            bad "base link-hardening guard failed: $(cat "$tmp/g.out")"
+        fi
+    fi
     if [ -n "$on" ]; then
         if run_guard off "$on" "$guard_off"; then
             bad "%build HTTP3=off QUIC guard accepts the HTTP3=on binaries: it cannot fire"
@@ -306,7 +339,15 @@ print("ok")
 else
     skip "strict %prep/Source0 parse (needs the prepared tarball and python3-rpm)"
 fi
+# The two parsers below are INDEPENDENT on purpose. They used to be an
+# `if rpmspec ... elif python3-rpm ...` chain, which meant a real build host --
+# which has rpmspec by definition, it ships in rpm-build -- silently ran FEWER
+# checks than a developer host: the `%install` vs `%files` cross-check and the
+# package-list check live only in the python branch and were skipped exactly
+# where they matter most. Measured in round 50 by putting rpmspec on PATH.
+spec_parsed=0
 if command -v rpmspec >/dev/null; then
+    spec_parsed=1
     for w in "" "--with http3"; do
         if out=$(rpmspec -P $w -D "_sourcedir $tmp/SOURCES" "$here/magnus.spec" >/dev/null 2>&1); then ok "rpmspec -P $w"; else bad "rpmspec -P $w failed"; fi
     done
@@ -315,11 +356,15 @@ if command -v rpmspec >/dev/null; then
     rel_plain=$(rpmspec -q --qf '%{release}\n' -D "_sourcedir $tmp/SOURCES" "$here/magnus.spec" 2>/dev/null | head -1)
     rel_http3=$(rpmspec -q --with http3 --qf '%{release}\n' -D "_sourcedir $tmp/SOURCES" "$here/magnus.spec" 2>/dev/null | head -1)
     if [ -n "$rel_plain" ] && [ "$rel_plain" != "$rel_http3" ]; then
-        ok "base Release distinguishes the bcond ($rel_plain vs $rel_http3 with --with http3)"
+        ok "base Release distinguishes the bcond, via rpmspec ($rel_plain vs $rel_http3 with --with http3)"
     else
         bad "base Release is the same with and without --with http3 ($rel_plain): the two are built against different OpenSSL floors"
     fi
-elif python3 -c 'import rpm' 2>/dev/null; then
+else
+    skip "rpmspec not installed (it ships in rpm-build): spec not parsed through the CLI"
+fi
+if python3 -c 'import rpm' 2>/dev/null; then
+    spec_parsed=1
     python3 - "$here/magnus.spec" "$tmp/SOURCES" "$spec_version" <<'PY' || fail=1
 import os, re, sys, rpm
 spec, sourcedir, version = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -345,6 +390,18 @@ for w in (False, True):
 distinct = releases[False] != releases[True]
 print("PASS" if distinct else "FAIL", f" base Release distinguishes the bcond ({releases[False]} vs {releases[True]} with --with http3)")
 if not distinct: sys.exit(1)
+# Distinguishable is NOT the same as non-substitutable, and the spec no longer
+# claims it is. rpm's own comparison puts the .http3 base NEWER than the plain
+# one, so a repository holding both silently upgrades a plain install onto the
+# http3 flavour. Pinned here (rather than left as prose) so a Release-format
+# change that inverts the order has to come with a documentation change: the
+# release procedure's "never publish both base flavours in one repository" rule
+# is written for this direction.
+order = rpm.labelCompare(("0", version, releases[False]), ("0", version, releases[True]))
+print("PASS" if order == -1 else "FAIL",
+      f" --with http3 base Release sorts NEWER than the plain one, as documented"
+      f" ({releases[False]} < {releases[True]}: labelCompare={order})")
+if order != -1: sys.exit(1)
 # %install destinations must all appear in %files (and vice versa), after macro expansion.
 text = open(spec).read()
 for w in (True,):
@@ -374,7 +431,83 @@ for w in (True,):
     if w: rpm.delMacro("_with_http3")
 PY
 else
-    skip "neither rpmspec nor python3-rpm available: spec not parsed"
+    skip "python3-rpm not installed: %install vs %files and the package list not compared"
+fi
+if [ "$spec_parsed" = 0 ]; then
+    bad "neither rpmspec nor python3-rpm available: the spec was not parsed at all"
+fi
+
+# 7. Opt-in: a REAL rpmbuild. Everything above runs without rpmbuild by design
+#    (round 36..49 had no build host), which is also its blind spot: a spec that
+#    parses can still fail %build, %install or %check. Round 50 ran this for the
+#    first time; keeping it here as a knob is what stops it being a one-off.
+#    Base package only: `--with http3` needs a packaged pkgconfig(libnghttp3)
+#    provider, which EL9 does not have (see magnus.spec's header).
+if [ "${CHECK_RPMBUILD:-0}" != 1 ]; then
+    skip "real rpmbuild not requested (set CHECK_RPMBUILD=1; needs rpm-build and a few minutes)"
+elif ! command -v rpmbuild >/dev/null; then
+    bad "CHECK_RPMBUILD=1 but rpmbuild is not installed (dnf install rpm-build redhat-rpm-config)"
+elif [ ! -f "$tmp/SOURCES/$src0_base" ]; then
+    bad "CHECK_RPMBUILD=1 but $src0_base was never prepared (see the Source0 check above)"
+else
+    top=$tmp/rpmbuild
+    mkdir -p "$top"
+    rpmbuild -bb --define "_topdir $top" --define "_sourcedir $tmp/SOURCES" \
+        "$here/magnus.spec" > "$tmp/rpmbuild.log" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        ok "rpmbuild -bb (rc 0): %prep, %build with its guards, %install and %check all ran"
+    else
+        bad "rpmbuild -bb failed (rc $rc): $(grep -aE '^(error:|.*Bad exit status|ERROR: )' "$tmp/rpmbuild.log" | tail -3 | tr '\n' ' ')"
+    fi
+    built=$(ls "$top"/RPMS/*/magnus-"$spec_version"-*.rpm 2>/dev/null | head -1)
+    if [ -z "$built" ]; then
+        [ $rc -eq 0 ] && bad "rpmbuild reported success but wrote no magnus-$spec_version RPM"
+    else
+        ok "built $(basename "$built") ($(stat -c %s "$built") bytes)"
+        # Payload vs %files, from the spec itself (macros expanded by rpmspec,
+        # so nothing here hardcodes a path). %doc/%license lines carry a
+        # relative name and drop out by the leading-slash test. The opening
+        # match is anchored (`^%files$`): with redhat-rpm-config in the build
+        # root %debug_package injects `%package debuginfo` plus
+        # `%files debuginfo -f debugfiles.list` BEFORE %install, and a loose
+        # /^%files/ would start the block there and collect %install's
+        # %{buildroot} paths instead.
+        rpmspec -P -D "_sourcedir $tmp/SOURCES" "$here/magnus.spec" 2>/dev/null \
+            | awk '/^%files$/ { f = 1; next } /^%(files|changelog)/ { f = 0 } f { print $NF }' \
+            | grep '^/' | sort -u > "$tmp/files-wanted"
+        rpm -qpl "$built" 2>/dev/null | sort -u > "$tmp/files-got"
+        if missing_files=$(comm -23 "$tmp/files-wanted" "$tmp/files-got" | tr '\n' ' ') \
+           && [ -z "${missing_files// /}" ]; then
+            ok "every %files entry is in the RPM payload ($(wc -l < "$tmp/files-wanted") paths)"
+        else
+            bad "%files entries missing from the RPM payload: $missing_files"
+        fi
+        if quic_req=$(rpm -qpR "$built" 2>/dev/null | grep -E 'ngtcp2|nghttp3'); then
+            bad "the base RPM requires QUIC libraries: $(echo "$quic_req" | tr '\n' ' ')"
+        else
+            ok "the base RPM's Requires carry no ngtcp2/nghttp3"
+        fi
+        # The guards again, this time on what the RPM actually contains rather
+        # than on the %build staging directory.
+        dest=$tmp/payload
+        mkdir -p "$dest"
+        if rpm2cpio "$built" | (cd "$dest" && cpio -id --quiet --no-absolute-filenames) 2>/dev/null \
+           && [ -x "$dest/usr/sbin/magnus" ]; then
+            for g in quic-off rpath-off hardening-off; do
+                guard "$g" > "$tmp/pkg-$g.sh"
+                if [ ! -s "$tmp/pkg-$g.sh" ]; then
+                    bad "could not extract the $g guard for the payload check"
+                elif run_guard off "$dest/usr/sbin" "$tmp/pkg-$g.sh"; then
+                    ok "packaged binaries pass the $g guard"
+                else
+                    bad "packaged binaries fail the $g guard: $(cat "$tmp/g.out")"
+                fi
+            done
+        else
+            bad "could not unpack the built RPM for the packaged-binary guards"
+        fi
+    fi
 fi
 
 exit $fail

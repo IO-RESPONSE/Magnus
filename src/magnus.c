@@ -5,11 +5,13 @@
 #include "magnus_cell.h"
 #include "magnus_cell_proto.h"
 #include "magnus_config.h"
+#include "magnus_diag.h"
 #include "magnus_compression.h"
 #include "magnus_http.h"
 #include "magnus_policy.h"
 #include "magnus_dns.h"
 #include "magnus_fastcgi.h"
+#include "magnus_fdguard.h"
 #include "magnus_scgi.h"
 #include "magnus_uwsgi.h"
 #include "magnus_h2.h"
@@ -19,6 +21,7 @@
 #include "magnus_static.h"
 #include "magnus_route.h"
 #include "magnus_sni.h"
+#include "magnus_tls_pem.h"
 #include "magnus_ws.h"
 
 #include <arpa/inet.h>
@@ -2117,8 +2120,8 @@ magnus_dns_request(size_t index, const char *hostname)
      * last known address and retry next interval. */
     if (!magnus_cell_proto_hostname_valid(hostname)) {
         magnus_dns_resolution_pending[index] = false;
-        fprintf(stderr, "magnus: dns: '%s' is not a resolvable hostname, "
-                        "keeping last known address\n", hostname);
+        magnus_diag("magnus: dns: '%s' is not a resolvable hostname, "
+                    "keeping last known address\n", hostname);
         return;
     }
     {
@@ -2255,8 +2258,8 @@ magnus_dns_apply_result(const magnus_dns_result_t *result, void *data)
         return;
     magnus_dns_resolution_pending[index] = false;
     if (!result->ok) {
-        fprintf(stderr, "magnus: dns: '%s' did not resolve, keeping last "
-                        "known address\n", magnus_dns_endpoint_hostname[index]);
+        magnus_diag("magnus: dns: '%s' did not resolve, keeping last "
+                    "known address\n", magnus_dns_endpoint_hostname[index]);
         return;
     }
     strcpy(magnus_cluster.endpoints[index].address, result->address);
@@ -2429,7 +2432,25 @@ static uint64_t magnus_access_log_seen;
 static char magnus_access_log_buffer[MAGNUS_ACCESS_LOG_BUFFER];
 static size_t magnus_access_log_length;
 static uint64_t magnus_access_log_dropped_bytes;
-static int magnus_access_log_fd = -1;
+/* cycle1231 RT-110's per-kind no-stall machinery moved to
+ * src/magnus_diag.{h,c} in cycle1431 (RT-111), because the worker's own
+ * diagnostics need exactly the same answer to "how much of this will fd
+ * 2 take right now without making me wait?" -- and because a second
+ * copy of the fd-kind adjudication is a second place for its two known
+ * boundary cases (a closed fd 2, a swapped-out fd 2) to be wrong. The
+ * mechanism, the measurements behind each kind's choice and the
+ * no-leak rule are all documented there; this file keeps the batching
+ * and the RT-107 remainder parking on top of it.
+ *
+ * The access-log batch must still empty in a single pass, as the
+ * pre-RT-110 single write() did: that is what the chunk bound in the
+ * shared header is sized for, so pin the pairing rather than letting a
+ * later buffer growth silently turn one flush into two. */
+_Static_assert(MAGNUS_ACCESS_LOG_BUFFER
+                   <= MAGNUS_STDERR_WRITE_CHUNKS * MAGNUS_STDERR_WRITE_MAX,
+               "an access-log batch must still drain in one flush: raise "
+               "MAGNUS_STDERR_WRITE_CHUNKS in src/magnus_diag.h if "
+               "MAGNUS_ACCESS_LOG_BUFFER grows past it");
 /* Honeycomb phase 1 (log cell): when magnusd supervises this process
  * it passes --log-socket <path>, the Unix SOCK_SEQPACKET socket the
  * log cell listens on. Access-log flushes then go to the cell (which
@@ -2695,7 +2716,7 @@ static int magnus_gateway_submit_response(int epoll_fd,
                                           magnus_connection_t *connection,
                                           magnus_gateway_kind_t kind);
 static char *magnus_find_header_end(char *buffer, size_t length);
-static void magnus_arm_header_deadline(magnus_connection_t *connection);
+static void magnus_arm_header_deadline(magnus_connection_t *connection, magnus_steady_t now);
 static int magnus_process_input(int epoll_fd, magnus_connection_t *connection);
 static int magnus_handle_write(int epoll_fd, magnus_connection_t *connection);
 static int magnus_ws_update_interest(int epoll_fd, magnus_connection_t *connection);
@@ -3043,7 +3064,7 @@ magnus_phase_block_test_log(magnus_request_t *request, void *data)
 {
     (void) data;
     if (getenv("MAGNUS_PHASE_LOG_TRACE") != NULL) {
-        fprintf(stderr, "phase-log method=%s path=%s status=%u request_id=%s\n",
+        magnus_diag("phase-log method=%s path=%s status=%u request_id=%s\n",
                 request->method, request->path, request->status,
                 request->request_id);
     }
@@ -3183,6 +3204,39 @@ magnus_now_ms(void)
     return (uint64_t) now.tv_sec * 1000 + (uint64_t) now.tv_nsec / 1000000;
 }
 
+/* How the access-log stderr fallback keeps its no-stall promise, per kind of
+ * thing stderr can be.
+ *
+ * THE CONTRACT (cycle0631, pinned by measurement). A plain blocking write()
+ * to STDERR_FILENO stalls every connection when the log consumer stops
+ * draining -- a full pipe, a hung journal, an operator's `| tee` that went
+ * away. Measured: the service froze after 567 requests with a stopped reader.
+ * Dropping log bytes beats stalling the event loop, so this path must never
+ * wait; a stalled consumer costs dropped records, counted in
+ * magnus_access_log_dropped_bytes, never a frozen loop. That part is not
+ * negotiable and has not changed. What cycle1231 (RT-110) changed is HOW it
+ * is kept, because the old mechanism leaked.
+ *
+ * THE MECHANISM now lives in src/magnus_diag.{h,c} and is shared with
+ * magnus's own diagnostics, which need the same answer to "how much of
+ * this will fd 2 take right now without making me wait?" (cycle1431
+ * RT-111). The leak RT-110 closed, the per-kind choice of mechanism and
+ * every measurement behind it are documented at magnus_stderr_mode()
+ * there; what stays here is the batching and the RT-107 remainder
+ * parking layered on top of it.
+ *
+ * Returns the number of bytes accepted; the caller parks the rest (RT-107).
+ * A dead consumer surfaces as EPIPE -- SIGPIPE is ignored process-wide -- and
+ * is treated exactly like a stall: nothing accepted, the batch parks, later
+ * records are dropped and counted at the append site. The one exception is
+ * fd 2 being closed outright, which is not a stall and never recovers: see
+ * magnus_access_log_flush()'s MAGNUS_STDERR_DEAD branch. */
+static size_t
+magnus_access_log_emit_stderr(const char *data, size_t length)
+{
+    return magnus_stderr_try_write(data, length);
+}
+
 static void
 magnus_access_log_flush(void)
 {
@@ -3211,64 +3265,38 @@ magnus_access_log_flush(void)
         magnus_access_log_length = 0;
         return;
     }
-    /* Best-effort on a dedicated non-blocking dup of stderr: a plain
-     * write() to STDERR_FILENO blocks when the log consumer stalls
-     * (full pipe, hung journal), stalling every connection with it --
-     * measured: service froze after 567 requests with a stopped
-     * reader. Dropping log bytes beats stalling the event loop;
-     * dropped bytes are counted, not silently lost. */
-    if (magnus_access_log_fd < 0) {
-        /* cycle1031 RT-109. dup() shares the *open file description*, so
-         * the O_NONBLOCK below is not private to this fd: it lands on
-         * STDERR_FILENO itself and on every other process holding the
-         * same description -- which, under magnusd, is magnusd and both
-         * sibling cells. Measured: `magnus --config ...` with stderr on a
-         * pipe flipped the spawning process's own write end to
-         * non-blocking after the first flush. Another writer on that pipe
-         * (magnusd's diagnostics, an operator's `2>&1` pipeline) then
-         * takes EAGAIN or a short write it never asked for, and a stdio
-         * writer loses the tail of its line without noticing -- the same
-         * truncated-record class RT-107 removed from this very path,
-         * exported to writers that never opted into it.
-         *
-         * A pipe can be reopened through /proc/self/fd to get an
-         * INDEPENDENT description of the same pipe, which is where
-         * O_NONBLOCK belongs. Restricted to S_ISFIFO on purpose: a
-         * regular file would be reopened at a different offset (or need
-         * O_APPEND, which changes how it interleaves with the original
-         * description's writes), and a socket cannot be reopened this way
-         * at all. Those are exactly the cases where O_NONBLOCK is either
-         * a no-op (regular file) or where the dup is the only option, so
-         * they keep the old path. Any failure falls through to it too --
-         * never worse than before. */
-        struct stat stderr_stat;
-        if (fstat(STDERR_FILENO, &stderr_stat) == 0
-            && S_ISFIFO(stderr_stat.st_mode))
-            magnus_access_log_fd = open("/proc/self/fd/2",
-                                        O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-        if (magnus_access_log_fd < 0) {
-            magnus_access_log_fd = dup(STDERR_FILENO);
-            if (magnus_access_log_fd >= 0) {
-                int fd_flags = fcntl(magnus_access_log_fd, F_GETFD, 0);
-                if (fd_flags >= 0)
-                    fcntl(magnus_access_log_fd, F_SETFD, fd_flags | FD_CLOEXEC);
-                int flags = fcntl(magnus_access_log_fd, F_GETFL, 0);
-                if (flags >= 0)
-                    fcntl(magnus_access_log_fd, F_SETFL, flags | O_NONBLOCK);
-            }
-        }
-    }
-    if (magnus_access_log_fd < 0) {
+    /* Best-effort, no-stall write to stderr. See
+     * magnus_access_log_emit_stderr() for the whole contract; the short
+     * version is that a stalled log consumer costs dropped, counted records
+     * and never a frozen event loop, and that no mechanism used to keep that
+     * promise is allowed to mutate state stderr's open file description
+     * shares with other processes. */
+    size_t sent_bytes = magnus_access_log_emit_stderr(magnus_access_log_buffer,
+                                                      magnus_access_log_length);
+    /* cycle1431 RT-111, closing cycle1231 RT-110's residual risk 5: an
+     * fd 2 that cannot be written AT ALL -- closed, or opened O_RDONLY,
+     * or reporting POLLNVAL -- is not a stalled consumer, it is the
+     * permanent absence of one. The parking rule below treats "the
+     * kernel took nothing" as "try again next sweep", which is right
+     * for a consumer that is merely behind and wrong here: the batch
+     * was held for the life of the process, was never going anywhere,
+     * and was NOT counted in magnus_access_log_dropped_bytes_total, so
+     * the counter under-reported the loss by up to a whole buffer.
+     * (Measured on 2.57.0 with stderr an O_RDONLY regular file: 10
+     * logged requests, 6.6 KB of records parked, counter 0.) Give up
+     * on them explicitly instead -- which is also what the pre-RT-110
+     * dup()-failure path did. Checked after the emit, not before,
+     * because that is where EBADF and POLLNVAL are discovered. */
+    if (sent_bytes == 0 && magnus_stderr_dead()) {
         magnus_access_log_dropped_bytes += magnus_access_log_length;
         magnus_access_log_length = 0;
         return;
     }
-    ssize_t written = write(magnus_access_log_fd, magnus_access_log_buffer,
-                            magnus_access_log_length);
     /* cycle0631 RT-107: a batch is a stream of LF-terminated records, and
-     * this fd is O_NONBLOCK, so a short write is routine -- a pipe with
-     * partial room takes what fits and reports a short count (POSIX only
-     * promises atomicity up to PIPE_BUF, 4096, and this buffer is 8192).
+     * a short write used to be routine on this path -- it wrote the whole
+     * 8 KiB buffer to an O_NONBLOCK fd, and a pipe with partial room takes
+     * what fits and reports a short count (POSIX only promises atomicity up
+     * to PIPE_BUF, 4096, and this buffer is 8192).
      * Dropping the unwritten remainder, which is what this did, cuts the
      * batch at whatever byte offset the pipe happened to stop at -- almost
      * never a record boundary -- and the NEXT flush then starts writing
@@ -3288,9 +3316,13 @@ magnus_access_log_flush(void)
      * it, so the byte stream stays exact and in order and the cut record is
      * completed by the next flush. There is exactly one writer, so no other
      * output can interleave into the gap. The no-stall contract above is
-     * untouched: still one non-blocking write() per sweep, never a retry
-     * loop. Records are still dropped under a stalled consumer -- but at the
-     * append site below, whole and counted, instead of mid-field here.
+     * untouched: still a bounded, poll-admitted, never-waiting set of at most
+     * two write()s per sweep, never a retry loop. Records are still dropped
+     * under a stalled consumer -- but at the append site below, whole and
+     * counted, instead of mid-field here. (Since cycle1231 the PIPE_BUF cap
+     * makes a short write unreachable on a *pipe* specifically, so on that fd
+     * kind the splice below cannot even be set up; the remainder-parking rule
+     * stays for the kinds where it still can.)
      *
      * A hard write error is treated the same way, and deliberately: nothing
      * left the buffer, so there is no reason to discard records that are
@@ -3302,12 +3334,12 @@ magnus_access_log_flush(void)
      * whole. (The parked bytes are not themselves counted as dropped: they
      * have not been given up on, and only the final flush at exit can
      * actually lose them.) */
-    if (written < 0) return;
-    if ((size_t) written < magnus_access_log_length) {
+    if (sent_bytes == 0) return;
+    if (sent_bytes < magnus_access_log_length) {
         memmove(magnus_access_log_buffer,
-                magnus_access_log_buffer + (size_t) written,
-                magnus_access_log_length - (size_t) written);
-        magnus_access_log_length -= (size_t) written;
+                magnus_access_log_buffer + sent_bytes,
+                magnus_access_log_length - sent_bytes);
+        magnus_access_log_length -= sent_bytes;
         return;
     }
     magnus_access_log_length = 0;
@@ -3490,7 +3522,6 @@ magnus_rate_check(magnus_client_ip_t address, magnus_steady_t now)
     magnus_steady_t oldest_seen = 0;
     size_t index;
 
-    if (!magnus_rate_limit_enabled) return true;
     address = magnus_rate_bucket_key(address);
 
     for (index = 0; index < MAGNUS_RATE_TABLE_SIZE; index++) {
@@ -3555,6 +3586,8 @@ magnus_realip_headers_trusted(const magnus_connection_t *connection)
 bool
 magnus_rate_allow_client_steady(magnus_client_ip_t address)
 {
+    /* A disabled limiter needs neither a bucket nor a clock sample. */
+    if (!magnus_rate_limit_enabled) return true;
     if (!magnus_rate_check(address, magnus_steady_seconds())) {
         magnus_rate_limited_total++;
         return false;
@@ -5074,7 +5107,7 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
              * sitting in connection->input after a proxied response finishes
              * must start its own MAGNUS_HEADER_TIMEOUT_SECONDS deadline so
              * trickling bytes cannot bypass the slowloris guard indefinitely. */
-            magnus_arm_header_deadline(connection);
+            magnus_arm_header_deadline(connection, magnus_steady_seconds());
             if (magnus_find_header_end(connection->input,
                                       connection->input_length) != NULL) {
                 return magnus_process_input(epoll_fd, connection);
@@ -6293,7 +6326,15 @@ magnus_open_static(const char *target, struct stat *metadata,
          * escape the configured route root. */
         directory = magnus_config_open_root_dir(root_override);
     } else {
-        directory = dup(magnus_root_fd);
+        /* cycle0631 RT-121 (CLOEXEC audit): F_DUPFD_CLOEXEC, not dup().
+         * dup(2) never copies FD_CLOEXEC -- the duplicate always comes
+         * back with it clear -- so the global document-root directory fd,
+         * which magnus_config_open_root_dir() deliberately opened
+         * O_CLOEXEC, was being re-created un-CLOEXEC'd once per static
+         * request. Every other descriptor on this path (the openat()
+         * below, the route-root opener above) is already O_CLOEXEC; this
+         * was the one hole in it. */
+        directory = fcntl(magnus_root_fd, F_DUPFD_CLOEXEC, 0);
     }
     if (directory < 0) return -1;
     part = strtok_r(path, "/", &state);
@@ -8173,9 +8214,11 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
      * shared magnus_route_decide() decision above. */
     magnus_phase_request_credential(&phase_request,
                                     magnus_http_has_credential(&stream->parsed));
-    magnus_phase_request_context(&phase_request, stream->parsed.host,
-                                 stream->effective_client_address,
-                                 decision.route_index, decision.route_name);
+    if (magnus_phase_engine.needs_context) {
+        magnus_phase_request_context(&phase_request, stream->parsed.host,
+                                     stream->effective_client_address,
+                                     decision.route_index, decision.route_name);
+    }
     if (!magnus_phase_admit(MAGNUS_PHASE_AUTH, &phase_request)) {
         magnus_phase_denial_t denial;
         magnus_phase_denial(&phase_request, &denial);
@@ -12468,6 +12511,19 @@ magnus_format_metrics(char *out, size_t out_capacity)
         "magnus_forwarded_unresolved_total %llu\n"
         "# TYPE magnus_access_log_dropped_bytes_total counter\n"
         "magnus_access_log_dropped_bytes_total %llu\n"
+        /* cycle1431 RT-111: the same accounting one output path
+         * over. magnus's own diagnostics are no-stall now, which means
+         * a stalled stderr costs whole dropped diagnostic messages
+         * instead of a stalled process -- and a drop nobody can see is
+         * the thing that makes that trade a bad one. Flat zero unless
+         * stderr has actually refused output. (magnusd and the cells
+         * have no /metrics; they report their own drops as one catch-up
+         * line each, as soon as the sink takes bytes again. See
+         * src/magnus_diag.h.) */
+        "# TYPE magnus_diag_dropped_total counter\n"
+        "magnus_diag_dropped_total %llu\n"
+        "# TYPE magnus_diag_dropped_bytes_total counter\n"
+        "magnus_diag_dropped_bytes_total %llu\n"
         "# TYPE magnus_dns_cell_failures_total counter\n"
         "magnus_dns_cell_failures_total %llu\n"
         "# TYPE magnus_health_cell_failures_total counter\n"
@@ -12503,6 +12559,8 @@ magnus_format_metrics(char *out, size_t out_capacity)
         (unsigned long long) magnus_rate_limited_total,
         (unsigned long long) magnus_realip_forwarded_unresolved_total(),
         (unsigned long long) magnus_access_log_dropped_bytes,
+        magnus_diag_dropped_total(),
+        magnus_diag_dropped_bytes_total(),
         (unsigned long long) magnus_dns_cell.failures,
         (unsigned long long) magnus_health_cell.failures,
         magnus_cluster.count, healthy,
@@ -15092,9 +15150,11 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      * tests/test-auth-view.sh pin. */
     magnus_phase_request_credential(&request,
                                     magnus_http_has_credential(parsed));
-    magnus_phase_request_context(&request, parsed->host,
-                                 connection->client_address,
-                                 decision.route_index, decision.route_name);
+    if (magnus_phase_engine.needs_context) {
+        magnus_phase_request_context(&request, parsed->host,
+                                     connection->client_address,
+                                     decision.route_index, decision.route_name);
+    }
     if (!magnus_phase_admit(MAGNUS_PHASE_AUTH, &request)) {
         magnus_phase_denial_t denial;
         magnus_phase_denial(&request, &denial);
@@ -16140,10 +16200,10 @@ magnus_continue_body(int epoll_fd, magnus_connection_t *connection)
  * (magnus_handle_write()'s own "idle again" tail). Cleared again in
  * magnus_process_input() the instant a complete header block parses. */
 static void
-magnus_arm_header_deadline(magnus_connection_t *connection)
+magnus_arm_header_deadline(magnus_connection_t *connection, magnus_steady_t now)
 {
     connection->header_phase = true;
-    connection->header_deadline = magnus_steady_seconds() + MAGNUS_HEADER_TIMEOUT_SECONDS;
+    connection->header_deadline = now + MAGNUS_HEADER_TIMEOUT_SECONDS;
 }
 
 /* The two places magnus_process_input() below decides "a new HTTP/1.1
@@ -16246,13 +16306,15 @@ magnus_handle_read(int epoll_fd, magnus_connection_t *connection)
              * proxy/gateway response under a 10s axe; that case is picked
              * up instead by magnus_handle_write()'s own arm once the
              * response ahead of it has gone out. */
+            /* Both timers describe this same successful read. As on
+             * accept, sample once so they agree at a second boundary. */
+            connection->last_active = magnus_steady_seconds();
             if (connection->input_length == 0 && connection->output == NULL
                 && !connection->proxy_active && !connection->fastcgi_active
                 && !connection->scgi_active && !connection->uwsgi_active) {
-                magnus_arm_header_deadline(connection);
+                magnus_arm_header_deadline(connection, connection->last_active);
             }
             connection->input_length += (size_t) received;
-            connection->last_active = magnus_steady_seconds();
             /* h2c prior knowledge (1e-5): checked at most once per
              * connection, before ever attempting HTTP/1.1 parsing on it
              * -- see magnus_h2c_check_preface()'s own comment. Must run
@@ -16742,7 +16804,7 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
          * is deliberately left unarmed: a keep-alive connection sitting
          * idle between requests is what MAGNUS_IDLE_SECONDS is for, and
          * arming here would silently cut that budget to 10s. */
-        magnus_arm_header_deadline(connection);
+        magnus_arm_header_deadline(connection, magnus_steady_seconds());
         if (magnus_find_header_end(connection->input,
                                   connection->input_length) != NULL) {
             return magnus_process_input(epoll_fd, connection);
@@ -16786,21 +16848,21 @@ magnus_gate_peer_allowed(int client)
     socklen_t cred_len = sizeof(cred);
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
         || cred_len != sizeof(cred)) {
-        fprintf(stderr, "magnus: gate: refused a peer whose credentials "
-                        "could not be read (%s)\n", strerror(errno));
+        magnus_diag("magnus: gate: refused a peer whose credentials "
+                    "could not be read (%s)\n", strerror(errno));
         return false;
     }
     if (cred.pid <= 0) {
-        fprintf(stderr, "magnus: gate: refused peer uid=%ld with no live "
-                        "pid (expected uid=%ld pid=%ld)\n",
+        magnus_diag("magnus: gate: refused peer uid=%ld with no live "
+                    "pid (expected uid=%ld pid=%ld)\n",
                 (long) cred.uid, (long) geteuid(),
                 (long) magnus_supervisor_pid);
         return false;
     }
     if (cred.uid != geteuid() || cred.pid != magnus_supervisor_pid) {
-        fprintf(stderr, "magnus: gate: refused peer uid=%ld pid=%ld "
-                        "(expected uid=%ld pid=%ld -- the supervising "
-                        "magnusd)\n",
+        magnus_diag("magnus: gate: refused peer uid=%ld pid=%ld "
+                    "(expected uid=%ld pid=%ld -- the supervising "
+                    "magnusd)\n",
                 (long) cred.uid, (long) cred.pid, (long) geteuid(),
                 (long) magnus_supervisor_pid);
         return false;
@@ -16885,15 +16947,14 @@ magnus_accept_connections(int epoll_fd, int listener, magnus_accept_mode_t mode)
                 int reason = errno;
                 if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_DEL, listener, NULL) < 0
                     && errno != ENOENT) {
-                    perror("magnus: pause listener");
+                    magnus_diag_errno("magnus: pause listener");
                     return -1;
                 }
                 errno = reason;
-                fprintf(stderr,
-                        "magnus: accept() out of file descriptors (%s) -- "
-                        "pausing new connections on fd %d until some free "
-                        "up\n",
-                        strerror(errno), listener);
+                magnus_diag("magnus: accept() out of file descriptors (%s) -- "
+                            "pausing new connections on fd %d until some free "
+                            "up\n",
+                            strerror(errno), listener);
                 return 0;
             }
             return -1;
@@ -17074,10 +17135,9 @@ magnus_resume_paused_listener(int epoll_fd, int listener_fd)
     }
     event = (struct epoll_event) { .events = EPOLLIN };
     if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, listener_fd, &event) == 0) {
-        fprintf(stderr,
-                "magnus: resuming accept() on fd %d (file descriptors "
-                "freed up)\n",
-                listener_fd);
+        magnus_diag("magnus: resuming accept() on fd %d (file descriptors "
+                    "freed up)\n",
+                    listener_fd);
     }
     /* EEXIST: was never paused (already registered) -- the expected,
      * silent common case. Any other error is unexpected but not fatal
@@ -19119,16 +19179,87 @@ magnus_apply_config(const magnus_config_t *config)
         if (new_root_fd < 0) return -1;
     }
     if (config->has_tls) {
+        /* cycle2231 RT-117: cert, chain and key are read into memory by
+         * magnus_tls_pem_*() and parsed out of a memory BIO, never
+         * named to an OpenSSL *_file() loader. cycle2031 RT-116 had a
+         * pre-flight magnus_config_readable_regular_file() here instead,
+         * which closed the "point --tls-cert at a FIFO" exposure but not
+         * the stat/open window after it: OpenSSL re-opened the PATH, so
+         * swapping it for a FIFO between check and open still parked
+         * this function -- and this is the worker's SIGHUP reload path,
+         * where a park is a worker that has stopped serving rather than
+         * merely a failed reload. With the read done once, on an
+         * O_NONBLOCK fd that is fstat()ed before a byte is taken from
+         * it, there is no second open to race. A reload that cannot
+         * read them fails the way every other unusable config does: the
+         * old configuration stays live, nothing below is swapped in. */
+        char tls_reason[128];
+        int tls_result;
+
         new_tls_context = SSL_CTX_new(TLS_server_method());
         if (new_tls_context == NULL
             || SSL_CTX_set_min_proto_version(new_tls_context,
-                                             TLS1_2_VERSION) != 1
-            || SSL_CTX_use_certificate_chain_file(new_tls_context,
-                                                  config->tls_cert) != 1
-            || SSL_CTX_use_PrivateKey_file(new_tls_context, config->tls_key,
-                                           SSL_FILETYPE_PEM) != 1
-            || SSL_CTX_check_private_key(new_tls_context) != 1) {
+                                             TLS1_2_VERSION) != 1) {
             if (new_tls_context != NULL) SSL_CTX_free(new_tls_context);
+            if (new_root_fd >= 0) close(new_root_fd);
+            return -1;
+        }
+        tls_reason[0] = '\0';
+        tls_result = magnus_tls_pem_use_certificate_chain(new_tls_context,
+                                                          config->tls_cert,
+                                                          tls_reason,
+                                                          sizeof(tls_reason));
+        if (tls_result == MAGNUS_TLS_PEM_OK) {
+            tls_reason[0] = '\0';
+            tls_result = magnus_tls_pem_use_private_key(new_tls_context,
+                                                        config->tls_key,
+                                                        tls_reason,
+                                                        sizeof(tls_reason));
+        }
+        if (tls_result == MAGNUS_TLS_PEM_FILE) {
+            magnus_diag("magnus: tls_cert/tls_key must be a readable "
+                        "regular file (%s)\n", tls_reason);
+            SSL_CTX_free(new_tls_context);
+            if (new_root_fd >= 0) close(new_root_fd);
+            return -1;
+        }
+        /* cycle0031 RT-118: an encrypted key is its own grade, because
+         * it is its own operator action -- the file is intact and
+         * loadable, magnus simply has no passphrase to open it with,
+         * and the OpenSSL error queue an unparseable file would leave
+         * says nothing of the sort. Before this, no grade and no
+         * message existed: OpenSSL's default callback read the terminal
+         * and this reload never returned at all. */
+        if (tls_result == MAGNUS_TLS_PEM_ENCRYPTED) {
+            magnus_diag("magnus: tls_cert/tls_key cannot be used: %s -- "
+                        "supply an unencrypted PEM key\n", tls_reason);
+            SSL_CTX_free(new_tls_context);
+            if (new_root_fd >= 0) close(new_root_fd);
+            return -1;
+        }
+        /* cycle0231 RT-119: _PARSE used to fall through to the silent
+         * arm below, so an empty, non-PEM or wrong-object-type
+         * certificate produced no cause at all -- only the caller's
+         * generic "a referenced root/tls resource could not be opened",
+         * which is not what happened. `reason` is the only place the
+         * loader's finding is legible, exactly as on the _FILE and
+         * _ENCRYPTED branches above, and it is what `magnusctl check`
+         * now prints for the same material. */
+        if (tls_result == MAGNUS_TLS_PEM_PARSE) {
+            magnus_diag("magnus: tls_cert/tls_key is unusable (%s)\n",
+                        tls_reason);
+        }
+        if (tls_result != MAGNUS_TLS_PEM_OK) {
+            SSL_CTX_free(new_tls_context);
+            if (new_root_fd >= 0) close(new_root_fd);
+            return -1;
+        }
+        /* Split out of the condition above (cycle0231 RT-119): two
+         * files that each load fine and simply do not belong together
+         * is its own operator action, and it was reported as nothing. */
+        if (SSL_CTX_check_private_key(new_tls_context) != 1) {
+            magnus_diag("magnus: tls_cert and tls_key do not match\n");
+            SSL_CTX_free(new_tls_context);
             if (new_root_fd >= 0) close(new_root_fd);
             return -1;
         }
@@ -19160,12 +19291,15 @@ magnus_apply_config(const magnus_config_t *config)
      * verification -- SSL_VERIFY_PEER unless upstream_tls_verify is
      * explicitly off, and either the configured CA bundle or the system
      * trust store otherwise. */
+    /* cycle0231 RT-119: asked through the shared predicate rather than
+     * an inline scan, because `magnusctl check` has to ask the SAME
+     * question to reach the same verdict on the same config -- a
+     * divergence here would make the pre-deployment check reject a
+     * configuration this function starts on. The Makefile's `test`
+     * target pins that both call sites exist. */
     new_upstream_tls_context = NULL;
-    for (index = 0; index < config->upstream_count; index++) {
-        if (config->upstreams[index].tls) {
-            new_upstream_tls_context = SSL_CTX_new(TLS_client_method());
-            break;
-        }
+    if (magnus_tls_pem_config_has_tls_upstream(config)) {
+        new_upstream_tls_context = SSL_CTX_new(TLS_client_method());
     }
     if (new_upstream_tls_context != NULL) {
         SSL_CTX_set_mode(new_upstream_tls_context, SSL_MODE_RELEASE_BUFFERS
@@ -19183,8 +19317,35 @@ magnus_apply_config(const magnus_config_t *config)
         } else {
             SSL_CTX_set_verify(new_upstream_tls_context, SSL_VERIFY_PEER, NULL);
             if (config->has_upstream_tls_ca_file) {
-                if (SSL_CTX_load_verify_locations(new_upstream_tls_context,
-                        config->upstream_tls_ca_file, NULL) != 1) {
+                /* Same memory-BIO load as tls_cert/tls_key above
+                 * (cycle2231 RT-117). SSL_CTX_load_verify_locations()
+                 * opened the CA bundle by name through the same
+                 * fopen(), and magnus_config_load() validating the path
+                 * at parse time does not help: the reload reads it
+                 * again, so the swap window was the same one. */
+                char ca_reason[128];
+                int ca_result;
+
+                ca_reason[0] = '\0';
+                ca_result = magnus_tls_pem_load_verify_file(
+                    new_upstream_tls_context, config->upstream_tls_ca_file,
+                    ca_reason, sizeof(ca_reason));
+                if (ca_result == MAGNUS_TLS_PEM_FILE) {
+                    magnus_diag("magnus: upstream_tls_ca_file must be a "
+                                "readable regular file (%s)\n", ca_reason);
+                }
+                /* cycle0031 RT-118: _PARSE now also covers the
+                 * anchorless (CRL-only) bundle, which used to load
+                 * "successfully" and then reject every upstream under
+                 * SSL_VERIFY_PEER. `reason` is the only place that
+                 * distinction is legible, so it is printed rather than
+                 * left to the error queue. */
+                if (ca_result == MAGNUS_TLS_PEM_PARSE
+                    || ca_result == MAGNUS_TLS_PEM_ENCRYPTED) {
+                    magnus_diag("magnus: upstream_tls_ca_file is unusable "
+                                "(%s)\n", ca_reason);
+                }
+                if (ca_result != MAGNUS_TLS_PEM_OK) {
                     SSL_CTX_free(new_upstream_tls_context);
                     if (new_tls_context != NULL) SSL_CTX_free(new_tls_context);
                     if (new_root_fd >= 0) close(new_root_fd);
@@ -19543,19 +19704,19 @@ magnus_handle_reload(void)
     char error[192];
 
     if (!magnus_config_mode) {
-        fprintf(stderr, "magnus: reload ignored: not started with "
-                        "--config, nothing to reload from\n");
+        magnus_diag("magnus: reload ignored: not started with "
+                    "--config, nothing to reload from\n");
         return;
     }
     if (magnus_config_load(magnus_config_path, &config, error, sizeof(error))
         != MAGNUS_CONFIG_OK) {
-        fprintf(stderr, "magnus: reload rejected: %s\n", error);
+        magnus_diag("magnus: reload rejected: %s\n", error);
         return;
     }
     if (config.port != magnus_listen_port) {
-        fprintf(stderr, "magnus: reload rejected: changing the listening "
-                        "port requires a restart (running on %u, config "
-                        "has %u)\n", magnus_listen_port, config.port);
+        magnus_diag("magnus: reload rejected: changing the listening "
+                    "port requires a restart (running on %u, config "
+                    "has %u)\n", magnus_listen_port, config.port);
         return;
     }
     /* cycle0831: the listening socket is bound once, in main(), and a
@@ -19564,44 +19725,44 @@ magnus_handle_reload(void)
     if (config.has_listen_address != magnus_listen_bind_set
         || config.listen_v6only != magnus_listen_v6only_active
         || strcmp(config.listen_address, magnus_listen_address_text) != 0) {
-        fprintf(stderr, "magnus: reload rejected: changing listen_address/"
-                        "listen_v6only requires a restart\n");
+        magnus_diag("magnus: reload rejected: changing listen_address/"
+                    "listen_v6only requires a restart\n");
         return;
     }
     if (config.has_admin_socket != magnus_admin_enabled
         || (config.has_admin_socket
             && strcmp(config.admin_socket, magnus_admin_socket_path) != 0)) {
-        fprintf(stderr, "magnus: reload rejected: changing admin_socket "
-                        "requires a restart\n");
+        magnus_diag("magnus: reload rejected: changing admin_socket "
+                    "requires a restart\n");
         return;
     }
     if (config.has_stream_listen != magnus_stream_enabled
         || (config.has_stream_listen
             && config.stream_listen_port != magnus_stream_port)) {
-        fprintf(stderr, "magnus: reload rejected: changing stream_listen "
-                        "requires a restart\n");
+        magnus_diag("magnus: reload rejected: changing stream_listen "
+                    "requires a restart\n");
         return;
     }
     if (config.has_udp_listen != magnus_udp_enabled
         || (config.has_udp_listen
             && config.udp_listen_port != magnus_udp_port)) {
-        fprintf(stderr, "magnus: reload rejected: changing udp_listen "
-                        "requires a restart\n");
+        magnus_diag("magnus: reload rejected: changing udp_listen "
+                    "requires a restart\n");
         return;
     }
     if (config.has_quic_listen != magnus_quic_enabled
         || (config.has_quic_listen
             && config.quic_listen_port != magnus_quic_port)) {
-        fprintf(stderr, "magnus: reload rejected: changing quic_listen "
-                        "requires a restart\n");
+        magnus_diag("magnus: reload rejected: changing quic_listen "
+                    "requires a restart\n");
         return;
     }
     if (magnus_apply_config(&config) != 0) {
-        fprintf(stderr, "magnus: reload rejected: a referenced root/tls "
-                        "resource could not be opened\n");
+        magnus_diag("magnus: reload rejected: a referenced root/tls "
+                    "resource could not be opened\n");
         return;
     }
-    fprintf(stderr, "magnus: reload applied generation=%016llx\n",
+    magnus_diag("magnus: reload applied generation=%016llx\n",
             (unsigned long long) magnus_config_hash(&config));
 }
 
@@ -19633,11 +19794,11 @@ magnus_parse_options(int argc, char **argv)
         char error[192];
         if (magnus_config_load(argv[2], &config, error, sizeof(error))
             != MAGNUS_CONFIG_OK) {
-            fprintf(stderr, "magnus: config: %s\n", error);
+            magnus_diag("magnus: config: %s\n", error);
             exit(2);
         }
         if (strlen(argv[2]) >= sizeof(magnus_config_path)) {
-            fprintf(stderr, "magnus: config: path too long\n");
+            magnus_diag("magnus: config: path too long\n");
             exit(2);
         }
         strcpy(magnus_config_path, argv[2]);
@@ -19653,8 +19814,8 @@ magnus_parse_options(int argc, char **argv)
             if (!magnus_bind_addr_parse(config.listen_address,
                                         config.listen_v6only,
                                         &magnus_listen_bind)) {
-                fprintf(stderr, "magnus: config: listen_address '%s' is not "
-                                "a bindable address\n", config.listen_address);
+                magnus_diag("magnus: config: listen_address '%s' is not "
+                            "a bindable address\n", config.listen_address);
                 exit(2);
             }
             magnus_listen_bind_set = true;
@@ -19663,8 +19824,8 @@ magnus_parse_options(int argc, char **argv)
         magnus_listen_v6only_active = config.listen_v6only;
         gate_hash = magnus_config_hash(&config);
         if (magnus_apply_config(&config) != 0) {
-            fprintf(stderr, "magnus: config: a referenced root/tls "
-                            "resource could not be opened\n");
+            magnus_diag("magnus: config: a referenced root/tls "
+                        "resource could not be opened\n");
             exit(2);
         }
         /* FD/pool-ceiling relaxation (roadmap 5): unlike pool_max_idle_
@@ -19720,7 +19881,7 @@ magnus_parse_options(int argc, char **argv)
                  * path used to parse fine and then fail to bind with no
                  * diagnostic at all (cycle0431 L-3). */
                 if (strlen(argv[index + 1]) >= MAGNUS_SUN_PATH_MAX) {
-                    fprintf(stderr, "magnus: --upgrade-socket: path too long "
+                    magnus_diag("magnus: --upgrade-socket: path too long "
                             "(%zu bytes; the sockaddr_un limit is %zu)\n",
                             strlen(argv[index + 1]),
                             (size_t) MAGNUS_SUN_PATH_MAX);
@@ -19729,7 +19890,7 @@ magnus_parse_options(int argc, char **argv)
                 strcpy(magnus_upgrade_socket_path, argv[index + 1]);
             } else if (strcmp(argv[index], "--inherit-fd") == 0) {
                 if (strlen(argv[index + 1]) >= sizeof(magnus_inherit_fd_path)) {
-                    fprintf(stderr, "magnus: --inherit-fd: path too long\n");
+                    magnus_diag("magnus: --inherit-fd: path too long\n");
                     exit(2);
                 }
                 strcpy(magnus_inherit_fd_path, argv[index + 1]);
@@ -19738,7 +19899,7 @@ magnus_parse_options(int argc, char **argv)
                 gate_fd = 3;
             } else if (strcmp(argv[index], "--gate-socket") == 0) {
                 if (strlen(argv[index + 1]) >= MAGNUS_SUN_PATH_MAX) {
-                    fprintf(stderr, "magnus: --gate-socket: path too long "
+                    magnus_diag("magnus: --gate-socket: path too long "
                             "(%zu bytes; the sockaddr_un limit is %zu)\n",
                             strlen(argv[index + 1]),
                             (size_t) MAGNUS_SUN_PATH_MAX);
@@ -19750,27 +19911,26 @@ magnus_parse_options(int argc, char **argv)
                 if (!magnus_config_parse_uint(argv[index + 1],
                                               STDERR_FILENO + 1,
                                               MAGNUS_MAX_FDS - 1, &value)) {
-                    fprintf(stderr, "magnus: --ready-fd: invalid fd\n");
+                    magnus_diag("magnus: --ready-fd: invalid fd\n");
                     exit(2);
                 }
                 magnus_ready_fd = (int) value;
             } else if (strcmp(argv[index], "--log-socket") == 0) {
                 if (!magnus_cell_client_set_path(&magnus_log_cell,
                                                  argv[index + 1])) {
-                    fprintf(stderr, "magnus: --log-socket: path too long\n");
+                    magnus_diag("magnus: --log-socket: path too long\n");
                     exit(2);
                 }
             } else if (strcmp(argv[index], "--dns-socket") == 0) {
                 if (!magnus_cell_client_set_path(&magnus_dns_cell,
                                                  argv[index + 1])) {
-                    fprintf(stderr, "magnus: --dns-socket: path too long\n");
+                    magnus_diag("magnus: --dns-socket: path too long\n");
                     exit(2);
                 }
             } else if (strcmp(argv[index], "--health-socket") == 0) {
                 if (!magnus_cell_client_set_path(&magnus_health_cell,
                                                  argv[index + 1])) {
-                    fprintf(stderr,
-                            "magnus: --health-socket: path too long\n");
+                    magnus_diag("magnus: --health-socket: path too long\n");
                     exit(2);
                 }
             } else if (strcmp(argv[index], "--reuseport") == 0) {
@@ -19779,33 +19939,33 @@ magnus_parse_options(int argc, char **argv)
                 } else if (strcmp(argv[index + 1], "off") == 0) {
                     magnus_reuseport = false;
                 } else {
-                    fprintf(stderr, "magnus: --reuseport: expected "
-                                    "on/off\n");
+                    magnus_diag("magnus: --reuseport: expected "
+                                "on/off\n");
                     exit(2);
                 }
             } else {
-                fprintf(stderr, "magnus: --config accepts only "
-                                "--upgrade-socket/--inherit-fd/--gate-fd/"
-                                "--gate-socket/--ready-fd/"
-                                "--log-socket/--dns-socket/"
-                                "--health-socket/--reuseport "
-                                "as extra flags, "
-                                "got '%s'\n",
-                                argv[index]);
+                magnus_diag("magnus: --config accepts only "
+                            "--upgrade-socket/--inherit-fd/--gate-fd/"
+                            "--gate-socket/--ready-fd/"
+                            "--log-socket/--dns-socket/"
+                            "--health-socket/--reuseport "
+                            "as extra flags, "
+                            "got '%s'\n",
+                            argv[index]);
                 exit(2);
             }
         }
         if (index != argc) {
-            fprintf(stderr, "magnus: trailing argument after --config: "
-                            "'%s'\n", argv[argc - 1]);
+            magnus_diag("magnus: trailing argument after --config: "
+                        "'%s'\n", argv[argc - 1]);
             exit(2);
         }
         if (gate_fd >= 0 && magnus_gate_socket_path[0] == '\0') {
-            fprintf(stderr, "magnus: --gate-fd requires --gate-socket\n");
+            magnus_diag("magnus: --gate-fd requires --gate-socket\n");
             exit(2);
         }
         if (gate_fd < 0 && magnus_gate_socket_path[0] != '\0') {
-            fprintf(stderr, "magnus: --gate-socket requires --gate-fd\n");
+            magnus_diag("magnus: --gate-socket requires --gate-fd\n");
             exit(2);
         }
         /* cycle2042 RT-92: a gate candidate also needs the
@@ -19820,11 +19980,11 @@ magnus_parse_options(int argc, char **argv)
          * argument rules so the contract fails loudly, before any
          * socket is created or any existing path unlinked. */
         if (gate_fd >= 0 && magnus_upgrade_socket_path[0] == '\0') {
-            fprintf(stderr, "magnus: --gate-fd requires --upgrade-socket\n");
+            magnus_diag("magnus: --gate-fd requires --upgrade-socket\n");
             exit(2);
         }
         if (gate_fd >= 0 && magnus_ready_fd == gate_fd) {
-            fprintf(stderr, "magnus: --ready-fd collides with --gate-fd\n");
+            magnus_diag("magnus: --ready-fd collides with --gate-fd\n");
             exit(2);
         }
         return config.port;
@@ -19872,9 +20032,9 @@ magnus_parse_options(int argc, char **argv)
              * v6only choice is applied after the whole loop. */
             if (!magnus_bind_addr_parse(argv[index + 1], false,
                                         &magnus_listen_bind)) {
-                fprintf(stderr, "magnus: --listen-address: expected an IPv4 "
-                                "or IPv6 literal (optionally bracketed), got "
-                                "'%s'\n", argv[index + 1]);
+                magnus_diag("magnus: --listen-address: expected an IPv4 "
+                            "or IPv6 literal (optionally bracketed), got "
+                            "'%s'\n", argv[index + 1]);
                 exit(2);
             }
             magnus_listen_bind_set = true;
@@ -19884,13 +20044,13 @@ magnus_parse_options(int argc, char **argv)
             } else if (strcmp(argv[index + 1], "off") == 0) {
                 listen_v6only = false;
             } else {
-                fprintf(stderr, "magnus: --listen-v6only: expected on/off\n");
+                magnus_diag("magnus: --listen-v6only: expected on/off\n");
                 exit(2);
             }
         } else if (strcmp(argv[index], "--root") == 0) {
             magnus_root_fd = magnus_config_open_root_dir(argv[index + 1]);
             if (magnus_root_fd < 0) {
-                perror("magnus: root");
+                magnus_diag_errno("magnus: root");
                 exit(2);
             }
         } else if (strcmp(argv[index], "--tls-cert") == 0) {
@@ -20065,7 +20225,7 @@ magnus_parse_options(int argc, char **argv)
             magnus_udp_enabled = true;
         } else if (strcmp(argv[index], "--quic-port") == 0) {
 #ifdef MAGNUS_NO_HTTP3
-            fprintf(stderr, "magnus: --quic-port unsupported in this build (HTTP3=off)\n");
+            magnus_diag("magnus: --quic-port unsupported in this build (HTTP3=off)\n");
             exit(2);
 #else
             unsigned long quic_port;
@@ -20242,7 +20402,7 @@ magnus_parse_options(int argc, char **argv)
             if (!magnus_route_parse(argv[index + 1],
                                     &magnus_routes[magnus_route_count],
                                     route_error, sizeof(route_error))) {
-                fprintf(stderr, "magnus: --route: %s\n", route_error);
+                magnus_diag("magnus: --route: %s\n", route_error);
                 exit(2);
             }
             /* `root=` validation (CLI/config parity with magnus_config.c):
@@ -20253,10 +20413,9 @@ magnus_parse_options(int argc, char **argv)
                 const char *route_root
                     = magnus_routes[magnus_route_count].root;
                 if (!magnus_config_route_root_valid(route_root)) {
-                    fprintf(stderr,
-                            "magnus: --route: 'root' must be an existing "
-                            "non-symlink absolute directory (not '/'): "
-                            "'%s'\n", route_root);
+                    magnus_diag("magnus: --route: 'root' must be an existing "
+                                "non-symlink absolute directory (not '/'): "
+                                "'%s'\n", route_root);
                     exit(2);
                 }
             }
@@ -20271,9 +20430,8 @@ magnus_parse_options(int argc, char **argv)
                 for (existing = 0; existing < magnus_route_count; existing++) {
                     if (magnus_routes[existing].name_set
                         && strcmp(magnus_routes[existing].name, new_name) == 0) {
-                        fprintf(stderr,
-                                "magnus: --route: duplicate 'name': '%s'\n",
-                                new_name);
+                        magnus_diag("magnus: --route: duplicate 'name': '%s'\n",
+                                    new_name);
                         exit(2);
                     }
                 }
@@ -20289,7 +20447,7 @@ magnus_parse_options(int argc, char **argv)
             char *saveptr = NULL;
             char *token;
             if (strlen(argv[index + 1]) >= sizeof(spec)) {
-                fprintf(stderr, "magnus: --trusted-proxies: list too long\n");
+                magnus_diag("magnus: --trusted-proxies: list too long\n");
                 exit(2);
             }
             strcpy(spec, argv[index + 1]);
@@ -20299,9 +20457,9 @@ magnus_parse_options(int argc, char **argv)
                 magnus_cidr_t entry;
                 if (*cidr_text == '\0') continue;
                 if (magnus_trusted_proxy_count == MAGNUS_CONFIG_MAX_TRUSTED_PROXIES) {
-                    fprintf(stderr, "magnus: --trusted-proxies: too many "
-                                    "entries (max %d)\n",
-                                    MAGNUS_CONFIG_MAX_TRUSTED_PROXIES);
+                    magnus_diag("magnus: --trusted-proxies: too many "
+                                "entries (max %d)\n",
+                                MAGNUS_CONFIG_MAX_TRUSTED_PROXIES);
                     exit(2);
                 }
                 /* Same contract as the config-file path in
@@ -20309,8 +20467,8 @@ magnus_parse_options(int argc, char **argv)
                  * struct, invalid spelling rejected rather than
                  * trimmed. */
                 if (!magnus_route_parse_cidr(cidr_text, &entry)) {
-                    fprintf(stderr, "magnus: --trusted-proxies: invalid "
-                                    "CIDR '%s'\n", cidr_text);
+                    magnus_diag("magnus: --trusted-proxies: invalid "
+                                "CIDR '%s'\n", cidr_text);
                     exit(2);
                 }
                 magnus_trusted_proxies[magnus_trusted_proxy_count] = entry;
@@ -20323,20 +20481,20 @@ magnus_parse_options(int argc, char **argv)
     for (size_t r = 0; r < magnus_route_count; r++) {
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_PROXY
             && !magnus_upstream_enabled) {
-            fprintf(stderr, "magnus: --route: a route with action=proxy "
-                            "needs at least one --upstream\n");
+            magnus_diag("magnus: --route: a route with action=proxy "
+                        "needs at least one --upstream\n");
             exit(2);
         }
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_GRPC
             && !magnus_grpc_upstream_enabled) {
-            fprintf(stderr, "magnus: --route: a route with action=grpc "
-                            "needs at least one --grpc-upstream\n");
+            magnus_diag("magnus: --route: a route with action=grpc "
+                        "needs at least one --grpc-upstream\n");
             exit(2);
         }
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_FASTCGI
             && !magnus_fastcgi_upstream_enabled) {
-            fprintf(stderr, "magnus: --route: a route with action=fastcgi "
-                            "needs at least one --fastcgi-upstream\n");
+            magnus_diag("magnus: --route: a route with action=fastcgi "
+                        "needs at least one --fastcgi-upstream\n");
             exit(2);
         }
         /* cycle1906 finding 1-1, third part: an action=fastcgi route
@@ -20366,95 +20524,95 @@ magnus_parse_options(int argc, char **argv)
          * `magnusctl check` agree with the CLI flags (F-7). */
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_FASTCGI
             && !magnus_config_cgi_root_acceptable(magnus_fastcgi_root)) {
-            fprintf(stderr, "magnus: --route: a route with action=fastcgi "
-                            "needs an absolute --fastcgi-root naming at "
-                            "least one segment ('/' itself is "
-                            "refused)\n");
+            magnus_diag("magnus: --route: a route with action=fastcgi "
+                        "needs an absolute --fastcgi-root naming at "
+                        "least one segment ('/' itself is "
+                        "refused)\n");
             exit(2);
         }
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_SCGI
             && !magnus_scgi_upstream_enabled) {
-            fprintf(stderr, "magnus: --route: a route with action=scgi "
-                            "needs at least one --scgi-upstream\n");
+            magnus_diag("magnus: --route: a route with action=scgi "
+                        "needs at least one --scgi-upstream\n");
             exit(2);
         }
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_SCGI
             && !magnus_config_cgi_root_acceptable(magnus_scgi_root)) {
-            fprintf(stderr, "magnus: --route: a route with action=scgi "
-                            "needs an absolute --scgi-root naming at "
-                            "least one segment ('/' itself is "
-                            "refused)\n");
+            magnus_diag("magnus: --route: a route with action=scgi "
+                        "needs an absolute --scgi-root naming at "
+                        "least one segment ('/' itself is "
+                        "refused)\n");
             exit(2);
         }
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_UWSGI
             && !magnus_uwsgi_upstream_enabled) {
-            fprintf(stderr, "magnus: --route: a route with action=uwsgi "
-                            "needs at least one --uwsgi-upstream\n");
+            magnus_diag("magnus: --route: a route with action=uwsgi "
+                        "needs at least one --uwsgi-upstream\n");
             exit(2);
         }
         if (magnus_routes[r].action == MAGNUS_ROUTE_ACTION_UWSGI
             && !magnus_config_cgi_root_acceptable(magnus_uwsgi_root)) {
-            fprintf(stderr, "magnus: --route: a route with action=uwsgi "
-                            "needs an absolute --uwsgi-root naming at "
-                            "least one segment ('/' itself is "
-                            "refused)\n");
+            magnus_diag("magnus: --route: a route with action=uwsgi "
+                        "needs an absolute --uwsgi-root naming at "
+                        "least one segment ('/' itself is "
+                        "refused)\n");
             exit(2);
         }
     }
     if ((magnus_fastcgi_upstream_enabled || magnus_fastcgi_root[0] != '\0')
         && !magnus_config_cgi_root_acceptable(magnus_fastcgi_root)) {
-        fprintf(stderr, "magnus: --fastcgi-upstream needs an absolute "
-                        "--fastcgi-root naming at least one segment "
-                        "('/' itself is refused)\n");
+        magnus_diag("magnus: --fastcgi-upstream needs an absolute "
+                    "--fastcgi-root naming at least one segment "
+                    "('/' itself is refused)\n");
         exit(2);
     }
     if ((magnus_scgi_upstream_enabled || magnus_scgi_root[0] != '\0')
         && !magnus_config_cgi_root_acceptable(magnus_scgi_root)) {
-        fprintf(stderr, "magnus: --scgi-upstream needs an absolute "
-                        "--scgi-root naming at least one segment "
-                        "('/' itself is refused)\n");
+        magnus_diag("magnus: --scgi-upstream needs an absolute "
+                    "--scgi-root naming at least one segment "
+                    "('/' itself is refused)\n");
         exit(2);
     }
     if ((magnus_uwsgi_upstream_enabled || magnus_uwsgi_root[0] != '\0')
         && !magnus_config_cgi_root_acceptable(magnus_uwsgi_root)) {
-        fprintf(stderr, "magnus: --uwsgi-upstream needs an absolute "
-                        "--uwsgi-root naming at least one segment "
-                        "('/' itself is refused)\n");
+        magnus_diag("magnus: --uwsgi-upstream needs an absolute "
+                    "--uwsgi-root naming at least one segment "
+                    "('/' itself is refused)\n");
         exit(2);
     }
     if (magnus_stream_enabled && magnus_stream_cluster.count == 0) {
-        fprintf(stderr, "magnus: --stream-listen needs at least one "
-                        "--stream-upstream\n");
+        magnus_diag("magnus: --stream-listen needs at least one "
+                    "--stream-upstream\n");
         exit(2);
     }
     if (!magnus_stream_enabled && magnus_stream_cluster.count > 0) {
-        fprintf(stderr, "magnus: --stream-upstream needs "
-                        "--stream-listen\n");
+        magnus_diag("magnus: --stream-upstream needs "
+                    "--stream-listen\n");
         exit(2);
     }
     if (magnus_stream_enabled && port != 0 && magnus_stream_port == port) {
-        fprintf(stderr, "magnus: --stream-listen must differ from "
-                        "--port\n");
+        magnus_diag("magnus: --stream-listen must differ from "
+                    "--port\n");
         exit(2);
     }
     if (!magnus_stream_enabled && magnus_sni_cluster_count > 0) {
-        fprintf(stderr, "magnus: --stream-sni-route needs "
-                        "--stream-listen\n");
+        magnus_diag("magnus: --stream-sni-route needs "
+                    "--stream-listen\n");
         exit(2);
     }
     if (magnus_udp_enabled && magnus_udp_cluster.count == 0) {
-        fprintf(stderr, "magnus: --udp-listen needs at least one "
-                        "--udp-upstream\n");
+        magnus_diag("magnus: --udp-listen needs at least one "
+                    "--udp-upstream\n");
         exit(2);
     }
     if (!magnus_udp_enabled && magnus_udp_cluster.count > 0) {
-        fprintf(stderr, "magnus: --udp-upstream needs --udp-listen\n");
+        magnus_diag("magnus: --udp-upstream needs --udp-listen\n");
         exit(2);
     }
     if (magnus_quic_enabled && (certificate == NULL || private_key == NULL)) {
-        fprintf(stderr, "magnus: --quic-port needs --tls-cert/--tls-key "
-                        "(QUIC terminates its own TLS 1.3, using the same "
-                        "certificate the HTTPS listener does)\n");
+        magnus_diag("magnus: --quic-port needs --tls-cert/--tls-key "
+                    "(QUIC terminates its own TLS 1.3, using the same "
+                    "certificate the HTTPS listener does)\n");
         exit(2);
     }
     /* Deliberately no "--udp-listen must differ from --port/--stream-
@@ -20468,15 +20626,68 @@ magnus_parse_options(int argc, char **argv)
         && ((certificate == NULL && private_key == NULL)
             || (certificate != NULL && private_key != NULL))) {
         if (certificate != NULL) {
+            /* cycle2031 RT-116 / cycle2231 RT-117: --tls-cert/--tls-key
+             * reach no OpenSSL *_file() loader at all any more.
+             * Unlike the config file's `tls_cert`, which
+             * magnus_config_load() already requires to be a regular
+             * file, these flags carry no validation of their own, so
+             * `--tls-cert <fifo>` used to park startup inside open(2)
+             * before the listener existed -- a process that neither
+             * serves nor exits. RT-116's pre-flight stat check made
+             * that a clean rc=2, but OpenSSL still re-opened the path
+             * afterwards; magnus_tls_pem_*() reads the bytes once, on
+             * an O_NONBLOCK fd it fstat()s itself, so there is no
+             * window left between the check and the open. */
+            char tls_reason[128];
+            int tls_result;
+
             magnus_tls_context = SSL_CTX_new(TLS_server_method());
             if (magnus_tls_context == NULL
                 || SSL_CTX_set_min_proto_version(magnus_tls_context,
-                                                 TLS1_2_VERSION) != 1
-                || SSL_CTX_use_certificate_chain_file(magnus_tls_context,
-                                                      certificate) != 1
-                || SSL_CTX_use_PrivateKey_file(magnus_tls_context, private_key,
-                                               SSL_FILETYPE_PEM) != 1
-                || SSL_CTX_check_private_key(magnus_tls_context) != 1) {
+                                                 TLS1_2_VERSION) != 1) {
+                ERR_print_errors_fp(stderr);
+                exit(2);
+            }
+            tls_reason[0] = '\0';
+            tls_result = magnus_tls_pem_use_certificate_chain(
+                magnus_tls_context, certificate, tls_reason,
+                sizeof(tls_reason));
+            if (tls_result == MAGNUS_TLS_PEM_OK) {
+                tls_reason[0] = '\0';
+                tls_result = magnus_tls_pem_use_private_key(
+                    magnus_tls_context, private_key, tls_reason,
+                    sizeof(tls_reason));
+            }
+            if (tls_result == MAGNUS_TLS_PEM_FILE) {
+                magnus_diag("magnus: --tls-cert/--tls-key must each name a "
+                            "readable regular file (%s)\n", tls_reason);
+                exit(2);
+            }
+            /* cycle0031 RT-118: see magnus_apply_config()'s own
+             * _ENCRYPTED branch. On this path the baseline did not even
+             * reach the listener -- it printed OpenSSL's "Enter PEM pass
+             * phrase:" on the terminal and parked in read(2). */
+            if (tls_result == MAGNUS_TLS_PEM_ENCRYPTED) {
+                magnus_diag("magnus: --tls-cert/--tls-key cannot be used: "
+                            "%s -- supply an unencrypted PEM key\n",
+                            tls_reason);
+                exit(2);
+            }
+            /* cycle0231 RT-119: the same two causes magnus_apply_config()
+             * now names, on the flag path that has no `check` in front
+             * of it at all. ERR_print_errors_fp() still follows, so
+             * nothing that was printed before stops being printed. */
+            if (tls_result == MAGNUS_TLS_PEM_PARSE) {
+                magnus_diag("magnus: --tls-cert/--tls-key is unusable "
+                            "(%s)\n", tls_reason);
+            }
+            if (tls_result != MAGNUS_TLS_PEM_OK) {
+                ERR_print_errors_fp(stderr);
+                exit(2);
+            }
+            if (SSL_CTX_check_private_key(magnus_tls_context) != 1) {
+                magnus_diag("magnus: --tls-cert and --tls-key do not "
+                            "match\n");
                 ERR_print_errors_fp(stderr);
                 exit(2);
             }
@@ -20489,7 +20700,7 @@ magnus_parse_options(int argc, char **argv)
             magnus_h2_configure_alpn(magnus_tls_context);
             if (strlen(certificate) >= sizeof(magnus_tls_cert_path)
                 || strlen(private_key) >= sizeof(magnus_tls_key_path)) {
-                fprintf(stderr, "magnus: --tls-cert/--tls-key path too long\n");
+                magnus_diag("magnus: --tls-cert/--tls-key path too long\n");
                 exit(2);
             }
             strcpy(magnus_tls_cert_path, certificate);
@@ -20513,8 +20724,8 @@ magnus_parse_options(int argc, char **argv)
                                                  TLS1_2_VERSION) != 1
                 || SSL_CTX_set_default_verify_paths(
                        magnus_upstream_tls_context) != 1) {
-                fprintf(stderr, "magnus: --upstream https://: TLS context "
-                                "setup failed\n");
+                magnus_diag("magnus: --upstream https://: TLS context "
+                            "setup failed\n");
                 exit(2);
             }
             SSL_CTX_set_verify(magnus_upstream_tls_context, SSL_VERIFY_PEER,
@@ -20526,38 +20737,38 @@ magnus_parse_options(int argc, char **argv)
         }
         return port;
     }
-    fprintf(stderr, "usage: %s --port <1-65535> [--root <directory>] "
-                    "[--tls-cert <pem> --tls-key <pem>] "
-                    "[--upstream <ipv4:port[:weight]> ...] "
-                    "[--lb-policy round_robin|least_conn|ip_hash] "
-                    "[--rate-limit <rps[:burst]>] "
-                    "[--admin-socket <path>] "
-                    "[--access-log on|off] [--access-log-sample <n>] "
-                    "[--health-check-path </path>] "
-                    "[--health-check-expected-status <100-599>] "
-                    "[--health-check-interval <seconds>] "
-                    "[--health-check-timeout <seconds>] "
-                    "[--health-check-failure-threshold <n>] "
-                    "[--health-check-cooldown <seconds>] "
-                    "[--stream-listen <1-65535> --stream-upstream "
-                    "<ipv4:port[:weight]> ...] "
-                    "[--stream-lb-policy round_robin|least_conn|ip_hash] "
-                    "[--stream-proxy-protocol off|v1|v2] "
-                    "[--stream-sni-route "
-                    "'<pattern> <ipv4:port[:weight]>' ...] "
-                    "[--udp-listen <1-65535> --udp-upstream "
-                    "<ipv4:port[:weight]> ...] "
-                    "[--udp-lb-policy round_robin|least_conn|ip_hash] "
-                    "[--udp-session-idle <seconds>] "
-                    "[--udp-max-sessions <n>] "
+    magnus_diag("usage: %s --port <1-65535> [--root <directory>] "
+                "[--tls-cert <pem> --tls-key <pem>] "
+                "[--upstream <ipv4:port[:weight]> ...] "
+                "[--lb-policy round_robin|least_conn|ip_hash] "
+                "[--rate-limit <rps[:burst]>] "
+                "[--admin-socket <path>] "
+                "[--access-log on|off] [--access-log-sample <n>] "
+                "[--health-check-path </path>] "
+                "[--health-check-expected-status <100-599>] "
+                "[--health-check-interval <seconds>] "
+                "[--health-check-timeout <seconds>] "
+                "[--health-check-failure-threshold <n>] "
+                "[--health-check-cooldown <seconds>] "
+                "[--stream-listen <1-65535> --stream-upstream "
+                "<ipv4:port[:weight]> ...] "
+                "[--stream-lb-policy round_robin|least_conn|ip_hash] "
+                "[--stream-proxy-protocol off|v1|v2] "
+                "[--stream-sni-route "
+                "'<pattern> <ipv4:port[:weight]>' ...] "
+                "[--udp-listen <1-65535> --udp-upstream "
+                "<ipv4:port[:weight]> ...] "
+                "[--udp-lb-policy round_robin|least_conn|ip_hash] "
+                "[--udp-session-idle <seconds>] "
+                "[--udp-max-sessions <n>] "
 #ifndef MAGNUS_NO_HTTP3
-                    "[--quic-port <1-65535>] "
+                "[--quic-port <1-65535>] "
 #endif
-                    "[--route <spec> ...] "
-                    "[--reuseport on|off] "
-                    "[--listen-address <ipv4|ipv6|[ipv6]>] "
-                    "[--listen-v6only on|off] "
-                    "| %s --config <path> | %s --version\n",
+                "[--route <spec> ...] "
+                "[--reuseport on|off] "
+                "[--listen-address <ipv4|ipv6|[ipv6]>] "
+                "[--listen-v6only on|off] "
+                "| %s --config <path> | %s --version\n",
             argv[0], argv[0], argv[0]);
     exit(2);
 }
@@ -20585,6 +20796,52 @@ magnus_ensure_standard_fds(void)
             if (opened >= 0 && opened != fd) close(opened);
         }
     }
+}
+
+/* cycle0631 RT-121: close every descriptor this process was handed that
+ * it was not handed on purpose, before anything else runs -- see
+ * src/magnus_fdguard.h for the measurement and the full rationale (in
+ * short: a lock, log file or socket the starting shell/deploy script
+ * held stays held for the whole life of the gateway, and is inherited
+ * again by everything the tree exec()s below itself).
+ *
+ * The keep set has to be derived from argv HERE rather than from the
+ * already-parsed globals, because magnus_parse_options() runs far later:
+ * it loads and validates a config file and kicks off the first hostname
+ * resolution, so by the time `magnus_ready_fd` holds a number the pipe
+ * it names would already have been closed. This is the same shape as the
+ * --dns-socket pre-scan in main() and is deliberately as dumb: a bare
+ * scan for the two flags that name a descriptor by number. Over-matching
+ * (a path argument that happens to read "--ready-fd") keeps one extra
+ * descriptor open, which is the pre-RT-121 behaviour for it; under-
+ * matching would close a descriptor the supervisor needs, so the scan
+ * errs on the side of keeping. The real parse below still rejects every
+ * malformed value exactly as before -- this pass validates nothing and
+ * decides nothing except "do not close that number".
+ *
+ * --gate-fd is magnusd's supervision gate socket, dup2()ed onto fd 3
+ * with FD_CLOEXEC cleared (magnusd_spawn_child_from()); --ready-fd is an
+ * external supervisor's pipe write end. --inherit-fd is NOT here on
+ * purpose: it names a Unix socket PATH this process connects to itself,
+ * so its listener fd is created after this sweep, not inherited. */
+static void
+magnus_close_inherited_fds(int argc, char **argv)
+{
+    int keep[MAGNUS_FDGUARD_MAX_KEEP];
+    size_t keep_count = 0;
+    for (int index = 1; index + 1 < argc; index++) {
+        const char *flag = argv[index];
+        char *end;
+        long value;
+        if (strcmp(flag, "--gate-fd") != 0 && strcmp(flag, "--ready-fd") != 0)
+            continue;
+        value = strtol(argv[index + 1], &end, 10);
+        if (*argv[index + 1] == '\0' || *end != '\0') continue;
+        if (value <= STDERR_FILENO || value > INT_MAX) continue;
+        if (keep_count < MAGNUS_FDGUARD_MAX_KEEP)
+            keep[keep_count++] = (int) value;
+    }
+    magnus_fdguard_close_inherited(keep, keep_count);
 }
 
 struct dispatch_context {
@@ -20616,6 +20873,13 @@ main(int argc, char **argv)
     unsigned port;
     int listener;
     magnus_ensure_standard_fds();
+    /* ...and immediately after the stdio trio is sound, drop every other
+     * descriptor that was inherited rather than created here (cycle0631
+     * RT-121). Ordered after magnus_ensure_standard_fds() so its own
+     * /dev/null placeholder -- briefly above fd 2 when fd 0 was already
+     * open -- is long closed, and before everything else in main() so no
+     * descriptor this process creates for itself is ever in scope. */
+    magnus_close_inherited_fds(argc, argv);
     /* cycle0831 L-1: snapshot the supervisor pid before anything else
      * -- nothing above this line forks, and the gate listener is not
      * bound until far below, so this is the one point where getppid()
@@ -20646,8 +20910,8 @@ main(int argc, char **argv)
         ? -1 : magnus_dns_start();
     if (!magnus_cell_client_enabled(&magnus_dns_cell)
         && magnus_dns_eventfd < 0) {
-        fprintf(stderr, "magnus: dns: resolver unavailable (%s); hostname "
-                        "upstreams will not resolve\n", strerror(errno));
+        magnus_diag("magnus: dns: resolver unavailable (%s); hostname "
+                    "upstreams will not resolve\n", strerror(errno));
     }
     /* Must happen before magnus_parse_options(): --config mode calls
      * magnus_apply_config() from inside option parsing, which closes any
@@ -20684,7 +20948,7 @@ main(int argc, char **argv)
     magnus_phase_init(&magnus_phase_engine);
     if (magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_INGRESS, 100,
                               "request-trace", magnus_trace_handler, NULL) != 0) {
-        fprintf(stderr, "magnus: phase registration failed\n");
+        magnus_diag("magnus: phase registration failed\n");
         return 1;
     }
 #ifdef MAGNUS_PHASE_BLOCK_TEST
@@ -20715,7 +20979,7 @@ main(int argc, char **argv)
                                  "block-test-log",
                                  magnus_phase_block_test_log,
                                  NULL) != 0) {
-        fprintf(stderr, "magnus: phase registration failed\n");
+        magnus_diag("magnus: phase registration failed\n");
         return 1;
     }
 #endif
@@ -20738,7 +21002,7 @@ main(int argc, char **argv)
         if (!magnus_phase_profile_check(MAGNUS_AUTH_PROFILE,
                                         &magnus_phase_engine, profile_error,
                                         sizeof(profile_error))) {
-            fprintf(stderr, "magnus: %s\n", profile_error);
+            magnus_diag("magnus: %s\n", profile_error);
             /* Exit 2 (permanent startup/profile refusal) so magnusd and its
              * --workers launcher treat this as a fatal non-retryable startup
              * failure instead of looping in a crash-restart backoff storm. */
@@ -20747,8 +21011,8 @@ main(int argc, char **argv)
         /* Only a non-default profile says anything on success: a plain
          * build's startup output must stay exactly what it was. */
         if (MAGNUS_AUTH_PROFILE != MAGNUS_AUTH_PROFILE_OFF) {
-            fprintf(stderr, "magnus: auth profile '%s' satisfied (%zu "
-                            "MAGNUS_PHASE_AUTH hook(s))\n",
+            magnus_diag("magnus: auth profile '%s' satisfied (%zu "
+                        "MAGNUS_PHASE_AUTH hook(s))\n",
                     magnus_phase_profile_name(MAGNUS_AUTH_PROFILE),
                     magnus_phase_hook_count(&magnus_phase_engine,
                                             MAGNUS_PHASE_AUTH));
@@ -20767,9 +21031,9 @@ main(int argc, char **argv)
         if (magnus_admin_enabled || magnus_stream_enabled ||
             magnus_udp_enabled || magnus_quic_enabled
             || magnus_gate_socket_path[0] == '\0') {
-            fprintf(stderr, "magnus: --gate-fd needs --gate-socket and a "
-                            "config without admin_socket/stream_listen/"
-                            "udp_listen/quic_listen\n");
+            magnus_diag("magnus: --gate-fd needs --gate-socket and a "
+                        "config without admin_socket/stream_listen/"
+                        "udp_listen/quic_listen\n");
             return 1;
         }
         listener = magnus_create_admin_listener(magnus_gate_socket_path);
@@ -20778,15 +21042,15 @@ main(int argc, char **argv)
              * admin listener below it: a gate that cannot bind is
              * exactly the case magnusd reports as "candidate startup
              * failed", so the child must say why (cycle0431 L-3). */
-            perror("magnus: gate-socket");
+            magnus_diag_errno("magnus: gate-socket");
             return 1;
         }
     } else if (magnus_inherit_fd_path[0] != '\0') {
         listener = magnus_upgrade_receive_listener(magnus_inherit_fd_path);
         if (listener < 0) {
-            fprintf(stderr, "magnus: --inherit-fd: could not receive "
-                            "listener from '%s'; binding a fresh one "
-                            "instead\n", magnus_inherit_fd_path);
+            magnus_diag("magnus: --inherit-fd: could not receive "
+                        "listener from '%s'; binding a fresh one "
+                        "instead\n", magnus_inherit_fd_path);
         }
     }
     if (listener < 0)
@@ -20830,19 +21094,19 @@ main(int argc, char **argv)
     }
 
     if (listener < 0) {
-        perror("magnus: listener");
+        magnus_diag_errno("magnus: listener");
         return 1;
     }
     epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd < 0) {
-        perror("magnus: epoll_create1");
+        magnus_diag_errno("magnus: epoll_create1");
         close(listener);
         return 1;
     }
     magnus_global_epoll_fd = epoll_fd;
     listener_event = (struct epoll_event) { .events = EPOLLIN };
     if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, listener, &listener_event) < 0) {
-        perror("magnus: epoll_ctl");
+        magnus_diag_errno("magnus: epoll_ctl");
         close(epoll_fd);
         close(listener);
         return 1;
@@ -20851,7 +21115,7 @@ main(int argc, char **argv)
         struct epoll_event dns_event = { .events = EPOLLIN };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_dns_cell.fd,
                       &dns_event) < 0) {
-            perror("magnus: dns cell: epoll_ctl");
+            magnus_diag_errno("magnus: dns cell: epoll_ctl");
             magnus_dns_cell_close(-1);
         }
     }
@@ -20859,7 +21123,7 @@ main(int argc, char **argv)
         struct epoll_event dns_event = { .events = EPOLLIN };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_dns_eventfd,
                       &dns_event) < 0) {
-            perror("magnus: dns: epoll_ctl");
+            magnus_diag_errno("magnus: dns: epoll_ctl");
     magnus_dns_stop();
             magnus_dns_eventfd = -1;
         }
@@ -20869,7 +21133,7 @@ main(int argc, char **argv)
         magnus_admin_listener =
             magnus_create_admin_listener(magnus_admin_socket_path);
         if (magnus_admin_listener < 0) {
-            perror("magnus: admin-socket");
+            magnus_diag_errno("magnus: admin-socket");
             close(epoll_fd);
             close(listener);
             return 1;
@@ -20877,7 +21141,7 @@ main(int argc, char **argv)
         admin_event = (struct epoll_event) { .events = EPOLLIN };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_admin_listener,
                       &admin_event) < 0) {
-            perror("magnus: admin-socket epoll_ctl");
+            magnus_diag_errno("magnus: admin-socket epoll_ctl");
             close(magnus_admin_listener);
             close(epoll_fd);
             close(listener);
@@ -20909,14 +21173,14 @@ main(int argc, char **argv)
             }
         }
         if (magnus_upgrade_listener < 0)
-            perror("magnus: upgrade-socket (non-fatal)");
+            magnus_diag_errno("magnus: upgrade-socket (non-fatal)");
     }
     if (magnus_stream_enabled) {
         struct epoll_event stream_event;
         magnus_stream_listener = magnus_create_listener(magnus_stream_port,
                                                        NULL);
         if (magnus_stream_listener < 0) {
-            perror("magnus: stream-listen");
+            magnus_diag_errno("magnus: stream-listen");
             if (magnus_admin_listener >= 0) close(magnus_admin_listener);
             if (magnus_upgrade_listener >= 0) close(magnus_upgrade_listener);
             close(epoll_fd);
@@ -20926,7 +21190,7 @@ main(int argc, char **argv)
         stream_event = (struct epoll_event) { .events = EPOLLIN };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_stream_listener,
                       &stream_event) < 0) {
-            perror("magnus: stream-listen epoll_ctl");
+            magnus_diag_errno("magnus: stream-listen epoll_ctl");
             close(magnus_stream_listener);
             if (magnus_admin_listener >= 0) close(magnus_admin_listener);
             if (magnus_upgrade_listener >= 0) close(magnus_upgrade_listener);
@@ -20939,7 +21203,7 @@ main(int argc, char **argv)
         struct epoll_event udp_event;
         magnus_udp_listener = magnus_create_udp_listener(magnus_udp_port);
         if (magnus_udp_listener < 0) {
-            perror("magnus: udp-listen");
+            magnus_diag_errno("magnus: udp-listen");
             if (magnus_stream_listener >= 0) close(magnus_stream_listener);
             if (magnus_admin_listener >= 0) close(magnus_admin_listener);
             if (magnus_upgrade_listener >= 0) close(magnus_upgrade_listener);
@@ -20950,7 +21214,7 @@ main(int argc, char **argv)
         udp_event = (struct epoll_event) { .events = EPOLLIN };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_udp_listener,
                       &udp_event) < 0) {
-            perror("magnus: udp-listen epoll_ctl");
+            magnus_diag_errno("magnus: udp-listen epoll_ctl");
             close(magnus_udp_listener);
             if (magnus_stream_listener >= 0) close(magnus_stream_listener);
             if (magnus_admin_listener >= 0) close(magnus_admin_listener);
@@ -20973,7 +21237,7 @@ main(int argc, char **argv)
         }
         magnus_quic_listener = magnus_quic_create_listener(magnus_quic_port);
         if (magnus_quic_listener < 0) {
-            perror("magnus: quic-port");
+            magnus_diag_errno("magnus: quic-port");
             if (magnus_udp_listener >= 0) close(magnus_udp_listener);
             if (magnus_stream_listener >= 0) close(magnus_stream_listener);
             if (magnus_admin_listener >= 0) close(magnus_admin_listener);
@@ -20985,7 +21249,7 @@ main(int argc, char **argv)
         quic_event = (struct epoll_event) { .events = EPOLLIN };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, magnus_quic_listener,
                       &quic_event) < 0) {
-            perror("magnus: quic-port epoll_ctl");
+            magnus_diag_errno("magnus: quic-port epoll_ctl");
             close(magnus_quic_listener);
             if (magnus_udp_listener >= 0) close(magnus_udp_listener);
             if (magnus_stream_listener >= 0) close(magnus_stream_listener);
@@ -21009,6 +21273,28 @@ main(int argc, char **argv)
      * and read "0.0.0.0" here had no way to tell a working IPv6 bind
      * from a silently-ignored key. IPv6 prints bracketed, so the whole
      * string is pasteable as a URL authority. */
+    /* cycle1431 RT-111: from here on this process owes the outside
+     * world progress -- every listener is bound and registered with
+     * epoll by this point, so a client can already be waiting in the
+     * backlog -- and its own diagnostics switch from "block until
+     * delivered" to the access log's no-stall contract: written whole,
+     * or dropped whole and counted (src/magnus_diag.h). Everything
+     * above this line -- argument errors, configuration rejections,
+     * usage -- still blocks until delivered, which is the right trade
+     * there: nothing is bound yet, and the reason a process refused to
+     * start must not be the thing that is dropped.
+     *
+     * Deliberately never switched back. The banner just below is the
+     * first message under the new contract and the shutdown tail's
+     * "magnus: stopped" is the last, and that last one is precisely the
+     * diagnostic that must not be able to hold the process open:
+     * measured on 2.57.0 with a full pty as stderr, SIGTERM did not
+     * terminate this worker at all until the consumer drained (stuck in
+     * a tty write, wchan wait_woken, exiting 0.05s after the drain),
+     * SIGHUP froze the whole reactor on the reload verdict, and the
+     * drain timeout never fired. tests/test-pentest.sh RT-111 pins all
+     * three. */
+    magnus_diag_set_bounded(true);
     {
         char bound[INET6_ADDRSTRLEN + 2] = "0.0.0.0";
         if (magnus_listen_bind_set)
@@ -21020,7 +21306,7 @@ main(int argc, char **argv)
          * that does not exist. */
         bool wildcard = magnus_listen_bind_set && magnus_listen_bind.is_ipv6
             && IN6_IS_ADDR_UNSPECIFIED(&magnus_listen_bind.v6);
-        fprintf(stderr, "magnus: native engine listening on %s:%u%s\n",
+        magnus_diag("magnus: native engine listening on %s:%u%s\n",
                 bound, port,
                 wildcard ? (magnus_listen_bind.v6only
                                 ? " (IPv6 only)" : " (dual-stack)")
@@ -21060,7 +21346,7 @@ main(int argc, char **argv)
          * to end the generation with a bare status 1 and not a single
          * byte on stderr, so a candidate that never sent its hello was
          * indistinguishable from one that crashed -- the same gap the
-         * gate-socket perror() above closed (cycle0431 L-3). The
+         * gate-socket magnus_diag_errno() above closed (cycle0431 L-3). The
          * argument check in magnus_parse_options() now rejects a
          * missing --upgrade-socket outright, so reaching the first
          * branch here means the upgrade listener failed to bind, which
@@ -21068,20 +21354,20 @@ main(int argc, char **argv)
          * candidate: it would commit into a generation no later
          * UPGRADE could hand a listener off from. */
         if (magnus_upgrade_listener < 0) {
-            fprintf(stderr, "magnus: gate candidate has no upgrade listener "
-                            "('%s'); refusing to signal readiness\n",
-                            magnus_upgrade_socket_path);
+            magnus_diag("magnus: gate candidate has no upgrade listener "
+                        "('%s'); refusing to signal readiness\n",
+                        magnus_upgrade_socket_path);
             magnus_exit_status = 1;
             magnus_running = 0;
         } else if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, gate_fd, &ev)) {
-            perror("magnus: gate-fd magnus_ep_ctl");
+            magnus_diag_errno("magnus: gate-fd magnus_ep_ctl");
             magnus_exit_status = 1;
             magnus_running = 0;
         } else {
             uint64_t hello = gate_hash;
             if (send(gate_fd, &hello, sizeof(hello), MSG_NOSIGNAL)
                 != sizeof(hello)) {
-                perror("magnus: gate hello");
+                magnus_diag_errno("magnus: gate hello");
                 magnus_exit_status = 1;
                 magnus_running = 0;
             }
@@ -21126,10 +21412,9 @@ main(int argc, char **argv)
                 if (magnus_drain_timeout_seconds > 0
                     && (magnus_now_ms() - magnus_drain_started_ms)
                         >= (uint64_t) magnus_drain_timeout_seconds * 1000ULL) {
-                    fprintf(stderr,
-                            "magnus: drain timeout (%us) reached with %zu "
-                            "active sessions\n",
-                            magnus_drain_timeout_seconds, active_work);
+                    magnus_diag("magnus: drain timeout (%us) reached with %zu "
+                                "active sessions\n",
+                                magnus_drain_timeout_seconds, active_work);
                     magnus_running = 0;
                     break;
                 }
@@ -21161,7 +21446,7 @@ main(int argc, char **argv)
             if (errno == EINTR) {
                 continue;
             }
-            perror("magnus: epoll_wait");
+            magnus_diag_errno("magnus: epoll_wait");
             break;
         }
         if (ready > 0 && magnus_turn_compress_available()) magnus_event_cursor++;
@@ -21503,10 +21788,10 @@ main(int argc, char **argv)
                                && (magnus_now_ms() - magnus_drain_started_ms)
                                    >= (uint64_t) magnus_drain_timeout_seconds
                                        * 1000ULL) {
-                        fprintf(stderr,
-                                "magnus: drain timeout (%us) reached with %zu "
-                                "active sessions\n",
-                                magnus_drain_timeout_seconds, active_work);
+                        magnus_diag(
+                            "magnus: drain timeout (%us) reached with %zu "
+                            "active sessions\n",
+                            magnus_drain_timeout_seconds, active_work);
                         magnus_running = 0;
                     }
                 }
@@ -21527,6 +21812,12 @@ main(int argc, char **argv)
                 magnus_health_tick(epoll_fd, steady_now);
             }
             magnus_access_log_flush();
+            /* cycle1431 RT-111: finish any diagnostic line a stalled
+             * stderr cut in half, so the park slot is free again and
+             * later diagnostics are not dropped behind it. Nothing
+             * waits; a sink that is still stalled simply leaves it
+             * parked for the next sweep. */
+            magnus_diag_pump();
             /* Roadmap 6a-4: retry re-arming any listener magnus_accept_
              * connections() paused after an EMFILE/ENFILE accept()
              * failure -- see that function's own comment. */
@@ -21616,7 +21907,8 @@ main(int argc, char **argv)
     if (magnus_upstream_tls_context != NULL)
         SSL_CTX_free(magnus_upstream_tls_context);
     magnus_access_log_flush();
-    fprintf(stderr, "magnus: stopped\n");
+    magnus_diag_pump();
+    magnus_diag("magnus: stopped\n");
     /* The pre-existing magnus_ep_exhausted() rule is unchanged: an
      * epoll registration-table exhaustion still exits non-zero on its
      * own. magnus_exit_status only adds the gate commit/registration

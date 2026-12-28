@@ -1,16 +1,59 @@
 /* magnusctl -- thin CLI for magnusd.
  *
  * `check` validates a config file standalone (magnus_config.c, no running
- * magnusd needed -- the "nginx -t" pattern). `reload`, `status`, `drain`
+ * magnusd needed -- the "nginx -t" pattern), and since cycle0231 RT-119
+ * also LOADS the TLS material that config names, through the very
+ * loaders the worker uses (src/magnus_tls_pem.h). Before that, `check`
+ * judged a certificate, a key and a CA bundle by stat() alone, so
+ * fifteen measured configurations -- an encrypted key, a CRL-only CA
+ * bundle, material over its size ceiling, a key that belongs to a
+ * different certificate, and every "not PEM at all" spelling -- passed
+ * here with rc=0 and then stopped the worker with rc=2. That is
+ * fail-closed, but it tells the operator at the wrong time, from the
+ * wrong command. It is also why this binary links -lssl -lcrypto:
+ * magnus and magnusd already do, in the same package, so the material
+ * check reuses their loaders instead of reimplementing a second
+ * opinion. src/magnus_config.c itself still links no crypto -- the
+ * material pass runs after it returns, over the parsed struct.
+ *
+ * cycle0431 RT-120 added the one thing that pass still said nothing
+ * about: the certificate's VALIDITY DATES. On the 2.64.0 baseline a
+ * certificate two days past notAfter, and one five days short of
+ * notBefore, each passed here with rc=0 and the unqualified OK line,
+ * started a worker, and served HTTPS 200 -- while the peer verifying
+ * that same handshake got 10 (certificate has expired) and 9 (not yet
+ * valid). `check` now WARNS on stderr, per certificate in the
+ * presented chain, with the absolute notBefore/notAfter and the
+ * distance from now. It is a warning and not a refusal, in both
+ * judges: an expired certificate is a degraded state the operator can
+ * fix with traffic still flowing, and failing closed on it would turn
+ * that into an outage at the worst possible moment. See
+ * src/magnus_tls_pem.h and docs/ARCHITECTURE.md (cycle0431 RT-120).
+ *
+ * Deliberately NOT extended to `reload` (either half: the staged
+ * config magnusctl_reload() validates here, or magnusd's own
+ * replace_worker()). A staged reload's authority is the candidate
+ * worker plus the rollback that follows it failing, and that recovery
+ * path is exercised by exactly such a config -- tests/
+ * test-control-plane.sh F-11/L-6 drives it with a deliberately
+ * mismatched tls_cert/tls_key pair and measures cell supervision
+ * during the old-worker re-check window. Pre-judging it in the client
+ * would delete the only coverage that path has. The operator's
+ * sequence is `check` then `reload`, and `check` is now the step that
+ * answers the question. See docs/ARCHITECTURE.md (cycle0231 RT-119).
+ *
+ * `reload`, `status`, `drain`
  * (roadmap 5d-1, Runtime API expansion), `upgrade` (roadmap 5e-1,
  * zero-downtime binary upgrade), and `shutdown` are one-line commands
  * sent over magnusd's Unix domain control socket; see src/magnusd.c and
  * src/magnusd_protocol.h. */
 
 #include "magnus_config.h"
+#include "magnus_tls_pem.h"
 #include "magnusd_protocol.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -115,20 +158,190 @@ magnusctl_command(const char *socket_path, const char *command,
     return true;
 }
 
+/* What the material pass actually opened, named in the OK line so a
+ * green run says which files it proved rather than only that it was
+ * green. "none" is an honest answer for a config with no TLS in it. */
+static const char *
+magnusctl_tls_material(const magnus_config_t *config)
+{
+    bool ca = magnus_tls_pem_config_loads_ca_bundle(config);
+    if (config->has_tls) return ca ? "cert+key+ca_bundle" : "cert+key";
+    return ca ? "ca_bundle" : "none";
+}
+
+/* "12d 3h 20m", or seconds as well once the magnitude is small enough
+ * for them to be the useful unit. The absolute notBefore/notAfter is
+ * always printed next to this, so the job here is only to spare the
+ * operator the arithmetic. */
+static void
+magnusctl_render_duration(long long seconds, char *out, size_t capacity)
+{
+    long long days;
+    long long hours;
+    long long minutes;
+
+    if (seconds < 0) seconds = 0;
+    days = seconds / 86400;
+    hours = (seconds % 86400) / 3600;
+    minutes = (seconds % 3600) / 60;
+    if (days > 0)
+        snprintf(out, capacity, "%lldd %lldh %lldm", days, hours, minutes);
+    else if (hours > 0)
+        snprintf(out, capacity, "%lldh %lldm", hours, minutes);
+    else
+        snprintf(out, capacity, "%lldm %llds", minutes, seconds % 60);
+}
+
+/* The operator-facing half of cycle0431 RT-120.
+ *
+ * Written to STDERR, not stdout, and that is deliberate in both
+ * directions: a warning that disappears under `magnusctl check conf >
+ * /dev/null` is worthless, and a script that reads the OK line off
+ * stdout must not have advisory text spliced into the stream it
+ * parses. systemd's ExecStartPre= captures both into the journal
+ * either way.
+ *
+ * Returns true if anything in the report is a certificate that is
+ * being served while NO verifying client will accept it (expired or
+ * not yet valid, as opposed to merely close to notAfter). The caller
+ * turns that into one further sentence IF the material otherwise
+ * passed, because the one thing an operator must not conclude from
+ * "rc=0 plus a warning" is that the gateway is going to stop. It is
+ * not: magnus serves it, by design (see src/magnus_tls_pem.h). That
+ * sentence is the caller's and not this function's precisely because
+ * it would be FALSE next to a refusal -- a config whose key does not
+ * match is not going to start a worker whatever its dates say. */
+static bool
+magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report)
+{
+    bool rejected_now = false;
+    size_t index;
+
+    if (report == NULL) return false;
+    for (index = 0; index < report->stored; index++) {
+        const magnus_tls_pem_validity_t *cert = &report->certs[index];
+        char position[64];
+        char duration[64];
+
+        if (cert->depth == 0)
+            snprintf(position, sizeof(position), "leaf certificate");
+        else
+            snprintf(position, sizeof(position),
+                     "intermediate certificate %zu", cert->depth);
+        magnusctl_render_duration(cert->seconds, duration, sizeof(duration));
+
+        switch (cert->state) {
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRED:
+            rejected_now = true;
+            fprintf(stderr,
+                    "magnusctl: check: warning: tls_cert: %s %s EXPIRED %s "
+                    "ago (notBefore %s, notAfter %s)\n",
+                    position, cert->subject, duration, cert->not_before,
+                    cert->not_after);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID:
+            rejected_now = true;
+            fprintf(stderr,
+                    "magnusctl: check: warning: tls_cert: %s %s is NOT YET "
+                    "VALID for another %s (notBefore %s, notAfter %s)\n",
+                    position, cert->subject, duration, cert->not_before,
+                    cert->not_after);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
+            fprintf(stderr,
+                    "magnusctl: check: warning: tls_cert: %s %s expires in "
+                    "%s (notBefore %s, notAfter %s), inside the %d-day "
+                    "notice window\n",
+                    position, cert->subject, duration, cert->not_before,
+                    cert->not_after, MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
+            fprintf(stderr,
+                    "magnusctl: check: warning: tls_cert: %s %s has validity "
+                    "dates this build cannot read (notBefore %s, notAfter "
+                    "%s), so whether it is in force was not determined\n",
+                    position, cert->subject, cert->not_before,
+                    cert->not_after);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_OK:
+            break;
+        }
+    }
+    /* A chain deeper than the report can hold is accounted for rather
+     * than silently truncated. Unreachable on anything real -- see
+     * MAGNUS_TLS_PEM_VALIDITY_MAX -- and printed anyway so that if it
+     * ever is reached, it is not a missing line. */
+    if (report->flagged > report->stored)
+        fprintf(stderr,
+                "magnusctl: check: warning: tls_cert: %zu further "
+                "certificate(s) in this chain also need attention and were "
+                "not listed\n",
+                report->flagged - report->stored);
+    return rejected_now;
+}
+
 static int
 magnusctl_check(int argc, char **argv)
 {
     magnus_config_t config;
     char error[192];
+    /* Wide enough for the longest "<config key>: <loader cause>" the
+     * material pass produces. */
+    char tls_error[256];
+    magnus_tls_pem_validity_report_t validity;
+    bool serves_rejected;
+    int tls_result;
     if (argc != 3) magnusctl_usage(argv[0]);
     if (magnus_config_load(argv[2], &config, error, sizeof(error))
         != MAGNUS_CONFIG_OK) {
         fprintf(stderr, "magnusctl: check: %s\n", error);
         return 1;
     }
-    printf("OK: %s valid, port=%u, %zu upstream(s), generation=%016llx\n",
+    /* cycle0231 RT-119: the second pass, strictly after the parser has
+     * accepted the file. Same loaders, same order and same gating as
+     * magnus_apply_config(), so the answer below is the worker's
+     * answer. Reported as a `check:` failure like any other, with the
+     * offending config key named -- rc=1, so every existing caller
+     * (the systemd unit's ExecStartPre= included) already treats it
+     * correctly. */
+    tls_error[0] = '\0';
+    tls_result = magnus_tls_pem_check_config(&config, tls_error,
+                                            sizeof(tls_error), &validity);
+    /* cycle0431 RT-120: the validity report first, whatever the
+     * verdict. It is advisory and never changes the rc below -- but a
+     * refused config whose certificate is ALSO expired should say both
+     * at once rather than make the operator fix one to find the
+     * other. */
+    serves_rejected = magnusctl_report_validity(&validity);
+    if (tls_result != MAGNUS_TLS_PEM_OK) {
+        fprintf(stderr, "magnusctl: check: %s\n", tls_error);
+        return 1;
+    }
+    /* Only now -- the material passed, so this really is a worker that
+     * starts and serves a chain no verifying client accepts. */
+    if (serves_rejected)
+        fprintf(stderr,
+                "magnusctl: check: warning: magnus SERVES that chain as it "
+                "is and every verifying client rejects the handshake; this "
+                "is a warning and not a refusal, so check's exit status is "
+                "unchanged below and the worker will start\n");
+    printf("OK: %s valid, port=%u, %zu upstream(s), tls_material=%s, "
+           "generation=%016llx\n",
            argv[2], config.port, config.upstream_count,
+           magnusctl_tls_material(&config),
            (unsigned long long) magnus_config_hash(&config));
+    /* A bundle that is configured but inert is not a failure -- the
+     * worker starts on it and so must this check (RT-119 A rows U6 and
+     * U7) -- but silence would let an operator believe the bytes were
+     * judged. Say which of the two conditions leaves it unread. */
+    if (config.has_upstream_tls_ca_file
+        && !magnus_tls_pem_config_loads_ca_bundle(&config)) {
+        printf("note: upstream_tls_ca_file is set but never read by a worker "
+               "(%s), so its contents were not checked\n",
+               !magnus_tls_pem_config_has_tls_upstream(&config)
+                   ? "no https:// upstream"
+                   : "upstream_tls_verify = off");
+    }
     return 0;
 }
 
@@ -161,7 +374,10 @@ magnusctl_write_file_atomic(const char *path, const char *content,
     written_path = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp-XXXXXX", path);
     if (written_path < 0 || (size_t) written_path >= sizeof(tmp_path))
         return false;
-    fd = mkstemp(tmp_path);
+    /* mkostemp(O_CLOEXEC), not mkstemp(): the same cycle0631 RT-121
+     * CLOEXEC-audit fix as magnusd_write_file_atomic(), kept identical
+     * on both halves of the staged-reload path so the two cannot drift. */
+    fd = mkostemp(tmp_path, O_CLOEXEC);
     if (fd < 0) return false;
     if (has_mode) (void) fchmod(fd, st.st_mode & 0777);
     file = fdopen(fd, "wb");
@@ -194,6 +410,87 @@ magnusctl_write_file_atomic(const char *path, const char *content,
     return true;
 }
 
+/* fopen() on an operator-named path, made finite (cycle2231 RT-117).
+ *
+ * `magnusctl reload <staged>` touched three operator-named paths with a
+ * plain fopen(): the live config it snapshots for rollback, the staged
+ * file it copies from, and the live config it copies into. open(2) of a
+ * FIFO BLOCKS -- for reading until a writer appears, for writing until a
+ * reader appears -- and a character device can block inside the driver,
+ * so any of the three could park magnusctl before it had sent anything,
+ * with the operator's only way out being Ctrl-C. That is a milder grade
+ * than the same defect on magnusd (cycle1431 RT-112/RT-113: a parked
+ * SUPERVISOR stops reaping children and answering the control socket),
+ * but it is the same defect, and the two halves of a staged reload
+ * should not disagree about what paths they accept: magnus_config_load()
+ * has refused anything but a regular file since cycle2031 RT-116, and
+ * `reload` has already run it over the staged path by the time it gets
+ * here.
+ *
+ *   open   O_NONBLOCK, so the open itself cannot park. On a FIFO the
+ *          write side returns ENXIO outright when no reader is attached;
+ *          the read side returns an fd that fstat() then refuses.
+ *   fstat  on the fd, not on the path, so there is no stat/open window.
+ *   fcntl  clears O_NONBLOCK again before any stdio runs on top. A
+ *          regular file never returns EAGAIN and so never needed it,
+ *          but the flag has no business outliving the open it was for.
+ *
+ * Writes keep O_CREAT|O_TRUNC, i.e. exactly what fopen(path, "wb") did,
+ * including following a symlinked config path to its target (see
+ * magnusctl_resolve_staged_target() below for why that matters) and
+ * including creating the file a dangling symlink points at.
+ *
+ * *cause receives a short reason on failure: strerror(errno) for every
+ * errno a plain fopen() would have reported -- so those messages stay
+ * byte-identical -- or "not a regular file" for the refusal that is new
+ * here, with errno set to EINVAL so a caller testing `errno != ENOENT`
+ * still takes its error arm. */
+static FILE *
+magnusctl_fopen_regular(const char *path, bool for_write, const char **cause)
+{
+    struct stat metadata;
+    int flags = for_write ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY;
+    int fd;
+    int saved_errno;
+    FILE *stream;
+
+    *cause = NULL;
+    fd = open(path, flags | O_CLOEXEC | O_NONBLOCK, 0666);
+    if (fd < 0) {
+        *cause = strerror(errno);
+        return NULL;
+    }
+    if (fstat(fd, &metadata) != 0) {
+        saved_errno = errno;
+        *cause = strerror(saved_errno);
+        close(fd);
+        errno = saved_errno;
+        return NULL;
+    }
+    if (!S_ISREG(metadata.st_mode)) {
+        *cause = "not a regular file";
+        close(fd);
+        errno = EINVAL;
+        return NULL;
+    }
+    if (fcntl(fd, F_SETFL, flags) != 0) {
+        saved_errno = errno;
+        *cause = strerror(saved_errno);
+        close(fd);
+        errno = saved_errno;
+        return NULL;
+    }
+    stream = fdopen(fd, for_write ? "wb" : "rb");
+    if (stream == NULL) {
+        saved_errno = errno;
+        *cause = strerror(saved_errno);
+        close(fd);
+        errno = saved_errno;
+        return NULL;
+    }
+    return stream;
+}
+
 /* The path a staged-reload rollback has to write, given the --config path
  * the operator named.
  *
@@ -201,7 +498,10 @@ magnusctl_write_file_atomic(const char *path, const char *content,
  * two halves of a staged reload disagreed about what a symlinked config
  * path means, and in opposite directions:
  *
- *   staging   fopen(config_path, "wb") FOLLOWS the symlink -- the staged
+ *   staging   the staging write (fopen(config_path, "wb") then, and
+ *             magnusctl_fopen_regular(config_path, true, ...) since
+ *             cycle2231 RT-117, with the same O_CREAT|O_TRUNC) FOLLOWS
+ *             the symlink -- the staged
  *             bytes land in the link's target, which is exactly what an
  *             operator who symlinks /etc/magnus/magnus.conf at a
  *             version-controlled file expects.
@@ -289,6 +589,7 @@ magnusctl_reload(int argc, char **argv)
         magnus_config_t staged;
         char error[192];
         struct stat live_stat, stage_stat;
+        const char *cause = NULL;
         FILE *previous;
         FILE *source;
         FILE *dest;
@@ -309,7 +610,7 @@ magnusctl_reload(int argc, char **argv)
          * truncated rollback copy (cycle2031 F-11). */
         previous_content[0] = '\0';
         errno = 0;
-        previous = fopen(config_path, "rb");
+        previous = magnusctl_fopen_regular(config_path, false, &cause);
         if (previous != NULL) {
             size_t read_length = fread(previous_content, 1,
                                        sizeof(previous_content), previous);
@@ -332,13 +633,13 @@ magnusctl_reload(int argc, char **argv)
             has_previous = true;
         } else if (errno != ENOENT) {
             fprintf(stderr, "magnusctl: reload: cannot snapshot '%s': %s\n",
-                    config_path, strerror(errno));
+                    config_path, cause);
             return 1;
         }
-        source = fopen(stage_path, "rb");
+        source = magnusctl_fopen_regular(stage_path, false, &cause);
         if (source == NULL) {
             fprintf(stderr, "magnusctl: reload: cannot stage '%s': %s\n",
-                    stage_path, strerror(errno));
+                    stage_path, cause);
             return 1;
         }
         /* Opening the destination with "wb" would truncate the input
@@ -357,11 +658,11 @@ magnusctl_reload(int argc, char **argv)
                 return 1;
             }
         }
-        dest = fopen(config_path, "wb");
+        dest = magnusctl_fopen_regular(config_path, true, &cause);
         if (dest == NULL) {
             fprintf(stderr, "magnusctl: reload: cannot stage '%s' into "
                             "'%s': %s\n", stage_path, config_path,
-                    strerror(errno));
+                    cause);
             fclose(source);
             return 1;
         }

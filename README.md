@@ -654,6 +654,51 @@ and `docs/ROADMAP.md`.
   this design was hardened against.
 - `Magnus Module ABI`: native extension interface per phase (early API)
 
+### Operator notice: inherited descriptors are closed at startup (2.65.0)
+
+**Behaviour change.** `magnus` and `magnusd` now close every file
+descriptor above `2` that they did not open themselves, in the first
+instructions of `main()`, before any option parsing. Previously both kept
+whatever the starting shell, deploy script or CI harness had left open and
+un-`FD_CLOEXEC`'d -- for the whole life of the process -- which meant the
+resource was **not released when its owner exited**: an `flock(1)` lock
+file, a log file on a filesystem that then could not be unmounted, a
+socket the next release could not rebind. (Measured on this project: five
+residual processes started under `flock -c 'make test'` held the suite's
+lock open and the next run on the host waited 22 minutes on a lock whose
+holder had already exited.) 2.0.0 marked such strays `FD_CLOEXEC`, which
+stopped them spreading to the worker/cell processes below `magnusd` but
+left `magnusd` itself holding them, and never covered a directly-started
+`magnus` at all.
+
+What this means for a deployment:
+
+- **Nothing to change for an ordinary unit or container.** stdin, stdout
+  and stderr are untouched; `packaging/systemd/magnusd.service` is
+  `Type=simple` and passes no descriptors.
+- **Descriptors this product defines as deliberate still arrive.**
+  `magnus --gate-fd <n>` (the supervision gate socket `magnusd` places on
+  fd 3), `magnus --ready-fd <n>` (the readiness pipe an external
+  supervisor passes down) and `magnusd --log-cell|--dns-cell|--health-cell
+  <path> <n>` (a cell's heartbeat socket) are each recognised from `argv`
+  *before* the sweep and kept. The zero-downtime handoff
+  (`--upgrade-socket`/`--inherit-fd`) is unaffected: the predecessor's
+  listener arrives over `SCM_RIGHTS` on a Unix socket this process
+  connects to itself, so that descriptor is created after the sweep, not
+  inherited.
+- **A wrapper that passes a descriptor by number, and no flag, no longer
+  works.** If you have a supervisor handing `magnus` an fd it is expected
+  to find at a fixed number, it must use `--ready-fd`/`--gate-fd`;
+  anything else is closed. There is no systemd socket activation in this
+  product (no `.socket` unit is shipped and neither binary reads
+  `LISTEN_FDS`/`LISTEN_PID`), so an activated socket would be closed too.
+- `close_range(2)` is used where the kernel provides it (Linux 5.9+),
+  with a `/proc/self/fd` walk and then a bounded `close()` loop as
+  fallbacks, so a seccomp policy that answers `EPERM` or a kernel without
+  the syscall changes nothing observable.
+
+Covered by `tests/test-fd-inherit.sh`.
+
 ## Build and verify
 
 HTTP/3 is enabled by default (`make HTTP3=on`). Use `make HTTP3=off` and
@@ -688,6 +733,20 @@ this repository.
 
 ## License
 
-Magnus was developed with AI assistance. Use is freely permitted, but no
-modification of the source code or binaries is permitted by anyone. See
-`LICENSE` for the full terms.
+Magnus was developed with AI assistance.
+
+Copyright (c) 2026 IORESPONSE
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this file except in compliance with the License. You may obtain a copy
+of the License at <http://www.apache.org/licenses/LICENSE-2.0>.
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License. The full license text is in `LICENSE`
+(SPDX-License-Identifier: Apache-2.0).
+
+Third-party components bundled with Magnus remain under their respective
+licenses; see `THIRD_PARTY_NOTICES.md`.

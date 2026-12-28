@@ -434,6 +434,62 @@ magnus_config_result_t magnus_config_load(const char *path,
                                           magnus_config_t *config,
                                           char *error, size_t error_capacity);
 
+/* The ceiling magnus_config_read_file() enforces on a single CONFIG
+ * file. See the block comment above the function in src/magnus_config.c
+ * for why 1 MiB: ~800x the largest config this schema can express at
+ * the parser's own 1280-byte line ceiling, and small enough that an
+ * operator-named file cannot ask this process for an unbounded
+ * allocation.
+ *
+ * cycle0031 RT-118: this used to bound the TLS material too -- the
+ * certificate, the chain, the private key and the CA bundle all came
+ * through the same read at the same number, so the three unrelated
+ * quantities moved together. They now have ceilings of their own
+ * (MAGNUS_TLS_PEM_MATERIAL_MAX / MAGNUS_TLS_PEM_BUNDLE_MAX,
+ * src/magnus_tls_pem.h), reached through
+ * magnus_config_read_file_limited(); this number is unchanged and now
+ * applies to config text only. */
+#define MAGNUS_CONFIG_FILE_MAX 1048576u
+
+/* Reads all of `path` into a freshly malloc()ed, NUL-terminated buffer
+ * (the caller frees it) within a FINITE amount of work: the open
+ * carries O_NONBLOCK so a FIFO or character device cannot park the
+ * caller inside open(2), anything that is not a regular file is
+ * refused outright, and no more than MAGNUS_CONFIG_FILE_MAX bytes are
+ * read or allocated. `*out_length` receives the byte count, which can
+ * differ from strlen() when the file contains NUL (callers that cannot
+ * accept one check for it themselves -- magnus_config_load() rejects a
+ * NUL line, magnusd's snapshot reader rejects the whole file).
+ *
+ * Returns NULL on failure, writing a short human-readable cause into
+ * `reason` when it is non-NULL: strerror() of the failing syscall,
+ * "not a regular file", "larger than <N> bytes", or "out of memory".
+ *
+ * Exposed because magnusd reads two operator-named paths of its own --
+ * the config/rollback snapshots it rewrites around a reload, and the
+ * `tls_cert` its health probe pins the peer certificate against -- and
+ * those reads run on the SUPERVISOR, where a blocking open is the
+ * RT-112/RT-113 defect rather than merely a slow startup. cycle2231
+ * RT-117 put the worker's TLS material on it too
+ * (src/magnus_tls_pem.h), which is what retired the
+ * magnus_config_readable_regular_file() pre-flight that used to sit in
+ * front of OpenSSL's own *_file() loaders: a check whose fd is closed
+ * before OpenSSL opens the path again is a stat/open window, and one
+ * finite read of the bytes has no window to have. */
+char *magnus_config_read_file(const char *path, size_t *out_length,
+                              char *reason, size_t reason_capacity);
+
+/* magnus_config_read_file() with the ceiling named explicitly: `limit`
+ * is the largest number of bytes that is still accepted, one more is
+ * the same "larger than <limit> bytes" refusal. Exposed for the TLS
+ * loaders (src/magnus_tls_pem.c), whose material is bounded by PKI
+ * shape rather than by what this config schema can express -- see
+ * MAGNUS_CONFIG_FILE_MAX above. Every other caller wants
+ * magnus_config_read_file(). */
+char *magnus_config_read_file_limited(const char *path, size_t limit,
+                                      size_t *out_length, char *reason,
+                                      size_t reason_capacity);
+
 /* A stable (not cryptographic) content fingerprint of a validated config,
  * used for audit trail and generation tracking. Two configs that parse to
  * the same field values hash the same regardless of comment/whitespace

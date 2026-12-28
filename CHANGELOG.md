@@ -1,5 +1,317 @@
 # Changelog
 
+## 2.66.0
+
+### Fixed
+
+- **Inherited file descriptors are closed at startup (RT-121).**
+  magnus and magnusd used to keep stray descriptors inherited from
+  the launching shell or deployment script for their whole lifetime,
+  so locks, files and sockets stayed held after the opener exited.
+  Both now close inherited descriptors beyond stdio and explicitly
+  passed ones (close_range with /proc and RLIMIT_NOFILE fallbacks),
+  and worker/cell spawn paths were audited for CLOEXEC coverage.
+- **Pentest startup waits are state-based (RT-82).** Fixed short
+  sleeps before assertions (18 cases, 47 wait points) now poll the
+  worker's own readiness signals with generous deadlines; assertion
+  strength is unchanged or stronger.
+- **Packaging hardening from the first real rpmbuild.** The spec
+  now requires redhat-rpm-config and guards the hardening flags, so
+  a build root without it can no longer silently produce a non-PIE,
+  unfortified gateway RPM. Default and --with http3 RPMs were built
+  for real (rc 0); mock/clean-root builds remain unverified.
+- **Benchmark harness reports dispersion.** 2.65.0 re-measurement
+  shows no request-path regression versus 2.55.0/2.62.0 baselines;
+  the summary tools now surface sample spread alongside medians.
+
+## 2.65.0
+
+### Fixed
+
+- **`magnusctl check` warns about the certificate validity window
+  (RT-120).** An expired or not-yet-valid certificate passed `check`
+  with no caveat and was served with HTTPS 200 while every client
+  rejected the handshake. `check` now examines every presented
+  certificate (leaf and intermediates, each named by position) with
+  the same time comparison a verifying peer uses, and warns on
+  stderr for expired, not-yet-valid, and soon-to-expire certificates
+  (within 30 days, only when the certificate lifetime exceeds that
+  window, so short-lived certificates do not warn for their whole
+  life). The warning never changes the exit code and the worker
+  still serves such a certificate: refusing would turn a fixable
+  degraded state into an outage at the expiry moment. CA bundle
+  anchor expiry remains out of scope.
+- **M4/h2ops rate-limit tests are deterministic.** The remaining
+  `rps = 0.5` blocks burst through one curl process starting just
+  after a whole-second edge, measure the window they ran in, and
+  retry only when two or more refill boundaries make the result
+  inconclusive; a broken limiter still fails immediately. Exact
+  refusal-counter deltas and mid-exhaustion exemptions are now
+  asserted inside the same window.
+
+## 2.64.0
+
+### Fixed
+
+- **`magnusctl check` now proves the TLS material loads (RT-119).**
+  The check used to verify only that `tls_cert`/`tls_key`/
+  `upstream_tls_ca_file` existed, so 15 measured configurations
+  passed the check and then refused to start: encrypted keys,
+  oversize or empty or non-PEM material, a key that does not match
+  the certificate, and CA bundles with no anchor. `check` now loads
+  the material through the same loaders, in the same order, with
+  the same gating the worker uses (a bundle a worker would never
+  read is reported as unchecked, never refused), names the
+  offending config key, and reports what it proved as
+  `tls_material=` on the OK line. Worker startup diagnostics now
+  carry the same reason strings. Staged reload deliberately still
+  lets the candidate worker and rollback judge.
+- **Rate-limit tests no longer depend on a second boundary.**
+  The limiter refills in whole-second ticks, so bursts at
+  `rps = 1` could refill mid-burst and silently stop measuring
+  refusals. The phase-wiring, F-5, F-6, h3-parity, and M-6 blocks
+  now exhaust a fixed burst inside one non-refilling window with
+  assertions kept or strengthened (exact refusal counts, H2 429
+  coverage in F-6).
+
+## 2.63.0
+
+### Fixed
+
+- **Encrypted private keys are refused, never prompted for (RT-118).**
+  The TLS loaders passed a NULL passphrase callback, which OpenSSL
+  resolves to its terminal reader: with a controlling terminal an
+  encrypted `tls_key` parked startup on `read(/dev/tty)` forever,
+  serving nothing and exiting never. Loaders now install a refusing
+  callback and report a distinct encrypted-key error; a context with
+  its own passphrase callback still uses it, and combined cert+key
+  PEMs keep loading.
+- **A CA bundle with no certificate anchor is refused (RT-118).**
+  A CRL-only `upstream_tls_ca_file` was accepted, after which every
+  verified upstream failed as if the upstream were at fault. Bundles
+  carrying CRLs alongside anchors keep working.
+- **TLS material caps are split from the config cap (RT-118).**
+  Certificate/chain/key material is capped at 64 KiB and CA bundles
+  at 1 MiB, each justified on its own; the 1 MiB config cap is
+  unchanged and now covers config text only.
+- **Performance regression check against the 2.55.0 baseline.**
+  `tools/bench-summary.py --baseline 2.55.0` judges throughput/p99
+  against the round-40 baseline; 2.62.0 passed on all four paths
+  (H1 101.05%, H2 99.63%, proxy increment 57.16 -> 55.07 us,
+  TLS idle 40.74 -> 40.40 KiB/connection).
+
+## 2.62.0
+
+### Fixed
+
+- **TLS material is read once and parsed from memory (RT-117).**
+  The RT-116 pre-check still left a window: it closed its fd and
+  OpenSSL reopened the path with a blocking open, so swapping
+  `tls_cert`/`tls_key`/`upstream_tls_ca_file` for a FIFO between
+  check and load parked startup or a SIGHUP reload (9 of 60 raced
+  startups on the baseline). Certificate chain, key, and CA bundle
+  are now read through the same finite reader (judged on the opened
+  fd, regular file only, 1 MiB cap) and loaded via memory BIOs,
+  preserving chain order and refusal behaviour; no `*_file()`
+  loader remains reachable from `src/`.
+- **magnusctl staged-reload opens are finite (RT-117).** Its three
+  `fopen()` calls (rollback snapshot, staged source, staged
+  destination) parked on a FIFO `--config`; they now refuse
+  non-regular files immediately with the same error renderings for
+  ordinary files.
+- **Packaging first-start paths are checked end to end.**
+  `packaging/check-start.py` expands the spec `%install` body and
+  verifies unit ExecStart/ExecStartPre/ExecReload, config and
+  control-socket paths, and ownership assumptions agree across the
+  base and HTTP/3 builds, then boots the staged tree; install and
+  upgrade docs were aligned with cell sockets, the audit log, and
+  the 1 MiB config cap.
+
+## 2.61.0
+
+### Fixed
+
+- **Audit records are always exactly one line (RT-116).** The
+  `detail=` field interpolated the config-load error buffer verbatim,
+  and that buffer quotes bytes the process read rather than wrote:
+  a `--config` path or a config value containing LF/CR/ESC split one
+  audit record across physical lines. `detail=` and `actor=` are now
+  percent-escaped with the access-log convention, byte-identical for
+  records that carried no control characters.
+- **Config and certificate reads are finite (RT-116).** Blocking
+  opens meant a FIFO named as `--config` or `tls_cert` could park
+  startup, reload, or the supervisor indefinitely. Reads now judge
+  the opened fd, refuse non-regular files, and cap input at 1 MiB;
+  TLS file paths are pre-checked before OpenSSL opens them.
+- **RT-92 drain test pins accepted connections.** TCP connect can
+  finish before accept, so the drain signal could close listeners
+  and unlink the admin socket before the keep-alive connections
+  were ever accepted -- the intermittent FileNotFoundError. The
+  test now completes a HEAD response and a TLS handshake first;
+  `tools/rt92-drain.py` reproduces the original race on demand.
+
+## 2.60.0
+
+### Fixed
+
+- **Log-cell abandonments are now counted and reported (RT-113).**
+  RT-112 made the relay's four give-up points finite, but nobody
+  counted them: a batch abandoned at offset 0 left no trace at all,
+  so a holed log was indistinguishable from a quiet hour. The cell
+  now accumulates abandoned batches and undelivered record bytes
+  and reports increment plus cumulative total in one diagnostic
+  line once the sink takes bytes again, gated to record boundaries
+  so the report can never splice into a record, and attempted only
+  after a heartbeat so a stalled sink is never blocked on. The
+  published watermark advances only on a complete write.
+- **magnusd audit-log writes are bounded (RT-115).** The audit path
+  was fopen/fprintf/fclose on an operator-named path: a reader-less
+  FIFO parked the supervisor inside open(2) forever, and a stalled
+  sink slept inside write(2) -- worst at magnusd_kill_cell(), where
+  the watchdog verdict itself triggered the stall. The line is now
+  one O_NONBLOCK open and one write(2) of at most PIPE_BUF bytes
+  inside a 200ms total budget; a line that cannot go out is dropped
+  whole, counted, reported on stderr, and caught up inside the
+  audit log itself once a line gets through. Record format is
+  byte-identical. DNS/health cell replies and the cell client send
+  now carry MSG_DONTWAIT at the call site instead of relying on a
+  flag set three frames away.
+
+### Added
+
+- **RPM packaging verified as far as this host allows.** rpm-build
+  and mock are not installed, so no RPM was produced; instead the
+  spec's prep/build/install/check sections were executed in order
+  against a prepared SOURCES tree (all rc=0), the staged payload,
+  scriptlets, dependencies, and RPATH absence were verified, and
+  check-assets.sh can now run the spec's base-RPATH guard for real
+  (CHECK_BASE_RPATH=1, with a negative control). The nghttp2 1.43
+  notes in the spec and packaging README were corrected.
+- **Cross red-team tests RT-113/114/115** (pentest 139/139):
+  abandon accounting across the 15s REFUSE window and permanent
+  give-up points, needs_context sibling verification (11 context
+  probes x H1/h2c/H3, PROFILE=required, gate_only, hooks-off
+  policy/log/proxy invariance; 64 registration subsets and failure
+  paths in test-phase), audit FIFO/full-pipe/regular-file shape and
+  cell reply pile-up. Makefile source invariants pin the
+  needs_context gate adjacency, abandon call sites, and the
+  no-stdio audit path.
+
+## 2.59.0
+
+### Fixed
+
+- **Log-cell record relay no longer blocks inside write() (RT-112).**
+  The relay waited out a stalled sink in 1s POLLOUT slices with a
+  heartbeat per slice, but then handed the whole 8KiB batch to a
+  blocking write(): POLLOUT only promises PIPE_BUF of room, so with
+  4096B free the kernel copied half the batch and slept inside the
+  syscall until the consumer drained -- no heartbeat for as long as
+  the consumer chose (measured 20s/35s, watchdog limit 15s). Under
+  the real supervisor the cell was SIGKILLed at ~18.2s and the batch
+  it had already accepted was discarded: the loop built to survive
+  a stalled sink was killed by one. The relay now uses the RT-110
+  per-kind non-blocking emit (magnus_stderr_try_write) and lets the
+  existing heartbeat slice wait out the remainder; worst gap is
+  1.001s. The record-preservation contract is unchanged (worker
+  drops and counts, cell preserves); a batch split across writes
+  never splits a record -- the cell's own diagnostics and the
+  terminating LF of a cut record are gated to record boundaries.
+  A sink that reports room but accepts nothing for a full watchdog
+  window is treated as broken and the batch is abandoned (the old
+  code abandoned on the first write error).
+- **Diagnostic length ceiling is now statically enforced (RT-112).**
+  tests/check-diag-format.sh (wired into make test) bounds every
+  magnus_diag format's worst case under MAGNUS_DIAG_MAX=4096, so a
+  new diagnostic that would reopen the blocking vfprintf fallback
+  fails the build's test gate. Current widest: 3126B of 4096B
+  across 153 diagnostics (%s budget 1024B, a declared contract).
+
+### Changed
+
+- **Request-context snapshot is skipped when no AUTH-or-later phase
+  hook is registered.** The H1/H2/H3 dispatchers copied host and
+  route name and ran inet_ntop on every routed request even though
+  the stock build registers only an INGRESS trace hook. Registration
+  now arms needs_context only for AUTH/RESPONSE/LOG; counted calls
+  drop 1024 -> 0 per 1024 requests on H1/h2c/proxy, and core-pinned
+  pair medians fall on all three paths (H1 -0.627, h2c -0.246,
+  proxy -0.340 us/req; small samples, no sustained-throughput
+  claim). H1 first-read header deadline and last_active now share
+  one steady-clock read, and a disabled rate limiter returns before
+  reading the clock.
+
+### Added
+
+- **Cross red-team test RT-112** (pentest 136/136): heartbeat gap
+  and no-spin under a one-page sink, split-write record integrity
+  with a competing malformed batch and cell diagnostic, supervisor
+  end-to-end (20s, no watchdog verdict; killed at ~18s on 2.58.0),
+  diagnostic-length mutations. tests/test-diag.c gains the
+  refused-diagnostic-leaves-no-tail invariant.
+
+## 2.58.0
+
+### Fixed
+
+- **Diagnostic output no longer blocks on a stalled stderr (RT-111).**
+  Access-log fallback was already non-blocking (RT-110), but Magnus's own
+  diagnostics were plain blocking fprintf(stderr): with a full pty, worker
+  SIGTERM, SIGHUP reload and drain timeout all froze, magnusd could not
+  exit, and the log cell's own aggregate line blocked without a heartbeat
+  until the watchdog SIGKILLed it. Diagnostics now share the RT-110
+  per-kind mechanism (src/magnus_diag.{h,c}): once a process owes progress
+  to the outside world, a diagnostic is written whole, parked whole, or
+  dropped whole and counted (magnus_diag_dropped_total /
+  magnus_diag_dropped_bytes_total in /metrics, plus a catch-up line on
+  recovery for magnusd and cells). Pre-bind startup refusals still block
+  until delivered. Inherited description flags are never touched.
+- **stderr kind re-adjudication and dead-sink accounting (RT-111).** The
+  stderr kind was judged once at first flush, so swapping fd 2 (tty to
+  pipe) sent every later diagnostic to the detached terminal; identity is
+  now re-checked per emit. An unwritable fd 2 (e.g. `magnus 2</file`)
+  parked access-log records uncounted (1,160B lost, counter 0); it is now
+  judged DEAD and dropped-and-counted immediately.
+
+### Added
+
+- **Cross red-team test RT-111** (pentest 135/135) plus tests/test-diag.c
+  unit coverage: stalled-pty worker/magnusd/cell paths with drained
+  controls, drop counting and framing, read-only stderr accounting.
+- **Core-pinned same-build pair measurement** (tools/): taskset CPU
+  pinning with validation, H1 comparison mode, build-order alternation.
+  Same-compiler core-pinned profiling attributes the CPU growth vs the
+  archived 2.18.0 binary to request-context creation, steady-clock reads
+  and (H2) request-ID issuance; no removable operation was proven, so
+  product code is unchanged.
+
+## 2.57.0
+
+### Fixed
+
+- **stderr fallback O_NONBLOCK leak, all fd kinds (RT-110).** 2.56.0 fixed
+  only pipe stderr; socket, seqpacket, regular-file and tty stderr still
+  leaked O_NONBLOCK into the shared open file description (systemd passes a
+  journald socket as stderr, so siblings inherited EAGAIN and short writes).
+  The fallback now never changes flags on the inherited description: pipes
+  use poll(POLLOUT,0) plus a PIPE_BUF-capped write, sockets use
+  send(MSG_DONTWAIT), regular files write plainly, and tty/other kinds are
+  reopened via /proc/self/fd/2 with O_NOCTTY for a private description.
+  Stalled consumers of every kind still cannot freeze the worker
+  (800/800 requests served, worst 1.5ms), and RT-107 record integrity
+  holds on socket and tty paths.
+
+### Added
+
+- **Cross red-team test RT-110** (pentest 134/134): leak check across five
+  stderr kinds with positive controls, stalled-consumer contract, and
+  record-integrity checks on socket/tty.
+- **bench split mode** (tools/bench.py split): separates H2 session setup
+  from per-stream cost and proxy wall delta. The H2 gap vs the archived
+  binary sits in stream processing (gateway CPU +2.1..2.3us/req at every
+  session length), not session churn; product code unchanged pending
+  same-compiler, core-pinned profiling.
+
 ## 2.56.0
 
 ### Fixed

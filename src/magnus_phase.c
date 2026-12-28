@@ -22,6 +22,7 @@ magnus_phase_register(magnus_phase_engine_t *engine, magnus_phase_t phase,
         return -1;
     }
 
+    if (phase >= MAGNUS_PHASE_AUTH) engine->needs_context = true;
     index = engine->count++;
     while (index > 0 && engine->hooks[index - 1].priority > priority) {
         engine->hooks[index] = engine->hooks[index - 1];

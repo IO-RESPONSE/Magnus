@@ -663,6 +663,129 @@ int main(void)
     assert(strcmp(denial.body, "phase error\n") == 0);
     magnus_phase_denial(&request, NULL);
 
+    for (int phase = 0; phase < MAGNUS_PHASE_COUNT; ++phase) {
+        magnus_phase_init(&magnus_phase_engine);
+        assert(!magnus_phase_engine.needs_context);
+        assert(magnus_phase_register(&magnus_phase_engine, phase, 1,
+                                     "probe", tag_handler, "p") == 0);
+        assert(magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_INGRESS,
+                                     0, "trace", tag_handler, "t") == 0);
+        assert(magnus_phase_engine.needs_context ==
+               (phase == MAGNUS_PHASE_AUTH || phase == MAGNUS_PHASE_RESPONSE
+                || phase == MAGNUS_PHASE_LOG));
+    }
+
+    /* cycle1831 RT-113 item 2: the needs_context sibling matrix.
+     *
+     * cycle1631's follow-up round made each dispatcher's
+     * magnus_phase_request_context() call conditional on this flag, so
+     * a shipped build (one INGRESS hook, no AUTH/RESPONSE/LOG hook)
+     * stops paying for a snapshot nobody can observe. That turns one
+     * boolean into the thing standing between "every hook above ROUTE
+     * sees host/client_address/route_index/route_name" and "they all
+     * see an empty view" -- and a hook keyed on any of them reads an
+     * empty view as "no match -> admit", i.e. it fails OPEN. The single
+     * loop above covers one phase at a time with a fixed registration
+     * order; what it cannot see is a COMBINATION or an ORDER getting it
+     * wrong, which is exactly how a flag like this breaks.
+     *
+     * So: every one of the 32 subsets of the five phases, registered in
+     * both file order and reverse order, must set the flag iff the
+     * subset contains at least one phase at or above AUTH. Reverse
+     * order matters because magnus_phase_register() inserts by priority
+     * and the flag is set before the insertion -- a future version that
+     * set it from the sorted table instead would pass the forward half
+     * and fail this one. */
+    for (unsigned subset = 0; subset < (1u << MAGNUS_PHASE_COUNT); subset++) {
+        for (int reverse = 0; reverse < 2; reverse++) {
+            bool expect = false;
+            magnus_phase_init(&magnus_phase_engine);
+            assert(!magnus_phase_engine.needs_context);
+            for (int step = 0; step < MAGNUS_PHASE_COUNT; step++) {
+                int phase = reverse ? MAGNUS_PHASE_COUNT - 1 - step : step;
+                if ((subset & (1u << phase)) == 0) continue;
+                assert(magnus_phase_register(&magnus_phase_engine, phase,
+                                             phase, "probe", tag_handler,
+                                             "p") == 0);
+                if (phase >= MAGNUS_PHASE_AUTH) expect = true;
+                /* Monotone: once a context-needing hook is registered,
+                 * no later registration of an INGRESS/ROUTE hook may
+                 * take the flag back down. */
+                assert(magnus_phase_engine.needs_context == expect);
+            }
+            assert(magnus_phase_engine.needs_context == expect);
+        }
+    }
+
+    /* A registration that FAILS must not set the flag: the hook is not
+     * in the table, so nothing can observe a context, and a dispatcher
+     * paying for the snapshot on behalf of a hook that does not exist
+     * is pure cost. All four refusal reasons, each against an otherwise
+     * empty engine -- the table-full case last, because it is the one
+     * that reaches the AUTH comparison with a legitimate phase and so
+     * is the only one an ordering slip could let through. */
+    magnus_phase_init(&magnus_phase_engine);
+    assert(magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_AUTH, 0,
+                                 "no-handler", NULL, NULL) == -1);
+    assert(!magnus_phase_engine.needs_context);
+    assert(magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_AUTH, 0,
+                                 NULL, tag_handler, "p") == -1);
+    assert(!magnus_phase_engine.needs_context);
+    assert(magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_COUNT, 0,
+                                 "bad-phase", tag_handler, "p") == -1);
+    assert(!magnus_phase_engine.needs_context);
+    assert(magnus_phase_register(NULL, MAGNUS_PHASE_AUTH, 0, "no-engine",
+                                 tag_handler, "p") == -1);
+    assert(!magnus_phase_engine.needs_context);
+    for (size_t i = 0; i < MAGNUS_MAX_HOOKS; i++) {
+        assert(magnus_phase_register(&magnus_phase_engine,
+                                     MAGNUS_PHASE_INGRESS, 0, "fill",
+                                     tag_handler, "f") == 0);
+    }
+    assert(!magnus_phase_engine.needs_context);
+    assert(magnus_phase_engine.count == MAGNUS_MAX_HOOKS);
+    assert(magnus_phase_register(&magnus_phase_engine, MAGNUS_PHASE_AUTH, 0,
+                                 "overflow-auth", tag_handler, "p") == -1);
+    assert(!magnus_phase_engine.needs_context);
+    assert(magnus_phase_engine.count == MAGNUS_MAX_HOOKS);
+
+    /* And the view itself: what a dispatcher that SKIPS the snapshot
+     * leaves behind must be the documented "not seeded" reading, not a
+     * stale or accidentally-valid one -- begin() memset()s and writes
+     * MAGNUS_PHASE_ROUTE_NONE explicitly, so route 0 is never implied.
+     * Reusing one magnus_request_t across two requests (which HTTP/1.1
+     * keep-alive does) must not bleed the first request's context into
+     * the second's. */
+    {
+        magnus_request_t reused;
+        struct in_addr raw;
+        magnus_client_ip_t seeded;
+        assert(inet_pton(AF_INET, "203.0.113.9", &raw) == 1);
+        seeded = magnus_client_ip_from_v4(raw);
+        magnus_phase_request_begin(&reused, MAGNUS_PROTOCOL_HTTP1, "GET",
+                                   "/a", "rid-a");
+        magnus_phase_request_context(&reused, "deny.example", seeded, 0,
+                                     "deny-route");
+        assert(strcmp(reused.host, "deny.example") == 0);
+        assert(strcmp(reused.client_address, "203.0.113.9") == 0);
+        assert(reused.route_index == 0);
+        assert(strcmp(reused.route_name, "deny-route") == 0);
+        magnus_phase_request_begin(&reused, MAGNUS_PROTOCOL_HTTP1, "GET",
+                                   "/b", "rid-b");
+        assert(reused.host[0] == '\0');
+        assert(reused.client_address[0] == '\0');
+        assert(reused.route_name[0] == '\0');
+        assert(reused.route_index == MAGNUS_PHASE_ROUTE_NONE);
+        /* ...and the identifier a hook or report resolves from an
+         * unseeded view is "-", never "#0". */
+        {
+            char identifier[MAGNUS_PHASE_ROUTE_NAME_MAX];
+            assert(strcmp(magnus_phase_route_identifier(&reused, identifier,
+                                                        sizeof(identifier)),
+                          "-") == 0);
+        }
+    }
+
     /* Leave the shared engine empty for anything that runs after this. */
     magnus_phase_init(&magnus_phase_engine);
     memset(&request, 0, sizeof(request));

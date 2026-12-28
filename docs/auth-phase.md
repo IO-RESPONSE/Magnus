@@ -228,12 +228,40 @@ HTTP/2·HTTP/3의 `RESPONSE`·`LOG`(`magnus_h2_submit_response()`,
 
 네 필드(`host`, `client_address`, `route_index`, `route_name`) 모두 세 디스패처의
 **같은 한 지점**(`magnus_phase_admit(MAGNUS_PHASE_AUTH, ...)` 바로 앞)에서
-`magnus_phase_request_context()` 한 번으로 주입된다. 한 프로토콜에서 이 호출이
+`magnus_phase_request_context()` 한 번으로 주입된다. AUTH·RESPONSE·LOG 훅이
+하나도 없으면 이 네 필드를 읽을 훅이 없어 복사와 주소 변환을 생략한다.
+훅 등록은 디스패치 전에 완료되며 INGRESS·ROUTE는 이 지점보다 앞선다.
+해당 필드를 읽는 훅이 있는데 한 프로토콜에서 이 호출이
 빠지면 host/route 기반 훅이 `""`/`-1`을 보고 **통과**시키는 fail-open이 되고,
 바깥에서는 정상 허용과 구분되지 않는다 — Makefile의 호출 지점 카운트와
 `tests/test-auth-view.sh`·`tests/test-auth-route-name.sh`가 그것을 고정한다
 (`tests/test-auth-view.sh`는 `host`/`client_address`/`route_index` 중 하나라도
 비면 503으로 거부하는 탐지용 훅을 포함한다).
+
+**생략 조건의 교차 검증 (cycle1831 RT-114).** 생략 여부는
+`magnus_phase_engine.needs_context` 한 개의 불리언이며, 이것이 틀리는 방향은
+두 가지뿐인데 둘 다 소리 없이 틀린다 — 게이트는 남고 호출이 빠지면 해당
+프로토콜만 fail-open이 되고(위 문단의 모양), 호출은 남고 게이트가 빠지면
+최적화만 조용히 사라진다. 그래서 Makefile은 게이트 수(magnus.c 2, magnus_quic.c
+1)에 더해 **게이트 바로 다음 줄이 그 호출 자신임**(`grep -A1`)까지 고정하고,
+`tests/test-phase.c`는 다섯 단계의 **32개 부분집합 × 등록 순서 정·역방향**과
+네 가지 등록 실패 경로(핸들러 NULL, 이름 NULL, 범위 밖 단계, 테이블 포화)를
+전부 확인한다. 등록 실패는 훅을 테이블에 넣지 않으므로 플래그도 올리지 않아야
+하고, 한 번 올라간 플래그는 이후 INGRESS/ROUTE 훅 등록으로 다시 내려가지
+않아야 한다(단조). `tests/test-pentest.sh` RT-114가 실측 쪽을 맡는다: 훅이
+있을 때 네 필드가 H1·h2c·H3에서 **동일한 판정**을 내는지(각 거부마다 값 하나만
+다른 허용 쌍을 붙여, "훅이 그 값으로 판정했다"와 "훅이 아예 호출되지 않았다"를
+구분한다), `PROFILE=required` 빌드에서도 동일한지, 그리고 훅이 없을 때
+`source_cidr=` 거부·액세스 로그 `client_ip=`·프록시 레그(authority, 자격증명,
+request id)가 전혀 달라지지 않는지.
+
+`gate_only` 채널에서는 `route_index`가 정상적으로 `MAGNUS_PHASE_ROUTE_NONE`이다
+— 게이트 연결은 라우트 매칭 자체를 건너뛰므로(admin 채널, `/proxy` 마운트와
+같은 취급) "매칭된 설정 라우트 없음"이 맞는 값이고, 따라서 위 503 탐지 훅은
+게이트에서 **503을 답하는 것이 정상**이다. 같은 채널에서 `host`는 정상 주입되며
+(호스트 키 거부가 게이트 자신의 403보다 먼저 나온다), AF_UNIX 피어에는
+`trusted_proxies`가 매칭할 IPv4 주소가 없으므로 게이트로 들어온
+`X-Forwarded-For`는 채택되지 않는다 — RT-114 C절이 이 셋을 모두 고정한다.
 
 자격증명 **값**과 쿠키 **값**은 의도적으로 뷰에 담지 않는다 — 뷰는 등록된 모든
 훅에 그대로 전달되므로, 토큰이 들어 있으면 로그/트레이스 훅 하나로 액세스 로그에

@@ -482,8 +482,9 @@ magnus_cell_proto_check_log_batch(const char *buffer, size_t length)
     return true;
 }
 
-bool
-magnus_cell_proto_escape_log_field(const char *in, char *out, size_t capacity)
+static bool
+magnus_cell_proto_escape_walk(const char *in, char *out, size_t capacity,
+                              bool escape_c0)
 {
     static const char hex[] = "0123456789ABCDEF";
     const unsigned char *bytes = (const unsigned char *) in;
@@ -502,8 +503,17 @@ magnus_cell_proto_escape_log_field(const char *in, char *out, size_t capacity)
          * well-formed sequences are copied verbatim, a byte that
          * starts no sequence advances one. That is what makes the two
          * agree -- the escape writes only ASCII, so every byte after
-         * it is re-read from the same position the checker would. */
-        if (magnus_cell_proto_is_c1(bytes + i, width)) {
+         * it is re-read from the same position the checker would.
+         *
+         * cycle2031 RT-116: `escape_c0` adds the C0 half of the
+         * checker's own rule (every byte below 0x20 plus DEL) to the
+         * set that is escaped rather than copied. A C0 byte is always
+         * width 1 -- it is below 0x80, so the ternary above took the
+         * `1` arm without consulting magnus_cell_proto_utf8_length()
+         * -- which is why one predicate can cover both halves. */
+        if (magnus_cell_proto_is_c1(bytes + i, width)
+            || (escape_c0 && width == 1
+                && (bytes[i] < 0x20 || bytes[i] == 0x7f))) {
             for (size_t k = 0; k < width; k++) {
                 if (used + 3 >= capacity) return false;
                 out[used++] = '%';
@@ -519,4 +529,17 @@ magnus_cell_proto_escape_log_field(const char *in, char *out, size_t capacity)
     }
     out[used] = '\0';
     return true;
+}
+
+bool
+magnus_cell_proto_escape_log_field(const char *in, char *out, size_t capacity)
+{
+    return magnus_cell_proto_escape_walk(in, out, capacity, false);
+}
+
+bool
+magnus_cell_proto_escape_log_field_ctl(const char *in, char *out,
+                                       size_t capacity)
+{
+    return magnus_cell_proto_escape_walk(in, out, capacity, true);
 }

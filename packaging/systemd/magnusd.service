@@ -21,7 +21,7 @@
 #
 # Paths (all must match packaging/magnus.spec and packaging/tmpfiles.d):
 #   config        /etc/magnus/magnus.conf
-#   control sock  /run/magnus/magnusd.sock   (+ .log .dns .health .upgrade .gate.<pid>)
+#   control sock  /run/magnus/magnusd.sock   (+ .log .dns .health .upgrade.<pid> .gate.<pid>)
 #   audit log     /var/log/magnus/audit.log
 #   rollback copy /var/lib/magnus/magnus.conf.last-good
 #
@@ -29,7 +29,7 @@
 # source, not assumed):
 #   * Control-socket peers must have the same uid as magnusd (SO_PEERCRED,
 #     magnusd.c). `magnusctl status|reload|...` therefore only works when run as
-#     the `magnus` user, e.g.:  runuser -u magnus -- magnusctl status --socket /run/magnus/magnusd.sock
+#     the `magnus` user, e.g.:  runuser -u magnus -- /usr/sbin/magnusctl status --socket /run/magnus/magnusd.sock
 #     (root is rejected). ExecReload= already runs as User=magnus.
 #   * magnusd rewrites the config file in place, atomically (mkstemp in the same
 #     directory + rename), when it restores the last-good snapshot after a failed

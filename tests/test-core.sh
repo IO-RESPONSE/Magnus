@@ -491,6 +491,94 @@ if [ -n "${backend2_pid:-}" ]; then
   backend2_pid=
 fi
 
+# --- Deterministic ingress-rate-limit probes --------------------------
+# Shared by the M4 HTTP/1.1 block just below and by the HTTP/2
+# operational parity block further down, which deliberately drive the
+# identical --rate-limit 0.5:2 shape so that a protocol divergence shows
+# up as a divergence from one established baseline.
+#
+# The product's bucket is fed a CLOCK_MONOTONIC *second*
+# (magnus_rate_check() in src/magnus.c hands magnus_rate_allow() in
+# src/magnus_policy.c a `now` of whole seconds), so it refills in
+# one-second steps of `rate` tokens rather than smoothly: at 0.5:2 every
+# monotonic second boundary that falls inside a burst credits 0.5 of a
+# token back. One boundary is harmless -- 0.5 < 1, so the third request
+# of a burst-of-2 is still refused -- but two hand a whole token back and
+# turn the expected 429 into a 200. Two boundaries need a window that
+# spans a full second, which is exactly what a loaded host does to a
+# burst issued as three separate curl spawns (the h2 block paid a fresh
+# TLS handshake per spawn on top, and its cross-protocol check sat five
+# spawns past the burst). cycle0431 reproduced both blocks as a hard
+# failure by stalling every curl spawn: 0.9 s/spawn failed M4 10/10 at
+# `test 200 = 429`, and 0.3 s/spawn failed the h2 block 3/5 at its
+# HTTP/1.1 cross-protocol 429.
+#
+# Nothing below relaxes an assertion. Instead:
+#   1. magnus_rl_second_edge() parks until just past a monotonic second
+#      boundary, so a burst starts with a nearly full second of
+#      boundary-free budget (two boundaries now need a ~2 s window),
+#   2. each burst is handed to curl as ONE invocation -- several URLs in
+#      one transfer set, and `--next` where a request needs different
+#      options (a different protocol, or a body to keep) -- so the whole
+#      sequence goes out back-to-back from a single process (~10 ms,
+#      versus ~200 ms of per-spawn process and handshake setup, and
+#      versus a host stall that can land between two spawns), and every
+#      status code of the sequence is compared in a single assertion
+#      instead of one at a time, and
+#   3. magnus_rl_probe() brackets the burst with the same integer
+#      monotonic seconds the server itself reads, and only treats a
+#      MISMATCH as a failure when at most one boundary fell inside that
+#      window -- the regime in which the expected sequence is mandatory.
+#      A window that really was stretched across two boundaries is not
+#      evidence either way, so it is retried from a refilled bucket, and
+#      a run that never gets a usable window fails rather than passing.
+# A match is always accepted immediately: boundaries only ever *add*
+# tokens, so a stretched window can turn an expected 429 into a 200 but
+# can never manufacture one -- the retry can excuse a stalled host, never
+# a server that stopped rate limiting.
+
+# Parks until just past the next CLOCK_MONOTONIC second boundary and
+# prints the integer second it landed in -- the same value
+# magnus_steady_seconds() would hand the bucket at that instant.
+magnus_rl_second_edge() {
+  python3 -c '
+import time
+now = time.clock_gettime(time.CLOCK_MONOTONIC)
+time.sleep(1.008 - (now % 1.0))
+print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))
+'
+}
+
+magnus_rl_steady_second() {
+  python3 -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))'
+}
+
+# magnus_rl_probe <burst-function> <expected-status-sequence>
+magnus_rl_probe() {
+  local burst=$1 expected=$2
+  local attempt codes first_second last_second crossed
+  for attempt in 1 2 3 4 5; do
+    first_second=$(magnus_rl_second_edge)
+    codes=$("$burst")
+    last_second=$(magnus_rl_steady_second)
+    [ "$codes" = "$expected" ] && return 0
+    crossed=$((last_second - first_second))
+    if [ "$crossed" -le 1 ]; then
+      printf '%s: expected [%s], got [%s] across %d second boundaries\n' \
+        "$burst" "$expected" "$codes" "$crossed" >&2
+      return 1
+    fi
+    printf '%s: window crossed %d second boundaries, inconclusive; retry\n' \
+      "$burst" "$crossed" >&2
+    # A burst of 2 tokens at 0.5/s needs 4 s to refill from empty; 5 s
+    # puts the next attempt back at a known-full bucket.
+    sleep 5
+  done
+  printf '%s: no boundary-free window in 5 attempts\n' "$burst" >&2
+  return 1
+}
+# --- end rate-limit probes ---
+
 # M4: per-client-IP ingress rate limiting -- a burst above the configured
 # rate is rejected with 429 and recovers once tokens refill.
 port_rl=$((port + 15))
@@ -502,18 +590,39 @@ for attempt in 1 2 3 4 5; do
   sleep 1
 done
 # /healthz is exempt from rate limiting, so the full burst of 2 is still
-# available: the first two requests succeed and the third is rejected.
-test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  "http://127.0.0.1:$port_rl/hello.txt")" = 200
-test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  "http://127.0.0.1:$port_rl/hello.txt")" = 200
-test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  "http://127.0.0.1:$port_rl/hello.txt")" = 429
-curl --fail --silent "http://127.0.0.1:$port_rl/metrics" \
+# available: the first two requests succeed and the third is rejected --
+# and /healthz and /metrics keep answering mid-exhaustion, because the
+# exemption is decided before the bucket is consulted. One curl spawn,
+# five URLs, one connection: see the probe helpers above.
+rl_burst() {
+  curl --silent --write-out '' \
+    --output "$web_root/rl-before" "http://127.0.0.1:$port_rl/metrics" \
+    --next --silent --write-out '%{http_code};' \
+    --output /dev/null "http://127.0.0.1:$port_rl/hello.txt" \
+    --output /dev/null "http://127.0.0.1:$port_rl/hello.txt" \
+    --output /dev/null "http://127.0.0.1:$port_rl/hello.txt" \
+    --output /dev/null "http://127.0.0.1:$port_rl/healthz" \
+    --output /dev/null "http://127.0.0.1:$port_rl/metrics"
+}
+magnus_rl_probe rl_burst '200;200;429;200;200;'
+# Exactly one request of that burst was refused and the counter saw it
+# -- stronger than "some request has ever been refused", and it pins the
+# two exempt endpoints in the same window as not having cost a token.
+rl_metrics=$(curl --fail --silent "http://127.0.0.1:$port_rl/metrics")
+printf '%s\n' "$rl_metrics" \
   | grep -Eq '^magnus_rate_limited_total [1-9][0-9]*$'
+rl_limited=$(printf '%s\n' "$rl_metrics" \
+  | sed -n 's/^magnus_rate_limited_total //p')
+test "$rl_limited" = "$(( $(sed -n 's/^magnus_rate_limited_total //p' \
+  "$web_root/rl-before") + 1 ))"
+rm -f "$web_root/rl-before"
 sleep 3
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:$port_rl/hello.txt")" = 200
+# ...and that recovery really was a refill, not a reset of the counter
+# or a request that was quietly refused and served from somewhere else.
+test "$(curl --fail --silent "http://127.0.0.1:$port_rl/metrics" \
+  | sed -n 's/^magnus_rate_limited_total //p')" = "$rl_limited"
 kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=
@@ -1893,29 +2002,57 @@ curl --http2 --insecure --fail --silent \
 # two requests to an ordinary static file succeed and the third is
 # rejected -- and /healthz/metrics themselves keep answering throughout,
 # even mid-exhaustion.
-test "$(curl --http2 --insecure --silent --output /dev/null \
-  --write-out '%{http_code}' "https://127.0.0.1:$port_h2ops/hello.txt")" = '200'
-test "$(curl --http2 --insecure --silent --output /dev/null \
-  --write-out '%{http_code}' "https://127.0.0.1:$port_h2ops/hello.txt")" = '200'
-test "$(curl --http2 --insecure --silent --output /dev/null \
-  --write-out '%{http_code}' "https://127.0.0.1:$port_h2ops/hello.txt")" = '429'
-test "$(curl --http2 --insecure --silent --output /dev/null \
-  --write-out '%{http_code}' "https://127.0.0.1:$port_h2ops/healthz")" = '200'
-curl --http2 --insecure --fail --silent \
-  "https://127.0.0.1:$port_h2ops/metrics" \
+#
+# The rate-limit bucket is also genuinely shared across protocols, keyed
+# by client IP alone: an HTTP/1.1 request from the same client, while
+# the bucket is still exhausted, is rejected too -- not a separate
+# h2-only limiter that a client could bypass by only ever using one
+# protocol for its throttled traffic and the other for everything else.
+#
+# Both claims are made inside ONE measured window (the probe helpers
+# above M4): the h2 sequence and the cross-protocol HTTP/1.1 request
+# that follows it are a single curl invocation (`--next` switches
+# protocol in-process), where they used to be six curl spawns paying six
+# TLS handshakes -- so "while the bucket is still exhausted" is now
+# something the window itself establishes rather than something the
+# host's scheduler decides. The /metrics read that opens the burst is
+# exempt, so it costs no token, and capturing it inside the window is
+# what lets the counter delta below be an exact count for *this*
+# attempt.
+h2ops_rl_burst() {
+  curl --http2 --insecure --silent --write-out '' \
+    --output "$web_root/h2ops-rl-before" \
+      "https://127.0.0.1:$port_h2ops/metrics" \
+    --next --http2 --insecure --silent --write-out '%{http_code};' \
+    --output /dev/null "https://127.0.0.1:$port_h2ops/hello.txt" \
+    --output /dev/null "https://127.0.0.1:$port_h2ops/hello.txt" \
+    --output /dev/null "https://127.0.0.1:$port_h2ops/hello.txt" \
+    --output /dev/null "https://127.0.0.1:$port_h2ops/healthz" \
+    --output /dev/null "https://127.0.0.1:$port_h2ops/metrics" \
+    --next --http1.1 --insecure --silent --write-out '%{http_code};' \
+    --output /dev/null "https://127.0.0.1:$port_h2ops/hello.txt"
+}
+magnus_rl_probe h2ops_rl_burst '200;200;429;200;200;429;'
+# Exactly two refusals were counted in that window: the h2 one and the
+# cross-protocol HTTP/1.1 one -- so neither the exempt endpoints nor the
+# h2 200s cost a token, and the HTTP/1.1 429 really was the shared
+# bucket refusing rather than some unrelated HTTP/1.1 rejection.
+h2ops_metrics=$(curl --http2 --insecure --fail --silent \
+  "https://127.0.0.1:$port_h2ops/metrics")
+printf '%s\n' "$h2ops_metrics" \
   | grep -Eq '^magnus_rate_limited_total [1-9][0-9]*$'
-
-# The rate-limit bucket is genuinely shared across protocols, keyed by
-# client IP alone: an HTTP/1.1 request from the same client, while the
-# bucket is still exhausted, is rejected too -- not a separate h2-only
-# limiter that a client could bypass by only ever using one protocol for
-# its throttled traffic and the other for everything else.
-test "$(curl --http1.1 --insecure --silent --output /dev/null \
-  --write-out '%{http_code}' "https://127.0.0.1:$port_h2ops/hello.txt")" = '429'
+h2ops_rl_after=$(printf '%s\n' "$h2ops_metrics" \
+  | sed -n 's/^magnus_rate_limited_total //p')
+test "$h2ops_rl_after" = "$(( $(sed -n 's/^magnus_rate_limited_total //p' \
+  "$web_root/h2ops-rl-before") + 2 ))"
+rm -f "$web_root/h2ops-rl-before"
 
 sleep 3
 test "$(curl --http2 --insecure --silent --output /dev/null \
   --write-out '%{http_code}' "https://127.0.0.1:$port_h2ops/hello.txt")" = '200'
+test "$(curl --http2 --insecure --fail --silent \
+  "https://127.0.0.1:$port_h2ops/metrics" \
+  | sed -n 's/^magnus_rate_limited_total //p')" = "$h2ops_rl_after"
 
 kill -TERM "$server_pid"
 wait "$server_pid"
@@ -6707,7 +6844,10 @@ root = $tls_upstream_root
 tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
 quic_listen = $port_h3_parity_udp
-rate_limit_rps = 1
+# cycle0231: 0.001 rps instead of 1 rps -- see the shared-bucket step
+# below. burst stays 2: the bucket is now drained once, in a single
+# no-refill window, rather than refilled between steps.
+rate_limit_rps = 0.001
 rate_limit_burst = 2
 route = path_prefix=/metrics; action=deny
 route = path_prefix=/healthz; cookie:deny_hz=1; action=deny
@@ -6729,11 +6869,26 @@ grep -qE '^status: 403$' "$web_root/h3-deny-metrics"
   /healthz - "deny_hz=1" > "$web_root/h3-deny-healthz"
 grep -qE '^status: 403$' "$web_root/h3-deny-healthz"
 
-# 2) Shared rate-limit bucket across H1 and H3 (burst=2, rps=1):
-# sleep >2s so tokens from the two deny checks above have fully refilled,
-# then consume 1 token via H1 and 1 token via H3; the next H3 request in the
-# same burst must get 429, while /healthz remains exempt (200).
-sleep 3
+# 2) Shared rate-limit bucket across H1 and H3 (burst=2, rps=0.001):
+# consume 1 token via H1 and 1 via H3, so the next H3 request in the same
+# window must get 429, while /healthz remains exempt (200) even with the
+# bucket at zero.
+#
+# This used to be `sleep 3` + a 1 rps bucket. Two things were wrong with
+# that. (a) The sleep was justified as letting "tokens from the two deny
+# checks above" refill, but those checks target /metrics and /healthz,
+# which are rate-limit EXEMPT -- the exemption is evaluated before the
+# limiter, so an action=deny 403 on either path costs no token and there
+# was nothing to refill. (b) The limiter is fed a whole monotonic second
+# (magnus_steady_seconds() * 1000 -> magnus_rate_allow(),
+# src/magnus_policy.c), so the bucket gains `rps` tokens whenever a
+# CLOCK_MONOTONIC second boundary falls between two requests. At 1 rps one
+# such crossing was a full refill, so "the 3rd request is 429" held only
+# while no tick landed inside the H1 request plus two QUIC handshakes
+# below. Under suite load one did: the 3rd request found a fresh token,
+# answered 200, and the block failed intermittently. At 0.001 rps a tick
+# is worth 0.001 tokens, so no step below depends on how long the
+# preceding ones took.
 test "$(curl -k --http1.1 --silent --output /dev/null --write-out '%{http_code}' \
   "https://127.0.0.1:$port_h3_parity/hello.txt")" = 200
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_h3_parity_udp" \
@@ -8027,8 +8182,20 @@ tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
 upstream = 127.0.0.1:$port_f5_up
 access_log = on
-rate_limit_rps = 1
-rate_limit_burst = 3
+# cycle0231: 0.001 rps / burst=4 instead of 1 rps / burst=3. The limiter
+# is fed a whole monotonic second (magnus_steady_seconds() * 1000 ->
+# magnus_rate_allow(), src/magnus_policy.c), so the bucket gains rps
+# tokens whenever a CLOCK_MONOTONIC second boundary falls between two
+# requests. At 1 rps that single crossing refilled the whole burst, so
+# "the 4th request of this burst is 429" held only while no tick landed
+# inside four TLS+h2 handshakes -- under suite load one did, and the block
+# failed intermittently. At 0.001 rps a tick is worth 0.001 tokens, so the
+# five requests below are one no-refill window however long they take:
+# four admissions spend burst=4, the fifth is denied. burst is 4 (not 3)
+# because the 404 case moved INTO the window -- it used to sit behind a
+# 'sleep 2' refill, which was the other half of the timing dependency.
+rate_limit_rps = 0.001
+rate_limit_burst = 4
 route = path_prefix=/admin; action=deny
 route = path_prefix=/api; action=proxy
 EOF
@@ -8045,7 +8212,10 @@ f5_req_before=$(printf '%s\n' "$f5_metrics_before" | sed -n 's/^magnus_requests_
 f5_4xx_before=$(printf '%s\n' "$f5_metrics_before" | sed -n 's/^magnus_responses_4xx_total //p')
 f5_rl_before=$(printf '%s\n' "$f5_metrics_before" | sed -n 's/^magnus_rate_limited_total //p')
 
-# 4 H2 requests in one burst (burst=3): static 200, deny 403, proxy 200, rate-limit 429.
+# 5 H2 requests in one no-refill window (burst=4): static 200, deny 403,
+# proxy 200 and static 404 are admitted and spend the four tokens (a
+# denied 403 and a missing-file 404 both pass the limiter first, so both
+# cost a token), and the fifth request is rate-limited 429.
 test "$(curl -k --http2 --silent --dump-header "$web_root/f5-h2-200.hdr" \
   --output /dev/null --write-out '%{http_code}' \
   "https://127.0.0.1:$port_f5_srv/hello.txt")" = '200'
@@ -8061,15 +8231,15 @@ test "$(curl -k --http2 --silent --output "$web_root/f5-h2-proxy.body" \
   "https://127.0.0.1:$port_f5_srv/api/echo")" = '200'
 grep -q '^echo:/api/echo$' "$web_root/f5-h2-proxy.body"
 
+test "$(curl -k --http2 --silent --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f5_srv/no-such-h2-file.txt")" = '404'
+
+# Bucket empty: the next H2 request is rate-limited, and still carries a
+# request id of its own.
 test "$(curl -k --http2 --silent --dump-header "$web_root/f5-h2-429.hdr" \
   --output /dev/null --write-out '%{http_code}' \
   "https://127.0.0.1:$port_f5_srv/hello.txt")" = '429'
 grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f5-h2-429.hdr"
-
-# Wait for token refill and exercise H2 static 404.
-sleep 2
-test "$(curl -k --http2 --silent --output /dev/null --write-out '%{http_code}' \
-  "https://127.0.0.1:$port_f5_srv/no-such-h2-file.txt")" = '404'
 
 f5_metrics_after=$(curl -k --http1.1 --fail --silent \
   "https://127.0.0.1:$port_f5_srv/metrics")
@@ -8102,6 +8272,29 @@ echo "h2-observability (F-5): H2 200/403/429/404/proxy all increment counters ex
 # rate-limiting, emit non-empty X-Magnus-Request-Id, increment counters, and
 # record access log lines across HTTP/1.1, HTTP/2, and HTTP/3 while keeping
 # 400 rejection semantics intact.
+#
+# cycle0231: this block used to run as two bursts separated by `sleep 5`,
+# at rate_limit_rps=0.5/burst=2, relying on the second burst finding a
+# refilled bucket. The limiter is fed a WHOLE monotonic second
+# (magnus_rate_allow_client_steady() -> magnus_steady_seconds() * 1000 ->
+# magnus_rate_allow(), src/magnus_policy.c), so the bucket gains `rps`
+# tokens every time a CLOCK_MONOTONIC second boundary happens to fall
+# between two requests -- regardless of where the burst starts. "The
+# third request of a burst is denied" therefore held only while no second
+# boundary landed inside the burst, which across three TLS handshakes is
+# a coin flip under suite load. When one did land, the third request was
+# admitted with 400 instead of 429 and only the 429/rate-limit assertions
+# failed (4xx stayed 6 either way, which is why the symptom read as flaky
+# rather than broken).
+# The sequence is now a SINGLE no-refill window: burst=4 admits the four
+# gate-400 requests and every later request in the window is denied. At
+# 0.001 rps a second boundary credits 0.001 tokens, so ~1000 of them
+# (~1000 s) would have to pass before the bucket hands back one -- how
+# long the burst takes, and where it falls relative to a tick, no longer
+# change any outcome. That also makes the shared-bucket claim stronger
+# than the old shape could: the H1, H2 and H3 admissions are what exhaust
+# the bucket that then denies H1, H2 and H3 in turn, inside one window,
+# instead of H1 exhausting a bucket that H2/H3 only met after a refill.
 # ---------------------------------------------------------------------------
 trap 'echo "F-6 failed at line $LINENO: $BASH_COMMAND" >&2; cat "$f6_log" >&2' ERR
 port_f6_srv=$((port + 175))
@@ -8115,8 +8308,13 @@ tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
 $(quic_config "$port_f6_udp")
 access_log = on
-rate_limit_rps = 0.5
-rate_limit_burst = 2
+# 0.001 rps = one token per ~1000 whole-second ticks, i.e. no refill
+# within any plausible runtime of this block; burst=4 is what the four
+# admissions below spend.
+# /healthz and /metrics are rate-limit exempt, so the readiness probe
+# above and the scrape below never touch the bucket.
+rate_limit_rps = 0.001
+rate_limit_burst = 4
 EOF
 "$binary" --config "$web_root/f6-gate400.conf" 2>"$f6_log" &
 server_pid=$!
@@ -8125,9 +8323,11 @@ for attempt in 1 2 3 4 5; do
   sleep 1
 done
 
-# The limiter uses whole seconds. At 0.5 rps a single clock tick during
-# a burst cannot refill a token. Allow four ticks plus margin between bursts.
-# HTTP/1.1 burst of 3 bad targets (burst=2): 400, 400, then 429 (rate-limited).
+# Phase 1 -- the four admitted gate-400 requests, one per protocol entry
+# point (H1 twice: malformed escape and ".." climb), each spending one of
+# the four burst tokens. Order within the phase is irrelevant; what
+# matters is that all four are admitted and together leave the bucket at
+# zero for phase 2.
 test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-1.hdr" \
   --output /dev/null --write-out '%{http_code}' \
   "https://127.0.0.1:$port_f6_srv/%zz")" = '400'
@@ -8138,13 +8338,6 @@ test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-2
   "https://127.0.0.1:$port_f6_srv/../etc/passwd")" = '400'
 grep -qiE '^X-Magnus-Request-Id: [0-9a-f]{32}' "$web_root/f6-h1-2.hdr"
 
-test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-3.hdr" \
-  --output /dev/null --write-out '%{http_code}' \
-  "https://127.0.0.1:$port_f6_srv/%zz")" = '429'
-grep -qiE '^X-Magnus-Request-Id: [0-9a-f]{32}' "$web_root/f6-h1-3.hdr"
-
-# Wait for refill, then verify H2 + H3 gate 400 share rate-limit and log.
-sleep 5
 test "$(curl -k --http2 --path-as-is --silent --dump-header "$web_root/f6-h2-1.hdr" \
   --output /dev/null --write-out '%{http_code}' \
   "https://127.0.0.1:$port_f6_srv/%zz")" = '400'
@@ -8153,30 +8346,52 @@ grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f6-h2-1.hdr"
 if http3_enabled; then
   "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
     '/%zz' | grep -qE '^status: 400$'
+else
+  # Same request count and the same log/counter checks over H2 instead.
+  test "$(curl -k --http2 --path-as-is --silent --output /dev/null \
+    --write-out '%{http_code}' "https://127.0.0.1:$port_f6_srv/%zz")" = '400'
+fi
+
+# Phase 2 -- the bucket is empty and cannot refill, so the SAME gate-400
+# target is now rate-limited on all three entry points. This is the
+# shared-bucket assertion: H1/H2/H3 admissions above drained one bucket,
+# so each protocol is denied here regardless of which protocol spent the
+# tokens.
+test "$(curl -k --http1.1 --path-as-is --silent --dump-header "$web_root/f6-h1-3.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f6_srv/%zz")" = '429'
+grep -qiE '^X-Magnus-Request-Id: [0-9a-f]{32}' "$web_root/f6-h1-3.hdr"
+
+test "$(curl -k --http2 --path-as-is --silent --dump-header "$web_root/f6-h2-2.hdr" \
+  --output /dev/null --write-out '%{http_code}' \
+  "https://127.0.0.1:$port_f6_srv/%zz")" = '429'
+grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f6-h2-2.hdr"
+
+if http3_enabled; then
   "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
     '/%zz' | grep -qE '^status: 429$'
 else
-  # Exhaust the same bucket over H2 and retain the exact log/counter checks.
-  for expected in 400 429; do
-    test "$(curl -k --http2 --path-as-is --silent --output /dev/null \
-      --write-out '%{http_code}' "https://127.0.0.1:$port_f6_srv/%zz")" = "$expected"
-  done
+  test "$(curl -k --http2 --path-as-is --silent --output /dev/null \
+    --write-out '%{http_code}' "https://127.0.0.1:$port_f6_srv/%zz")" = '429'
 fi
 
 f6_metrics=$(curl -k --http1.1 --fail --silent "https://127.0.0.1:$port_f6_srv/metrics")
 f6_4xx=$(printf '%s\n' "$f6_metrics" | sed -n 's/^magnus_responses_4xx_total //p')
 f6_rl=$(printf '%s\n' "$f6_metrics" | sed -n 's/^magnus_rate_limited_total //p')
-test "$f6_4xx" -eq 6
-test "$f6_rl" -eq 2
+test "$f6_4xx" -eq 7
+test "$f6_rl" -eq 3
 
 kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=
 
 # Verify gate 400 and rate-limited 429 access log lines with non-empty request_id.
+# Three 400s for /%zz (H1, H2, H3) + one for the ".." climb, then three
+# 429s for /%zz (H1, H2, H3) -- identical counts in the HTTP3=off
+# fallback, which swaps the two H3 slots for H2 requests.
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/%zz status=400 ' "$f6_log")" -eq 3
 test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/\.\./etc/passwd status=400 ' "$f6_log")" -eq 1
-test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/%zz status=429 ' "$f6_log")" -eq 2
+test "$(grep -cE '^access request_id=[0-9a-f]{32} method=GET target=/%zz status=429 ' "$f6_log")" -eq 3
 trap - ERR
 echo "gate400-observability (F-6): ingress gate 400 enforces rate-limit, emits X-Magnus-Request-Id, increments counters, and writes access logs across H1/H2/H3 ok"
 
@@ -10224,8 +10439,16 @@ backend_pid=
 # --- M-6(2): H1 parse-stage 400/414/505/413/431 rate-limit & access-log tail ---
 m36_rl_log="$web_root/m36-rl.log"
 : > "$m36_rl_log"
+# cycle0231: 0.001:5 keeps burst=5 (the five parse-stage rejections below
+# each spend one token) but drops the refill rate so far that no run of
+# this block can earn a token back. With the old `--rate-limit 5`, a
+# single CLOCK_MONOTONIC second boundary falling inside the burst credited
+# 5 tokens -- a whole fresh burst -- and the 6th request answered 413/400
+# instead of 429. Measured: 7 requests spread 100 ms apart (0.6 s total)
+# already fail that way. Same refill-tick dependency as F-5/F-6, with the
+# least slack of the three.
 "$binary" --port "$port_m36_rl" --root "$m36_root" \
-  --rate-limit 5 --access-log on 2>"$m36_rl_log" &
+  --rate-limit 0.001:5 --access-log on 2>"$m36_rl_log" &
 server_pid=$!
 
 for _ in $(seq 1 40); do
@@ -10234,7 +10457,7 @@ for _ in $(seq 1 40); do
 done
 
 python3 - "$port_m36_rl" <<'PY'
-import socket, sys, time
+import socket, sys
 
 port = int(sys.argv[1])
 
@@ -10259,13 +10482,16 @@ def raw_h1(payload):
     finally:
         s.close()
 
-# Align to the first half of a second so all 7 requests land in one
-# rate-limit window. The bucket refills in milliseconds off CLOCK_MONOTONIC
-# (magnus_rate_allow_client_steady(); cycle1031 removed the last wall-clock
-# caller), so this only has to hit *a* second boundary, not the bucket's.
-now = time.time()
-if now - int(now) > 0.6:
-    time.sleep(1.05 - (now - int(now)))
+# cycle0231: no clock alignment any more. The alignment this used to do
+# was aimed at a real effect -- the bucket is fed whole CLOCK_MONOTONIC
+# seconds (magnus_rate_allow_client_steady(); cycle1031 removed the last
+# wall-clock caller), so starting just after a tick bought the burst most
+# of a second before the next one credited 5 fresh tokens -- but it only
+# ever widened the window, and it was aligning to the *wall* clock while
+# the ticks that matter belong to the monotonic clock, whose phase is
+# unrelated. Running at 0.001 rps removes the window instead: all 7
+# requests are in one no-refill bucket no matter how long they take or
+# when they start.
 
 # 1. 400 parse error
 st, rid = raw_h1(b"BAD\r\n\r\n")
@@ -10284,7 +10510,8 @@ hdrs = "".join(f"X-F-{i}: v\r\n" for i in range(60)).encode("ascii")
 st, rid = raw_h1(b"GET / HTTP/1.1\r\nHost: x\r\n" + hdrs + b"\r\n")
 assert st == 431 and len(rid) == 32, (st, rid)
 
-# Bucket of 5 is now exhausted: subsequent parse-stage 400 and 413 must 429.
+# Bucket of 5 is now exhausted and cannot refill: subsequent parse-stage
+# 400 and 413 must 429.
 st, rid = raw_h1(b"BAD\r\n\r\n")
 assert st == 429 and len(rid) == 32, f"expected 429 for 6th req (400), got {st}"
 st, rid = raw_h1(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")

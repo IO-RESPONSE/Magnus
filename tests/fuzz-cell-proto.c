@@ -428,6 +428,28 @@ main(void)
                                                       sizeof(escaped)));
             assert(!magnus_fuzz_has_c1((const unsigned char *) escaped,
                                        strlen(escaped)));
+            /* cycle2031 RT-116: the C0+DEL variant magnusd's audit log
+             * uses needs no `loggable` guard at all -- that is the
+             * whole point of it. Over the SAME mutated bytes, whatever
+             * came in, the framed result must satisfy the log cell's
+             * check, which is the "no control byte of either range"
+             * property the audit record's one-line framing rests on. */
+            {
+                char audit[3 * (MAGNUS_FUZZ_MAX_PACKET + 1) + 2];
+                size_t audit_length;
+                assert(magnus_cell_proto_escape_log_field_ctl(
+                    field, audit, sizeof(audit)));
+                assert(!magnus_fuzz_has_c1((const unsigned char *) audit,
+                                           strlen(audit)));
+                audit_length = strlen(audit);
+                for (size_t i = 0; i < audit_length; i++)
+                    assert((unsigned char) audit[i] >= 0x20
+                           && (unsigned char) audit[i] != 0x7f);
+                audit[audit_length] = '\n';
+                audit[audit_length + 1] = '\0';
+                assert(magnus_cell_proto_check_log_batch(audit,
+                                                         audit_length + 1));
+            }
             if (loggable && escaped[0] != '\0') {
                 /* cycle1031 RT-109: the batch magnus actually sends is
                  * the record plus its LF, so the "the sender's own
@@ -463,6 +485,11 @@ main(void)
                                                            sizeof(escaped)));
                 assert(!magnus_cell_proto_escape_log_field("x", NULL, 8));
                 assert(!magnus_cell_proto_escape_log_field("x", escaped, 0));
+                assert(!magnus_cell_proto_escape_log_field_ctl(
+                    NULL, escaped, sizeof(escaped)));
+                assert(!magnus_cell_proto_escape_log_field_ctl("x", NULL, 8));
+                assert(!magnus_cell_proto_escape_log_field_ctl("x", escaped,
+                                                               0));
             }
         }
     }

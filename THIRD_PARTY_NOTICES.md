@@ -1,5 +1,9 @@
 # Third-party notices
 
+Magnus itself is licensed under the Apache License, Version 2.0
+(SPDX-License-Identifier: Apache-2.0); see `LICENSE`. The components below
+are not covered by that license and remain under their respective licenses.
+
 Magnus's data plane is an independent C17/epoll engine and does not link
 against or embed any third-party HTTP server. The runtime image bundles the
 following third-party shared libraries, unmodified, from their upstream
@@ -22,7 +26,20 @@ distributions:
 
 - Upstream: https://github.com/facebook/zstd
 - License: BSD 3-Clause License
-- Used for: transitive dependency of the TLS stack (`libzstd`)
+- Used for: Zstandard static-response compression (`libzstd`)
+
+## nghttp2
+
+- Upstream: https://github.com/nghttp2/nghttp2
+- License: MIT License
+- Used for: HTTP/2 framing and HPACK (`libnghttp2`)
+
+## Brotli
+
+- Upstream: https://github.com/google/brotli
+- License: MIT License
+- Used for: Brotli static-response compression, encoder only
+  (`libbrotlienc`, `libbrotlicommon`)
 
 ## ngtcp2 / ngtcp2_crypto_ossl
 

@@ -72,6 +72,7 @@ FROM ${BASE_IMAGE}
 COPY --from=builder /out/ /
 LABEL org.opencontainers.image.title="Magnus Web Engine" \
       org.opencontainers.image.vendor="IORESPONSE" \
+      org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="2.0.0" \
       net.ioresponse.magnus.engine="native-c17-epoll" \
       net.ioresponse.magnus.base="micro-linux-glibc-2.44"

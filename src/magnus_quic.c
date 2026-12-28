@@ -10,7 +10,9 @@
 #error "magnus_quic.c is the HTTP3=on translation unit: it must NOT be compiled with -DMAGNUS_NO_HTTP3 (that macro selects src/magnus_quic_stub.c instead)."
 #endif
 
+#include "magnus_config.h"
 #include "magnus_epoll.h"
+#include "magnus_diag.h"
 #include "magnus_phase.h"
 #include "magnus_quic.h"
 #include "magnus_static.h"
@@ -19,6 +21,7 @@
 #include "magnus_compression.h"
 #include "magnus_proxy.h"
 #include "magnus_realip.h"
+#include "magnus_tls_pem.h"
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -1721,7 +1724,7 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
             (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
         if (consumed < 0) {
             if (connection->pending_app_close_error == 0) {
-                fprintf(stderr, "magnus: quic nghttp3_conn_read_stream: %s\n",
+                magnus_diag("magnus: quic nghttp3_conn_read_stream: %s\n",
                        nghttp3_strerror((int) consumed));
                 /* Cycle1431 held item (b): arm the application
                  * CONNECTION_CLOSE (RFC 9000 19.19 frame type 0x1d,
@@ -1842,7 +1845,7 @@ magnus_quic_acked_stream_data_offset(ngtcp2_conn *conn, int64_t stream_id,
                                              datalen);
         if (rv != 0) {
             if (connection->pending_app_close_error == 0) {
-                fprintf(stderr, "magnus: quic nghttp3_conn_add_ack_offset: %s\n",
+                magnus_diag("magnus: quic nghttp3_conn_add_ack_offset: %s\n",
                        nghttp3_strerror(rv));
                 magnus_quic_arm_h3_error(connection, rv);
             }
@@ -1865,7 +1868,7 @@ magnus_quic_extend_max_stream_data(ngtcp2_conn *conn, int64_t stream_id,
         int rv = nghttp3_conn_unblock_stream(connection->http3_conn, stream_id);
         if (rv != 0) {
             if (connection->pending_app_close_error == 0) {
-                fprintf(stderr, "magnus: quic nghttp3_conn_unblock_stream: %s\n",
+                magnus_diag("magnus: quic nghttp3_conn_unblock_stream: %s\n",
                        nghttp3_strerror(rv));
                 magnus_quic_arm_h3_error(connection, rv);
             }
@@ -1968,9 +1971,9 @@ magnus_quic_stream_reset(ngtcp2_conn *conn, int64_t stream_id,
                                                    stream_id);
         if (rv != 0) {
             if (connection->pending_app_close_error == 0) {
-                fprintf(stderr,
-                       "magnus: quic nghttp3_conn_shutdown_stream_read: %s\n",
-                       nghttp3_strerror(rv));
+                magnus_diag("magnus: quic "
+                            "nghttp3_conn_shutdown_stream_read: %s\n",
+                            nghttp3_strerror(rv));
                 magnus_quic_arm_h3_error(connection, rv);
             }
             return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -2042,7 +2045,7 @@ magnus_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
          * the connection with an application CONNECTION_CLOSE (0x0104). */
         if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
             if (connection->pending_app_close_error == 0) {
-                fprintf(stderr, "magnus: quic nghttp3_conn_close_stream: %s\n",
+                magnus_diag("magnus: quic nghttp3_conn_close_stream: %s\n",
                        nghttp3_strerror(rv));
                 magnus_quic_arm_h3_error(connection, rv);
             }
@@ -2133,7 +2136,7 @@ magnus_quic_handshake_completed(ngtcp2_conn *conn, void *user_data)
     (void) conn;
     if (!connection->handshake_logged) {
         connection->handshake_logged = true;
-        fprintf(stderr, "magnus: quic handshake confirmed\n");
+        magnus_diag("magnus: quic handshake confirmed\n");
     }
     return 0;
 }
@@ -4737,9 +4740,11 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
      * the shared routing decision's route_index. */
     magnus_phase_request_credential(&phase_request,
                                     magnus_http_has_credential(&stream->parsed));
-    magnus_phase_request_context(&phase_request, stream->parsed.host,
-                                 stream->effective_client_address,
-                                 decision.route_index, decision.route_name);
+    if (magnus_phase_engine.needs_context) {
+        magnus_phase_request_context(&phase_request, stream->parsed.host,
+                                     stream->effective_client_address,
+                                     decision.route_index, decision.route_name);
+    }
     if (!magnus_phase_admit(MAGNUS_PHASE_AUTH, &phase_request)) {
         magnus_phase_denial_t denial;
         magnus_phase_denial(&phase_request, &denial);
@@ -4921,8 +4926,7 @@ magnus_quic_abort_request_read(magnus_quic_connection_t *connection,
         int rv = nghttp3_conn_shutdown_stream_read(connection->http3_conn,
                                                    stream->stream_id);
         if (rv != 0 && connection->pending_app_close_error == 0) {
-            fprintf(stderr,
-                   "magnus: quic nghttp3_conn_shutdown_stream_read: %s\n",
+            magnus_diag("magnus: quic nghttp3_conn_shutdown_stream_read: %s\n",
                    nghttp3_strerror(rv));
             magnus_quic_arm_h3_error(connection, rv);
         }
@@ -5319,8 +5323,7 @@ magnus_quic_setup_http3(magnus_quic_connection_t *connection)
     if (connection->http3_conn) return 0;
 
     if (ngtcp2_conn_get_streams_uni_left(connection->conn) < 3) {
-        fprintf(stderr,
-               "magnus: quic peer does not allow >= 3 unidirectional "
+        magnus_diag("magnus: quic peer does not allow >= 3 unidirectional "
                "streams, cannot start http3\n");
         /* RFC 9114 section 6.2 requires >= 3 unidirectional streams for
          * control + QPACK encoder/decoder; arm H3_STREAM_CREATION_ERROR
@@ -5369,7 +5372,7 @@ magnus_quic_setup_http3(magnus_quic_connection_t *connection)
     rv = nghttp3_conn_server_new(&connection->http3_conn, &callbacks,
                                  &settings, NULL, connection);
     if (rv != 0) {
-        fprintf(stderr, "magnus: nghttp3_conn_server_new: %s\n",
+        magnus_diag("magnus: nghttp3_conn_server_new: %s\n",
                nghttp3_strerror(rv));
         magnus_quic_arm_h3_error(connection, rv);
         return -1;
@@ -5397,9 +5400,9 @@ magnus_quic_setup_http3(magnus_quic_connection_t *connection)
                                   settings.qpack_max_dtable_capacity,
                                   settings.qpack_blocked_streams,
                                   nghttp3_mem_default()) != 0) {
-        fprintf(stderr, "magnus: quic shadow qpack decoder setup failed; "
-                        "http/3 real-ip resolution degraded to peer "
-                        "address\n");
+        magnus_diag("magnus: quic shadow qpack decoder setup failed; "
+                    "http/3 real-ip resolution degraded to peer "
+                    "address\n");
         connection->shadow_qdec = NULL;
         connection->shadow_failed = true;
     } else {
@@ -5422,8 +5425,8 @@ magnus_quic_setup_http3(magnus_quic_connection_t *connection)
         || (rv = nghttp3_conn_bind_qpack_streams(connection->http3_conn,
                                                  qpack_encoder_stream_id,
                                                  qpack_decoder_stream_id)) != 0) {
-        fprintf(stderr, "magnus: quic http3 control/qpack stream setup "
-                        "failed\n");
+        magnus_diag("magnus: quic http3 control/qpack stream setup "
+                    "failed\n");
         magnus_quic_arm_h3_error(connection,
                                  rv != 0 ? rv : NGHTTP3_ERR_CALLBACK_FAILURE);
         nghttp3_conn_del(connection->http3_conn);
@@ -5486,22 +5489,25 @@ magnus_quic_alpn_select_cb(SSL *ssl, const unsigned char **out,
 int
 magnus_quic_init(const char *tls_cert, const char *tls_key)
 {
+    char tls_reason[128];
+    int tls_result;
+
     if (magnus_quic_initialized) return 0;
 
     if (RAND_bytes(magnus_quic_static_secret,
                    (int) sizeof(magnus_quic_static_secret)) != 1) {
-        fprintf(stderr, "magnus: quic RAND_bytes (static secret) failed\n");
+        magnus_diag("magnus: quic RAND_bytes (static secret) failed\n");
         return -1;
     }
 
     if (ngtcp2_crypto_ossl_init() != 0) {
-        fprintf(stderr, "magnus: ngtcp2_crypto_ossl_init failed\n");
+        magnus_diag("magnus: ngtcp2_crypto_ossl_init failed\n");
         return -1;
     }
 
     magnus_quic_ssl_ctx = SSL_CTX_new(TLS_server_method());
     if (!magnus_quic_ssl_ctx) {
-        fprintf(stderr, "magnus: quic SSL_CTX_new: %s\n",
+        magnus_diag("magnus: quic SSL_CTX_new: %s\n",
                ERR_error_string(ERR_get_error(), NULL));
         return -1;
     }
@@ -5520,24 +5526,69 @@ magnus_quic_init(const char *tls_cert, const char *tls_key)
     SSL_CTX_set_alpn_select_cb(magnus_quic_ssl_ctx, magnus_quic_alpn_select_cb,
                               NULL);
 
-    if (SSL_CTX_use_PrivateKey_file(magnus_quic_ssl_ctx, tls_key,
-                                    SSL_FILETYPE_PEM) != 1) {
-        fprintf(stderr, "magnus: quic SSL_CTX_use_PrivateKey_file(%s): %s\n",
+    /* cycle2231 RT-117: the same memory-BIO load the HTTPS listener
+     * does, on the very same pair of paths. RT-116 only stat()ed them
+     * before letting SSL_CTX_use_*_file() fopen() them again; the key
+     * is still loaded before the certificate, so an operator who gets
+     * both wrong sees the same message they always did. */
+    tls_reason[0] = '\0';
+    tls_result = magnus_tls_pem_use_private_key(magnus_quic_ssl_ctx, tls_key,
+                                                tls_reason,
+                                                sizeof(tls_reason));
+    if (tls_result == MAGNUS_TLS_PEM_FILE) {
+        magnus_diag("magnus: quic tls_cert/tls_key must each name a readable "
+                    "regular file (%s: %s)\n", tls_key, tls_reason);
+        SSL_CTX_free(magnus_quic_ssl_ctx);
+        magnus_quic_ssl_ctx = NULL;
+        return -1;
+    }
+    /* cycle0031 RT-118: the QUIC listener loads the SAME pair of paths
+     * as the HTTPS one, so it had the same terminal read -- and here it
+     * happens on the worker after the HTTPS listener is already up,
+     * which is a half-initialised worker rather than a startup that
+     * never finishes. Reported with the key's own path because this
+     * function loads the key first. */
+    if (tls_result == MAGNUS_TLS_PEM_ENCRYPTED) {
+        magnus_diag("magnus: quic tls_key cannot be used (%s: %s) -- supply "
+                    "an unencrypted PEM key\n", tls_key, tls_reason);
+        SSL_CTX_free(magnus_quic_ssl_ctx);
+        magnus_quic_ssl_ctx = NULL;
+        return -1;
+    }
+    if (tls_result != MAGNUS_TLS_PEM_OK) {
+        magnus_diag("magnus: quic SSL_CTX_use_PrivateKey_file(%s): %s\n",
                tls_key, ERR_error_string(ERR_get_error(), NULL));
         SSL_CTX_free(magnus_quic_ssl_ctx);
         magnus_quic_ssl_ctx = NULL;
         return -1;
     }
-    if (SSL_CTX_use_certificate_chain_file(magnus_quic_ssl_ctx, tls_cert) != 1) {
-        fprintf(stderr,
-               "magnus: quic SSL_CTX_use_certificate_chain_file(%s): %s\n",
+    tls_reason[0] = '\0';
+    tls_result = magnus_tls_pem_use_certificate_chain(magnus_quic_ssl_ctx,
+                                                      tls_cert, tls_reason,
+                                                      sizeof(tls_reason));
+    if (tls_result == MAGNUS_TLS_PEM_FILE) {
+        magnus_diag("magnus: quic tls_cert/tls_key must each name a readable "
+                    "regular file (%s: %s)\n", tls_cert, tls_reason);
+        SSL_CTX_free(magnus_quic_ssl_ctx);
+        magnus_quic_ssl_ctx = NULL;
+        return -1;
+    }
+    if (tls_result == MAGNUS_TLS_PEM_ENCRYPTED) {
+        magnus_diag("magnus: quic tls_cert cannot be used (%s: %s) -- supply "
+                    "unencrypted PEM material\n", tls_cert, tls_reason);
+        SSL_CTX_free(magnus_quic_ssl_ctx);
+        magnus_quic_ssl_ctx = NULL;
+        return -1;
+    }
+    if (tls_result != MAGNUS_TLS_PEM_OK) {
+        magnus_diag("magnus: quic SSL_CTX_use_certificate_chain_file(%s): %s\n",
                tls_cert, ERR_error_string(ERR_get_error(), NULL));
         SSL_CTX_free(magnus_quic_ssl_ctx);
         magnus_quic_ssl_ctx = NULL;
         return -1;
     }
     if (SSL_CTX_check_private_key(magnus_quic_ssl_ctx) != 1) {
-        fprintf(stderr, "magnus: quic SSL_CTX_check_private_key: %s\n",
+        magnus_diag("magnus: quic SSL_CTX_check_private_key: %s\n",
                ERR_error_string(ERR_get_error(), NULL));
         SSL_CTX_free(magnus_quic_ssl_ctx);
         magnus_quic_ssl_ctx = NULL;
@@ -5557,15 +5608,20 @@ magnus_quic_create_listener(unsigned port)
     int flags;
     struct sockaddr_in address;
 
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    /* SOCK_CLOEXEC (cycle0631 RT-121 CLOEXEC audit): this was the one
+     * socket() in the data plane without it -- every other one in this
+     * file and in src/magnus.c already passes it -- which left the QUIC/
+     * HTTP/3 listener as the single descriptor that would survive into
+     * any process exec()ed from a magnus worker. */
+    fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-        perror("magnus: quic socket");
+        magnus_diag_errno("magnus: quic socket");
         return -1;
     }
 
     flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        perror("magnus: quic fcntl O_NONBLOCK");
+        magnus_diag_errno("magnus: quic fcntl O_NONBLOCK");
         close(fd);
         return -1;
     }
@@ -5575,7 +5631,7 @@ magnus_quic_create_listener(unsigned port)
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons((uint16_t) port);
     if (bind(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
-        perror("magnus: quic bind");
+        magnus_diag_errno("magnus: quic bind");
         close(fd);
         return -1;
     }
@@ -5645,7 +5701,7 @@ magnus_quic_flush(int listener_fd, int slot)
             veccnt = nghttp3_conn_writev_stream(connection->http3_conn,
                 &stream_id, &fin, vec, sizeof(vec) / sizeof(vec[0]));
             if (veccnt < 0) {
-                fprintf(stderr, "magnus: quic nghttp3_conn_writev_stream: %s\n",
+                magnus_diag("magnus: quic nghttp3_conn_writev_stream: %s\n",
                        nghttp3_strerror((int) veccnt));
                 magnus_quic_arm_h3_error(connection, (int) veccnt);
                 magnus_quic_close_pending_and_free(listener_fd, slot);
@@ -5674,9 +5730,9 @@ magnus_quic_flush(int listener_fd, int slot)
                 int h3_rv = nghttp3_conn_add_write_offset(
                     connection->http3_conn, stream_id, (size_t) ndatalen);
                 if (h3_rv != 0) {
-                    fprintf(stderr,
-                           "magnus: quic nghttp3_conn_add_write_offset: %s\n",
-                           nghttp3_strerror(h3_rv));
+                    magnus_diag("magnus: quic "
+                                "nghttp3_conn_add_write_offset: %s\n",
+                                nghttp3_strerror(h3_rv));
                     magnus_quic_arm_h3_error(connection, h3_rv);
                     magnus_quic_close_pending_and_free(listener_fd, slot);
                     return;
@@ -5687,7 +5743,7 @@ magnus_quic_flush(int listener_fd, int slot)
                 magnus_quic_close_pending_and_free(listener_fd, slot);
                 return;
             }
-            fprintf(stderr, "magnus: quic writev_stream: %s\n",
+            magnus_diag("magnus: quic writev_stream: %s\n",
                    ngtcp2_strerror(rv));
             magnus_quic_slot_free(slot);
             return;
@@ -5697,8 +5753,7 @@ magnus_quic_flush(int listener_fd, int slot)
             int h3_rv = nghttp3_conn_add_write_offset(
                 connection->http3_conn, stream_id, (size_t) ndatalen);
             if (h3_rv != 0) {
-                fprintf(stderr,
-                       "magnus: quic nghttp3_conn_add_write_offset: %s\n",
+                magnus_diag("magnus: quic nghttp3_conn_add_write_offset: %s\n",
                        nghttp3_strerror(h3_rv));
                 magnus_quic_arm_h3_error(connection, h3_rv);
                 magnus_quic_close_pending_and_free(listener_fd, slot);
@@ -5718,7 +5773,7 @@ magnus_quic_flush(int listener_fd, int slot)
              * ngtcp2's own PTO retransmission will simply try again on
              * the next magnus_quic_tick(). Logged, not treated as a
              * reason to free the slot. */
-            perror("magnus: quic sendto");
+            magnus_diag_errno("magnus: quic sendto");
         }
     }
 }
@@ -5816,7 +5871,7 @@ magnus_quic_send_retry(int listener_fd, const struct sockaddr *remote_addr,
 
     if (sendto(listener_fd, buffer, (size_t) written, 0, remote_addr,
               remote_addrlen) < 0) {
-        perror("magnus: quic retry sendto");
+        magnus_diag_errno("magnus: quic retry sendto");
         return;
     }
     magnus_quic_retry_total_count++;
@@ -5908,7 +5963,7 @@ magnus_quic_close_pending_and_free(int listener_fd, int slot)
             listener_fd, connection,
             connection->pending_app_close_error,
             connection->pending_app_close_reason);
-        fprintf(stderr, "magnus: quic closing connection: %s (0x%llx)\n",
+        magnus_diag("magnus: quic closing connection: %s (0x%llx)\n",
                 connection->pending_app_close_reason
                     ? connection->pending_app_close_reason
                     : "application error",
@@ -6087,7 +6142,7 @@ magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
     rv = ngtcp2_conn_server_new(&connection->conn, &header.scid, &scid, &path,
         header.version, &callbacks, &settings, &params, NULL, connection);
     if (rv != 0) {
-        fprintf(stderr, "magnus: ngtcp2_conn_server_new: %s\n",
+        magnus_diag("magnus: ngtcp2_conn_server_new: %s\n",
                ngtcp2_strerror(rv));
         memset(connection, 0, sizeof(*connection));
         return 0;
@@ -6130,15 +6185,15 @@ magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
     }
     ssl = SSL_new(magnus_quic_ssl_ctx);
     if (!ssl) {
-        fprintf(stderr, "magnus: quic SSL_new: %s\n",
+        magnus_diag("magnus: quic SSL_new: %s\n",
                ERR_error_string(ERR_get_error(), NULL));
         magnus_quic_slot_free(slot);
         return 0;
     }
     ngtcp2_crypto_ossl_ctx_set_ssl(connection->ossl_ctx, ssl);
     if (ngtcp2_crypto_ossl_configure_server_session(ssl) != 0) {
-        fprintf(stderr,
-               "magnus: ngtcp2_crypto_ossl_configure_server_session failed\n");
+        magnus_diag("magnus: ngtcp2_crypto_ossl_configure_server_session "
+                    "failed\n");
         magnus_quic_slot_free(slot);
         return 0;
     }
@@ -6153,7 +6208,7 @@ magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
             magnus_quic_close_pending_and_free(listener_fd, slot);
             return 0;
         }
-        fprintf(stderr, "magnus: quic accept read_pkt: %s\n",
+        magnus_diag("magnus: quic accept read_pkt: %s\n",
                ngtcp2_strerror(rv));
         magnus_quic_slot_free(slot);
         return 0;
@@ -6204,7 +6259,7 @@ magnus_quic_listener_service(int listener_fd)
                             &remote_addrlen);
         if (received < 0) {
             if (errno != EAGAIN && errno != EWOULDBLOCK)
-                perror("magnus: quic recvfrom");
+                magnus_diag_errno("magnus: quic recvfrom");
             return;
         }
         if (received < 21) continue; /* too short for any QUIC packet */
@@ -6277,7 +6332,7 @@ magnus_quic_listener_service(int listener_fd)
                     magnus_quic_close_pending_and_free(listener_fd, slot);
                     continue;
                 } else if (rv != NGTCP2_ERR_DRAINING) {
-                    fprintf(stderr, "magnus: quic read_pkt: %s\n",
+                    magnus_diag("magnus: quic read_pkt: %s\n",
                            ngtcp2_strerror(rv));
                 }
                 magnus_quic_slot_free(slot);

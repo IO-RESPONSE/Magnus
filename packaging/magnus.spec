@@ -1,21 +1,47 @@
-# Internal packaging candidate only. Proprietary LICENSE blocks submission.
+# Internal packaging candidate only. Magnus is Apache-2.0 licensed;
+# Fedora/EPEL submission still requires release and package review.
 # Requires the HTTP3=on|off build axis (round 36). It IS present in this tree
 # (Makefile + src/magnus_quic_stub.c) but not in any published git tag, which is
 # why Source0 is a snapshot tarball and not a tag tarball -- see below and
 # packaging/README.md "Building".
 # magnus (HTTP3=off) needs nghttp2 development headers from EL9 CRB.
-# Stock 1.43 lacks the required nghttp2_session_mem_recv2 API.
+# src/magnus.c maps recv2 to nghttp2_session_mem_recv on stock EL9 1.43.
 # Optional magnus-http3 (HTTP3=on) additionally needs ngtcp2 and its
-# OpenSSL backend from EPEL plus a packaged pkgconfig(libnghttp3)
-# provider. Do not assume one exists on EL. Never use private RPATHs.
-# Confirm tag and archive layout before release.
+# OpenSSL backend plus a packaged pkgconfig(libnghttp3) provider.
+# Never use private RPATHs. Confirm tag and archive layout before release.
+#
+# Measured on an EL9 (Rocky 9, rpm 4.16.1.3) host, round 50 -- this is the
+# first time the spec was fed to a real rpmbuild rather than only parsed:
+#   * plain          `rpmbuild -bb`                -> rc 0, magnus-2.65.0-1.el9.x86_64.rpm
+#   * `--with http3` `rpmbuild -bb --with http3`   -> rc 0, base + magnus-http3 RPMs
+#   * `rpmbuild -br` resolves every base BuildRequires from BaseOS/AppStream/CRB.
+#   * `rpmbuild -br --with http3` fails on exactly one line:
+#       "pkgconfig(libnghttp3) is needed by magnus-...". ngtcp2-devel and
+#       ngtcp2-crypto-ossl-devel 1.22.1-1.el9 ARE in EPEL 9 now (an earlier
+#       comment here said EL10 only) and openssl-devel 3.5.10 clears the
+#       >= 3.5 floor, so nghttp3 is the single remaining blocker for the
+#       subpackage in a dependency-resolving build root (mock/koji).
+#   * The host's own libnghttp3 is a source build owned by no package, which
+#     is why the measurement above can link it but a mock root cannot.
+# packaging/README.md "Building" carries the full evidence and the rc values.
 %bcond_with http3
 
 # There is one build root and one set of compiler invocations, so `--with http3`
 # raises the OpenSSL floor (>= 3.5, below) for the WHOLE build -- the base
 # binaries included. A base RPM from a `--with http3` build is therefore not the
-# same artefact as one from a plain build; the extra Release component keeps the
-# two from silently substituting for each other in a repository.
+# same artefact as one from a plain build, and the extra Release component keeps
+# the two TELLABLE APART (distinct NEVRA, distinct file names, `rpm -q` names
+# the flavour).
+#
+# What it does NOT do -- measured with rpm.labelCompare(), round 50 -- is stop
+# them substituting for each other: 2.65.0-1.http3.el9 sorts strictly NEWER than
+# 2.65.0-1.el9 ('h' > 'e' in the first differing Release segment), so in a
+# repository holding both, `dnf update` on a plain install would pull the
+# http3-flavoured base and `dnf downgrade`/versionlock would be needed to get
+# back. No Release format fixes that (1.el9.http3 sorts newer too), so the rule
+# is operational and belongs in the release procedure: never publish the two
+# base flavours in the same repository. check-assets.sh pins the measured
+# ordering so a Release change that silently inverts it is caught.
 %if %{with http3}
 %global http3_rel .http3
 %endif
@@ -27,11 +53,11 @@ Name:           magnus
 # Must equal MAGNUS_VERSION in src/magnus_quic.h. RPM cannot read the tree at
 # parse time, so packaging/check-assets.sh compares the two (and the built
 # `magnus --version`) and fails on drift instead of shipping a mislabelled RPM.
-Version:        2.56.0
+Version:        2.66.0
 Release:        1%{?http3_rel}%{?dist}
 Summary:        Native C17/epoll web gateway and reverse proxy
 
-License:        LicenseRef-Magnus-Proprietary
+License:        Apache-2.0
 URL:            https://github.com/IO-RESPONSE/Magnus
 # No upstream tag exists for this version (the newest is v2.7.0) and the HTTP3
 # axis this spec requires is not in any tag, so a tag tarball would not build.
@@ -52,6 +78,16 @@ BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  binutils
 BuildRequires:  openssl
+# NOT redundant, measured round 50: rpm-build does not require
+# redhat-rpm-config, and in a build root without it %%set_build_flags exports an
+# EMPTY LDFLAGS plus an %%optflags of just "-O2 -g". The empty export still
+# counts as "set" for the Makefile's own `LDFLAGS ?=` default, so the project
+# hardening floor is overridden by nothing at all and the resulting RPM shipped
+# non-PIE binaries with no BIND_NOW, no -D_FORTIFY_SOURCE and no
+# -fstack-protector-strong. With this package present the same build produces
+# ET_DYN + full RELRO + BIND_NOW. The %%build hardening guard below is the
+# backstop for a --nodeps build; this line is what makes it not fire.
+BuildRequires:  redhat-rpm-config
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  pkgconfig(openssl)
 BuildRequires:  pkgconfig(libnghttp2)
@@ -144,13 +180,39 @@ done
 # RPATH/RUNPATH is a packaging rule about what rpmbuild produces, not about the
 # HTTP3 axis, so it is a separate loop: a development build may legitimately
 # carry -Wl,-rpath for libraries under the developer's prefix, and
-# check-assets.sh therefore does not run this one.
+# check-assets.sh runs this loop only with CHECK_BASE_RPATH=1.
+# BEGIN-GUARD rpath-off
 for bin in stage/off/magnus stage/off/magnusd stage/off/magnusctl; do
     if readelf -d "$bin" | grep -E '\((RPATH|RUNPATH)\)'; then
         echo "ERROR: $bin carries an RPATH/RUNPATH (forbidden in Fedora/EPEL)" >&2
         exit 1
     fi
 done
+# END-GUARD rpath-off
+
+# Link hardening. Like the RPATH loop this is a property of a PACKAGE build
+# (it comes from redhat-rpm-config's %%optflags/%%build_ldflags, BuildRequires'd
+# above), not of the HTTP3 axis, so check-assets.sh runs it only together with
+# the RPATH guard under CHECK_BASE_RPATH=1 -- a development build from the plain
+# Makefile is ET_EXEC and would fail the PIE half for no good reason.
+# Measured need: without redhat-rpm-config in the build root this loop is the
+# only thing between the repository and a non-PIE, no-BIND_NOW gateway RPM.
+# BEGIN-GUARD hardening-off
+for bin in stage/off/magnus stage/off/magnusd stage/off/magnusctl; do
+    if [ "$(readelf -hW "$bin" | awk '/^ *Type:/ { print $2 }')" != DYN ]; then
+        echo "ERROR: $bin is not a position-independent executable (no -pie); the build root lacks the distribution hardening flags" >&2
+        exit 1
+    fi
+    if ! readelf -lW "$bin" | grep -q GNU_RELRO; then
+        echo "ERROR: $bin has no GNU_RELRO segment (no -Wl,-z,relro)" >&2
+        exit 1
+    fi
+    if ! readelf -dW "$bin" | grep -qE 'BIND_NOW|FLAGS.*NOW'; then
+        echo "ERROR: $bin has no BIND_NOW (no -Wl,-z,now); only partial RELRO" >&2
+        exit 1
+    fi
+done
+# END-GUARD hardening-off
 
 %if %{with http3}
 # --- subpackage: HTTP3=on, system libraries only ---
@@ -158,9 +220,25 @@ make clean
 %make_build HTTP3=on all
 mkdir -p stage/on
 install -p -m 0755 build/magnus build/magnusd build/magnusctl stage/on/
+# The subpackage binaries are shipped too, so they get the same RPATH and
+# link-hardening treatment as the base ones (inline, not a BEGIN/END-GUARD
+# block: check-assets.sh already covers both properties through the base
+# guards, and an HTTP3=on development build is ET_EXEC like any other).
 for bin in stage/on/magnus stage/on/magnusd stage/on/magnusctl; do
     if readelf -d "$bin" | grep -E '\((RPATH|RUNPATH)\)'; then
         echo "ERROR: $bin carries an RPATH/RUNPATH (forbidden in Fedora/EPEL)" >&2
+        exit 1
+    fi
+    if [ "$(readelf -hW "$bin" | awk '/^ *Type:/ { print $2 }')" != DYN ]; then
+        echo "ERROR: $bin is not a position-independent executable (no -pie)" >&2
+        exit 1
+    fi
+    if ! readelf -lW "$bin" | grep -q GNU_RELRO; then
+        echo "ERROR: $bin has no GNU_RELRO segment (no -Wl,-z,relro)" >&2
+        exit 1
+    fi
+    if ! readelf -dW "$bin" | grep -qE 'BIND_NOW|FLAGS.*NOW'; then
+        echo "ERROR: $bin has no BIND_NOW (no -Wl,-z,now); only partial RELRO" >&2
         exit 1
     fi
 done
@@ -324,6 +402,36 @@ fi
 %endif
 
 %changelog
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.66.0-1
+- Release 2.66.0 (RT-121 inherited fd closure, RT-82 deterministic pentest waits, rpmbuild packaging hardening, benchmark dispersion).
+
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.65.0-1
+- Release 2.65.0 (RT-120 magnusctl check certificate validity warnings, deterministic M4/h2ops rate-limit tests).
+
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.64.0-1
+- Release 2.64.0 (RT-119 magnusctl check loads TLS material, deterministic rate-limit tests).
+
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.63.0-1
+- Release 2.63.0 (RT-118 TLS material caps, encrypted-key and CRL-only CA refusal, bench baseline).
+
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.62.0-1
+- Release 2.62.0 (RT-117 TLS memory-BIO loading, finite magnusctl opens, packaging first-start check).
+
+* Sun Dec 27 2026 Magnus Packaging <ai@magnus.local> - 2.61.0-1
+- Release 2.61.0 (RT-116 audit one-line guarantee, bounded config/cert reads, RT-92 drain test fix).
+
+* Sun Dec 27 2026 Magnus Packaging <ai@magnus.local> - 2.60.0-1
+- Release 2.60.0 (RT-113 log-cell abandon accounting, RT-115 audit-log bounded write).
+
+* Sun Dec 27 2026 Magnus Packaging <ai@magnus.local> - 2.59.0-1
+- Release 2.59.0 (RT-112 log-cell relay heartbeat, request-context cost).
+
+* Sun Dec 27 2026 Magnus Packaging <ai@magnus.local> - 2.58.0-1
+- Release 2.58.0 (RT-111 diagnostic output contract, core-pinned pair measurement).
+
+* Sun Dec 27 2026 Magnus Packaging <ai@magnus.local> - 2.57.0-1
+- Release 2.57.0 (RT-110 stderr fallback, bench split mode).
+
 * Sun Dec 27 2026 Magnus Packaging <ai@magnus.local> - 2.56.0-1
 - Release 2.56.0 (RT-109 cross red-team, performance regression harness).
 

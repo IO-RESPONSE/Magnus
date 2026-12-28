@@ -100,6 +100,217 @@ magnus_config_file_exists(const char *path)
     return stat(path, &metadata) == 0 && S_ISREG(metadata.st_mode);
 }
 
+/* ---- finite reads of an operator-named file (cycle2031 RT-116) -----
+ *
+ * Every path this process reads on an operator's say-so -- `--config`
+ * and the rollback snapshot beside it, `tls_cert` -- used to be read
+ * with fopen() + fread(), i.e. a BLOCKING open followed by blocking
+ * reads, and that is RT-112's defect one more layer up:
+ *
+ *   - open(2) of a FIFO for reading blocks until a WRITER appears, and
+ *     forever if none ever does. `magnusd --config <fifo>` therefore
+ *     never reached its first supervision tick, and `magnusctl reload`
+ *     against a config path an operator had since replaced with a FIFO
+ *     parked the supervisor inside replace_worker() -- the process that
+ *     reaps children, runs the 15 s cell watchdog and answers the
+ *     control socket, exactly as the audit-log write did before
+ *     cycle1831 RT-113.
+ *   - open(2) of a character device can block in the driver before any
+ *     read is attempted (a tty with no carrier is the textbook case).
+ *   - a read from either then blocks again whenever the far side has
+ *     nothing ready.
+ *
+ * Both are closed the same way, and the choice is deliberately
+ * fail-closed rather than budgeted:
+ *
+ *   open   O_RDONLY|O_CLOEXEC|O_NONBLOCK. The flag is what makes the
+ *          open itself finite on a FIFO and on a character device; on
+ *          a regular file it was always a no-op. The description is
+ *          created and closed here, so unlike stderr
+ *          (src/magnus_diag.h) there is no SHARED open file
+ *          description for it to leak onto.
+ *   fstat  the fd we just opened -- not the path, so there is no
+ *          stat/open race to lose -- and anything that is not a
+ *          regular file is REFUSED here, with "not a regular file" as
+ *          the cause the caller reports.
+ *   read   a regular file under O_NONBLOCK never returns EAGAIN and
+ *          never parks, so the loop below needs no poll() budget of
+ *          its own; it is bounded by MAGNUS_CONFIG_FILE_MAX instead.
+ *
+ * Why refuse a stream rather than read it under a time budget, which
+ * is what magnusd's audit WRITE does: a budget that expires mid-read
+ * yields a TRUNCATED config, and a truncated config is not an error --
+ * it is a different, still-parseable config that would be applied and
+ * audited as the operator's own. Dropping an audit line costs one
+ * line; applying half a config costs the policy. A stream also cannot
+ * be read twice, and this function's callers all read the same path
+ * repeatedly (startup, every reload, `magnusctl check`, and
+ * magnusd's matches() hash re-check), so a FIFO or tty was never a
+ * working config source to begin with -- the first reader consumed it
+ * and every later one saw nothing.
+ *
+ * `tls_cert` is already required to be a regular file by
+ * magnus_config_load() itself (magnus_config_file_exists() above), so
+ * applying the same rule where the bytes are actually read only makes
+ * the read agree with the validator it already passed -- and closes
+ * the window in which the operator swaps that regular file for a FIFO
+ * after the config was accepted.
+ *
+ * The size ceiling is new: neither read site had one, so a config path
+ * pointed at a multi-gigabyte regular file used to be malloc()ed and
+ * read whole. 1 MiB is ~800x the largest config this schema can
+ * express (MAGNUS_CONFIG_MAX_ROUTES 32 plus every scalar key, at the
+ * 1280-byte line ceiling the parser enforces), so it cannot be reached
+ * by a legitimate config while bounding the allocation an illegitimate
+ * one can ask for. cycle0031 RT-118: the ceiling is no longer ONE
+ * number shared with the TLS loaders -- see
+ * magnus_config_read_file_limited() below for why, and
+ * src/magnus_tls_pem.h for the certificate/key and CA-bundle numbers
+ * that replaced "~10x the largest plausible PEM chain" here. */
+#define MAGNUS_CONFIG_READ_BUFFER 65536u
+
+/* cycle0031 RT-118 residual risk 2: the ceiling is a PARAMETER rather
+ * than one hard-coded number, because config text and TLS material are
+ * not the same kind of file and must not share one. A config is bounded
+ * by what this schema can express (32 routes at a 1280-byte line
+ * ceiling); a certificate chain is bounded by how deep a PKI gets; a CA
+ * bundle is bounded by how many anchors a trust store carries -- three
+ * unrelated quantities that used to move together, so tightening the
+ * config ceiling silently tightened what certificate could load, and
+ * loosening it silently widened the allocation a `tls_cert` path could
+ * ask this process for. The TLS numbers and their rationale live next
+ * to the loaders that use them (MAGNUS_TLS_PEM_MATERIAL_MAX /
+ * MAGNUS_TLS_PEM_BUNDLE_MAX, src/magnus_tls_pem.h); every other caller
+ * goes through magnus_config_read_file() below, at the unchanged 1 MiB
+ * config ceiling. `limit` is the largest number of BYTES READ that is
+ * still accepted; one byte more is a refusal. */
+char *
+magnus_config_read_file_limited(const char *path, size_t limit,
+                                size_t *out_length, char *reason,
+                                size_t reason_capacity)
+{
+    struct stat metadata;
+    char *buffer = NULL;
+    size_t used = 0;
+    size_t capacity;
+    int fd;
+
+    if (out_length != NULL) *out_length = 0;
+    if (reason != NULL && reason_capacity > 0)
+        snprintf(reason, reason_capacity, "%s", strerror(EINVAL));
+    if (path == NULL || *path == '\0') return NULL;
+
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (reason != NULL && reason_capacity > 0)
+            snprintf(reason, reason_capacity, "%s", strerror(errno));
+        return NULL;
+    }
+    if (fstat(fd, &metadata) != 0) {
+        if (reason != NULL && reason_capacity > 0)
+            snprintf(reason, reason_capacity, "%s", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(metadata.st_mode)) {
+        if (reason != NULL && reason_capacity > 0)
+            snprintf(reason, reason_capacity, "not a regular file");
+        close(fd);
+        return NULL;
+    }
+    if (metadata.st_size < 0
+        || (unsigned long long) metadata.st_size > (unsigned long long) limit) {
+        if (reason != NULL && reason_capacity > 0)
+            snprintf(reason, reason_capacity, "larger than %lu bytes",
+                     (unsigned long) limit);
+        close(fd);
+        return NULL;
+    }
+    /* st_size is a hint, not a contract -- the file may grow between
+     * the fstat and the last read (/proc entries report 0 and are read
+     * anyway) -- so the loop grows on demand and stops at the ceiling
+     * rather than trusting the size it was told. */
+    capacity = (size_t) metadata.st_size + 1;
+    if (capacity < MAGNUS_CONFIG_READ_BUFFER) capacity = MAGNUS_CONFIG_READ_BUFFER;
+    buffer = malloc(capacity);
+    if (buffer == NULL) {
+        if (reason != NULL && reason_capacity > 0)
+            snprintf(reason, reason_capacity, "out of memory");
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        ssize_t n;
+        if (used + 1 >= capacity) {
+            char *grown;
+            size_t wanted;
+            /* The ceiling is on the BYTES READ, not on the allocation
+             * that happens to hold them: a file that grew past the
+             * fstat is refused here rather than at whatever power of
+             * two the doubling next crosses.
+             *
+             * `>` and not `>=`, with the clamp one byte further out
+             * than the ceiling: a file of EXACTLY
+             * exactly `limit` bytes has to be accepted, and the
+             * only way to know a file ended at the ceiling rather than
+             * continuing past it is to have a byte of room left to
+             * read EOF into. So the buffer may reach MAX+2 (MAX bytes,
+             * the probe slot, and the NUL) while only `limit`+1
+             * bytes read is a refusal. */
+            if (used > limit) {
+                if (reason != NULL && reason_capacity > 0)
+                    snprintf(reason, reason_capacity,
+                             "larger than %lu bytes",
+                             (unsigned long) limit);
+                free(buffer);
+                close(fd);
+                return NULL;
+            }
+            wanted = capacity * 2;
+            if (wanted > limit + 2) wanted = limit + 2;
+            grown = realloc(buffer, wanted);
+            if (grown == NULL) {
+                if (reason != NULL && reason_capacity > 0)
+                    snprintf(reason, reason_capacity, "out of memory");
+                free(buffer);
+                close(fd);
+                return NULL;
+            }
+            buffer = grown;
+            capacity = wanted;
+        }
+        n = read(fd, buffer + used, capacity - 1 - used);
+        if (n > 0) {
+            used += (size_t) n;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (reason != NULL && reason_capacity > 0)
+            snprintf(reason, reason_capacity, "%s", strerror(errno));
+        free(buffer);
+        close(fd);
+        return NULL;
+    }
+    close(fd);
+    buffer[used] = '\0';
+    if (out_length != NULL) *out_length = used;
+    return buffer;
+}
+
+/* The config-text ceiling: every caller that is not a TLS loader. Kept
+ * as an entry point of its own so those call sites -- and the invariant
+ * that they all share ONE number -- read exactly as they did before
+ * cycle0031 RT-118 split the TLS material off. */
+char *
+magnus_config_read_file(const char *path, size_t *out_length, char *reason,
+                        size_t reason_capacity)
+{
+    return magnus_config_read_file_limited(path, MAGNUS_CONFIG_FILE_MAX,
+                                           out_length, reason,
+                                           reason_capacity);
+}
+
 /* cycle2031 F-3/F-7: the one authority on whether a fastcgi/scgi/uwsgi
  * document root is a *usable* root, shared by magnus_config_load()'s
  * three `*_root` keys (and therefore by `magnusctl check`, which loads a
@@ -400,20 +611,12 @@ magnus_config_read_line(FILE *file, char *line, size_t capacity,
     return true;
 }
 
-magnus_config_result_t
-magnus_config_load(const char *path, magnus_config_t *config, char *error,
-                   size_t error_capacity)
+/* The defaults every load starts from, shared so the "cannot read the
+ * file at all" path below leaves `config` in exactly the state it did
+ * when the fopen() lived inside the parser. */
+static void
+magnus_config_init_defaults(magnus_config_t *config)
 {
-    FILE *file;
-    /* 1280B accommodates single-line `trusted_proxies = <list>` and
-     * `route = <spec>` directives up to their full 1024B spec ceilings
-     * (matching CLI `--trusted-proxies` and `--route` in src/magnus.c). */
-    char line[1280];
-    int line_number = 0;
-    bool port_seen = false;
-    bool line_too_long = false;
-    bool line_has_nul = false;
-
     memset(config, 0, sizeof(*config));
     config->access_log_enabled = true;
     config->access_log_sample = 1;
@@ -438,14 +641,26 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
     config->pool_max_idle_per_endpoint = 8;
     config->grpc_pool_max_conns_per_endpoint = 4;
     config->upstream_tls_verify = true;
-    if (error != NULL && error_capacity > 0) error[0] = '\0';
+}
 
-    file = fopen(path, "r");
-    if (file == NULL) {
-        magnus_config_set_error(error, error_capacity, 0,
-                                "cannot open '%s': %s", path, strerror(errno));
-        return MAGNUS_CONFIG_ERROR;
-    }
+/* The parser proper, over a stream the caller owns. Split out so the
+ * open/read/ceiling policy lives in one place (cycle2031 RT-116) and
+ * so the ~100 `fclose(file); return MAGNUS_CONFIG_ERROR;` bail-outs
+ * below keep working unchanged: fclose() on the fmemopen() stream
+ * magnus_config_load() hands in releases the stream, never the
+ * snapshot buffer, which that wrapper frees on every path. */
+static magnus_config_result_t
+magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
+                           size_t error_capacity)
+{
+    /* 1280B accommodates single-line `trusted_proxies = <list>` and
+     * `route = <spec>` directives up to their full 1024B spec ceilings
+     * (matching CLI `--trusted-proxies` and `--route` in src/magnus.c). */
+    char line[1280];
+    int line_number = 0;
+    bool port_seen = false;
+    bool line_too_long = false;
+    bool line_has_nul = false;
 
     while (magnus_config_read_line(file, line, sizeof(line),
                                    &line_too_long, &line_has_nul)) {
@@ -1574,6 +1789,55 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
      * does not apply here (UDP and TCP occupy independent port
      * namespaces at the OS level). */
     return MAGNUS_CONFIG_OK;
+}
+
+magnus_config_result_t
+magnus_config_load(const char *path, magnus_config_t *config, char *error,
+                   size_t error_capacity)
+{
+    /* Wide enough for the longest cause magnus_config_read_file()
+     * reports (a strerror() string, "not a regular file", or the
+     * ceiling); the "cannot open '%s': %s" rendering below is
+     * byte-identical to the pre-RT-116 fopen()+strerror(errno) one for
+     * every errno an operator actually meets (ENOENT, EACCES, ELOOP,
+     * ENAMETOOLONG), so `magnusctl check` output and the audit
+     * `detail=` it feeds do not change. */
+    char reason[128];
+    char *snapshot;
+    size_t length = 0;
+    FILE *stream;
+    magnus_config_result_t result;
+
+    magnus_config_init_defaults(config);
+    if (error != NULL && error_capacity > 0) error[0] = '\0';
+
+    /* cycle2031 RT-116: the whole file is taken in one finite,
+     * size-bounded read BEFORE a single line is parsed (see
+     * magnus_config_read_file() above), and the parser then runs over
+     * that snapshot. Besides bounding the read, this makes the load
+     * atomic with respect to a concurrent writer: the parser can no
+     * longer see the first half of one revision and the second half of
+     * the next, which `magnusctl config set`'s own rename() dance was
+     * the only thing protecting it from. */
+    snapshot = magnus_config_read_file(path, &length, reason, sizeof(reason));
+    if (snapshot == NULL) {
+        magnus_config_set_error(error, error_capacity, 0,
+                                "cannot open '%s': %s", path, reason);
+        return MAGNUS_CONFIG_ERROR;
+    }
+    stream = fmemopen(snapshot, length, "r");
+    if (stream == NULL) {
+        magnus_config_set_error(error, error_capacity, 0,
+                                "cannot open '%s': %s", path, strerror(errno));
+        free(snapshot);
+        return MAGNUS_CONFIG_ERROR;
+    }
+    /* magnus_config_parse_stream() fclose()s on every path it takes,
+     * which is what lets its bail-outs stay untouched; the snapshot is
+     * this function's to free either way. */
+    result = magnus_config_parse_stream(stream, config, error, error_capacity);
+    free(snapshot);
+    return result;
 }
 
 uint64_t

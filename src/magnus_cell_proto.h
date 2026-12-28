@@ -256,6 +256,37 @@ bool magnus_cell_proto_check_log_batch(const char *buffer, size_t length);
 bool magnus_cell_proto_escape_log_field(const char *in, char *out,
                                         size_t capacity);
 
+/* The same escape with the checker's C0 half folded in: every byte
+ * below 0x20 and 0x7F (DEL) is percent-encoded as well, so the result
+ * carries no control character of either range -- and, in particular,
+ * no LF. Everything else is still copied byte for byte, '%' and '"'
+ * included, so a field of printable ASCII (which is what every audit
+ * detail in this tree is made of) comes out byte-identical.
+ *
+ * Two users, with different reasons for needing the wider set:
+ *
+ *   - magnusd's audit log (cycle2031 RT-116). The record is
+ *     LF-framed, one line each, and its `detail` carries
+ *     magnus_config_load()'s error text, which interpolates the
+ *     config file's own `value` token and the operator's `--config`
+ *     path. Neither is filtered for controls: a value may hold CR,
+ *     HTAB, ESC or BEL (only LF is impossible there, because the
+ *     parser splits on it), and a path may hold any byte but NUL and
+ *     '/', LF included -- a filename with an embedded LF is legal on
+ *     Linux, so `--config $'/tmp/a\nb'` put a literal newline in
+ *     detail= and made one record read as two.
+ *   - anything else that frames records with LF and quotes a field it
+ *     does not control. magnus_access_log() does NOT need this one:
+ *     its two quoted fields come off the HTTP request line, which the
+ *     parser has already refused every C0 byte in, so escaping them
+ *     with the C1-only form above keeps that path's output byte-for-
+ *     byte what it has always been.
+ *
+ * Worst case is still 3x the input plus NUL (every byte escaped), and
+ * the function is still pure. */
+bool magnus_cell_proto_escape_log_field_ctl(const char *in, char *out,
+                                            size_t capacity);
+
 /* Exposed so magnus's own DNS-request sender can refuse a hostname this
  * module's parser would drop (a dropped request gets no reply, so the
  * core would otherwise wait out its cell timeout on every refresh).

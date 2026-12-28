@@ -1,9 +1,10 @@
 # Magnus RPM / EPEL packaging
 
-Internal candidate. The proprietary LICENSE blocks Fedora/EPEL submission.
+Internal candidate. Magnus is licensed under Apache-2.0 (see `../LICENSE`);
+Fedora/EPEL submission still requires the release and review steps below.
 No published tag carries the HTTP3 switch, so `Source0` is a snapshot of this
 working tree - see "Building". The spec's `Version:` must equal `MAGNUS_VERSION`
-in `src/magnus_quic.h` (currently **2.56.0**); `check-assets.sh` compares the
+in `src/magnus_quic.h` (currently **2.66.0**); `check-assets.sh` compares the
 spec, the tree header and `magnus --version` and fails on any drift, so no
 version is hardcoded anywhere except the one `Version:` line.
 
@@ -19,7 +20,12 @@ version is hardcoded anywhere except the one `Version:` line.
 | `magnus.conf` | Default `/etc/magnus/magnus.conf` (plain HTTP on 8080, no certificate needed) |
 | `html/index.html` | Placeholder document root `/usr/share/magnus/html` (the config's `root` must exist) |
 | `prepare-sources.sh` | Fills an rpmbuild `SOURCES/` dir (tarball + renamed copies of the files above) |
-| `check-assets.sh` | Offline checks: config parser, unit verify, sysusers/tmpfiles, spec parse, `%install` vs `%files`, version agreement, `Source0` existence, and the spec's own `%build` guards and `magnus-http3` scriptlets executed for real |
+| `check-assets.sh` | Offline checks: config parser, unit verify, sysusers/tmpfiles, spec parse, `%install` vs `%files`, version agreement, `Source0` existence, and the spec's own `%build` guards and `magnus-http3` scriptlets executed for real. Two opt-in knobs: `CHECK_BASE_RPATH=1` (package-only base-binary guards) and `CHECK_RPMBUILD=1` (a real `rpmbuild -bb`) |
+| `check-start.py` | Runs the spec's `%install` body into a scratch tree and smoke-tests check/start/status/reload/shutdown against the staged unit, unprivileged (see "First start") |
+| `COPR.md` | COPR pre-validation procedure: blockers, SRPM-upload and SCM routes, chroots, networkless-build assumption |
+| `copr/build-srpm.sh` | Networkless SRPM generation for COPR/mock (base package only) |
+| `copr/verify-copr-assets.sh` | Offline COPR-readiness checks (BuildRequires split, Source0 composition, real SRPM when `rpmbuild` exists) |
+| `copr/Makefile` | Template for the repository-root `.copr/Makefile` the SCM `make_srpm` method needs; not live until copied there (see `COPR.md`) |
 
 ## Build combinations
 
@@ -42,8 +48,25 @@ catch a recipe that starts linking them), but the axis itself is proven by
 Because there is one build root, `--with http3` raises the OpenSSL floor
 (`>= 3.5`) for the **whole** build including the base binaries. A base RPM from a
 `--with http3` build is therefore not the same artefact as one from a plain
-build, and gets a distinct `Release` (`1.http3%{?dist}` vs `1%{?dist}`) so the two
-can never silently substitute for each other in a repository.
+build, and gets a distinct `Release` (`1.http3%{?dist}` vs `1%{?dist}`).
+
+That makes the two **tellable apart** - distinct NEVRA, distinct file names,
+`rpm -q` names the flavour. It does **not** make them non-substitutable, and an
+earlier version of this file and of the spec claimed it did. Measured with
+`rpm.labelCompare()` in round 50:
+
+```
+labelCompare(("0","2.65.0","1.el9"), ("0","2.65.0","1.http3.el9")) == -1
+```
+
+i.e. `2.65.0-1.http3.el9` sorts **strictly newer** than `2.65.0-1.el9` ('h' > 'e'
+in the first differing `Release` segment). In a repository holding both, a plain
+install would be *upgraded* onto the http3-flavoured base by `dnf update`, and
+only `dnf downgrade` or a versionlock gets it back. No `Release` format avoids
+this (`1.el9.http3` also sorts newer), so the rule is operational, not
+mechanical: **never publish the two base flavours in the same repository.**
+`check-assets.sh` pins the measured ordering, so a `Release` change that inverts
+it fails the checks and forces this paragraph to be revisited.
 
 There is **no `LINK` axis** in the Makefile (and never was). "System link" is simply the only mode: the default `LDLIBS` link the system
 shared libraries dynamically. Nothing is bundled or vendored, and the packages
@@ -61,12 +84,82 @@ must never carry an `RPATH`/`RUNPATH` (the spec's `%build` fails on one).
 ## EL9 dependencies
 
 Both builds need OpenSSL, zlib, zstd, Brotli and nghttp2. Enable CRB for
-libnghttp2-devel. The stock 1.43 headers lack nghttp2_session_mem_recv2.
-A compatible packaged nghttp2 is needed even for the base build.
-The optional build also needs EPEL ngtcp2 with its OpenSSL backend,
-OpenSSL 3.5+ and a packaged provider of pkgconfig(libnghttp3).
-No EL provider for nghttp3 is assumed. Verify in the target build root.
-Local libraries used in development do not establish RPM availability.
+libnghttp2-devel. The base build supports stock EL9 1.43 through the
+nghttp2_session_mem_recv compatibility mapping in src/magnus.c - confirmed by
+compiling against the packaged `libnghttp2-devel-1.43.0-8.el9` in round 50, not
+against the newer library used in development.
+`redhat-rpm-config` is a `BuildRequires` even though it is normally implicit:
+`rpm-build` does not require it, and without it `%set_build_flags` hands the
+Makefile an **empty** `LDFLAGS` (which still overrides the Makefile's own
+`LDFLAGS ?=` default) and an `%optflags` of just `-O2 -g`. Measured result of
+that build root: a non-PIE RPM with no `BIND_NOW`, no `-D_FORTIFY_SOURCE` and no
+`-fstack-protector-strong`. The `%build` hardening guard is the backstop.
+
+Measured BuildRequires resolution on an EL9 host (Rocky 9, BaseOS + AppStream +
+CRB + EPEL), `rpmbuild -br`:
+
+| bcond | result |
+| --- | --- |
+| plain | every `BuildRequires` resolves; SRPM written, rc 0 |
+| `--with http3` | one unmet line: `pkgconfig(libnghttp3) is needed by magnus-...` |
+
+So for the subpackage, EPEL 9 now *does* carry `ngtcp2-devel` and
+`ngtcp2-crypto-ossl-devel` 1.22.1-1.el9 (older notes here said EL10 only), and
+`openssl-devel` 3.5.10 clears the `>= 3.5` floor. **nghttp3 is the single
+remaining blocker**: no enabled EL9 repository provides
+`pkgconfig(libnghttp3)`, so `--with http3` cannot be built in a
+dependency-resolving root (mock/koji) until nghttp3 is packaged. A source-built
+nghttp3 in `/usr/lib64` (which is what the development host has) links fine but
+is owned by no package and therefore establishes nothing for RPM.
+
+## First start and upgrades (2.66.0)
+
+The spec substitutes RPM's `%{_sbindir}` in the base unit. Use `/usr/bin` on
+merged builds or `/usr/libexec/magnus-http3` with the drop-in in place of
+`/usr/sbin` below. Check the effective commands with `systemctl cat magnusd`.
+Run as root on the target host after installation.
+
+```sh
+runuser -u magnus -- /usr/sbin/magnusctl check /etc/magnus/magnus.conf
+systemctl start magnusd
+runuser -u magnus -- /usr/sbin/magnusctl status --socket /run/magnus/magnusd.sock
+curl -fsS http://127.0.0.1:8080/index.html
+```
+
+Before upgrading, check the retained configuration with the incoming parser
+in a staging environment. Merge any `.rpmnew` deliberately. Config and
+last-good snapshot reads require regular files of at most 1 MiB (1,048,576
+bytes including comments). The health probe's certificate read uses the same
+limit. Paths opened by OpenSSL undergo a readable regular-file precheck.
+Keep the config readable by magnus after edits. Atomic restore can replace
+the initial root-owned inode with a private file owned by magnus. Verify
+status after the transaction even when a scriptlet requested a restart.
+
+For edits, install the validated file as root:magnus 0640 and use
+`systemctl reload magnusd`. The unit passes no positional candidate.
+With a candidate, `magnusctl reload` requires a writable destination and
+refuses an existing config of 65,536 bytes or more for its local rollback
+buffer. The initial root-owned config is read-only to the service account.
+Request `/index.html` explicitly. The worker does not append it to `/`.
+
+The unit creates `/run/magnus` (0750). The control socket is a Unix stream.
+Append `.log`, `.dns` and `.health` to its full name for the three Unix
+SEQPACKET cell sockets. Never rotate these as files. A live listener on
+any of them blocks startup. Worker handoff uses `.upgrade.<pid>`.
+Access logs go to the journal. Rotate `/var/log/magnus/audit.log` by rename
+and let magnusd reopen on the next event (0600 under the unit umask).
+Audit records escape control bytes in actor/detail as `%XX` and end in LF.
+Slow pipes can lose records after the 200 ms retry budget. Monitor stderr
+and subsequent `action=audit result=warn` loss summaries. Regular file I/O
+can still stall on storage.
+
+Run `python3 packaging/check-start.py BIN_OFF_DIR [BIN_ON_DIR]` as a
+non-root build user with Python 3.9+ and a short executable TMPDIR. It runs
+the trusted spec's install commands with test macro values, redirects paths
+into a temporary tree and uses an ephemeral loopback port. It checks RPM
+ownership declarations separately from live check/start/status/reload/shutdown.
+Target systemd sandboxing, RPM ownership application and SELinux need a VM.
+
 
 ## Installed layout
 
@@ -130,7 +223,7 @@ Constraints found in the source that the unit respects (and the operator must kn
 
 - **Admin commands only work as the `magnus` user.** The control socket only
   accepts peers with magnusd's own uid, so root is rejected:
-  `runuser -u magnus -- magnusctl status --socket /run/magnus/magnusd.sock`.
+  `runuser -u magnus -- /usr/sbin/magnusctl status --socket /run/magnus/magnusd.sock`.
   `ExecReload=` already runs as `magnus`.
 - **`/etc/magnus` must be writable by the service** even though the unit uses
   `ProtectSystem=strict`. `magnusd` restores the config file in place (temp file in
@@ -154,6 +247,42 @@ Constraints found in the source that the unit respects (and the operator must kn
 
 ## Building
 
+Check for the build executable with `command -v rpmbuild`. The rpm Python
+bindings and rpm-build-libs alone can parse the spec but cannot supply the
+CLI. Start with a clean distribution build environment. In particular,
+`%set_build_flags` can inherit a developer LDFLAGS containing a private rpath.
+
+### Measured (round 50, first real rpmbuild)
+
+Until round 50 the spec had only ever been *parsed*; "does it actually produce
+an RPM" was a pending item. It does. On an EL9 host with rpm 4.16.1.3:
+
+| command | rc | artefacts |
+| --- | --- | --- |
+| `rpmbuild -bb packaging/magnus.spec` | 0 | `magnus-2.65.0-1.el9.x86_64.rpm` |
+| `rpmbuild -bb --with http3 packaging/magnus.spec` | 0 | `magnus-2.65.0-1.http3.el9.x86_64.rpm` + `magnus-http3-2.65.0-1.http3.el9.x86_64.rpm` |
+| `rpmbuild -br packaging/magnus.spec` | 0 | SRPM; all `BuildRequires` resolved |
+| `rpmbuild -br --with http3 packaging/magnus.spec` | - | fails on `pkgconfig(libnghttp3)` only |
+
+`%prep`, `%build` (both QUIC guards, the RPATH guard and the hardening guard),
+`%install` and `%check` all ran; `%check`'s `magnusctl check` accepted the
+shipped default config and the HTTP3=off binaries rejected `quic_listen` with
+the expected `HTTP3=off` message. The payload matches `%files` exactly
+(`check-files` found nothing unpackaged) and the base RPM's generated `Requires`
+contain no ngtcp2/nghttp3.
+
+Two things a real build root adds that the offline checks never see:
+
+- With `redhat-rpm-config` present, `%debug_package` injects `magnus-debuginfo`
+  and `magnus-debugsource` subpackages (and `/usr/lib/.build-id/*` links) that
+  appear in no `%files` section of this spec. That is correct and automatic -
+  but it means anything parsing `rpmspec -P` output must anchor on `^%files$`,
+  because `%files debuginfo -f debugfiles.list` is emitted *before* `%install`.
+- `mock` is packaged in EPEL but is **not** usable here: it needs root (or the
+  `mock` group) to build its chroot, and this host runs with `no_new_privs`, so
+  the clean-root build remains untested. A privileged build host is still
+  required before release, and so are `rpmlint` and a package review.
+
 Snapshot build - the only path that works today, and the one the spec is written
 for:
 
@@ -161,6 +290,38 @@ for:
 packaging/prepare-sources.sh ~/rpmbuild/SOURCES      # magnus-<version>.tar.gz (working tree) + renamed packaging files
 rpmbuild -ba packaging/magnus.spec                   # base package only
 rpmbuild -ba --with http3 packaging/magnus.spec      # + magnus-http3 (needs libnghttp3 in the build root)
+```
+
+Or let `check-assets.sh` do the whole thing, which is the repeatable form of
+the table above (it prepares `SOURCES`, runs `rpmbuild -bb`, compares the
+payload against `%files`, checks the `Requires` for QUIC libraries and re-runs
+the spec's package-only guards on the binaries unpacked from the RPM):
+
+```sh
+CHECK_RPMBUILD=1 packaging/check-assets.sh <HTTP3=off bin dir> [<HTTP3=on bin dir>]
+```
+
+For a trusted local base RPM, set RPM to its absolute path and run from
+the repository root. Compare the file list and scriptlets with the base
+sections in the spec. Check the version against the spec and verify that
+the requirements contain no QUIC libraries. The opt-in flag runs the
+spec's package-only base guards - no RPATH/RUNPATH, and PIE with full RELRO
+and BIND_NOW - on the extracted binaries. Do not point it at a development
+build: the plain Makefile links neither `-pie` nor the distribution hardening
+flags, so both guards fail there by construction.
+
+```bash
+(
+    set -eo pipefail
+    rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE}\n' "$RPM"
+    rpm -qpl "$RPM"
+    rpm -qp --scripts "$RPM"
+    rpm -qpR "$RPM"
+    dest=$(mktemp -d)
+    trap 'rm -rf "$dest"' EXIT
+    rpm2cpio "$RPM" | (cd "$dest" && cpio -id --no-absolute-filenames)
+    CHECK_BASE_RPATH=1 packaging/check-assets.sh "$dest/usr/sbin"
+)
 ```
 
 `Source0: %{name}-%{version}.tar.gz` names exactly the file `prepare-sources.sh`
@@ -189,19 +350,31 @@ that switch: with a URL `Source0` it requires `refs/tags/v<version>` to exist in
 this repository and fails if it does not, which is exactly the pre-round-38 state
 (`Source0` named a `v2.51.0` tag that was never created).
 
-EL9 build roots need CRB enabled (`libnghttp2-devel`) and, for `--with http3`, EPEL.
+EL9 build roots need CRB enabled (`libnghttp2-devel`) and, for `--with http3`, EPEL
+plus a packaged nghttp3 that does not exist yet (see "EL9 dependencies").
 Offline checks: `packaging/check-assets.sh <HTTP3=off bin dir> [<HTTP3=on bin dir>]`
 (pass both directories to get the negative controls; `rpmbuild` is not required -
-the spec is parsed with `rpmspec` or the `rpm` python bindings, and the `%build`
-QUIC guards and `magnus-http3` scriptlets are extracted from the spec and
-executed).
+the spec is parsed with `rpmspec` **and** with the `rpm` python bindings, and the
+`%build` QUIC guards and `magnus-http3` scriptlets are extracted from the spec
+and executed). The two parsers are run independently on purpose: they used to be
+an `if rpmspec / elif python3-rpm` chain, so a host with `rpm-build` installed -
+a build host, by definition - silently skipped the `%install`-vs-`%files` and
+package-list checks, which live only in the python half.
 
 ## Configuration defaults vs. what the check can prove
 
 `magnus.conf` contains only keys accepted by `src/magnus_config.c`. The parser
 checks `root` (must be an existing, non-symlink directory) and `tls_cert`/`tls_key`
-(must exist, must come as a pair) **at load time**, so `magnusctl check` fails on a
-config that names a missing certificate or document root. Consequently:
+(must exist, must come as a pair) **at load time**, and `magnusctl check` then loads
+the TLS material itself through the same loaders the worker uses (RT-119): an
+encrypted key, a mismatched pair, an oversize certificate, or a CA bundle with no
+anchor fails the check with the offending config key named, exactly as worker
+startup would refuse it. The OK line reports what was loaded as `tls_material=`. `check` also warns
+(on stderr, without failing) when a presented certificate is expired, not
+yet valid, or expiring within 30 days on a lifetime longer than that window;
+the worker still serves such a certificate rather than dying at expiry.
+So `magnusctl check` fails on a config that names a missing or unusable
+certificate or a missing document root. Consequently:
 
 - The shipped **default** (`port = 8080`, `root = /usr/share/magnus/html`, no TLS)
   is the smallest config that starts on a fresh install: the document root is
@@ -222,11 +395,19 @@ SELinux access and QUIC in a target VM. Plan audit log rotation.
 The offline checks do not exercise the running service or its sandbox.
 
 What `check-assets.sh` can and cannot prove, stated so nobody reads more into a
-green run than is there: it parses the spec (`rpmspec` or the `rpm` python
-bindings), compares `%install` against `%files`, verifies the units with
-`systemd-analyze`, runs the real config parser, and executes the spec's `%build`
-QUIC guards and `magnus-http3` scriptlets with a stub `systemctl`. It does **not**
-compile anything through `rpmbuild`, does not resolve `BuildRequires`, does not
-run `%prep`/`%install`, never calls the real `systemctl`, and cannot test
-`%pre`/`%post` of the base package (those need root and a live systemd). A build
-host with `rpmbuild` and `mock` is still required before release.
+green run than is there. By default it parses the spec (`rpmspec` and the `rpm`
+python bindings), compares `%install` against `%files`, pins the `Release`
+ordering of the two base flavours, verifies the units with `systemd-analyze`,
+runs the real config parser, and executes the spec's `%build` guards and
+`magnus-http3` scriptlets with a stub `systemctl`. With `CHECK_RPMBUILD=1` it
+additionally runs `rpmbuild -bb` for real, so `%prep`, `%build`, `%install` and
+`%check` do execute and the payload is compared with `%files`.
+
+It still does **not**: resolve `BuildRequires` (that is `rpmbuild -br` or mock,
+and `--with http3` fails there today); build in a clean root (no mock here);
+build the `--with http3` combination at all under `CHECK_RPMBUILD=1` (no
+packaged nghttp3); call the real `systemctl`; test `%pre`/`%post` of the base
+package or the `sysusers`/`tmpfiles` creation as root; check that the default
+config's commented examples are a *complete* list of the parser's keys (it only
+proves the listed ones parse); or say anything about the systemd sandbox,
+SELinux, or `rpmlint`. A privileged build host is still required before release.

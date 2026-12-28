@@ -223,6 +223,11 @@ typedef struct {
 typedef struct {
     magnus_hook_t hooks[MAGNUS_MAX_HOOKS];
     size_t count;
+    /* Registration is complete before dispatch. Only AUTH and later
+     * hooks can observe the host, printable peer and route snapshot.
+     * Dispatchers may omit that snapshot when this is false. Keep
+     * begin() fields (including path) and phase bookkeeping unconditional. */
+    bool needs_context;
 } magnus_phase_engine_t;
 
 void magnus_phase_init(magnus_phase_engine_t *engine);

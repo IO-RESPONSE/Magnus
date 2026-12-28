@@ -1,8 +1,24 @@
-"""Run python3 tools/bench.py [web zip rss] after building the copy.
-JSON lines, three per case in order.
+"""Run python3 tools/bench.py [web zip rss | split] after building the copy.
+See tools/README.md for split diagnostics. Default JSON lines, three per case in order.
 web: protocol, KiB, concurrency, req/s, mean ms, p99 ms, count
 zip: encoding, KiB, compressed responses, probes, maximum probe ms, p99 probe ms
 rss: baseline KiB, idle KiB, delta KiB per connection
+
+BENCH_CPUS pins front/back/client to three named logical CPUs. Round 50
+widened it from `split` to every section so that tools/pair.sh is not
+the only way to get a pinned measurement. It does NOT steady an absolute
+run: affinity does not RESERVE those CPUs, it only stops the scheduler
+from migrating these processes, and on this four-CPU host naming three
+of them measured WORSE dispersion than no pinning at all (h2 rate range
+21.00% against 6.36% over the same 15-sample shape). Pinned numbers are
+also a SEPARATE series from the unpinned historical tables and must
+never be compared across them -- doing so reported h2 at 83.92% of the
+2.62.0 baseline with no product change behind it. What pinning is for is
+the paired comparison, where both variants carry it and it cancels. In
+the zip and rss sections the client is this Python process itself, so
+pinning puts the download loop and the /healthz probe thread on one CPU
+where they previously had the machine; those probe latencies therefore
+shift under pinning by construction.
 """
 
 import os
@@ -19,12 +35,32 @@ import tempfile
 import math
 from pathlib import Path
 
-if not __debug__ or set(sys.argv[1:]) - {"web", "zip", "rss"}:
-    sys.exit("Run without -O and select web, zip or rss")
+if not __debug__ or set(sys.argv[1:]) - {"web", "zip", "rss", "split"}:
+    sys.exit("Run without -O and select web, zip, rss or split")
 if len(sys.argv) == 1:
     sys.argv.extend(["web", "zip", "rss"])
 js = Path(__file__).resolve().with_suffix(".js")
 binary = os.path.abspath(os.getenv("BENCH_BINARY", "build/magnus"))
+cpus = os.getenv("BENCH_CPUS", "").split(",") if os.getenv("BENCH_CPUS") else []
+if cpus and (len(cpus) != 3
+             or not all(x.isdecimal() for x in cpus)
+             or len(set(map(int, cpus)) & os.sched_getaffinity(0)) != 3):
+    sys.exit("BENCH_CPUS needs three distinct available CPU IDs")
+
+
+def pin(index):
+    return ["taskset", "-c", cpus[index]] if cpus else []
+
+
+# The client for web is a node subprocess (pinned at its exec below);
+# for zip and rss it is this interpreter, which has to move itself. Done
+# before any server starts so that every child either inherits this mask
+# or is given its own by taskset -- taskset sets an absolute mask, so the
+# front/back pins below are unaffected by what is set here.
+if cpus:
+    os.sched_setaffinity(0, {int(cpus[2])})
+
+
 tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
 os.chdir(tmp.name)
 host = "127.0.0.1"
@@ -41,7 +77,7 @@ for k in [1, 256, 5120]:
 @contextlib.contextmanager
 def server(port, *args):
     p = sp.Popen(
-        [
+        pin(int(port == b)) + [
             binary,
             "--port",
             str(port),
@@ -123,9 +159,14 @@ def probe(k, e):
     )
 
 
+if "split" in sys.argv:
+    with server(b) as back, server(a, "--upstream", host + ":" + str(b)) as front:
+        sp.run(pin(2) + ["node", js, "split", str(front.pid), str(back.pid)],
+               check=True, timeout=120)
 if "web" in sys.argv:
     with server(b), server(a, "--upstream", host + ":" + str(b)):
-        sp.run(["node", js, "h1", "h2", "direct", "proxy"], check=True, timeout=120)
+        sp.run(pin(2) + ["node", js, "h1", "h2", "direct", "proxy"],
+               check=True, timeout=120)
 if "zip" in sys.argv:
     with server(a):
         for k in (256, 5120):

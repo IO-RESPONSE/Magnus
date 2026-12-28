@@ -1,7 +1,7 @@
 # Architecture
 
 ```text
-Operator / CI → magnusctl check → local config validation
+Operator / CI → magnusctl check → local config + TLS material validation
               → magnusctl → Unix socket → magnusd
                                             |
                                   validate / snapshot / reload
@@ -10,6 +10,46 @@ Operator / CI → magnusctl check → local config validation
                                             |
                                     upstream applications
 ```
+
+## RPM 설치와 업그레이드 시 확인할 경로 (2.61.0)
+
+기본 유닛은 `magnus` 계정으로 `/etc/magnus/magnus.conf`를 검사한 뒤 같은
+파일로 감독자를 기동한다. 기본 패키지는 RPM의 `%{_sbindir}`, HTTP/3
+드롭인은 `/usr/libexec/magnus-http3`에서 감독자·워커·제어 도구를 모두
+선택한다. 업그레이드 전에는 보존할 설정을 새 버전의 해당 `magnusctl check`로
+검사한다. 설정과 `/var/lib/magnus/magnus.conf.last-good`, 헬스 프로브가
+읽는 인증서는 일반 파일이어야 하며, 설정과 스냅샷은 1 MiB 이하,
+인증서·체인·키는 64 KiB 이하, CA 번들은 1 MiB 이하여야 한다
+(cycle0031 RT-118에서 분리된 상한 — 아래 항목). 키는 **암호화되지 않은**
+PEM이어야 한다: magnus에는 패스프레이즈 소스가 없으므로 암호화된 키는
+터미널을 읽지 않고 즉시 거부된다. `upstream_tls_ca_file`에는 CRL만이 아니라
+**인증서 앵커가 최소 하나** 들어 있어야 한다. OpenSSL에 경로를 넘기는 로더는
+이 트리에 더 이상 없다. 이 조건들은 전부 `magnusctl check`가 **직접 로드해**
+확인한다(cycle0231 RT-119 — 아래 항목): 통과 줄의 `tls_material=`가 무엇을
+로드했는지 밝히고, 설정됐지만 워커가 열지 않는 `upstream_tls_ca_file`(피어 검증이
+꺼져 있거나 https 업스트림이 없는 경우)은 **검사되지 않았음**을 사유와 함께
+알린다. 인증서 **유효 기간**은 거부가 아니라 **경고**다(cycle0431 RT-120 —
+아래 항목): 만료·아직 유효하지 않은 인증서는 워커도 `check`도 막지 않고 그대로
+서비스되지만, `check`가 제시 체인의 인증서마다 notBefore/notAfter와 경과/잔여
+기간을 stderr에 경고하고 "magnus가 그대로 서비스한다"고 명시한다. 재료를 읽는
+주체는 `check`를 실행한 사용자이므로 배포 유닛처럼 `User=magnus`로, 서비스
+자신의 샌드박스 안에서 검사해야 판정이 일치한다.
+
+기본 페이지는 `/index.html`로 요청한다. 설정 변경은 관리자가 검증한 파일을
+`root:magnus 0640`으로 배치하고 `systemctl reload magnusd`로 적용한다.
+후보 파일을 위치 인자로 주는 `magnusctl reload`는 기존 설정이 65,536바이트
+이상이면 자체 복구 버퍼 한계로 거부하며 대상 파일에 쓰기 권한도 필요하다.
+초기 설정에는 서비스 계정의 쓰기 권한이 없다. 유닛은 후보 인자를 생략한다.
+
+기동 후 같은 UID로 `magnusctl status --socket /run/magnus/magnusd.sock`을
+실행한다. 이 경로에 각각 `.log`, `.dns`, `.health`를 붙인 파일은 셀의
+Unix SEQPACKET 소켓이다. 로그 회전 대상에서 제외한다. 액세스 로그는
+저널로 가며 감사 파일은 `/var/log/magnus/audit.log`다. 감사 레코드의
+actor와 detail 안의 제어 문자는 `%XX`로 기록된다. 느린 FIFO에서 200 ms
+재시도 예산을 소진하면 레코드가 유실될 수 있어 저널 경고와 이후 감사
+로그의 `action=audit result=warn` 누계를 함께 확인한다.
+[패키지 기동 절차](../packaging/README.md)에서 실제 명령과 권한을 확인할 수 있다.
+
 
 ## Data plane
 
@@ -48,6 +88,73 @@ FastCGI/SCGI/uwsgi 게이트웨이의 정상 응답과 502/504 실패 경로 모
 - **액세스 로그 레코드 원자성 (cycle0631 RT-107)**: 액세스 로그 배치는 LF로 종결된 레코드의 바이트 스트림이고, `magnus_access_log_flush()`는 스윕당 **비차단 `write()` 한 번**으로 내보낸다. POSIX가 보장하는 파이프 원자성은 `PIPE_BUF`(4096)까지인 반면 배치 버퍼는 8KiB이므로, 여유 공간이 부분적으로만 남은 파이프는 앞부분만 받아들이고 짧은 바이트 수를 보고한다 — 느린 로그 소비자(journal 정체, `| tee` 지연)에서 일상적으로 발생한다. 전환 전에는 그 **잔여를 버렸고**, 절단 지점은 파이프의 여유 공간이 결정하므로 거의 항상 레코드 경계가 아니었다. 다음 플러시는 그 조각 바로 뒤부터 쓰기 때문에 소비자는 레코드 A의 머리에 레코드 B의 필드가 접합된 **한 줄**을 읽는다(실측: 8KiB 파이프를 1500B씩만 비우며 286줄 중 6줄 — `access request_id=dacfb80999512614c6access request_id=d527a779... status=414 ...`). A는 사라지고 살아남은 줄은 A의 id 접두를 단 위조 레코드이며, 어느 쪽에도 손상 표시가 없다. 전환 후에는 커널이 받지 않은 꼬리를 **버리지 않고 버퍼에 유지**하여 바이트 스트림이 정확한 순서로 보존되고, 절단된 레코드는 다음 플러시가 이어서 완성한다(작성자가 하나뿐이므로 그 틈에 다른 출력이 끼어들 수 없다). 하드 `write()` 오류도 동일하게 처리한다 — 버퍼를 떠난 바이트가 없으므로 온전한 레코드를 버릴 이유가 없고, 앞선 짧은 쓰기가 이미 절반 내보낸 레코드의 꼬리를 버리는 것이야말로 위의 접합이다. 비차단 무정지 계약은 불변이다(스윕당 `write()` 한 번, 재시도 루프 없음). 정체된 소비자에서 레코드 드롭은 그대로 일어나되, 이제 **필드 중간이 아니라 추가 지점에서 레코드 단위로** 일어나며 `magnus_access_log_dropped_bytes_total`에 계수된다(전환 전 `written >= sizeof(buffer)` 분기는 그런 레코드를 계수 없이 조용히 버렸다). 유일하게 남는 손상은 **스트림 끝의 미종결 조각**이다: 프로세스가 마지막 비차단 쓰기가 놓지 못한 바이트를 안은 채 종료한 경우이며, 커널이 이미 가져간 바이트는 회수할 수 없다. LF 부재로 구분 가능하고 뒤따르는 레코드가 없으므로 어떤 레코드도 흡수하지 못한다. 고정은 `tests/test-pentest.sh` RT-107(부분 배출 파이프에서 접합 0건 + 드롭 계수 > 0 양성 대조, 그리고 평문 H1·admin 소켓·H2·H3 네 경로의 `/metrics` 완결 행 패리티).
 
 - **로그 셀 레코드 프레이밍 (cycle1031 RT-109)**: RT-107은 워커 자신의 stderr 플러시만 고쳤고, `magnusd`가 실제로 쓰는 **로그 셀 경로**는 덮지 않았다. 셀은 받은 배치를 자체 프레이밍 없이 stderr로 그대로 중계하는데 `magnus_cell_proto_check_log_batch()`는 **종결 LF를 요구하지 않았다** — `src/magnusd.c`의 주석이 초과 배치 거부 이유로 "미종결 행 조각을 중계하지 않기 위해"를 들고 있었는데도 정상 크기 배치에는 그 규칙이 없었다. 그래서 셀 소켓에 접근 가능한 동일 UID 피어(C0/이스케이프 시퀀스 주입을 막기 위해 cycle0231이 이미 상정한 바로 그 공격자) 하나가 LF 없는 조각을 심으면 **다음 클라이언트의 진짜 레코드가 그 뒤에 접합**된다(실측, rogue 피어 1 + 정상 워커 1): `access request_id=deadbeefdeadbeefaccess request_id=0123456789abcdef method=GET target=/admin/delete status=200 ... client_ip=10.0.0.9` — request_id 접두는 공격자가 고르고, 진짜 `/admin/delete` 요청은 자기 줄을 아예 잃는다. request_id로 키를 잡는 로그 파이프라인은 발급된 적 없는 id를 보고 발급된 id는 보지 못한다. RT-107이 워커 쪽에서 제거한 위조 레코드와 바이트 단위로 같은 형태다. 전환 후 배치의 마지막 바이트가 LF가 아니면 **배치 전체를 거부하고 계수**한다 — magnus의 포매터는 레코드를 항상 LF까지 통째로 추가하고 버퍼는 레코드 경계에서만 플러시하므로 미종결 배치를 만들 수 없고, 따라서 적법한 트래픽 비용은 0이다. 셀 자신의 중계 루프도 같은 결함을 갖고 있었다: 부분 `write()` 뒤의 오류에서 단순히 `break`로 배치 나머지를 버려 **셀이 직접 레코드를 반으로 자를 수** 있었다(배치는 최대 8KiB이고 POSIX 파이프 원자성은 `PIPE_BUF`=4096까지이며, 로그 파일이 ENOSPC를 맞았다가 로테이션으로 공간이 생기는 것처럼 그 오류는 영구적일 필요가 없다). 이제 절단 사실을 기억해 다음 중계 이전에 LF 한 바이트로 조각을 닫으므로, 손상은 그럴듯한 위조 레코드가 아니라 **눈에 보이는 절단 레코드**로 남는다. 고정은 `tests/test-pentest.sh` RT-109 B절.
+
+- **stderr 폴백 무정지 계약 재설계 (cycle1231 RT-110)**: 액세스 로그의 stderr 폴백은 cycle0631이 실측으로 고정한 무정지 계약(정체된 소비자에서 **동결 없이** 유실 집계 — 전환 전에는 정지된 리더에서 567요청 만에 서비스가 얼어붙었다)을 `dup(STDERR_FILENO)` 위의 `O_NONBLOCK`로 지켰다. 그런데 `dup()`은 **open file description을 공유**하므로 그 플래그는 이 프로세스 전용이 아니다 — `STDERR_FILENO` 자신과 같은 description을 쥔 모든 프로세스(magnusd 아래에서는 magnusd와 양쪽 형제 셀, 맨손 실행에서는 `magnus 2>&1 | logger`의 파이프라인 전체)에 얹힌다. 그 작성자들은 요청한 적 없는 EAGAIN과 짧은 쓰기를 받고, stdio 작성자는 자기 행의 꼬리를 소리 없이 잃는다 — RT-107이 바로 이 경로에서 제거한 절단 레코드 결함을, 동의한 적 없는 작성자들에게 수출한 셈이다. cycle1031 RT-109 D는 **파이프**를 `/proc/self/fd/2` 재오픈(독립 description)으로 막았지만 그 수법은 파이프에만 통한다: 소켓은 그렇게 재오픈 자체가 불가능하고(ENXIO), 일반 파일과 tty는 의도적으로 `dup()` 경로에 남아 있었다. 2.56.0 트리 실측(stderr 종류별로 로깅 요청 1건 뒤, 부모가 **같은 description에 대한 자기 디스크립터**에서 `F_GETFL`): 파이프 clean, **AF_UNIX 스트림 소켓·SEQPACKET 소켓·일반 파일·tty 네 종류 모두 O_NONBLOCK 누출** — 즉 systemd 유닛이 워커에 넘기는 journald 소켓과 운영자의 터미널이 전부 포함된다. 전환 후에는 예외 목록을 넓히는 대신 **이 프로세스가 stderr의 description에 어떤 플래그도 더 이상 바꾸지 않는다** — 누출될 플래그 자체가 남지 않으므로 모든 fd 종류에서 구조적으로 닫힌다. 무정지 계약은 fd 종류별로 **플래그가 필요 없는** 기구로 지킨다. 파이프: `poll(POLLOUT, 0)` + `PIPE_BUF` 상한 쓰기 — Linux는 파이프에 `PIPE_BUF` 이상 여유가 있을 때만 POLLOUT을 세우고(실측: 65536B 파이프에서 61441B가 쌓인 시점, 즉 여유 **정확히 4095B**에서 POLLOUT이 꺼졌다) POSIX는 `PIPE_BUF` 이하 쓰기를 원자적으로 만들므로, poll이 방금 허가한 쓰기는 **차단도 짧은 쓰기도 불가능**하다(후자는 RT-107의 덤: 파이프에서는 접합의 원인이던 짧은 쓰기가 이제 도달 불가능해진다). 소켓: `send(MSG_DONTWAIT | MSG_NOSIGNAL)` — 호출 단위 비차단이라 description에 플래그가 전혀 필요 없고, 이것이 RT-109가 닿지 못한 소켓 케이스가 덮이는 이유다. 여기서 poll+상한은 **쓸 수 없다**: 소켓의 POLLOUT은 여유 바이트가 아니라 송신 버퍼 **메모리 회계**를 추적하므로(`unix_writable()`은 `sk_wmem_alloc * 4 <= sk_sndbuf`) `PIPE_BUF`보다 훨씬 적은 여유에서도 세워진다(실측: 1바이트 쓰기 기준 기본 `SO_SNDBUF`에서 70B, 2KiB에서 2B 만에 POLLOUT이 꺼졌고, poll+`PIPE_BUF`만 쓰는 워커는 정체된 2KiB-sndbuf 소켓에서 **70요청 만에 동결**됐다 — 계약을 지키려던 기구가 계약을 깬 것이다). 일반 파일: 평범한 `write()` — EAGAIN이 없고 POLLOUT이 항상 서므로 `O_NONBLOCK`는 애초에 무의미했고, 플래그를 떼는 것으로 누출만 사라지고 동작은 그대로다. 그 밖(tty·캐릭터 디바이스·`fstat()` 실패): `/proc/self/fd/2`를 `O_WRONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC`로 재오픈한 **전용 description** — RT-109의 수법을, 필요 없던 종류 대신 필요한 종류에 적용한다. tty 라인 디시플린은 여유 1바이트에서도 POLLOUT을 세우므로 필요하다(실측: poll+`PIPE_BUF`만 쓰는 워커가 아무도 읽지 않는 pty 마스터에서 **210요청 만에 동결**). `O_NOCTTY`는 필수다 — 워커는 magnusd 아래에서 세션 리더이므로 없으면 그 터미널을 제어 터미널로 삼는다. 부분 write 시 커널이 받지 않은 꼬리를 버리지 않고 버퍼에 유지하는 RT-107 불변식은 네 경로 모두에서 그대로다. 고정은 `tests/test-pentest.sh` RT-110: A절(5종 stderr 전부에서 누출 0 + 종류별 양성 대조 — 로깅이 아예 일어나지 않은 워커가 통과하지 못하도록), B절(정체 소비자 — 파이프·2KiB-sndbuf 소켓·안 읽히는 pty 마스터 — 에서 800요청 전량 처리, 최악 단일 요청 지연 1.4~1.6ms, 유실 23,780/82,476/66,584B 집계), C절(부분 배출 소켓·tty에서 접합 0건, 비정상 레코드 0건). 남는 리스크: tty에서 재오픈이 실패하면 poll+상한으로 내려앉는다(그 경우에도 누출은 없다). 당시 함께 남겨 둔 나머지 — 진단 출력이 차단 쓰기라는 점(리스크 3), 모드를 첫 플러시에 한 번만 판정한다는 점(리스크 4), 쓸 수 없는 fd 2에서 드롭 카운터가 과소 계수된다는 점(리스크 5) — 은 아래 cycle1431 RT-111에서 전부 닫혔고, 이 문단이 설명하는 기구 자체도 그때 `src/magnus_diag.{h,c}`로 옮겨져 진단 경로와 한 벌로 공유된다.
+
+- **진단 출력 무정지 계약과 stderr 판정 공유 (cycle1431 RT-111)**: 위 RT-110은 **액세스 로그**의 stderr 폴백만 덮었고, magnus 자신이 하는 말 — `magnus: stopped`, 리로드 판정, 드레인 타임아웃, magnusd의 감독 로그 전부, 각 셀의 자체 집계 한 줄 — 은 여전히 평범한 차단 `fprintf(stderr, ...)`였다. 2.57.0 트리에서 가득 찬 pty를 stderr로 물려 실측한 결과 다섯 경로가 전부 막혔다. 워커는 **SIGTERM 후 8초가 지나도 종료하지 않았고**(tty 쓰기에서 `wchan=wait_woken`, 소비자를 비우자 0.05초 만에 종료), SIGHUP 리로드 판정은 **이벤트 루프 안에서** 차단돼 그 뒤 요청이 응답되지 않았으며, 1초 드레인 타임아웃은 아예 발동하지 못했고, magnusd는 자기 시작 배너(`magnusd: supervising pid=... socket=...`)에서 막혀 **워커와 셀 셋을 통째로 붙든 채** 10초 넘게 SIGTERM을 무시했다. 가장 뾰족한 것은 로그 셀이다 — 셀의 **중계** 루프는 정체된 싱크를 1초 조각으로 기다리며 하트비트를 계속 쳐서 레코드도 kill도 잃지 않도록 일부러 그렇게 설계돼 있는데, 정작 셀 자신의 `magnusd: log cell: dropped N malformed batch(es)` 한 줄이 하트비트 없이 차단돼 magnusd의 15초 워치독이 그 셀을 SIGKILL했다(`magnusd: log-cell pid=N killed: watchdog: no loop heartbeat`). 소켓에 닿을 수 있는 피어가 그 줄이 나가는 시점을 고르고, HTTP/3에서는 불량 패킷이 워커의 QUIC 오류 줄이 나가는 시점을 고르므로 이론적 위험이 아니다.
+
+  **고친 방식**은 액세스 로그의 계약을 진단에 그대로 적용하는 것이다(`src/magnus_diag.h`). 프로세스가 바깥 세상에 진행을 빚기 시작하는 지점 — 워커는 리스너가 바인드·epoll 등록을 마친 시점, magnusd는 첫 `fork()`, 각 셀은 자기 루프 진입 — 에서 `magnus_diag_set_bounded(true)`가 켜지고, 그 뒤의 진단은 **통째로 쓰이거나, 통째로 주차되거나, 통째로 드롭되고 계수된다**. 절대 기다리지 않고, 다음 메시지가 접합될 조각을 남기지 않는다(RT-107 불변식을 다른 출력 경로에 적용한 것). 그 지점 **이전**(인자 오류, 설정 거부, usage)은 여전히 완전 전달까지 차단한다 — 아직 바인드도 fork도 하지 않았으므로 이유를 잃는 쪽이 더 비싸다. 단 magnusd는 첫 fork 이후의 시작 실패 이유 여섯 줄(세 셀과 워커의 spawn 실패, `magnus did not become healthy at startup`, 제어 소켓 바인드 실패)도 무정지 계약 아래로 들어가는데, 이는 의도한 거래다: 그 여섯은 모두 직후 종료로 이어지고, **종료하지 못하는 감독자**(워커는 계속 서비스 중, 셀 셋은 감독 없이 running)가 어차피 읽히지 않을 한 줄 — 읽을 소비자가 배수를 멈췄다는 것이 전제다 — 보다 나쁘다. 드롭은 조용하지 않다: 워커는 `/metrics`에 `magnus_diag_dropped_total`/`magnus_diag_dropped_bytes_total`을 내보내고, `/metrics`가 없는 magnusd와 셀들은 싱크가 다시 바이트를 받는 순간 `magnus: diag: dropped N diagnostic message(s) / M byte(s) ...` 한 줄을 스스로 올린다.
+
+  **공유**: RT-110의 fd 종류별 판정과 "절대 기다리지 않는" 쓰기 원시 연산이 `src/magnus_diag.c`로 옮겨져 액세스 로그 폴백과 진단이 같은 구현을 쓴다(`magnus_access_log_emit_stderr()`는 `magnus_stderr_try_write()` 호출 한 줄로 줄었고, 8KiB 배치가 여전히 한 번의 플러시로 비워진다는 것은 `_Static_assert`로 못박았다). 사본이 둘이면 경계 케이스도 둘이 되기 때문이고, 실제로 옮기면서 RT-110이 남긴 경계 두 개를 닫았다. **리스크 4(모드 재판정)**: 이제 emit마다 `fstat` 한 번으로 fd 2의 정체성(st_dev/st_ino/st_rdev/종류/접근 모드)을 다시 확인하고 바뀌었으면 재판정한다. 가장 날카로운 경우는 PRIVATE 모드다 — tty를 파이프로 바꿔 끼우면 예전에는 이후 모든 진단이 **이미 떨어져 나간 터미널**을 가리키는 낡은 사적 description으로 내려가고, 감독자가 읽는 파이프에는 아무것도 오지 않았다. **리스크 5(과소 계수)**: 쓸 수 없는 fd 2(닫힘, `O_RDONLY`, POLLNVAL, write EBADF)는 "느린 소비자"가 아니라 "소비자의 영구 부재"이므로 `MAGNUS_STDERR_DEAD`로 판정하고, 주차 규칙 대신 즉시 포기하고 계수한다. 닫힌 fd 2는 `magnus_ensure_standard_fds()`가 시작 시 /dev/null로 메우므로 실제로는 도달 불가였지만 `magnus 2</some/file` 한 번이면 같은 결함에 닿는다 — 2.57.0 실측으로 로깅 요청 10건이 레코드 1,160B를 버퍼에 주차한 채 `magnus_access_log_dropped_bytes_total`은 **0**이었다. 고정은 `tests/test-pentest.sh` RT-111(A절 워커 3경로, B절 magnusd + 로그 셀 워치독, C절 드롭 계수와 온전한 줄 프레이밍·복구 보고, D절 `O_RDONLY` stderr 집계)과 `tests/test-diag.c`(fd 2를 실행 중에 바꿔 끼워야만 닿는 것들 — 종류별 판정 6종, 재판정, 재오픈 실패 폴백, DEAD, 통째 드롭, errno 보존). 남는 리스크: 셀의 레코드 **중계** 경로는 설계상 그대로 차단형이고(정체된 싱크를 1초 조각으로 기다리며 하트비트를 친다), tty에서 재오픈이 실패해 poll+상한으로 내려앉은 경우 "배출 중인 느린 단말"에서는 쓰기가 ldisc를 기다릴 수 있다.
+
+- **로그 셀 중계 쓰기의 하트비트 공백과 진단 길이 정적 상한 (cycle1631 RT-112)**: 위 RT-111은 셀 **자신의 진단 한 줄**만 무정지 계약으로 옮겼고, 셀이 존재하는 이유인 **레코드 중계** 쓰기는 "POLLOUT을 1초 조각으로 기다리며 하트비트를 친다"는 설명 그대로 남겨 두었다(RT-111 보고서 남은 리스크 1번). 문제는 POLLOUT이 "배치 전체가 들어간다"는 약속이 아니라는 점이다 — 리눅스는 파이프에 `PIPE_BUF`(4096)만 비어도 POLLOUT을 세우는데, 그 뒤에 이어지던 **차단 `write()`**는 들어가는 만큼만 복사하고 나머지는 **syscall 안에서 잠들어** 소비자가 자리를 낼 때까지 기다렸다. 그 대기 동안 루프는 돌지 않으므로 하트비트가 전혀 없고, magnusd는 로그 셀이 15초 침묵하면 SIGKILL한다. 2.58.0 트리에서 65536바이트 파이프를 셀의 stderr로 물리고 여유를 정확히 4096바이트만 남긴 채(`/proc/<pid>/fd/2`로 POLLOUT 확인) 8192바이트 배치 하나를 중계시켜 실측했다.
+
+  | 싱크 여유 | 35초 창의 하트비트 | 최악 공백 |
+  | --- | --- | --- |
+  | 16384B (배치가 전부 들어감) | 8초에 8회 | 1.001초 |
+  | 4096B (배치가 여유를 넘음) | **0회** | **35.047초 (소비자가 비울 때까지 무한)** |
+
+  실제 감독자 아래에서도 같은 구성으로 셀이 약 18초 만에 죽었다(`result=killed detail="watchdog: no loop heartbeat"`). 즉 **정체된 싱크를 견디라고 만든 중계 루프가, 정체된 싱크 때문에 SIGKILL당하고 이미 받아 둔 레코드를 통째로 버렸다.**
+
+  **고친 방식**은 잠들 수 있는 쓰기에 아예 들어가지 않는 것이다. 중계는 `magnus_stderr_try_write()`로 **지금 커널이 받아 주는 만큼만** 넘기고(fd 종류별 무정지 기구는 `src/magnus_diag.h`), 남은 바이트는 이미 돌고 있던 그 하트비트 poll 조각이 기다린다. **레코드 보존 계약은 그대로다** — 워커는 드롭·계수, 셀은 보존 — 따라서 달라진 것은 "한 배치가 여러 조각으로 나간다"는 사실뿐이고, 그 조각 경계가 **레코드 경계가 아니라는** 점이 핵심이다: 한 배치의 조각 사이에는 아무것도 끼어들 수 없고(다른 클라이언트의 배치도, 셀 자신의 진단 꼬리도 — `magnus_diag_parked()`가 후자를 막는다), 중간에 포기된 배치는 여전히 LF 한 개로만 닫힌다(cycle1031 RT-109의 위조 레코드 방지). poll이 여유를 보고했는데 커널이 한 바이트도 받지 않는 경우(송신 버퍼 회계로 POLLOUT을 세우는 소켓, 사이에 여유가 사라진 tty)는 회전이 아니라 20ms 백오프로 처리하고, 그 상태가 워치독 창(15초)을 넘기면 "느린 싱크"가 아니라 "고장난 싱크"로 보아 배치를 포기한다(이전 코드는 첫 오류에서 즉시 포기했으므로 보존은 오히려 강해졌다). POLLERR/POLLHUP/POLLNVAL과 쓰기 불가 fd 2(닫힘 또는 O_RDONLY)는 영원히 기다리지 않고 즉시 포기한다.
+
+  **진단 길이 정적 상한**(RT-111 남은 리스크 4번): `magnus_diag_v()`는 `char[MAGNUS_DIAG_MAX]`(= `PIPE_BUF`, 4096)에 포맷하고 그보다 긴 메시지는 **차단 `vfprintf()`**로 폴백한다. 폴백 자체는 의도된 것이지만(잘린 줄을 내보내느니 차단), 긴 진단이 하나라도 추가되면 RT-111이 닫은 구멍이 그대로 다시 열린다 — 로그 셀에서는 그것이 곧 15초 워치독이다. `tests/check-diag-format.sh`가 그 천장을 빌드 트리 전체에 대해 정적으로 고정한다: `src/` 전체에서 `magnus_diag()`/`magnus_diag_v()` 호출 153곳의 포맷 인자가 **문자열 리터럴**임을 요구하고(리터럴이 아니면 길이를 애초에 알 수 없으므로 실패), 각 변환 지정자를 그 타입이 낼 수 있는 최대 폭으로 치환한 **최악 길이**가 4096을 넘지 않음을 확인한다. `%s`만은 타입이 길이를 주지 않으므로 1024바이트 예산을 **명시적 계약**으로 적어 둔다(이 트리의 모든 `%s` 인자는 `strerror()` 텍스트, `sun_path`(108B), 설정·제어 오류 버퍼(192/256B), 고정 파싱 버퍼에서 복사된 라우트·호스트·헤더 토큰으로 구조적으로 그 아래에 있다). 현재 최악값은 3126B/4096B(`src/magnus.c`의 `phase-log` 줄)다. `make test`가 이 스크립트를 돌리고, `tests/test-pentest.sh` RT-112 D는 같은 스크립트에 더해 **검사가 실제로 무는지**를 증명하는 변이 세 가지(4096 초과 리터럴, 비리터럴 포맷, 런타임 폭 `%*s`)를 돌린다.
+
+- **포기한 레코드의 계수와 감사 로그 쓰기의 유한화 (cycle1831 RT-113/RT-115)**: 위 RT-112는 중계의 네 포기 지점(fd 2 DEAD, `poll()` 실패, POLLERR/POLLHUP/POLLNVAL, `REFUSE_MS`)을 전부 **유한**하게 만들고 손상이 "접합된 레코드"가 아니라 "눈에 보이게 잘린 레코드"로만 남게 했지만, 그 네 지점을 **말이 없는 채로** 두었다(RT-112 보고서 남은 리스크 4번). offset 0에서 포기된 배치 — `REFUSE_MS` 지점과 통상적인 DEAD/POLLERR 지점이 내는 모양 — 는 잘린 레코드조차 남기지 않으므로 **흔적이 전혀 없다**. 셀은 `/metrics`를 갖지 않고, 워커의 `magnus_access_log_dropped_bytes_total`은 워커가 **셀로 가는 길에** 버린 것만 세지 셀이 **싱크로 가는 길에** 버린 것은 세지 않는다. 즉 운영자는 구멍 난 로그를 보고도 "조용한 한 시간"과 "잃어버린 한 시간"을 구분할 수 없었다.
+
+  고친 방식은 `magnus_diag`의 드롭 catch-up과 **같은 결**이다(`diag_report_drops()`, `src/magnus_diag.c`): 네 지점이 포기한 배치 수와 **싱크에 닿지 못한 레코드 바이트 수**를 누적하고, 싱크가 다시 바이트를 받는 순간 한 줄로 보고한다(`magnusd: log cell: gave up on N batch(es) / M byte(s) ... (cumulative N' / M')` — 직전 보고 이후의 **증분**과 프로세스 누계를 함께, `magnus_cell_accept_round()`의 throttle 줄과 같은 형태로). 동시에 지켜야 하는 세 가지가 있고, 그것이 보고를 포기 지점이 아니라 **중계 루프 맨 위**에서 내보내는 이유다. (1) **레코드를 접합하지 않는다** — 이 줄은 fd 2의 두 번째 작성자, 즉 RT-112의 `at_boundary`/`magnus_diag_parked()` 게이트가 존재하는 바로 그 대상이므로, 반쯤 쓰인 배치가 없고(`sink_cut` 거짓) 진단 꼬리도 주차돼 있지 않은 **레코드 경계에서만** 나간다. (2) **하트비트를 막지 않는다** — `magnus_stderr_try_write()`는 절대 기다리지 않고, 보고는 `magnusd_beat()` 뒤 루프 1회당 한 번만 시도되므로 한 시간 정체되면 한 시간 동안 박동하고 정체가 풀릴 때 보고한다. (3) **보고가 실패해도 계수를 잃지 않는다** — 공개 워터마크는 **완전한 쓰기에만** 전진하므로 못 나간 보고는 나중에 통째로 재시도되고, 부분 쓰기(SOCK_STREAM stderr에서만 도달 가능)가 남긴 조각은 잘린 레코드와 같은 `sink_cut` 빚으로 돌려받아 LF 하나로 닫는다. 실측 고정은 `tests/test-pentest.sh` RT-113: **여유를 보고하면서 한 바이트도 받지 않는 싱크**(SO_SNDBUF가 배치보다 작은 SOCK_SEQPACKET stderr — 회복 가능한 유일한 포기 지점이다. DEAD·POLLERR·`poll()` 실패는 모두 영구적이라 그 뒤에 보고가 따라올 수 없다)에서 15초 REFUSE 창 전체를 가로질러 18초에 19회 박동·최악 공백 1.34초·셀 생존, 포기 2건의 증분/누계 일치, 회복 후 보낸 8192B 레코드가 보고 줄 **뒤에** 통째로 도착하며 어느 줄도 둘을 함께 싣지 않음, 리더가 사라진 파이프(POLLERR→DEAD)에서 6배치 포기 동안 CPU 0ms·생존, 그리고 **건강한 싱크는 아무 말도 하지 않음**(음성 대조).
+
+  **감사 로그 쓰기 (RT-115)**: 같은 모양이 감독자 자신에게도 남아 있었다. `magnusd_audit()`은 `fopen(path, "a")` + `fprintf()` + `fclose()`, 즉 **운영자가 이름을 정하는 경로**에 대한 무한 차단 연산 셋이었다. `--audit-log <fifo>`는 리더가 나타날 때까지 `open(2)` **안에서** 막히고(영원히 없으면 영원히), 읽기를 멈춘 FIFO·tty·캐릭터 디바이스는 `fprintf()`/`fclose()`를 `write(2)` 안에서 재운다. 셀보다 나쁜 이유는 magnusd가 **자식을 거두고, 15초 셀 워치독을 돌리고, 죽은 셀을 재스폰하고, 제어 소켓에 답하는** 그 프로세스이기 때문이고, 이 경로의 첫 호출자가 하필 `magnusd_kill_cell()`이라서 **정체된 감사 싱크가 셀이 막 정체로 판정된 바로 그 순간 감독자를 묶어 버리고, 워치독 판정 자체가 그것을 침묵시킨 원인이 된다**. 전환 후에는 로그 셀과 같은 방식이다: `O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC|O_NONBLOCK` 오픈(리더 없는 FIFO는 즉시 ENXIO. description을 이 호출이 만들고 닫으므로 stderr와 달리 **공유 description에 얹힐 플래그가 없다**), `MAGNUSD_AUDIT_LINE_MAX`(1024 ≤ `PIPE_BUF`) 이하의 **한 줄을 한 번의 `write(2)`로** — FIFO에서 O_NONBLOCK + `PIPE_BUF` 이하 쓰기는 POSIX가 전부 아니면 EAGAIN으로 보장하므로 느린 싱크가 레코드를 반으로 자를 수 없다 —, 그리고 `MAGNUSD_AUDIT_BUDGET_MS`(200ms, `MAGNUSD_AUDIT_SLICE_MS` 50ms 조각) 예산 안에서의 재시도. 예산을 넘기면 줄은 **통째로** 버려지고 계수되며, 무정지 진단 경로로 stderr에 초당 한 줄로 보고되고, 나중에 한 줄이 통과하는 순간 **감사 로그 자신에** `action=audit result=warn detail="dropped N audit line(s) / M byte(s) ..."`로 누계가 적힌다 — 감사 로그만 읽는 운영자도 구멍의 존재와 크기를 알 수 있어야 하기 때문이다. 포맷은 바이트 단위로 그대로다(actor와 detail에만 precision을 붙였는데 이 트리의 최대 detail 버퍼가 192B라 아무것도 잘리지 않는다). **DNS·헬스 셀의 응답/진단 경로**도 같이 전수 확인했다: 진단은 RT-111 이후 이미 무정지 계약(`magnus_diag_set_bounded(true)` + 루프 맨 위의 `magnus_diag_pump()`)이고, 응답 `send()`는 `magnus_cell_accept_round(..., nonblocking=true)`가 세운 `O_NONBLOCK` 덕에 이미 유한했다 — 다만 그 성질이 **세 프레임 떨어진 인자**에 달려 있었으므로, stderr 소켓을 `MSG_DONTWAIT`로 쓰는 `src/magnus_diag.h`의 원칙 그대로 두 응답 경로(및 `magnus_cell_client_send()`)에 `MSG_DONTWAIT`를 붙여 **호출 단위**로 만들었다. `tests/test-pentest.sh` RT-115가 네 절로 고정한다: A절 리더 없는 FIFO에서 magnusd가 감독 루프에 도달하고 magnusctl이 답함(**음성 대조**: `O_NONBLOCK`만 떼면 `magnusd: supervising` 전에서 영구히 멈춘다), B절 가득 찬 FIFO에서 reload가 완주하고 배출 후 catch-up이 감사 로그에 들어옴, C절 일반 파일에서 레코드 모양 불변, D절 응답을 전혀 읽지 않는 클라이언트에 40건을 쌓아도 두 셀 모두 두 번째 클라이언트에 즉시 답함.
+
+  **감사 레코드의 한 줄 보장과 읽기 경로의 유한화 (cycle2031 RT-116)**: RT-115가 감사 **쓰기**를 유한하게 만들고 남긴 두 구멍을 닫는다.
+
+  첫째, `detail=`은 그대로 따옴표 안에 들어갔다. 가장 넓은 호출자인 `replace_worker()`는 `magnus_config_load()`의 오류 버퍼를 통째로 넘기는데, 그 문자열은 **설정 파일의 `value` 토큰**("... got '<value>'", "'<key>' file not found: '<value>'")과 **운영자의 `--config` 경로**("cannot open '<path>': <strerror>")를 보간한다. 설정 값은 줄 단위로 잘리므로 LF만 불가능할 뿐 CR·HTAB·ESC·BEL은 그대로 살아남고, 경로는 리눅스에서 NUL과 '/' 외 **어떤 바이트도** 쓸 수 있어 **LF까지 들어간다**(`--config $'/tmp/a\nb'`). `detail`에 LF가 하나 들어가면 한 레코드가 **두 줄로 보이고** 둘째 줄은 `ts=`로 시작하지 않는다 — RT-109(로그 셀)와 RT-113(`sink_cut`)이 다른 싱크들에서 닫았던 위조 줄 모양 그대로다. 이제 이 프로세스가 **쓰는 것이 아니라 읽는** 두 필드(`detail`과 `getpwuid()`가 돌려주는 `actor`)는 액세스 로그의 이스케이프를 C0+DEL까지 넓힌 `magnus_cell_proto_escape_log_field_ctl()`을 통과한다: 0x20 미만과 0x7F, 그리고 C1로 디코딩되는 모든 시퀀스가 `%XX`가 되고 나머지는 — `%`와 `"`와 UTF-8 포함 — 바이트 그대로 복사된다. 이 트리가 실제로 내는 레코드는 전부 출력 가능한 ASCII라서 **파일은 바이트 단위로 그대로**이고 RT-115 C절의 모양 정규식도 그대로 맞는다. 512B precision은 **이스케이프 뒤에** 적용한다: 앞에 적용하면 512B가 1536B로 불어나 레코드가 `MAGNUSD_AUDIT_LINE_MAX`를 넘겨 **통째로 버려지기** 때문이고, 뒤에 적용하면 잘린 끝이 `%1`로 남을 뿐 한 줄이라는 성질은 유지된다.
+
+  둘째, 읽기는 전부 `fopen()`+`fread()`, 즉 **차단 오픈 + 차단 읽기**였다. FIFO를 읽기로 여는 `open(2)`는 **라이터**가 나타날 때까지 막히고(영원히 없으면 영원히), 캐릭터 디바이스는 드라이버 안에서 막힐 수 있다. 해당 지점은 `magnusd_read_file()`(리로드 전후의 설정·롤백 스냅샷), `magnus_config_load()`(`--config` 자신), 그리고 헬스 프로브의 `tls_cert` 읽기 — **전부 감독자 위에서** 돈다 — 와, OpenSSL의 `fopen()` 기반 `SSL_CTX_use_certificate_chain_file()`/`use_PrivateKey_file()`/`load_verify_locations()`에 검증 없이 도달하던 `--tls-cert`/`--tls-key`/`upstream_tls_ca_file`이다. 이제 전자는 하나의 `magnus_config_read_file()`을 지난다: `O_RDONLY|O_CLOEXEC|O_NONBLOCK` 오픈(오픈 자체를 유한하게 만든다), **경로가 아니라 방금 연 fd**에 대한 `fstat`(stat/open 경쟁이 없다), **일반 파일이 아니면 거부**, 그리고 `MAGNUS_CONFIG_FILE_MAX`(1 MiB — 이 스키마가 표현할 수 있는 최대 설정의 ~800배, 상한이 **없던** 자리) 상한. 쓰기 쪽의 "한 줄 버리고 계수" 대신 **거부**인 이유는 명확하다: 시간 예산이 읽기 도중에 끝나면 남는 것은 오류가 아니라 **잘린 설정**, 즉 운영자의 것으로 적용되고 감사되는 다른 설정이기 때문이고, 스트림은 두 번 읽을 수 없는데 이 함수의 호출자들은 같은 경로를 기동·매 리로드·`magnusctl check`·`matches()` 해시 재확인에서 반복해 읽으므로 FIFO는 애초에 동작하는 설정 소스가 아니었다. 후자(OpenSSL이 직접 여는 세 경로)는 이 라운드에서 `magnus_config_readable_regular_file()` **사전 점검**으로만 막았다 — 오픈은 여전히 OpenSSL이 하므로 점검과 오픈 사이에 FIFO로 바뀌는 창이 남았고, 그 창은 cycle2231 RT-117이 세 경로를 전부 메모리 BIO 로드로 옮겨 닫았다(아래 항목; 사전 점검 자체는 그때 제거됐다). `tests/test-pentest.sh` RT-116이 네 절로 고정한다: A절 LF 경로와 제어문자 값이 둘 다 `detail=`에 도달해도 모든 레코드가 한 줄(`%0A`/`%1B`/`%0D`/`%07`/`%09`로 남고 성공 레코드는 이스케이프 흔적 없음), B절 FIFO·캐릭터 디바이스 `--config`와 살아 있는 감독자의 리로드와 FIFO `--tls-cert`가 전부 즉시 거부, C절 1 MiB 상한과 그 바로 아래 양성 대조, D절 아무것도 받지 않는 싱크에 대한 **감사 호출 1회의 실측 비용**(틱 단위 예산 보류 판단의 근거).
+
+- **TLS 자료의 유한 읽기와 stat/open 창 제거 (cycle2231 RT-117)**: RT-116은 OpenSSL의 `SSL_CTX_use_certificate_chain_file()`/`use_PrivateKey_file()`/`load_verify_locations()` 앞에 `magnus_config_readable_regular_file()` **사전 점검**을 두는 데서 멈췄다. 점검은 자기 fd를 열고 **닫은 뒤** OpenSSL이 **경로를 다시 연다**. 그래서 "FIFO를 한 번 지정하는 것"은 깔끔한 `rc=2`가 됐지만, 두 오픈 **사이에** 그 경로를 FIFO로 바꿔 끼우면 여전히 `open(2)` 안에서 멈췄다 — 리스너가 생기기 전의 기동에서, 그리고 `magnus_apply_config()`(워커의 SIGHUP 리로드 경로)에서. 2.61.0 베이스라인 바이너리로 실측하면 인증서와 FIFO 사이를 `rename(2)`으로 오가는 경로에 대해 **60회 중 9회**가 `openat(2)`의 `wait_for_partner`에 묶였다(`/proc/<pid>/syscall`=257). 이번 라운드는 `src/magnus_tls_pem.c`를 두어 인증서·체인·키·CA 번들을 `magnus_config_read_file()`로 **한 번만** 유한하게 읽고(`O_NONBLOCK` 오픈, **경로가 아니라 연 fd**에 대한 `fstat`, 일반 파일이 아니면 거부, 당시엔 `MAGNUS_CONFIG_FILE_MAX` 상한 — cycle0031 RT-118에서 TLS 전용 상한으로 분리됐다, 아래 항목) 메모리 BIO에서 파싱한다. 따라서 **경쟁할 두 번째 오픈이 없다**. 세 함수는 각각 대체하는 OpenSSL 로더의 구현을 단계별로 그대로 따라간다: 체인은 첫 객체를 `PEM_read_bio_X509_AUX()`로 리프로 읽고 `SSL_CTX_clear_chain_certs()` 뒤에 나머지를 `SSL_CTX_add0_chain_cert()`로 **파일 순서대로** 덧붙이며 `PEM_R_NO_START_LINE`(= EOF)이 아닌 종료는 실패로 본다. 키는 `PEM_read_bio_PrivateKey()` + `SSL_CTX_use_PrivateKey()`이고 평문 사본은 `OPENSSL_cleanse()`한다. CA는 `PEM_X509_INFO_read_bio()` 전부를 `X509_STORE_add_cert()`/`_add_crl()`로 넣고 **객체가 하나도 없으면 실패**다(OpenSSL `by_file_ctrl()`의 count 0과 같은 선택 — 조용히 아무것도 신뢰하지 않는 저장소는 `SSL_VERIFY_PEER` 아래에서 모든 업스트림을 거부한다; CRL만 든 번들도 같은 이유로 거부되게 된 것은 cycle0031 RT-118이다, 아래 항목). 실패는 두 등급으로 나뉜다(cycle0031 RT-118이 `MAGNUS_TLS_PEM_ENCRYPTED`를 더해 셋이 됐다): `MAGNUS_TLS_PEM_FILE`(경로를 유한한 일반 파일로 읽지 못함 — 운영자에게 경로 문제로 보고, OpenSSL 오류 큐는 건드리지 않음)과 `MAGNUS_TLS_PEM_PARSE`(바이트는 읽었고 OpenSSL이 거부 — 큐에 상세가 남아 호출 지점의 `ERR_print_errors_fp()`/`ERR_error_string()`이 **예전과 같은 것**을 출력한다). 그래서 `--tls-cert <fifo>`는 여전히 `rc=2` + "readable regular file"이고, PEM 오류는 여전히 OpenSSL의 원문이다. 같은 결로 `magnusctl`의 스테이징 오픈 셋(롤백 스냅샷·스테이징 소스·스테이징 대상)도 `magnusctl_fopen_regular()` 하나로 모았다 — `O_NONBLOCK` 오픈, fd에 대한 `fstat`, 그 다음 `F_SETFL`로 플래그를 걷고 `fdopen()`이라 위에 얹힌 stdio 루프는 한 줄도 바뀌지 않는다. 쓰기는 `O_CREAT|O_TRUNC`를 유지하므로 심링크 설정 경로를 따라가는 성질(RT-109)과 끊어진 심링크가 가리키는 파일을 만드는 성질이 그대로다. 베이스라인에서 `magnusctl reload --config <fifo> <staged>`는 **스냅샷 오픈**에서, 짧은 설정을 흘려 넣어 그 오픈을 통과시키면 **대상 오픈**에서(스테이징 소스 fd가 열린 채로) `openat(2)`에 묶였고, 전환 후에는 둘 다 **0.00s**에 "cannot snapshot '<path>': not a regular file"로 돌아온다. 일반 파일의 성공 경로와 `strerror()` 렌더링은 바이트 동일하다. `Makefile`의 `test` 타깃이 정적으로 고정한다: `src/` 어디에도 OpenSSL `*_file()` 로더 호출이 없을 것, `src/magnusctl.c`에 `fopen(`이 없을 것, 그리고 세 로더가 전부 그 하나의 유한 리더 위에 있을 것. `tests/test-tls-pem.c`가 OpenSSL 로더와의 **동등성**(리프 동일, 체인 길이·순서·DER 동일, 키 쌍, 저장소 앵커 수)을, `tests/test-pentest.sh` RT-117이 네 절(A 구조 + 체인 순서, B 40회 경쟁 기동, C 로드 불가 리로드 7종에서 구 인증서 유지 + 양성 대조, D `magnusctl` 세 오픈)을 고정한다.
+
+- **TLS 자료 로딩의 남은 세 구멍 (cycle0031 RT-118)**: RT-117은 세 로더를 메모리 BIO로 옮기면서 잔여 리스크 세 건을 **기록만** 하고 남겼다. 이번 라운드가 전부 닫는다. (이 항목이 아래에서 "`magnusctl check`가 CRL만 든 번들을 통과시킨다"고 적은 부분은 cycle0231 RT-119가 닫았다 — 그리고 그것이 혼자가 아니라 15가지 중 하나였다는 것도 거기서 실측됐다. 아래 RT-119 항목을 함께 읽을 것.) 각 항목은 2.62.0 베이스라인 바이너리 실측(음성 대조)을 먼저 뜬 뒤 고쳤고, `tests/test-pentest.sh` RT-118이 A/A2/B/C 네 절로, `tests/test-tls-pem.c`가 F/G/H 세 절로 고정한다.
+
+  첫째, **암호화된 키가 터미널을 읽었다**. 세 로더는 전부 `SSL_CTX_get_default_passwd_cb()`를 그대로 넘겼는데 이 트리에서 그 값은 항상 `NULL`이고, `NULL`은 OpenSSL에서 `PEM_def_callback`으로 **해석된다** — `/dev/tty`를 열어 `read(2)`하는 함수다. 베이스라인 실측: 제어 터미널이 있는 상태에서 `--tls-key <암호화된 키>`는 `Enter PEM pass phrase:`를 찍고 fd 4의 `read(2)`에서 **무기한 정지**했다(기동에서도, 매 SIGHUP 리로드에서도 — 서비스하지도 종료하지도 않는 워커). 제어 터미널이 없으면 프롬프트 두 줄을 진단 스트림에 흘리고 키가 암호화됐다는 말은 한 마디도 없는 `UI_process` 오류로 실패했다. magnus에는 패스프레이즈 소스가 **전혀 없으므로**(설정 키도, 파일도, 에이전트도) 소스를 **설계하기 전까지** 정직한 답은 거부뿐이다. `magnus_tls_pem_passphrase()`가 컨텍스트에 콜백이 없을 때 **거부 콜백**을 끼우고(호출됐다는 사실을 호출자 스택의 플래그에 남긴 뒤 `-1` 반환 — I/O 없음), 실패는 `MAGNUS_TLS_PEM_ENCRYPTED`라는 **별도 등급**으로 보고된다. `_PARSE`와 구분하는 이유는 운영자 조치가 다르기 때문이다: 파일은 멀쩡하고 **잠겨** 있을 뿐이라 재발급이 아니라 복호화가 답이다. PKCS#8(`ENCRYPTED PRIVATE KEY`)과 전통 PEM(`Proc-Type: 4,ENCRYPTED` + `DEK-Info:`)은 OpenSSL 안에서 서로 다른 경로(디코더의 패스프레이즈 배선 대 `PEM_do_header()`)를 타므로 **둘 다** 고정한다. 인증서 + **암호화된** 키 결합 PEM은 그대로 로드된다 — 체인 리더는 복호화 **전에** PEM 타입을 보므로 키 블록을 묻지 않고 건너뛴다. 그리고 fail-closed는 **벽이 아니라 기본값**이다: `SSL_CTX_set_default_passwd_cb()`가 설정된 컨텍스트는 자기 콜백을 그대로 쓰므로, 훗날 패스프레이즈 소스가 생기면 이 로더들을 건드리지 않고 그 이음매에 얹으면 된다. `Makefile`의 `test` 타깃이 `src/` 어디에서도 `SSL_CTX_set_default_passwd_cb`를 호출하지 않을 것과 세 로더가 전부 `magnus_tls_pem_passphrase()`를 지날 것을 정적으로 고정한다.
+
+  둘째, **앵커 없는 CA 번들이 수락됐다**. RT-117은 "객체가 하나도 없으면 실패"(OpenSSL `by_file_ctrl()`의 count 0)에서 멈췄는데, **CRL만** 든 번들은 비어 있지도 않고 형식도 완전하므로 그 선을 통과한다. 그런데 그것은 **신뢰 앵커가 없는 검증 저장소**라서 `X509_verify_cert()`가 경로를 만들 수 없고, `upstream_tls_verify`의 기본값인 `SSL_VERIFY_PEER` 아래에서 **모든 업스트림이 거부**된다. 베이스라인 실측: CRL만 든 `upstream_tls_ca_file`이 `magnusctl check`를 `rc=0`으로 통과하고, 워커가 기동하고, 프록시 요청이 **전부 502**였다 — 게이트웨이가 괜찮다고 말한 파일 하나가 만든 완전한 업스트림 장애를, 업스트림 쪽 결함으로 보고하면서. 이제 `anchors == 0`은 거부다(`added == 0` 게이트는 그대로 유지 — 둘은 다른 질문이다). CRL 자체는 여전히 환영한다: 앵커와 **함께** 든 번들은 수락되고 양쪽 다 저장소에 들어간다(`X509_load_cert_crl_file()`이 한 파일에서 두 종류를 읽는 이유가 그것이다). 등급은 `_PARSE`다 — 읽기도 파싱도 성공했고 **내용**이 일을 못 하는 것이라, 바로 위 "인증서가 아예 없음"과 같은 부류이기 때문이다.
+
+  셋째, **설정·인증서·키·CA가 1 MiB 상한 하나를 공유했다**. 세 수량은 서로 무관하다 — 설정은 이 스키마가 표현할 수 있는 크기(1280바이트 줄 상한 × 32 라우트)로, 인증서 체인은 PKI 깊이로, CA 번들은 트러스트 스토어의 앵커 수로 묶인다. 한 숫자를 공유하면 설정 상한을 조이는 것이 **조용히** 로드 가능한 인증서를 조이고, 푸는 것이 `tls_cert` 경로가 요구할 수 있는 할당을 넓힌다. `magnus_config_read_file_limited(path, limit, ...)`로 상한을 **매개변수화**하고(`magnus_config_read_file()`은 `MAGNUS_CONFIG_FILE_MAX`를 넘기는 얇은 래퍼로 남아 기존 호출 지점은 한 글자도 바뀌지 않는다), TLS 쪽은 자기 숫자를 갖는다. `MAGNUS_TLS_PEM_MATERIAL_MAX` = **64 KiB**(인증서·체인·키): PEM 인증서는 RSA-4096 최소 확장에서 ~1.8 KiB(실측), SCT·AIA·CRLDP·긴 SAN까지 넣어도 ~3 KiB이고, 공개 PKI는 리프 + 중간 3단보다 깊게 발급하지 않으며, 일부러 터무니없이 잡은 RSA-4096 10단 체인도 ~30 KiB다. 가장 큰 키는 암호화된 RSA-4096 PKCS#8 ~3.4 KiB(실측). 즉 터무니없는 체인의 ~2배, 가장 큰 키의 ~19배이면서 운영자가 이름을 정하는 경로가 요구할 수 있는 할당은 **16배** 줄어든다. `MAGNUS_TLS_PEM_BUNDLE_MAX` = **1 MiB**(CA 번들): CA 번들은 합법적으로 커질 수 있는 유일한 TLS 입력이다 — 이 호스트의 공개 트러스트 스토어가 앵커 146개에 223752바이트(실측, 앵커당 ~1.5 KiB)이고, 기업 번들은 자기 앵커를 더하며, 같은 파일에 CRL이 함께 타는 형식이라 큰 CA 하나의 CRL만으로 수백 KiB가 될 수 있다. 공개 스토어의 ~4.7배이면서 여전히 단단한 상한이다. `MAGNUS_CONFIG_FILE_MAX`는 **1 MiB 그대로**이고 이제 설정 텍스트에만 적용된다. 두 숫자가 같은 것은 **독립된 두 논증의 우연**이지 공유가 아니다 — 각각 자기 자리에서 정의되고 정당화되므로 한쪽을 움직여도 다른 쪽은 움직이지 않는다. 감독자의 헬스 프로브가 읽는 `tls_cert`도 인증서 상한으로 옮겼다(감독자와 워커가 인증서 크기에 **우연히** 합의하던 것을 의도적 합의로 바꾼다).
+
+- **`magnusctl check`와 워커의 판정 일치 (cycle0231 RT-119)**: RT-118은 잔여 리스크 1번으로 "`magnusctl check`는 여전히 CRL만 든 CA 번들을 통과시킨다"를 **기록만** 하고 남겼다. 전수 실측해 보니 구멍은 그 한 건이 아니었다. `magnus_config_load()`가 `tls_cert`/`tls_key`/`upstream_tls_ca_file`에 대해 하는 일은 `stat()` 하나(`magnus_config_file_exists()` — 존재하고 일반 파일인가)뿐이므로, **PEM 로더가 바이트에 대해 할 수 있는 말 전부**가 아직 기동하지 않은 프로세스에 맡겨져 있었다. 2.63.0 베이스라인 바이너리로 TLS 재료 설정 21가지를 `magnusctl check`와 워커 양쪽에 걸어 측정한 결과(음성 대조 — `tests/test-pentest.sh` RT-119 A가 같은 표를 양방향으로 돌린다), **15가지가 `check` `rc=0` 직후 워커 `rc=2`**였다: 암호화된 `tls_key`(PKCS#8·전통 PEM 양쪽), 비어 있거나·PEM이 아니거나·PEM 객체 종류가 틀린 `tls_cert`/`tls_key`/CA 번들, 각자의 상한을 1바이트 넘긴 재료(인증서/키 65537 B, 번들 1048577 B), **다른 인증서의 키**를 지정한 쌍, 그리고 RT-118의 CRL 전용 번들. 장애는 아니다(워커는 fail-closed이고 리로드는 구 설정을 살려 둔다) — 그러나 그 질문에 답하는 것이 유일한 존재 이유인 명령이 통과시킨 뒤, 기동하지 않는 서비스가 알려 주는 구조였고, 그 명령은 패키지가 배포하는 systemd 유닛의 `ExecStartPre=`다.
+
+  **고친 방식은 설정 파서에 OpenSSL을 넣는 것이 아니다.** `src/magnus_config.c`는 여전히 crypto를 링크하지 않고 PEM에 대해 아무것도 판정하지 않는다 — RT-118이 기록한 경계는 그대로다. 재료 검사는 `magnus_config_load()`가 `MAGNUS_CONFIG_OK`를 돌려준 **뒤에** 파싱된 구조체 위에서 도는 **두 번째 패스**(`magnus_tls_pem_check_config()`, `src/magnus_tls_pem.c`)이고, 워커가 쓰는 것과 **같은 모듈의 같은 세 로더**를 같은 순서(인증서 → 키 → 쌍 맞춤 → CA 번들)와 같은 프로토콜 하한으로 호출한다. 따라서 둘째 의견이 아니라 **같은 판정**이다. 대가는 `magnusctl`이 `-lssl -lcrypto`를 링크하는 것인데, **패키지 비용은 0**이다: `build/magnus`와 `build/magnusd`가 이미 둘 다 링크하고 같은 RPM에 들어가며, RPM 의존성은 ELF `NEEDED`에서 생성되므로 새 런타임 요구도 새 `BuildRequires`도 없다(`packaging/magnus.spec`이 `magnusctl`에 거는 가드는 QUIC 라이브러리와 RPATH 두 가지인데 어느 쪽도 건드리지 않는다 — RT-119 C절이 `readelf`로 직접 고정한다).
+
+  **어려운 쪽은 게이팅이다.** 워커는 설정된 경로를 전부 읽지 않는다. `upstream_tls_ca_file`은 **피어 검증이 켜져 있고 또한 어떤 업스트림이 실제로 https를 말할 때만** 열린다(`upstream_tls`라는 키는 없다 — `upstream = https://...` 항목의 존재가 그것을 켠다). 둘 중 하나라도 무시한 검사는 **워커가 기동하는 설정을 거부**했을 것이고, 그것은 늦게 알려 주는 것보다 **나쁜** 결함이다 — 동작하는 배포를 실패시키기 때문이다. 그래서 그 조건은 `magnus_tls_pem_config_loads_ca_bundle()` / `..._has_tls_upstream()` **하나의 술어**로 두고 `magnus_apply_config()`도 같은 것을 묻는다(`Makefile`의 `test` 타깃이 두 호출 지점의 존재와 인라인 재구현 금지를 정적으로 고정한다). 가정이 아니라 실측이다: 같은 CRL 전용 번들이 `upstream_tls_verify = off`에서도, https 업스트림이 하나도 없을 때도 워커를 기동시키므로 `check`도 둘 다 통과시켜야 한다(RT-119 A의 U6·U7 행이 그 음성 대조다).
+
+  **출력도 바뀌었다.** 통과가 이제 "로드됐다"를 뜻하므로 OK 줄이 무엇을 로드했는지 밝히고(`tls_material=none|cert+key|ca_bundle|cert+key+ca_bundle`), 설정돼 있지만 워커가 결코 읽지 않는 번들은 **그 이유와 함께 "검사하지 않았다"고 보고**한다 — 침묵하면 운영자가 바이트까지 판정됐다고 믿게 되기 때문이다. 워커 쪽 진단도 같이 맞췄다: `MAGNUS_TLS_PEM_PARSE`는 `_FILE`/`_ENCRYPTED`와 달리 **사유를 아무 데도 출력하지 않고** 조용히 `-1`을 돌려줬으므로(빈 인증서나 PEM이 아닌 파일에 대해 운영자가 보던 것은 "a referenced root/tls resource could not be opened" 한 줄뿐이었다) 두 호출 경로(`magnus_apply_config()`와 `--tls-cert` 플래그 경로)에 `reason` 출력을 넣고, 쌍이 맞지 않는 인증서/키는 `SSL_CTX_check_private_key()` 조건에서 분리해 **자기 메시지**를 갖게 했다. 로더 자체도 한 군데 고쳤다: `SSL_CTX_use_PrivateKey()`는 쓸 수 없는 키와 **다른 인증서의 멀쩡한 키**를 같은 실패로 돌려주는데 이 둘은 운영자 조치가 정반대라, 이미 설치된 인증서에 `X509_check_private_key()`를 물어 "private key does not match the certificate"로 구분한다(오류 큐의 reason code에 의존하지 않으므로 OpenSSL 버전에 따라 답이 달라지지 않는다).
+
+  **리로드 경로는 의도적으로 바꾸지 않았다.** `magnusctl reload <staged>`의 파서 검증도, `magnusd`의 `replace_worker()`도 재료를 미리 로드하지 않는다 — 스테이징된 리로드의 **권위는 후보 워커와 그 실패에 이어지는 롤백**이고, 그 복구 경로를 실제로 검증하는 것이 `tests/test-control-plane.sh` F-11/L-6이다(일부러 **쌍이 맞지 않는** `tls_cert`/`tls_key`로 리로드를 몰아 구 워커 재확인 창(~9.4s) 안의 셀 감독을 측정한다). 클라이언트에서 미리 판정하면 그 경로의 유일한 커버리지가 사라진다. 운영자 절차는 `check` 다음 `reload`이고, 이제 **`check`가 그 질문에 답하는 단계**다. RT-119 D절이 이 분담을 양쪽에서 고정한다: 살아 있는 워커가 SIGHUP에서 거부할 설정을 `check`가 **먼저** 거부하고, 워커는 여전히 같은 방식으로 거부하며 구 인증서가 계속 서비스하고, `src/magnusctl.c`의 재료 패스 호출은 **정확히 1회**(= `check`)여야 한다.
+
+  **여전히 증명하지 못하는 것**(전부 워커도 증명하지 못한다 — 괴리가 아니라 동등이다): 번들의 앵커가 **그 업스트림에 맞는** 앵커인지(RT-118 잔여 리스크 3 — 업스트림의 인증서를 알아야 하므로 설정 시점 질문이 아니다), 호스트명/SNI 일치. 진짜로 맞출 수 없는 것은 **신원**이다: 재료를 읽는 주체가 `magnusctl check`를 실행한 사용자이므로 서비스와 다른 사용자로 검사하면 가독성 판정이 달라질 수 있다 — 배포 유닛이 `User=magnus`로 서비스 자신의 샌드박스 안에서 돌리는 이유가 그것이다. `tests/test-tls-pem.c` I절이 단위 수준(등급·사유 문자열·게이팅·NULL 안전성)을, `tests/test-pentest.sh` RT-119가 A~D 네 절로 실제 바이너리 수준을 고정한다. (이 목록에 있던 **인증서 유효 기간**은 cycle0431 RT-120이 — 거부가 아니라 경고로 — 닫았다. 아래 항목.)
+
+- **인증서 유효 기간 경고 (cycle0431 RT-120)**: RT-119는 잔여 리스크 3번으로 "`check`도 워커도 notBefore/notAfter를 보지 않는다"를 **기록만** 하고 남겼다. 2.64.0 베이스라인 바이너리로 실측한 음성 대조(`tests/test-pentest.sh` RT-120 A가 같은 것을 양쪽 판정자에 돌린다): notAfter가 **2일 지난** 인증서와 notBefore가 **5일 남은** 인증서가 각각 `magnusctl check`를 `rc=0`과 아무 단서 없는 `OK: ... tls_material=cert+key` 줄로 통과하고, 워커를 기동시키고, **HTTPS 200을 서비스**했다 — 그리고 그 **같은 핸드셰이크**를 검증한 클라이언트는 X509 verify code **10(certificate has expired)**과 **9(certificate is not yet valid)**를 돌려줬다. 즉 세상의 모든 클라이언트가 거절하는 인증서에 대해, 배포 전에 그 질문에 답하는 것이 유일한 존재 이유인 명령이 "재료는 정상"이라고 말하고 있었다.
+
+  **고친 방향은 경고이고, 거부가 아니다 — 이것이 이번 라운드의 핵심 설계 판단이다.** 워커가 만료 인증서를 거부하게 만들면 두 가지가 일어난다. (1) `check`도 함께 거부하지 않는 한 RT-119가 닫은 **`check`/워커 판정 괴리가 되살아난다**. (2) 그리고 양쪽 다 거부하게 만들면, 단지 **낡았을 뿐인** 인증서가 게이트웨이를 **죽이는** 사유가 된다 — 만료되는 그 순간에, 또는 다음 재시작·리로드에, 즉 만료가 이미 일으킨 장애 한복판에서. 만료 인증서를 서비스하는 것은 트래픽이 흐르는 채로 운영자가 고칠 수 있는 **열화 상태**지만, 거기서 fail-closed 하는 것은 **장애**다. 그래서 워커 동작은 의도적으로 그대로 두고(`Makefile`의 `test` 타깃이 `src/magnus.c`가 이 보고서를 아예 모른다는 것을 정적으로 고정한다), `check`는 **거부하지 않고 말한다**: `rc`는 0 그대로고 `OK:` 줄도 그대로 나간다. 시끄러운 쪽은 경고다.
+
+  **어느 인증서를, 어떻게.** `tls_cert`가 **제시하는 체인 전부** — 리프와 각 중간 인증서 — 를 **각자의 창에 대해 독립적으로**, 파일 순서로 판정하고 위치로 호명한다(`leaf certificate`, `intermediate certificate 1`...). 체인의 실효 창은 전체의 교집합이지만, 교집합만 보고하면 **어느 인증서를 갈아야 하는지**가 사라진다 — 그리고 중간 인증서 만료는 리프 만료보다 가벼운 문제가 아니다: 그 중간 인증서를 다른 체인에서 미리 들고 있지 않은 클라이언트는 **똑같이** 핸드셰이크에 실패하고, 고쳐야 할 파일은 다른 파일이다. 날짜는 재료 패스가 방금 로드한 `SSL_CTX`에서 되읽는다(`SSL_CTX_get0_certificate()` + `SSL_CTX_get0_chain_certs()`) — 경로를 **두 번 읽지 않으므로** 보고된 날짜는 그 패스가 통과시킨 바로 그 바이트의 것임이 증명된다(RT-117의 "읽기는 정확히 3회" 가드가 그 예산을 그대로 묶고 있다).
+
+  **임박 경고는 넣되, 조건이 둘이다.** 30일은 생태계가 이미 맞춰 돌아가는 갱신 지평이다(ACME 클라이언트는 90일 인증서를 잔여 30일에 갱신하고, 30일은 이 기능이 아니었으면 중복됐을 모든 모니터링 스택의 기본 만료 알람이다) — 그리고 수동 발급 인증서를 변경 티켓으로 교체해야 하는 사이트가 한 달 안에 움직일 수 있을 만큼은 길다. 그러나 **숫자보다 중요한 것은 수명 게이트**다: notAfter가 창 안에 들어왔다는 것만으로 경고하면 **수명이 창보다 짧은 모든 인증서가 발급 순간부터 만료까지 매 실행 경고**하고, 매번 경고를 보는 운영자는 경고 줄을 **건너뛰는 법을 배운다 — EXPIRED 줄까지 함께**. 단명 인증서는 가정이 아니다: ACME는 6일 프로파일을 표준화하는 중이고, 이 트리의 TLS 픽스처는 전부 `-days 1`이다. 그래서 임박 경고는 `notAfter - notBefore`가 **창보다 길 때만** 발동한다 — 수명이 통지 기간보다 짧은 인증서는 통지 기간보다 짧은 주기로 자동 갱신되는 것이고 사람이 할 일이 없다. `EXPIRED`/`NOT YET VALID`는 수명과 무관하게 항상 보고한다(그것은 예보가 아니라 지금의 사실이다). 20일 수명에 5일 남은 인증서가 **침묵**하고 90일 수명에 12일 남은 인증서가 **경고**하는 것이 그 차이다(RT-120 C절, `tests/test-tls-pem.c` J4/J5).
+
+  **CA 번들 앵커는 범위 밖이고, 이유가 둘이다.** (1) 트러스트 스토어는 **제시 재료가 아니다** — 앵커는 피어에게 전송되지 않고, 번들은 교차 서명 때문에 **만료된 앵커를 일부러** 살아 있는 앵커 곁에 들고 있을 수 있다(이 호스트의 146앵커 공개 스토어가 그렇다). 앵커별 경고는 정상 동작 중인 번들에 대해 경고 벽을 쏟아낼 것이고, 그것이 바로 이 기능이 만들면 안 되는 소음이다. (2) 만료된 앵커가 실제로 무언가를 망가뜨리는지는 **어느 업스트림 인증서가 그것으로 체인을 만드는지**에 달려 있다 — 업스트림의 인증서를 알아야 하므로 위의 RT-118 잔여 리스크 3과 **같은 "설정 시점 질문이 아님"**이고, 그 목록에 그대로 남는다.
+
+  **출력 계약.** 경고는 **stderr**로 나간다: `magnusctl check conf > /dev/null`에서 사라지는 경고는 쓸모가 없고, `OK:` 줄을 파싱하는 스크립트의 stdout에 산문이 섞여서도 안 되기 때문이다(stdout은 여전히 기계 판독용 한 줄 그대로다 — RT-120 E절이 양쪽을 고정한다). 다른 이유로 **거부되는** 설정도 유효 기간을 함께 보고한다(한 가지를 고쳐야 다음 것을 발견하는 일이 없도록) — 다만 그때는 "워커가 기동한다"는 문장을 붙이지 **않는다**. 쌍이 맞지 않는 키를 든 설정은 날짜가 어떻든 워커를 기동시키지 않으므로 그 문장은 거짓이 된다. 단위 수준은 `tests/test-tls-pem.c` J절(J1~J10: 등급·깊이·주체·렌더링된 절대 시각·크기, 침묵 세 종, 체인 중간 인증서, 키 거부와의 동시 보고, 선택성), 바이너리 수준은 `tests/test-pentest.sh` RT-120 A~E절이 고정한다.
 
 - **자격 증명 헤더 OWS 정규화 (cycle0631 RT-108)**: RFC 9110 §5.5("필드 값은 앞뒤 공백을 포함하지 않는다")를 `magnus_proxy_field()`가 업스트림으로 다시 내보내는 모든 값에 적용한다. 전환 전 세 프로토콜은 OWS가 덧붙은 자격 증명의 의미에 합의하지 않았고, HTTP/1.1만 백엔드에 도달하는 방향으로 어긋나 있었다(바이트 단위 업스트림 실측): **HTTP/3**는 `nghttp3`가 필드를 통째로 버려 업스트림이 `authorization` 헤더를 아예 보지 못하고(200, 헤더 부재), **HTTP/2**는 `nghttp2`가 요청을 거부(400)하거나 마찬가지로 필드를 버려 결코 덧붙은 채 전달하지 않으며(RT-102가 버전 매트릭스를 고정), **HTTP/1.1**은 `magnus_http_parse()`가 **선행 OWS만** 제거했으므로 업스트림이 `Authorization: Bearer sample `를 후행 SP/HTAB가 붙은 채로 받았다 — 전달하는 유일한 프로토콜이, 같은 자격 증명의 정규 형태와 바이트가 다른 값을 전달한 것이다. 이는 게이트웨이와 그 뒤편이 두 요청이 같은 자격 증명인지에 대해 어긋날 수 있는 요청 정규화 분기다(원문 헤더를 정확히 비교하는 API 키 허용 목록, 자격 증명별 레이트 리밋이나 인증 캐시, 체인 상의 두 번째 프록시 중 한쪽만 제거하는 경우). 400이 아니라 **정규화**가 정답이다: HTTP/2·HTTP/3와 달리 HTTP/1.1에서 앞뒤 OWS는 값의 일부가 아니므로 덧붙은 자격 증명은 이해해야 할 적법한 요청이지 거부할 요청이 아니다. 세 프로토콜이 모두 이 함수를 통과하므로(`magnus_http_parse()`, `magnus.c`의 `magnus_h2_header_callback()`, `magnus_quic.c`의 `magnus_quic_http_header()`) 한 번의 트림이 전부를 덮는다 — 자격 증명 계약에 대한 "한 곳에서, 모든 프로토콜" 규칙 그대로다. `magnus_http_parse()` 자체에서 하지 **않는** 이유는 그러면 `Content-Length: 5 `까지 완화되기 때문이다. 이 제품은 그것을 스머글링 표면 판단으로 400 거부하며, RFC 9110이 용인하는 부분은 그 거부 중 후행 OWS뿐이다. 내부 공백은 건드리지 않고(`Bearer  sample`은 두 칸 그대로), OWS만 있는 값은 트림 후 길이 0이 되어 `magnus_http_has_credential()`이 이미 fail-closed로 처리하는 빈 값 상태가 되므로 `authorization: "   "`는 여전히 H1 400이다. `Proxy-Authorization`은 홉-바이-홉이라 덧붙든 아니든 업스트림으로 전달되지 않는다. 고정은 `tests/test-pentest.sh` RT-108.
 
@@ -617,6 +724,67 @@ cycle1031 RT-109은 그 거래의 나머지 절반을 맞췄다. 전환 전 스�
 `magnusd`에서 `SIGHUP`은 `SIGINT`·`SIGTERM`과 마찬가지로 종료를 요청한다. 설정 교체는 제어 명령 `RELOAD`로 요청한다.
 
 셀과 워커는 부모가 갑자기 종료될 때 SIGTERM을 받도록 `PR_SET_PDEATHSIG`를 설정한다. 설정 성공 직후 `getppid()`로 부모가 이미 바뀌었으면 즉시 종료한다. 데이터 플레인 `magnus`에는 이 설정을 적용하지 않는다. 회귀 방어는 `tests/test-shutdown-race.sh`(기동 중 `SIGTERM`/`SIGINT` 스윕 60회, 고아 0 고정)가 맡는다.
+
+### 상속 파일 기술자 정리 (cycle0631 RT-121)
+
+`magnus`와 `magnusd`는 **`main()`의 첫 동작으로** 자기가 직접 만들지 않은
+fd 2 초과의 모든 기술자를 닫는다(`magnus_fdguard_close_inherited()`,
+`src/magnus_fdguard.c`). 이전에는 둘 다 기동시킨 셸·배포 스크립트·CI 하네스가
+`FD_CLOEXEC` 없이 열어 둔 것을 **프로세스 수명 내내** 그대로 쥐고 있었다.
+
+실측(기동 전): `exec 9>/tmp/deploy.lock` 후 `magnus --port 8080 --root ...`를
+띄우면 `/proc/<pid>/fd`에 `9 -> /tmp/deploy.lock`과 `10 -> /dev/zero`가 서비스
+중에도 남아 있었고, `magnusd` 트리에서는 감독자 자신이 같은 두 기술자를 계속
+쥐고 있었다. 결과는 **자원을 연 쪽이 죽어도 풀리지 않는다**는 것이다 —
+`flock(2)` 참조는 열린 파일 서술자(open file description)에 있으므로 그 서술자를
+가진 모든 프로세스가 잠금을 살려 둔다. 이 프로젝트의 49라운드 사고가 바로 그
+형태다: `flock -c 'make test'` 아래에서 시작된 잔류 프로세스 5개가 스위트
+잠금 파일을 쥔 채 남아, 이미 종료된 홀더의 잠금을 다음 `make test`가 22분간
+기다렸다. 운영에서는 배포 스크립트의 잠금, 언마운트가 막히는 로그 파일,
+다음 릴리스가 다시 바인드하지 못하는 소켓이 같은 부류다.
+
+cycle1431 W-1은 이 문제의 **전파** 절반만 막았다 — 상속된 기술자에
+`FD_CLOEXEC`를 찍어 `magnusd` 아래의 워커·magnus 자식·셀 3개로 번지는 것은
+멈췄지만, 감독자 자신은 계속 쥐고 있었고 직접 기동한 `magnus`는 아예 대상이
+아니었다. RT-121은 표시 대신 **닫는다**.
+
+의도적으로 넘긴 기술자는 **argv에서 먼저** 식별해 유지한다(일반 옵션 파싱은
+설정 파일을 읽고 첫 호스트명 해석까지 시작하므로, 그 시점이면 지켜야 할
+기술자가 이미 닫혀 있다):
+
+| 기술자 | 넘기는 쪽 | 유지 근거 |
+| --- | --- | --- |
+| `magnus --gate-fd <n>` | `magnusd_spawn_child_from()`이 감독 게이트 소켓을 fd 3에 `dup2()`하고 `FD_CLOEXEC`를 해제 | 닫으면 무중단 업그레이드(`magnusctl upgrade`)가 전부 실패 |
+| `magnus --ready-fd <n>` | 외부 감독자의 준비 통지 파이프 쓰기단 | 닫으면 후보가 "준비됨"을 알릴 방법이 사라짐 |
+| `magnusd --log-cell\|--dns-cell\|--health-cell <path> <n>` | 셀 하트비트 socketpair 한쪽 (`magnusd_spawn_cell()`) | 닫으면 셀이 기동하지 못함 |
+
+**리스닝 소켓은 번호로 상속되지 않으므로 예외 대상이 아니다.** 무중단 핸드오프
+(`--inherit-fd <path>`)는 후임이 스스로 접속한 Unix 소켓에서 `SCM_RIGHTS`로
+받으므로 그 기술자는 이 정리 이후에 **이 프로세스 안에서** 만들어진다.
+systemd 소켓 활성화도 없다 — `.socket` 유닛을 배포하지 않고 두 바이너리 어느
+쪽도 `LISTEN_FDS`/`LISTEN_PID`를 읽지 않는다(`packaging/systemd/magnusd.service`는
+`Type=simple`). 활성화를 도입한다면 fd `3..3+LISTEN_FDS-1`을 위 표에 추가해야
+한다. 그 전까지 그 범위를 남겨 두는 것은 이 프로세스가 영원히 서비스하지 않을
+소켓을 쥐고 있는 것과 같다.
+
+구현은 `close_range(2)`(Linux 5.9+, glibc 2.34+)를 `syscall()`로 직접 호출해
+유지 집합 사이의 구간마다 한 번씩 쓴다. **어떤 실패에서도** 폴백한다 —
+`ENOSYS`만이 아니다: `packaging/systemd/magnusd.service`는
+`SystemCallFilter=@system-service` + `SystemCallErrorNumber=EPERM`으로 동작하므로
+`close_range`가 systemd 자신의 `@default` 집합에 들어가기 전 버전의 호스트는
+`ENOSYS`가 아니라 `EPERM`을 돌려준다. 1차 폴백은 `/proc/self/fd` 순회(열린
+기술자만 정확히 닫는다), 2차는 `RLIMIT_NOFILE`까지(상한 262144) 유계
+`close()` 루프다. 세 경로 모두 멱등이므로 부분 성공 후 폴백해도 결과는 같다.
+
+같은 라운드의 CLOEXEC 감사에서 네 곳을 고쳤다. 모두 "fd는 멀쩡히 동작하다가
+무언가가 `exec()`하는 순간에만 새는" 종류라 실행만으로는 보이지 않는다:
+`dup(2)`는 `FD_CLOEXEC`를 **절대 복사하지 않으므로** 정적 파일 경로의
+문서 루트 복제(`magnus.c`)를 `F_DUPFD_CLOEXEC`로, `mkstemp(3)`도 설정하지
+않으므로 복구본·스테이징 임시 파일(`magnusd.c`/`magnusctl.c`) 두 곳을
+`mkostemp(O_CLOEXEC)`로, `SOCK_CLOEXEC`가 빠져 있던 QUIC/HTTP/3 리스너
+소켓(`magnus_quic.c`)을 나머지 전부와 같은 형태로 맞췄다. 회귀 방어는
+`Makefile`의 `test` 타깃이 `dup(`/`mkstemp(`/CLOEXEC 없는 `socket(`를 금지하는
+소스 검사로, 동작 쪽은 `tests/test-fd-inherit.sh`가 맡는다.
 
 ## 기본 보안 원칙과 배포 목표
 

@@ -877,6 +877,57 @@ test_cell_log_c1(void)
         }
     }
 
+    /* 8b. cycle2031 RT-116: the C0+DEL variant magnusd's audit log
+     * uses. Same walk, same output for everything the C1-only form
+     * escapes, plus every byte below 0x20 and DEL -- which is what
+     * makes "one audit record is one line" a property of the formatter
+     * rather than of its callers' input. */
+    assert(magnus_cell_proto_escape_log_field_ctl("a\nb", out, sizeof(out)));
+    assert(strcmp(out, "a%0Ab") == 0);
+    /* Split string literals: a C hex escape is greedy, so "\x07a" would
+     * be the single byte 0x7A rather than BEL followed by 'a'. */
+    assert(magnus_cell_proto_escape_log_field_ctl("o\x1b[2Jn\rb\x07" "a\td",
+                                                  out, sizeof(out)));
+    assert(strcmp(out, "o%1B[2Jn%0Db%07a%09d") == 0);
+    assert(magnus_cell_proto_escape_log_field_ctl("x\x7fy", out, sizeof(out)));
+    assert(strcmp(out, "x%7Fy") == 0);
+    /* The C1 half is unchanged, in both spellings. */
+    assert(magnus_cell_proto_escape_log_field_ctl("/\x9b" "2J", out,
+                                                  sizeof(out)));
+    assert(strcmp(out, "/%9B2J") == 0);
+    assert(magnus_cell_proto_escape_log_field_ctl("/\xc2\x9b" "2J", out,
+                                                  sizeof(out)));
+    assert(strcmp(out, "/%C2%9B2J") == 0);
+    /* Everything printable, UTF-8 included, is still copied byte for
+     * byte -- that is what keeps the audit file's existing records
+     * (and RT-115 C's shape regex) byte-identical. '%' and '"' are
+     * deliberately NOT escaped, exactly as in the access log's form. */
+    assert(magnus_cell_proto_escape_log_field_ctl(
+        "cannot open '/tmp/a b': 100% \"q\" \xed\x95\x9c", out,
+        sizeof(out)));
+    assert(strcmp(out, "cannot open '/tmp/a b': 100% \"q\" \xed\x95\x9c")
+           == 0);
+    /* Capacity and degenerate calls fail closed the same way. */
+    assert(!magnus_cell_proto_escape_log_field_ctl("\n", out, 3));
+    assert(out[0] == '\0');
+    assert(magnus_cell_proto_escape_log_field_ctl("\n", out, 4));
+    assert(strcmp(out, "%0A") == 0);
+    assert(!magnus_cell_proto_escape_log_field_ctl(NULL, out, sizeof(out)));
+    assert(!magnus_cell_proto_escape_log_field_ctl("x", NULL, 8));
+    assert(!magnus_cell_proto_escape_log_field_ctl("x", out, 0));
+    /* Exhaustive over single bytes: the C0+DEL form leaves nothing
+     * below 0x20 and no 0x7F in its output, which is the one property
+     * the audit log depends on. (0x00 cannot be an input: the field is
+     * NUL-terminated.) */
+    for (unsigned byte = 1; byte < 256; byte++) {
+        char field[2] = { (char) byte, '\0' };
+        assert(magnus_cell_proto_escape_log_field_ctl(field, out,
+                                                      sizeof(out)));
+        for (const char *scan = out; *scan != '\0'; scan++)
+            assert((unsigned char) *scan >= 0x20
+                   && (unsigned char) *scan != 0x7f);
+    }
+
     /* 9. Implementation vs oracle over every two- and three-byte
      * combination that can involve the C1 range at all, plus every
      * single byte. An exhaustive differential check, not samples. */

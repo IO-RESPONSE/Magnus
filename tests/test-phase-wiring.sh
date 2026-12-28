@@ -476,7 +476,25 @@ try:
     ])
     start_magnus("rl", [
         "--port", str(rl_plain_port), "--root", web_root, "--access-log", "on",
-        "--rate-limit", "1",
+        # cycle0231: rps is deliberately far below 1 instead of the
+        # "--rate-limit 1" this block used through 2.63.0. The limiter
+        # is fed a WHOLE monotonic second (magnus.c's
+        # magnus_rate_allow_client_steady() -> magnus_steady_seconds() *
+        # 1000 -> magnus_rate_allow(), src/magnus_policy.c), so the
+        # bucket gains `rps` tokens every time a CLOCK_MONOTONIC second
+        # boundary falls between two requests. At 1 rps / burst=1 one
+        # such crossing restored the entire burst: if a tick landed
+        # between the two curl spawns below -- a coin flip once the
+        # suite is loaded enough to stretch them apart -- request 2 was
+        # admitted, the rate-limit assertion silently measured nothing,
+        # and the block failed intermittently. burst=1 keeps the bucket
+        # exactly one request deep (so the first request is still
+        # admitted and the sequence below is unchanged in kind), while
+        # 0.001 rps makes each tick worth 0.001 tokens: ~1000 of them
+        # would have to pass before that token came back, so the denial
+        # of every request after the first no longer depends on how fast
+        # this test runs.
+        "--rate-limit", "0.001:1",
     ])
 
     wait_ready(f"https://127.0.0.1:{tls_port}/healthz", ("-k",))
@@ -626,17 +644,28 @@ try:
     assert st2 == 500 and body2 == "phase error\n", (st2, body2)
 
     # (G) Rate-limit + RESPONSE block observability (500 in log + 5xx counter, not 4xx)
+    # /metrics is rate-limit exempt, so the two scrapes below do not touch
+    # the bucket: with burst=1 the first request consumes the only token and
+    # EVERY later one is rate-limited. The counter deltas are therefore
+    # exact, not ">= 1" -- a rate-limited request whose response the
+    # RESPONSE hook blocks must be counted once as 5xx (the status the
+    # client really saw) and never as 4xx, even though the 429 decision was
+    # reached first. Three requests rather than two so the rate-limit
+    # counter is pinned to rise once PER denied request, which a ">= 1"
+    # assertion over a single denial could not distinguish from a counter
+    # that saturates.
     m_rl0 = get_metrics(f"http://127.0.0.1:{rl_plain_port}/metrics")
     rl_rids = []
-    for _ in range(2):
+    for _ in range(3):
         st, hdrs, body = parse_http_resp(subprocess.check_output([
             "curl", "-s", "--http1.1", "-i", f"http://127.0.0.1:{rl_plain_port}/phase-block-response.txt"
         ]).decode())
         assert st == 500 and body == "phase error\n", (st, hdrs, body)
         rl_rids.append(hdrs["x-magnus-request-id"])
+    assert len(set(rl_rids)) == 3, rl_rids
     m_rl1 = get_metrics(f"http://127.0.0.1:{rl_plain_port}/metrics")
-    assert m_rl1["magnus_rate_limited_total"] >= m_rl0["magnus_rate_limited_total"] + 1, (m_rl0, m_rl1)
-    assert m_rl1["magnus_responses_5xx_total"] == m_rl0["magnus_responses_5xx_total"] + 2, (m_rl0, m_rl1)
+    assert m_rl1["magnus_rate_limited_total"] == m_rl0["magnus_rate_limited_total"] + 2, (m_rl0, m_rl1)
+    assert m_rl1["magnus_responses_5xx_total"] == m_rl0["magnus_responses_5xx_total"] + 3, (m_rl0, m_rl1)
     assert m_rl1["magnus_responses_4xx_total"] == m_rl0["magnus_responses_4xx_total"], (m_rl0, m_rl1)
 
     # (H) H2 gRPC RESPONSE block on retiring upstream (GOAWAY + response HEADERS)

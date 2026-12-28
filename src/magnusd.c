@@ -18,7 +18,10 @@
 
 #include "magnus_cell.h"
 #include "magnus_cell_proto.h"
+#include "magnus_diag.h"
 #include "magnus_config.h"
+#include "magnus_fdguard.h"
+#include "magnus_tls_pem.h"
 #include "magnusd_protocol.h"
 
 #include <arpa/inet.h>
@@ -205,49 +208,318 @@ magnusd_signal_handler(int signal_number)
     }
 }
 
+/* ---- the audit log, written finitely (cycle1831 RT-113) ------------
+ *
+ * Up to 2.59.0 this was fopen(path, "a") + fprintf() + fclose(), i.e.
+ * three unbounded blocking operations on a path the OPERATOR chooses.
+ * That is RT-112's defect one layer up, and on the supervisor rather
+ * than on a cell:
+ *
+ *   - `--audit-log <fifo>`. fopen() of a FIFO for writing BLOCKS inside
+ *     open(2) until a reader appears, and forever if none ever does.
+ *   - A FIFO, tty or character device whose consumer stops reading.
+ *     fprintf()/fclose() then sleep inside write(2) until it resumes.
+ *
+ * Either way magnusd stops: it is the process that reaps children, runs
+ * the 15 s cell watchdog, respawns a dead cell and answers the control
+ * socket, and none of that happens while it is parked in an audit
+ * write. The reachable shape is worse than "no audit line" -- the very
+ * first caller on the path is magnusd_kill_cell(), so a stalled audit
+ * sink wedges the supervisor exactly when a cell has just been found
+ * stalled, and the whole supervision tree goes unattended with the
+ * watchdog verdict as the thing that silenced it.
+ *
+ * The replacement keeps every byte of the format and the append
+ * semantics, and makes the three steps finite the same way the log
+ * cell's relay does:
+ *
+ *   open   O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC|O_NONBLOCK. On a FIFO
+ *          with no reader that is an immediate ENXIO instead of an
+ *          unbounded wait; on a regular file O_NONBLOCK was always a
+ *          no-op. The description is created here and closed below, so
+ *          unlike stderr (src/magnus_diag.h) there is no SHARED open
+ *          file description for the flag to leak onto.
+ *   write  one write(2) of the whole line, retried against a bounded
+ *          poll() for at most MAGNUSD_AUDIT_BUDGET_MS in total -- the
+ *          budget is re-checked before every retry, EINTR included. A
+ *          line is
+ *          <= MAGNUSD_AUDIT_LINE_MAX (<= PIPE_BUF), so on a FIFO POSIX
+ *          makes it atomic under O_NONBLOCK: all of it, or EAGAIN and
+ *          none of it. A record is therefore never cut in half by a
+ *          sink that is merely slow.
+ *   close  close(2), which never blocks.
+ *
+ * What a congested sink costs is now one line, not the supervisor: the
+ * line is dropped WHOLE, counted, reported on stderr through the
+ * no-stall diagnostic path, and the aggregate is written into the audit
+ * log itself as soon as a later line gets through -- the same
+ * drop-and-catch-up contract magnus_diag (src/magnus_diag.c) and the
+ * log cell's own abandoned-batch accounting use, so an operator reading
+ * only the audit log still learns that it has a hole and how big. */
+#define MAGNUSD_AUDIT_LINE_MAX  1024
+#define MAGNUSD_AUDIT_SLICE_MS    50
+#define MAGNUSD_AUDIT_BUDGET_MS  200
+
+/* cycle2031 RT-116: one record is one line, enforced on the two fields
+ * whose bytes this process does not choose.
+ *
+ * `action` and `result` are compile-time literals at every call site
+ * (the cell names, "reload"/"upgrade"/"drain"/"start"/"supervise", and
+ * "ok"/"warn"/"error"/"rejected"/"killed"/...), so they cannot carry a
+ * control byte. `detail` and `actor` can:
+ *
+ *   detail  replace_worker()'s first audit call passes
+ *           magnus_config_load()'s error buffer verbatim, and that text
+ *           interpolates config tokens -- "... got '<value>'",
+ *           "'<key>' file not found: '<value>'", "cannot open
+ *           '<path>': <strerror>". A config `value` keeps every byte of
+ *           its line but the trailing CR/LF/space the trim strips, so
+ *           CR, HTAB, ESC and BEL all survive into detail; `<path>` is
+ *           the operator's own --config argument, where even LF is a
+ *           legal filename byte. A literal LF in detail made the record
+ *           read as two, the second of which starts no `ts=` -- exactly
+ *           the forged-line shape RT-109/RT-113 closed on the other
+ *           sinks.
+ *   actor   getpwuid()'s pw_name, i.e. whatever the passwd database or
+ *           NSS module hands back. Far-fetched, but it is a field this
+ *           process reads rather than writes, and the escape costs
+ *           nothing on a name made of printable bytes.
+ *
+ * The escape is the access log's own
+ * (magnus_cell_proto_escape_log_field_ctl(), src/magnus_cell_proto.h),
+ * widened to C0+DEL: %XX per offending byte, everything else copied
+ * byte for byte. Every record this tree actually produces is printable
+ * ASCII, so the file stays byte-identical -- tests/test-pentest.sh
+ * RT-115 C's shape regex still matches, and RT-116 A now pins that it
+ * matches even when a config value is nothing but control bytes.
+ *
+ * The 512-byte precision stays where it was, applied AFTER the escape:
+ * truncating the escaped form can leave a trailing "%1", which is
+ * cosmetic, where applying it before would let 512 raw bytes expand to
+ * 1536 and push the record (and its LF) past MAGNUSD_AUDIT_LINE_MAX,
+ * i.e. drop it entirely. The raw copy is bounded at 512 first so the
+ * escape buffer below is always large enough to hold the whole result
+ * and the escape can never fail for want of room. */
+#define MAGNUSD_AUDIT_FIELD_MAX     512
+#define MAGNUSD_AUDIT_ESCAPED_MAX   (3 * MAGNUSD_AUDIT_FIELD_MAX + 1)
+
+static long long magnusd_watch_ms(void);
+
+static unsigned long long magnusd_audit_dropped;
+static unsigned long long magnusd_audit_dropped_bytes;
+static unsigned long long magnusd_audit_dropped_reported;
+
+/* Formats one audit record into `out`. Returns its length, or 0 when it
+ * does not fit. The two fields with no bound of their own -- the actor
+ * name the password database hands back, and `detail` -- carry a
+ * precision so the line's own LF can never be the thing that is lost;
+ * neither precision cuts anything any caller in this tree produces (the
+ * widest detail buffer is 192 bytes), so the format is byte-identical
+ * to the pre-cycle1831 fprintf() sequence. Those same two fields are
+ * the ones escaped for control bytes (cycle2031 RT-116), which leaves
+ * every printable-ASCII record -- i.e. every record this tree
+ * produces -- byte-identical as well. */
+static size_t
+magnusd_audit_format(char *out, size_t capacity, const char *action,
+                     uint64_t config_hash, const char *result,
+                     const char *detail)
+{
+    struct passwd *user = getpwuid(getuid());
+    time_t now = time(NULL);
+    const char *actor = user != NULL ? user->pw_name : "unknown";
+    char bounded[MAGNUSD_AUDIT_FIELD_MAX + 1];
+    char safe_detail[MAGNUSD_AUDIT_ESCAPED_MAX];
+    char safe_actor[MAGNUSD_AUDIT_ESCAPED_MAX];
+    int n;
+
+    /* Bound, then escape, then apply the historical precision -- see
+     * the block comment above MAGNUSD_AUDIT_FIELD_MAX for why that
+     * order and not the other. The false branches cannot be reached
+     * once `bounded` is <= MAGNUSD_AUDIT_FIELD_MAX bytes (3x of that
+     * plus NUL is exactly the escape buffer), and fall back to a field
+     * that is still one line rather than reading `safe_*`
+     * uninitialised -- the same contract magnus_access_log() gives its
+     * own two escapes. */
+    snprintf(bounded, sizeof(bounded), "%.*s", MAGNUSD_AUDIT_FIELD_MAX, actor);
+    if (!magnus_cell_proto_escape_log_field_ctl(bounded, safe_actor,
+                                                sizeof(safe_actor)))
+        strcpy(safe_actor, "unknown");
+    if (detail != NULL && detail[0] != '\0') {
+        snprintf(bounded, sizeof(bounded), "%.*s", MAGNUSD_AUDIT_FIELD_MAX,
+                 detail);
+        if (!magnus_cell_proto_escape_log_field_ctl(bounded, safe_detail,
+                                                    sizeof(safe_detail)))
+            strcpy(safe_detail, "-");
+        n = snprintf(out, capacity,
+                     "ts=%lld actor=%.128s action=%s config_hash=%016llx "
+                     "result=%s detail=\"%.512s\"\n",
+                     (long long) now, safe_actor, action,
+                     (unsigned long long) config_hash, result, safe_detail);
+    } else {
+        n = snprintf(out, capacity,
+                     "ts=%lld actor=%.128s action=%s config_hash=%016llx "
+                     "result=%s\n",
+                     (long long) now, safe_actor, action,
+                     (unsigned long long) config_hash, result);
+    }
+    if (n <= 0 || (size_t) n >= capacity) return 0;
+    return (size_t) n;
+}
+
+/* One line onto an already-open audit fd, within a finite budget.
+ * Returns true only when the whole line was taken. A partial write (not
+ * reachable on a FIFO under O_NONBLOCK with a <= PIPE_BUF line, and not
+ * on a regular file either, but the return value is not ignored on
+ * principle) is closed with a single LF so the damage stays a visibly
+ * truncated record rather than a forged one -- the log cell's sink_cut
+ * contract, applied here. */
+static bool
+magnusd_audit_write(int fd, const char *line, size_t length)
+{
+    long long started = magnusd_watch_ms();
+    size_t sent = 0;
+
+    while (sent < length) {
+        struct pollfd sink = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        ssize_t written = write(fd, line + sent, length - sent);
+        int saved = errno;
+        long long now;
+        if (written > 0) {
+            sent += (size_t) written;
+            continue;
+        }
+        /* Anything but "try again" is a sink that will not take this
+         * record at all (EPIPE, EIO, ENOSPC, EBADF): give it up now. */
+        if (written < 0 && saved != EINTR && saved != EAGAIN
+            && saved != EWOULDBLOCK) break;
+        /* The budget is checked before EVERY retry, EINTR included: a
+         * signal-heavy supervisor (SIGCHLD per reaped child) must not be
+         * able to keep this loop going past the budget it exists to
+         * enforce. */
+        now = magnusd_watch_ms();
+        if (started < 0 || now < 0 || now - started >= MAGNUSD_AUDIT_BUDGET_MS)
+            break;
+        if (written < 0 && saved == EINTR) continue;
+        if (poll(&sink, 1, MAGNUSD_AUDIT_SLICE_MS) < 0 && errno != EINTR)
+            break;
+        if ((sink.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) break;
+    }
+    if (sent == length) return true;
+    if (sent > 0) {
+        ssize_t closed = write(fd, "\n", 1);
+        (void) closed;   /* best effort: a sink that refuses this byte
+                          * leaves a truncated record, never a forged
+                          * one -- the next line starts a new append. */
+    }
+    return false;
+}
+
+/* Counts one dropped audit line and says so on stderr, throttled to one
+ * line per monotonic second. The throttle matters because the audit
+ * callers are not all slow: the supervision paths are (respawn backoff,
+ * the 10 s kill-retry), but a control-plane client can reload in a loop,
+ * and this process's own stderr must not become the amplifier a stalled
+ * audit sink gets to use. The diagnostic itself is bounded and
+ * dropped-whole (src/magnus_diag.h), so it can never be the thing that
+ * waits. `why` names which of the two give-up points this was, because
+ * they have different fixes: a sink nobody has opened for reading, or a
+ * sink that is open and not draining. */
+static void
+magnusd_audit_note_drop(size_t length, const char *why)
+{
+    static long long report_ms;
+    long long now = magnusd_watch_ms();
+
+    magnusd_audit_dropped++;
+    magnusd_audit_dropped_bytes += (unsigned long long) length;
+    if (now >= 0 && now < report_ms) return;
+    magnus_diag("magnusd: audit log %s: %s; dropped a %zu byte(s) record "
+                "(cumulative %llu line(s) / %llu byte(s))\n",
+                magnusd_audit_log_path, why, length, magnusd_audit_dropped,
+                magnusd_audit_dropped_bytes);
+    report_ms = now < 0 ? 0 : now + 1000;
+}
+
 static void
 magnusd_audit(const char *action, uint64_t config_hash, const char *result,
              const char *detail)
 {
-    FILE *file = fopen(magnusd_audit_log_path, "a");
-    struct passwd *user;
-    time_t now = time(NULL);
-    if (file == NULL) return;
-    user = getpwuid(getuid());
-    fprintf(file, "ts=%lld actor=%s action=%s config_hash=%016llx result=%s",
-            (long long) now, user != NULL ? user->pw_name : "unknown", action,
-            (unsigned long long) config_hash, result);
-    if (detail != NULL && detail[0] != '\0') fprintf(file, " detail=\"%s\"", detail);
-    fprintf(file, "\n");
-    fclose(file);
+    char line[MAGNUSD_AUDIT_LINE_MAX];
+    size_t length;
+    int fd;
+
+    length = magnusd_audit_format(line, sizeof(line), action, config_hash,
+                                  result, detail);
+    if (length == 0) return;
+    /* O_NONBLOCK is what makes the open itself finite; ENXIO is a FIFO
+     * nobody is reading, which used to park the supervisor here. */
+    fd = open(magnusd_audit_log_path,
+              O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0666);
+    if (fd < 0) {
+        magnusd_audit_note_drop(length, strerror(errno));
+        return;
+    }
+    if (!magnusd_audit_write(fd, line, length)) {
+        magnusd_audit_note_drop(length, "would not take a whole record in "
+                                        "time");
+        close(fd);
+        return;
+    }
+    /* The sink took a line, so it is taking bytes again: say what the
+     * hole above this one is, in the audit log an operator actually
+     * reads. The watermark only advances on a complete write, so a
+     * report this sink refuses is simply owed to the next line. */
+    if (magnusd_audit_dropped > magnusd_audit_dropped_reported) {
+        char catch_up[MAGNUSD_AUDIT_LINE_MAX];
+        char why[128];
+        size_t catch_up_length;
+        snprintf(why, sizeof(why),
+                 "dropped %llu audit line(s) / %llu byte(s) the audit sink "
+                 "would not take",
+                 magnusd_audit_dropped - magnusd_audit_dropped_reported,
+                 magnusd_audit_dropped_bytes);
+        catch_up_length = magnusd_audit_format(catch_up, sizeof(catch_up),
+                                               "audit", config_hash, "warn",
+                                               why);
+        if (catch_up_length > 0
+            && magnusd_audit_write(fd, catch_up, catch_up_length))
+            magnusd_audit_dropped_reported = magnusd_audit_dropped;
+    }
+    close(fd);
 }
 
+/* The config/rollback snapshot reader, finite since cycle2031 RT-116.
+ *
+ * Up to 2.60.0 this was fopen() + fseek/ftell + fread(), i.e. a
+ * BLOCKING open followed by blocking reads on paths the OPERATOR names
+ * (`--config` and the rollback snapshot beside it) -- the same defect
+ * shape the audit write above had, and on the same process. A
+ * `--config <fifo>` never reached the first supervision tick (open(2)
+ * of a FIFO for reading waits for a WRITER, forever if none comes), and
+ * a config path an operator replaced with a FIFO after startup parked
+ * the supervisor inside replace_worker()'s snapshot read -- with the
+ * control socket unanswered, children unreaped and the 15 s cell
+ * watchdog not running, which is strictly worse than a failed reload.
+ *
+ * magnus_config_read_file() (src/magnus_config.h) is now the one place
+ * that policy lives, shared with magnus_config_load() so the supervisor
+ * and the parser cannot disagree about what a readable config is:
+ * O_NONBLOCK open, non-regular files refused, MAGNUS_CONFIG_FILE_MAX
+ * ceiling. The NUL rejection below is unchanged, and so is the return
+ * contract (a malloc()ed NUL-terminated buffer, or NULL). */
 static char *
 magnusd_read_file(const char *path)
 {
-    FILE *file = fopen(path, "r");
-    char *buffer;
-    long size;
-    if (file == NULL) return NULL;
-    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return NULL; }
-    size = ftell(file);
-    if (size < 0 || fseek(file, 0, SEEK_SET) != 0) { fclose(file); return NULL; }
-    buffer = malloc((size_t) size + 1);
-    if (buffer == NULL) { fclose(file); return NULL; }
-    if (size > 0 && fread(buffer, 1, (size_t) size, file) != (size_t) size) {
-        free(buffer);
-        fclose(file);
-        return NULL;
-    }
-    fclose(file);
+    size_t length = 0;
+    char *buffer = magnus_config_read_file(path, &length, NULL, 0);
+    if (buffer == NULL) return NULL;
     /* Reject embedded NUL bytes before handing the snapshot to C-string
      * consumers (magnusd_write_file_atomic() uses fputs()), matching
      * magnus_config_load()'s fail-closed NUL rejection (RT-78 parity). */
-    if (size > 0 && memchr(buffer, '\0', (size_t) size) != NULL) {
+    if (length > 0 && memchr(buffer, '\0', length) != NULL) {
         free(buffer);
         return NULL;
     }
-    buffer[size] = '\0';
     return buffer;
 }
 
@@ -259,7 +531,13 @@ magnusd_write_file_atomic(const char *path, const char *content)
     FILE *file;
     if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp-XXXXXX", path)
         >= (int) sizeof(tmp_path)) return false;
-    fd = mkstemp(tmp_path);
+    /* mkostemp(O_CLOEXEC), not mkstemp() (cycle0631 RT-121 CLOEXEC
+     * audit): mkstemp() leaves FD_CLOEXEC clear, and this runs in the
+     * SUPERVISOR -- the one process in the tree that forks and execs --
+     * so a rollback snapshot written while a worker/cell spawn raced it
+     * handed the half-written temp file to that child. Short-lived is not
+     * the same as safe here. */
+    fd = mkostemp(tmp_path, O_CLOEXEC);
     if (fd < 0) return false;
     file = fdopen(fd, "w");
     if (file == NULL) {
@@ -311,10 +589,32 @@ magnusd_check_health_on_fd(const magnus_config_t *cfg, int fd, long long end)
     size_t sent = 0, used = 0;
 
     if (handshake) {
-        FILE *file = fopen(cfg->tls_cert, "r");
-        if (!file) goto done;
-        leaf = PEM_read_X509(file, NULL, NULL, NULL);
-        fclose(file);
+        /* cycle2031 RT-116: read the PEM through the finite reader
+         * rather than fopen(). magnus_config_load() already refuses a
+         * `tls_cert` that is not a regular file, so this changes
+         * nothing for a config that validated -- but the health probe
+         * runs on the SUPERVISOR, every few seconds, long after that
+         * validation, and an operator who replaces the certificate
+         * with a FIFO in the meantime would otherwise park magnusd
+         * inside open(2) with no reader in sight. Checking the fd we
+         * opened instead of the path also leaves no stat/open race to
+         * lose. */
+        size_t pem_length = 0;
+        /* cycle0031 RT-118: under the CERTIFICATE ceiling, not the
+         * config one. This reads the same `tls_cert` the worker loads,
+         * so the supervisor and the worker must agree about how large a
+         * certificate may be -- sharing MAGNUS_CONFIG_FILE_MAX only
+         * made them agree by accident. */
+        char *pem = magnus_config_read_file_limited(
+            cfg->tls_cert, MAGNUS_TLS_PEM_MATERIAL_MAX, &pem_length, NULL, 0);
+        BIO *pem_bio = NULL;
+        if (pem == NULL) goto done;
+        pem_bio = BIO_new_mem_buf(pem, (int) pem_length);
+        if (pem_bio != NULL) {
+            leaf = PEM_read_bio_X509(pem_bio, NULL, NULL, NULL);
+            BIO_free(pem_bio);
+        }
+        free(pem);
         ctx = SSL_CTX_new(TLS_client_method());
         if (!leaf || !ctx || !(ssl = SSL_new(ctx)) || !SSL_set_fd(ssl, fd)
             || SSL_set_alpn_protos(ssl, (const unsigned char *)"\x08http/1.1", 9))
@@ -608,8 +908,8 @@ magnusd_sweep_stale_pid_endpoints(void)
                 break;
             if (kill(pid, 0) == 0 || errno != ESRCH) break;
             if (unlink(path) == 0)
-                fprintf(stderr, "magnusd: swept stale endpoint %s "
-                                "(pid %d is gone)\n", path, (int) pid);
+                magnus_diag("magnusd: swept stale endpoint %s "
+                            "(pid %d is gone)\n", path, (int) pid);
             break;
         }
     }
@@ -724,11 +1024,184 @@ magnusd_wait_healthy(int total_timeout_ms)
  * of concurrent magnus generations (zero-downtime upgrade overlaps
  * two), and writes every received batch to stderr verbatim. Fixed
  * buffers only, no allocation in the loop: this process is the
- * 12/14/16 MiB budget's whole point. A stalled stderr blocks here --
- * that is the isolation working as intended; magnus drops and counts
- * instead of stalling. */
+ * 12/14/16 MiB budget's whole point. A stalled stderr parks the relay
+ * here -- that is the isolation working as intended; magnus drops and
+ * counts instead of stalling. Parks, but never *blocks*: since
+ * cycle1631 RT-112 no syscall on this path can sleep, so the loop
+ * keeps beating however long the sink takes. */
 #define MAGNUSD_LOG_CELL_MAX_CLIENTS 8
 #define MAGNUSD_LOG_CELL_BUFFER 8192
+
+/* The relay's wait geometry (cycle1631 RT-112).
+ *
+ * Up to 2.58.0 the relay below waited for POLLOUT in 1s slices, beating
+ * in each one, and then handed the WHOLE remaining batch to a blocking
+ * write(). POLLOUT is not a promise that all of it fits: on a pipe
+ * Linux asserts it with as little as PIPE_BUF (4096) free, and a
+ * blocking write() of more than that copies what fits and then sleeps
+ * *inside the syscall* until the consumer makes room -- for that whole
+ * wait the loop is not running, so nothing beats.
+ *
+ * Measured on the 2.58.0 tree, `magnusd --log-cell <path> <beatfd>`
+ * with a 65536-byte pipe as stderr pre-filled to exactly 4096 bytes of
+ * room (POLLOUT asserted; verified through /proc/<pid>/fd/2) and one
+ * 8192-byte batch relayed into it:
+ *
+ *   batch fits in the room  (16384 free)   8 beats in 8s, worst gap 1.001s
+ *   batch exceeds the room   (4096 free)   0 beats in 35s, worst gap 35.047s
+ *
+ * The second row is bounded by the consumer, not by this loop, and
+ * magnusd kills a log cell after 15s of silence -- so the stalled sink
+ * this relay was built to survive became the thing that got it
+ * SIGKILLed, discarding every record it had accepted. (RT-111 left this
+ * as its residual risk 1; RT-111 itself had fixed only the cell's own
+ * DIAGNOSTIC line, which is the other writer on the same fd.)
+ *
+ * The fix keeps the record-preservation contract exactly as it was --
+ * the worker drops and counts, the cell waits and preserves -- and
+ * makes the heartbeat gap finite by never entering a write that can
+ * sleep: magnus_stderr_try_write() takes only what the kernel will take
+ * right now, by a mechanism chosen per fd kind (src/magnus_diag.h), and
+ * the remainder is waited for by the same beating poll() slice the loop
+ * already ran. A batch therefore leaves in as many pieces as the sink's
+ * room dictates, which is why the sink_cut bookkeeping further down is
+ * unchanged and load-bearing: those pieces are a WRITE split, never a
+ * RECORD split, and nothing else may be written between them.
+ *
+ * SLICE_MS   how long one POLLOUT wait may last, and therefore the
+ *            bound on the heartbeat gap: one beat per slice, 15 slices
+ *            to the watchdog's limit.
+ * IDLE_MS    backoff for the one case poll() cannot be trusted on --
+ *            it reported room and the kernel still took nothing (a
+ *            socket whose POLLOUT tracks send-buffer accounting rather
+ *            than free bytes, a tty whose room vanished in between, or
+ *            this cell's own parked diagnostic tail owing the sink
+ *            first). Without it that is a spin, not a wait.
+ * REFUSE_MS  a sink that keeps reporting room while accepting no byte
+ *            at all for longer than the watchdog's own window is
+ *            broken, not slow: give the batch up (visibly truncated,
+ *            see sink_cut) rather than hold the relay on it forever.
+ */
+#define MAGNUSD_LOG_CELL_SINK_SLICE_MS  1000
+#define MAGNUSD_LOG_CELL_SINK_IDLE_MS     20
+#define MAGNUSD_LOG_CELL_SINK_REFUSE_MS 15000
+
+/* ---- abandoned-batch accounting (cycle1831 RT-113) -----------------
+ *
+ * The four `break`s in the relay loop below are the only places this
+ * cell ever gives a record up: fd 2 adjudicated DEAD, poll() failing
+ * for something other than EINTR, POLLERR/POLLHUP/POLLNVAL (the
+ * consumer is gone rather than behind), and REFUSE_MS of a sink that
+ * keeps reporting room while accepting no byte. RT-112 made each of
+ * them finite and made sure the damage stays a visibly truncated
+ * record instead of a forged one -- but left them SILENT: the only
+ * trace of a lost record was the truncation itself, and a batch
+ * abandoned at offset 0 (the REFUSE case, and the usual DEAD/POLLERR
+ * case) leaves no trace at all. The cell has no /metrics of its own
+ * and magnus cannot see this: the worker's own
+ * magnus_access_log_dropped_bytes_total counts what the WORKER dropped
+ * on its way to the cell, never what the cell dropped on its way to
+ * the sink. That was RT-112's residual risk 4.
+ *
+ * So the give-up sites accumulate here, and the aggregate is published
+ * exactly the way magnus_diag's own drop catch-up is (diag_report_drops(),
+ * src/magnus_diag.c): one line, as soon as the sink takes bytes again,
+ * written through the never-waiting magnus_stderr_try_write() so a sink
+ * that is still stalled simply leaves the report for later. Three
+ * properties this must not break, all of them the reason the report is
+ * emitted from the TOP of the relay loop rather than from the give-up
+ * site itself:
+ *
+ *   - It must not splice a record. The report is a line of this
+ *     process's own, i.e. exactly the second writer on fd 2 that
+ *     RT-112's at_boundary gate and magnus_diag_parked() exist for. It
+ *     therefore goes out only at a record boundary: no batch
+ *     part-written (sink_cut false) and no diagnostic tail parked.
+ *   - It must not stall the heartbeat. try_write() never waits, and the
+ *     report is attempted once per loop turn, after magnusd_beat() --
+ *     so a cell that is congested for an hour beats for the hour and
+ *     reports when the congestion clears, not before.
+ *   - It must not lose the count when the report itself cannot be
+ *     delivered whole. `reported` is the published watermark and only
+ *     advances on a complete write, so an incomplete report is retried
+ *     in full later. A partial write (reachable only on a SOCK_STREAM
+ *     stderr -- see magnus_diag_parked()'s own note on why no fd kind
+ *     measured in cycle1631 does this) leaves a fragment, which is
+ *     handed back to the caller as the same sink_cut debt a truncated
+ *     record leaves: closed by one LF before anything else is written.
+ */
+static unsigned long long magnusd_log_cell_abandoned;
+static unsigned long long magnusd_log_cell_abandoned_bytes;
+static unsigned long long magnusd_log_cell_abandoned_reported;
+static unsigned long long magnusd_log_cell_abandoned_reported_bytes;
+
+/* Records one abandoned batch. `lost` is the number of record bytes
+ * that never reached the sink; a batch whose last byte did make it and
+ * only owes the closing LF has lost no record byte and is deliberately
+ * not counted as an abandoned batch at all. */
+static void
+magnusd_log_cell_note_abandon(size_t lost)
+{
+    if (lost == 0) return;
+    magnusd_log_cell_abandoned++;
+    magnusd_log_cell_abandoned_bytes += (unsigned long long) lost;
+}
+
+/* Publishes the aggregate if anything is owed and the sink takes the
+ * whole line. Returns the number of bytes that reached fd 2 while NOT
+ * completing the line, i.e. the fragment the caller now owes an LF for
+ * (0 in every other case, including "nothing to report" and "the sink
+ * took nothing"). Must be called only at a record boundary. */
+static size_t
+magnusd_log_cell_report_abandon(void)
+{
+    char line[192];
+    size_t sent;
+    int n;
+
+    if (magnusd_log_cell_abandoned <= magnusd_log_cell_abandoned_reported)
+        return 0;
+    if (magnus_stderr_dead()) return 0;
+    /* Both figures are the DELTA since the last published line, with
+     * the process-cumulative totals alongside -- the shape
+     * magnus_cell_accept_round()'s own throttled line already uses. A
+     * delta count beside a cumulative byte figure reads as a rate next
+     * to a total and is the one way this line could mislead the
+     * operator it exists for. */
+    n = snprintf(line, sizeof(line),
+                 "magnusd: log cell: gave up on %llu batch(es) / %llu "
+                 "byte(s) of access-log records a stalled sink would not "
+                 "take (cumulative %llu / %llu)\n",
+                 magnusd_log_cell_abandoned
+                     - magnusd_log_cell_abandoned_reported,
+                 magnusd_log_cell_abandoned_bytes
+                     - magnusd_log_cell_abandoned_reported_bytes,
+                 magnusd_log_cell_abandoned,
+                 magnusd_log_cell_abandoned_bytes);
+    if (n <= 0 || (size_t) n >= sizeof(line)) return 0;
+    sent = magnus_stderr_try_write(line, (size_t) n);
+    if (sent == (size_t) n) {
+        magnusd_log_cell_abandoned_reported = magnusd_log_cell_abandoned;
+        magnusd_log_cell_abandoned_reported_bytes =
+            magnusd_log_cell_abandoned_bytes;
+        return 0;
+    }
+    return sent;
+}
+
+/* The relay below is the second caller of magnus_stderr_try_write()
+ * with an 8 KiB buffer (src/magnus.c's access-log flush is the first,
+ * and static-asserts the same thing). On a pipe that call's poll+cap
+ * path is bounded to MAGNUS_STDERR_WRITE_CHUNKS writes of
+ * MAGNUS_STDERR_WRITE_MAX bytes, so a batch bigger than their product
+ * would need more than one call per drained sink -- correct, but it
+ * would quietly cost an extra poll slice per batch on a sink with room
+ * to spare. Make growing the batch a build error instead. */
+_Static_assert(MAGNUS_CELL_PROTO_LOG_BATCH_MAX
+                   <= MAGNUS_STDERR_WRITE_CHUNKS * MAGNUS_STDERR_WRITE_MAX,
+               "a log-cell batch must still drain in one relay write: raise "
+               "MAGNUS_STDERR_WRITE_CHUNKS in src/magnus_diag.h if "
+               "MAGNUS_CELL_PROTO_LOG_BATCH_MAX grows past it");
 
 static void magnusd_ensure_standard_fds(void);
 
@@ -768,13 +1241,38 @@ magnusd_log_cell_main(const char *path)
      * truncated at 8192 bytes (which would hide forbidden trailing bytes
      * and relay an unterminated line fragment). */
     char buffer[MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1];
+    /* True while the sink carries a record this cell cut in half; see
+     * the relay loop below for what that costs and why it is closed with
+     * a single LF. Function scope since cycle1631 RT-112 (it was a
+     * static local inside the relay): the debt has to be payable at the
+     * TOP of the loop, before any other writer in this process reaches
+     * fd 2 -- and this cell's own diagnostics are such a writer. */
+    bool sink_cut = false;
 
     magnusd_ensure_standard_fds();
     signal(SIGPIPE, SIG_IGN);
     listener = magnus_cell_listen(path);
     if (listener < 0) return errno == ENAMETOOLONG ? 2 : 1;
     for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++) clients[i] = -1;
-    fprintf(stderr, "magnusd: log cell listening on %s\n", path);
+    /* cycle1431 RT-111: inside the loop a blocked diagnostic is a
+     * blocked cell, so this cell's own stderr output switches to the
+     * no-stall contract -- written whole, or dropped whole and counted
+     * (src/magnus_diag.h). Measured on 2.57.0 with a full pty as
+     * stderr: this cell blocked inside its own "dropped N malformed
+     * batch(es)" line, stopped beating, and magnusd's 15s watchdog
+     * SIGKILLed it -- discarding the very relay state the sink loop
+     * below goes out of its way to preserve across a stalled sink.
+     * The relay of access RECORDS is deliberately not given the
+     * drop-whole contract: it still waits for POLLOUT in 1s slices
+     * while beating, which is this cell's designed isolation, and
+     * dropping a record there would defeat the point of having a cell
+     * own the sink at all. cycle1631 RT-112 closed the gap RT-111 left
+     * open on that path -- the blocking write() it ran *after* each
+     * POLLOUT, which beat for the wait and then slept through the
+     * copy -- without touching that contract; see the SLICE/IDLE/
+     * REFUSE block above magnusd_log_cell_main(). */
+    magnus_diag("magnusd: log cell listening on %s\n", path);
+    magnus_diag_set_bounded(true);
     for (;;) {
         /* Rejected-batch accounting (cycle0231): reported at most once
          * per second so a flood of malformed batches cannot turn this
@@ -788,6 +1286,36 @@ magnusd_log_cell_main(const char *path)
             poll_fds[i + 1] = (struct pollfd) {
                 .fd = clients[i], .events = POLLIN };
         magnusd_beat();
+        /* cycle1631 RT-112: close a record the sink cut in half before
+         * ANYTHING else of this process reaches fd 2 -- including the
+         * two writers right below, this cell's parked diagnostic tail
+         * and its own "dropped N malformed batch(es)" line, either of
+         * which would otherwise be published INSIDE that half-written
+         * record. Never waits, and nothing is lost by that: a sink with
+         * no room for this one byte has no room for a diagnostic either,
+         * so the diagnostic is dropped whole and counted (RT-111's
+         * contract) rather than written into the fragment. */
+        if (sink_cut && magnus_stderr_try_write("\n", 1) == 1)
+            sink_cut = false;
+        /* cycle1431 RT-111: finish any diagnostic line a stalled stderr
+         * cut in half, so the park slot is free again and the next
+         * diagnostic is not dropped behind it. Never waits. */
+        magnus_diag_pump();
+        /* cycle1831 RT-113: ...and now that fd 2 is at a record boundary
+         * (no batch part-written, no diagnostic tail parked), say what
+         * the four give-up sites below have abandoned since the last
+         * time this line went out. Gated on both debts for the reason
+         * the LF above exists at all: a report published inside a
+         * half-written record, or ahead of a parked diagnostic tail,
+         * would itself be the splice RT-112 removed. Never waits -- a
+         * sink that is still stalled leaves the aggregate owed, and the
+         * published watermark only advances on a complete write, so
+         * nothing is lost by deferring it (see the accounting block
+         * above magnusd_log_cell_main()). */
+        if (!sink_cut && !magnus_diag_parked()) {
+            size_t fragment = magnusd_log_cell_report_abandon();
+            if (fragment > 0) sink_cut = true;
+        }
         ready = poll(poll_fds, MAGNUSD_LOG_CELL_MAX_CLIENTS + 1, 1000);
         if (ready < 0) {
             if (errno == EINTR) continue;
@@ -825,8 +1353,8 @@ magnusd_log_cell_main(const char *path)
                 long long now_ms = magnusd_watch_ms();
                 rejected++;
                 if (now_ms < 0 || now_ms >= rejected_report_ms) {
-                    fprintf(stderr, "magnusd: log cell: dropped %llu "
-                                    "malformed batch(es)\n", rejected);
+                    magnus_diag("magnusd: log cell: dropped %llu "
+                                "malformed batch(es)\n", rejected);
                     rejected_report_ms = now_ms < 0 ? 0 : now_ms + 1000;
                 }
                 continue;
@@ -848,9 +1376,18 @@ magnusd_log_cell_main(const char *path)
                  * case. So the cut is remembered and closed with a single
                  * LF before anything else is relayed: the damage stays a
                  * visibly truncated record instead of becoming a
-                 * plausible-looking forged one. */
-                static bool sink_cut;
+                 * plausible-looking forged one.
+                 *
+                 * cycle1631 RT-112 made short writes the RULE rather than
+                 * an accident -- see the SLICE/IDLE/REFUSE block above --
+                 * so this is now the path a partially-draining sink takes
+                 * every time, not an error path. Nothing about it
+                 * changes: a piece boundary is still not a record
+                 * boundary, so still nothing may be written between the
+                 * pieces of one batch, and a batch abandoned part-written
+                 * is still closed by exactly one LF. */
                 bool need_terminator = sink_cut;
+                long long refusing_since_ms = -1;
                 while (need_terminator || offset < (size_t) received) {
                     /* A stalled stderr sink is this cell's designed
                      * isolation state, not a wedge: wait for POLLOUT
@@ -860,30 +1397,109 @@ magnusd_log_cell_main(const char *path)
                      * instead of being discarded by a kill cycle. */
                     struct pollfd sink = { .fd = STDERR_FILENO,
                                            .events = POLLOUT };
-                    ssize_t written;
+                    size_t taken;
+                    int ready;
+                    /* True only while the sink holds no part of this
+                     * batch and owes no terminator, i.e. while fd 2 is
+                     * at a record boundary. Mid-record NOTHING else may
+                     * be written -- not another client's batch, and not
+                     * a diagnostic of this cell's own, which is why the
+                     * pump below is gated on it. */
+                    bool at_boundary = !need_terminator && offset == 0;
                     magnusd_beat();
-                    if (poll(&sink, 1, 1000) == 0) continue;
-                    if (need_terminator) {
-                        written = write(STDERR_FILENO, "\n", 1);
-                        if (written == 1) {
+                    /* Finish any diagnostic line of this cell's OWN that
+                     * a stalled sink cut in half, before relaying a
+                     * record -- a record written ahead of that parked
+                     * tail would be spliced onto it, which is the
+                     * forged-record defect above reached from the other
+                     * writer on this fd. Never waits. */
+                    if (at_boundary) magnus_diag_pump();
+                    /* fd 2 cannot take a byte now or ever: it is closed,
+                     * or it was opened read-only (RT-110 residual risk 5,
+                     * closed in magnus_stderr_mode()). Waiting for that
+                     * is waiting forever and would also spin on POLLNVAL,
+                     * so give the batch up here instead. */
+                    if (magnus_stderr_dead()) {
+                        if (need_terminator || offset > 0) sink_cut = true;
+                        magnusd_log_cell_note_abandon((size_t) received
+                                                      - offset);
+                        break;
+                    }
+                    ready = poll(&sink, 1, MAGNUSD_LOG_CELL_SINK_SLICE_MS);
+                    if (ready == 0) continue;   /* still no room; beat on */
+                    if (ready < 0) {
+                        if (errno == EINTR) continue;
+                        if (need_terminator || offset > 0) sink_cut = true;
+                        magnusd_log_cell_note_abandon((size_t) received
+                                                      - offset);
+                        break;
+                    }
+                    if ((sink.revents & (POLLERR | POLLHUP | POLLNVAL))
+                        != 0) {
+                        /* The consumer is gone, not behind: every write
+                         * from here on is EPIPE/EIO/EBADF. This is the
+                         * verdict the pre-RT-112 code reached through the
+                         * blocking write()'s own errno, which a
+                         * never-waiting write cannot report. */
+                        if (need_terminator || offset > 0) sink_cut = true;
+                        magnusd_log_cell_note_abandon((size_t) received
+                                                      - offset);
+                        break;
+                    }
+                    if (at_boundary && magnus_diag_parked()) {
+                        /* Insurance, not a hot path: a park needs a sink
+                         * that takes part of a <= MAGNUS_DIAG_MAX buffer,
+                         * which no fd kind measured in cycle1631 does.
+                         * See magnus_diag_parked()'s own comment. Only
+                         * ever consulted at a boundary -- mid-record the
+                         * park cannot change, because the only code that
+                         * fills it runs at the top of the outer loop. */
+                        taken = 0;  /* the parked tail goes out first */
+                    } else if (need_terminator) {
+                        taken = magnus_stderr_try_write("\n", 1);
+                        if (taken == 1) {
                             need_terminator = false;
                             sink_cut = false;
+                            refusing_since_ms = -1;
                             continue;
                         }
                     } else {
-                        written = write(STDERR_FILENO, buffer + offset,
-                                        (size_t) received - offset);
-                        if (written > 0) {
-                            offset += (size_t) written;
+                        taken = magnus_stderr_try_write(
+                            buffer + offset, (size_t) received - offset);
+                        if (taken > 0) {
+                            offset += taken;
+                            refusing_since_ms = -1;
                             continue;
                         }
                     }
-                    if (written < 0 && errno == EINTR) continue;
-                    /* Nothing of this batch reached the sink -> no
-                     * fragment to close, so the next batch is still a
-                     * clean record boundary. */
-                    if (need_terminator || offset > 0) sink_cut = true;
-                    break;
+                    /* poll() admitted the sink and the kernel still took
+                     * nothing. Back off rather than spin (IDLE_MS), and
+                     * stop owing the batch if that persists past the
+                     * watchdog's own window (REFUSE_MS) -- a sink that
+                     * reports room forever while accepting no byte is
+                     * broken, and holding the relay on it would stall
+                     * every other client of this cell. The heartbeat
+                     * above keeps running throughout either way. */
+                    {
+                        long long now_ms = magnusd_watch_ms();
+                        if (now_ms >= 0) {
+                            if (refusing_since_ms < 0) {
+                                refusing_since_ms = now_ms;
+                            } else if (now_ms - refusing_since_ms
+                                       >= MAGNUSD_LOG_CELL_SINK_REFUSE_MS) {
+                                /* Nothing of this batch reached the sink
+                                 * -> no fragment to close, so the next
+                                 * batch is still a clean record
+                                 * boundary. */
+                                if (need_terminator || offset > 0)
+                                    sink_cut = true;
+                                magnusd_log_cell_note_abandon(
+                                    (size_t) received - offset);
+                                break;
+                            }
+                        }
+                    }
+                    poll(NULL, 0, MAGNUSD_LOG_CELL_SINK_IDLE_MS);
                 }
             }
         }
@@ -920,7 +1536,9 @@ magnusd_dns_cell_main(const char *path)
     listener = magnus_cell_listen(path);
     if (listener < 0) return errno == ENAMETOOLONG ? 2 : 1;
     for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) clients[i] = -1;
-    fprintf(stderr, "magnusd: dns cell listening on %s\n", path);
+    /* cycle1431 RT-111: as in the log cell above. */
+    magnus_diag("magnusd: dns cell listening on %s\n", path);
+    magnus_diag_set_bounded(true);
     for (;;) {
         struct pollfd poll_fds[MAGNUSD_DNS_CELL_MAX_CLIENTS + 1];
         int ready;
@@ -929,6 +1547,7 @@ magnusd_dns_cell_main(const char *path)
             poll_fds[i + 1] = (struct pollfd) {
                 .fd = clients[i], .events = POLLIN };
         magnusd_beat();
+        magnus_diag_pump();     /* cycle1431 RT-111, as in the log cell */
         ready = poll(poll_fds, MAGNUSD_DNS_CELL_MAX_CLIENTS + 1, 1000);
         if (ready < 0) {
             if (errno == EINTR) continue;
@@ -990,9 +1609,20 @@ magnusd_dns_cell_main(const char *path)
             reply_length = snprintf(reply, sizeof(reply), "%llu %zu %d %s",
                                     request.seq, request.token, ok,
                                     ok ? resolved : "-");
+            /* MSG_DONTWAIT, not just the accepted socket's O_NONBLOCK
+             * (cycle1831 RT-113): this reply is the DNS cell's only
+             * write to a peer, and the peer is magnus -- whose receive
+             * buffer a pending reply burst can fill. The no-stall
+             * property is made LOCAL to the call rather than left
+             * depending on a flag set by magnus_cell_accept_round()'s
+             * `nonblocking` argument three call frames away, which is
+             * the same per-call-flag doctrine src/magnus_diag.h applies
+             * to stderr. A dropped reply costs nothing: magnus times
+             * its pending request out and retries, keeping the last
+             * known address meanwhile. */
             if (reply_length > 0)
                 (void) send(clients[i], reply, (size_t) reply_length,
-                            MSG_NOSIGNAL);
+                            MSG_DONTWAIT | MSG_NOSIGNAL);
         }
     }
 }
@@ -1059,10 +1689,16 @@ magnusd_health_reply(magnusd_health_probe_t *probe, int ok, unsigned status)
                           probe->seq, probe->cluster, probe->index, ok,
                           status);
     if (length > 0)
-        (void) send(probe->client_fd, reply, (size_t) length, MSG_NOSIGNAL);
+        (void) send(probe->client_fd, reply, (size_t) length,
+                    MSG_DONTWAIT | MSG_NOSIGNAL);
     /* A failed reply send (magnus gone, buffer full) is dropped: the
      * caller's own deadline expires and it freezes state instead of
-     * applying a result it never saw. */
+     * applying a result it never saw. MSG_DONTWAIT for the same reason
+     * the DNS cell's reply carries it (cycle1831 RT-113): up to 128
+     * probes can finish into one magnus connection, so this is the one
+     * write in this cell a full peer buffer could park, and the
+     * never-wait property belongs on the call rather than on a flag the
+     * accept path happened to set. */
 }
 
 static void
@@ -1192,7 +1828,9 @@ magnusd_health_cell_main(const char *path)
     if (listener < 0) return errno == ENAMETOOLONG ? 2 : 1;
     for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) clients[i] = -1;
     for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) probes[i].fd = -1;
-    fprintf(stderr, "magnusd: health cell listening on %s\n", path);
+    /* cycle1431 RT-111: as in the log cell above. */
+    magnus_diag("magnusd: health cell listening on %s\n", path);
+    magnus_diag_set_bounded(true);
     for (;;) {
         struct pollfd poll_fds[1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
                                + MAGNUSD_HEALTH_CELL_MAX_PROBES];
@@ -1222,6 +1860,7 @@ magnusd_health_cell_main(const char *path)
                 .events = (short) (probes[i].stage == 2 ? POLLIN : POLLOUT) };
         }
         magnusd_beat();
+        magnus_diag_pump();     /* cycle1431 RT-111, as in the log cell */
         ready = poll(poll_fds, (nfds_t) poll_count, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
@@ -1573,13 +2212,13 @@ static void
 magnusd_kill_cell(magnusd_cell_t *cell, const char *reason)
 {
     if (kill(cell->pid, SIGKILL) == 0) {
-        fprintf(stderr, "magnusd: %s pid=%d killed: %s\n",
+        magnus_diag("magnusd: %s pid=%d killed: %s\n",
                 cell->name, (int) cell->pid, reason);
         magnusd_audit(cell->name, magnusd_current_hash, "killed", reason);
         if (cell->killing_since_ms == MAGNUS_CELL_STEADY_NEVER)
             cell->killing_since_ms = magnusd_watch_ms();
     } else {
-        fprintf(stderr, "magnusd: %s pid=%d kill failed: %s (%s)\n",
+        magnus_diag("magnusd: %s pid=%d kill failed: %s (%s)\n",
                 cell->name, (int) cell->pid, strerror(errno), reason);
         magnusd_audit(cell->name, magnusd_current_hash, "failed", reason);
     }
@@ -1677,12 +2316,12 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
                 return;
         }
         if (magnusd_spawn_cell(cell)) {
-            fprintf(stderr, "magnusd: %s (re)spawned pid=%d\n",
+            magnus_diag("magnusd: %s (re)spawned pid=%d\n",
                     cell->name, (int) cell->pid);
             magnusd_audit(cell->name, magnusd_current_hash, "ok",
                           "respawned");
         } else {
-            fprintf(stderr, "magnusd: %s spawn failed: %s\n",
+            magnus_diag("magnusd: %s spawn failed: %s\n",
                     cell->name, strerror(errno));
         }
         return;
@@ -1718,8 +2357,8 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
          * string would make an instrumented build's audit log state a
          * budget that build does not have. */
         char reason[64];
-        fprintf(stderr, "magnusd: %s rss=%ldkB over %dkB budget; "
-                        "killing for respawn\n",
+        magnus_diag("magnusd: %s rss=%ldkB over %dkB budget; "
+                    "killing for respawn\n",
                 cell->name, rss, MAGNUSD_CELL_RSS_KILL_KB);
         snprintf(reason, sizeof(reason), "rss over %dkB budget",
                  MAGNUSD_CELL_RSS_KILL_KB);
@@ -1727,16 +2366,16 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
     } else if (rss >= MAGNUSD_CELL_RSS_HARD_KB
                && cell->rss_warned < 14) {
         cell->rss_warned = 14;
-        fprintf(stderr, "magnusd: %s rss=%ldkB over %dkB hard "
-                        "threshold\n", cell->name, rss,
+        magnus_diag("magnusd: %s rss=%ldkB over %dkB hard "
+                    "threshold\n", cell->name, rss,
                 MAGNUSD_CELL_RSS_HARD_KB);
         magnusd_audit(cell->name, magnusd_current_hash, "warn",
                       "rss over 14MiB");
     } else if (rss >= MAGNUSD_CELL_RSS_WARN_KB
                && cell->rss_warned < 12) {
         cell->rss_warned = 12;
-        fprintf(stderr, "magnusd: %s rss=%ldkB over %dkB warn "
-                        "threshold\n", cell->name, rss,
+        magnus_diag("magnusd: %s rss=%ldkB over %dkB warn "
+                    "threshold\n", cell->name, rss,
                 MAGNUSD_CELL_RSS_WARN_KB);
         magnusd_audit(cell->name, magnusd_current_hash, "warn",
                       "rss over 12MiB");
@@ -1972,8 +2611,8 @@ magnusd_stop_all(void)
 static int
 magnusd_startup_abort(void)
 {
-    fprintf(stderr, "magnusd: shutdown signalled during startup; stopping "
-                    "what had already been spawned\n");
+    magnus_diag("magnusd: shutdown signalled during startup; stopping "
+                "what had already been spawned\n");
     magnusd_stop_all();
     return 0;
 }
@@ -2500,10 +3139,9 @@ magnusd_ctl_accept_round(int listener, magnusd_ctl_client_t *clients)
             break;
         }
         if (!magnusd_peer_allowed(client, &peer_uid)) {
-            fprintf(stderr,
-                    "magnusd: rejected control client uid=%ld "
-                    "(expected %ld)\n",
-                    (long) peer_uid, (long) geteuid());
+            magnus_diag("magnusd: rejected control client uid=%ld "
+                        "(expected %ld)\n",
+                        (long) peer_uid, (long) geteuid());
             close(client);
             continue;
         }
@@ -2597,11 +3235,10 @@ magnusd_ctl_service_slot(magnusd_ctl_client_t *slot)
 static void
 magnusd_usage(const char *program)
 {
-    fprintf(stderr,
-            "usage: %s --config <path> --magnus-binary <path> "
-            "--socket <path> --audit-log <path> "
-            "[--workers <n>|auto] [--reuseport on|off] "
-            "[--rollback-path <path>]\n", program);
+    magnus_diag("usage: %s --config <path> --magnus-binary <path> "
+                "--socket <path> --audit-log <path> "
+                "[--workers <n>|auto] [--reuseport on|off] "
+                "[--rollback-path <path>]\n", program);
     exit(2);
 }
 
@@ -2632,47 +3269,55 @@ magnusd_ensure_standard_fds(void)
     }
 }
 
-/* cycle1431 W-1: nothing above fd 2 is ever *meant* to be inherited into
- * magnusd -- the only numeric fd it is ever handed is a cell's heartbeat
- * socketpair end (`--log-cell <path> <fd>`, re-marked CLOEXEC by the
- * dispatch in main() anyway), and every fd magnusd deliberately passes
- * down is created by magnusd itself after startup (the magnus child's
- * --gate-fd 3, which magnusd_spawn_child_from() dup2()s into place with
- * CLOEXEC explicitly cleared). Whatever else arrives on an inherited
- * descriptor belongs to whoever exec()d us, and silently propagating it
+/* cycle1431 W-1, re-graded by cycle0631 RT-121. Nothing above fd 2 is
+ * ever *meant* to be inherited into magnusd: the only numeric fd it is
+ * ever handed is a cell's heartbeat socketpair end (`--log-cell <path>
+ * <fd>` and its dns/health siblings), and every fd magnusd deliberately
+ * passes down is created by magnusd itself after startup (the magnus
+ * child's --gate-fd 3, which magnusd_spawn_child_from() dup2()s into
+ * place with FD_CLOEXEC explicitly cleared). Whatever else arrives on an
+ * inherited descriptor belongs to whoever exec()d us.
+ *
+ * W-1 marked those strays FD_CLOEXEC, which stopped them PROPAGATING
  * through fork()+exec() into the worker magnusd instances, their magnus
- * children and all three cells is a real, observed bug: the test harness
+ * children and all three cells -- a real, observed bug: the test harness
  * serializes `make test` with flock(1), whose lock fd is deliberately
  * *not* CLOEXEC, so every process in the tree ended up holding
- * /tmp/magnus-test.lock -- and a single leaked grandchild then blocked
- * the next run's flock for as long as it lived. Marking the inherited
- * strays CLOEXEC -- rather than closing them, which is not magnusd's call
- * to make about a descriptor its invoker deliberately handed down and may
- * still expect this process itself to hold -- stops the propagation at
- * the root for every exec below us: the worker magnusd instances, their
- * magnus children and the cells, i.e. everything that can outlive the
- * process that was started. Fds magnusd opens itself later are
- * unaffected, as are the ones it passes down on purpose (those are
- * created after this runs). */
+ * /tmp/magnus-test.lock and a single leaked grandchild then blocked the
+ * next run's flock for as long as it lived.
+ *
+ * It deliberately stopped short of CLOSING them, on the reasoning that
+ * the invoker may still expect this process itself to hold a descriptor
+ * it handed down. Round 49 measured what that costs: the supervisor is
+ * long-lived, so it keeps the invoker's lock file, log file or socket
+ * alive for its whole life, and the resource is therefore NOT released
+ * when the script that opened it exits -- a `flock -c` harness waited 22
+ * minutes on a lock whose holder was already gone. A gateway has no use
+ * for a descriptor nothing in it will ever read or write, so RT-121
+ * closes them instead. The keep set is computed from argv by the caller
+ * in main(); see src/magnus_fdguard.h for the whole rationale, the
+ * close_range(2) availability question and the fallbacks. */
 static void
-magnusd_cloexec_inherited_fds(void)
+magnusd_close_inherited_fds(int argc, char **argv)
 {
-    DIR *dir = opendir("/proc/self/fd");
-    struct dirent *entry;
-    int dir_fd;
-    if (dir == NULL) return;
-    dir_fd = dirfd(dir);
-    while ((entry = readdir(dir)) != NULL) {
+    int keep[MAGNUS_FDGUARD_MAX_KEEP];
+    size_t keep_count = 0;
+    /* The one deliberately-inherited descriptor this binary accepts,
+     * recognised with exactly the argv shape main()'s own cell dispatch
+     * uses a few lines below (argc == 4, flag + socket path + fd). The
+     * value is NOT validated here -- the dispatch still rejects every
+     * out-of-range or malformed number exactly as before; this pass only
+     * decides "do not close that one". */
+    if (argc == 4 && (strcmp(argv[1], "--log-cell") == 0
+                      || strcmp(argv[1], "--dns-cell") == 0
+                      || strcmp(argv[1], "--health-cell") == 0)) {
         char *end;
-        long fd = strtol(entry->d_name, &end, 10);
-        int flags;
-        if (entry->d_name[0] == '\0' || *end != '\0') continue;
-        if (fd <= 2 || fd == dir_fd || fd > INT_MAX) continue;
-        flags = fcntl((int) fd, F_GETFD);
-        if (flags < 0 || (flags & FD_CLOEXEC) != 0) continue;
-        (void) fcntl((int) fd, F_SETFD, flags | FD_CLOEXEC);
+        long fd = strtol(argv[3], &end, 10);
+        if (argv[3][0] != '\0' && *end == '\0' && fd > STDERR_FILENO
+            && fd <= INT_MAX)
+            keep[keep_count++] = (int) fd;
     }
-    closedir(dir);
+    magnus_fdguard_close_inherited(keep, keep_count);
 }
 
 /* Roadmap (multi-core scaling): `--workers <n>` diverts here instead of
@@ -2803,7 +3448,7 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
         || snprintf(rollback_path, sizeof(rollback_path),
                 "%s.w%d", magnusd_rollback_path, i)
                 >= (int) sizeof(rollback_path)) {
-        fprintf(stderr, "magnusd: worker %d: path too long\n", i);
+        magnus_diag("magnusd: worker %d: path too long\n", i);
         return -1;
     }
     pid_t launcher = getpid();
@@ -2811,7 +3456,7 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
     magnusd_block_shutdown_signals(&saved_mask);
     pid_t pid = fork();
     if (pid < 0) {
-        fprintf(stderr, "magnusd: worker %d: fork: %s\n", i,
+        magnus_diag("magnusd: worker %d: fork: %s\n", i,
                 strerror(errno));
         magnusd_restore_signals(&saved_mask);
         return 0;
@@ -2889,8 +3534,8 @@ magnusd_launcher_main(const char *self_path)
                              magnusd_socket_path, i, worker_checks[k].suffix);
             if (n > 0 && (size_t) n < sizeof(check_path)
                 && magnusd_unix_socket_live(check_path, worker_checks[k].socktype)) {
-                fprintf(stderr, "magnusd: %s '%s' is already in use by a live "
-                                "process; refusing to start\n",
+                magnus_diag("magnusd: %s '%s' is already in use by a live "
+                            "process; refusing to start\n",
                         worker_checks[k].label, check_path);
                 return 1;
             }
@@ -2909,7 +3554,7 @@ magnusd_launcher_main(const char *self_path)
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
         /* Not fatal: the group-signalling sweep below still reaches the
          * orphans, they are just reparented to init and reaped there. */
-        fprintf(stderr, "magnusd: launcher: PR_SET_CHILD_SUBREAPER: %s\n",
+        magnus_diag("magnusd: launcher: PR_SET_CHILD_SUBREAPER: %s\n",
                 strerror(errno));
     }
     /* cycle1631 S-1: installed before the spawn loop below, not after
@@ -2941,11 +3586,17 @@ magnusd_launcher_main(const char *self_path)
         active_count++;
     }
     if (!magnusd_running) goto fail;
-    fprintf(stderr, "magnusd: launcher supervising %d workers "
-                    "(reuseport pool on port %u)\n", magnusd_workers,
+    magnus_diag("magnusd: launcher supervising %d workers "
+                "(reuseport pool on port %u)\n", magnusd_workers,
             magnusd_port);
 
+    /* cycle1431 RT-111: as in the supervisor below -- a launcher that
+     * cannot finish a diagnostic cannot reap, respawn or shut down
+     * either. Each worker magnusd arms the same switch in its own
+     * supervision loop. */
+    magnus_diag_set_bounded(true);
     while (magnusd_running && active_count > 0) {
+        magnus_diag_pump();     /* cycle1431 RT-111, as in the supervisor */
         if (magnusd_child_reaped) {
             magnusd_child_reaped = 0;
             for (;;) {
@@ -2986,9 +3637,9 @@ magnusd_launcher_main(const char *self_path)
                         && (WEXITSTATUS(status) == 2
                             || WEXITSTATUS(status) == 127)
                         && uptime_ms < MAGNUSD_WORKER_FAST_EXIT_MS) {
-                        fprintf(stderr, "magnusd: worker %d (pid=%d) exited "
-                                        "with fatal startup code %d after "
-                                        "%lldms; not restarting\n",
+                        magnus_diag("magnusd: worker %d (pid=%d) exited "
+                                    "with fatal startup code %d after "
+                                    "%lldms; not restarting\n",
                                 i, (int) exited, WEXITSTATUS(status),
                                 uptime_ms);
                         slots[i].active = false;
@@ -3006,8 +3657,8 @@ magnusd_launcher_main(const char *self_path)
                     }
                     slots[i].next_spawn_ms = (now >= 0 ? now : 0)
                         + slots[i].backoff_ms;
-                    fprintf(stderr, "magnusd: worker %d (pid=%d) exited "
-                                    "unexpectedly; restarting in %lldms\n",
+                    magnus_diag("magnusd: worker %d (pid=%d) exited "
+                                "unexpectedly; restarting in %lldms\n",
                             i, (int) exited, slots[i].backoff_ms);
                     break;
                 }
@@ -3029,8 +3680,8 @@ magnusd_launcher_main(const char *self_path)
                  * its socket paths -- so escalate and wait briefly for
                  * the killed group to clear before spawning. */
                 if (magnusd_launcher_group_alive(&slots[i])) {
-                    fprintf(stderr, "magnusd: worker %d: killing leftover "
-                                    "process group %d before respawn\n",
+                    magnus_diag("magnusd: worker %d: killing leftover "
+                                "process group %d before respawn\n",
                             i, (int) slots[i].pgid);
                     magnusd_launcher_kill_group(&slots[i], SIGKILL);
                     for (int wait_i = 0;
@@ -3045,8 +3696,8 @@ magnusd_launcher_main(const char *self_path)
                 int rc = magnusd_launcher_spawn_worker(self_path, i, &slots[i],
                                                        now);
                 if (rc < 0) {
-                    fprintf(stderr, "magnusd: worker %d: path too long; "
-                                    "not restarting\n", i);
+                    magnus_diag("magnusd: worker %d: path too long; "
+                                "not restarting\n", i);
                     slots[i].active = false;
                     active_count--;
                 } else if (rc == 0) {
@@ -3110,15 +3761,15 @@ magnusd_launcher_main(const char *self_path)
             drained = !magnusd_launcher_reap_exited();
         }
         if (!drained)
-            fprintf(stderr, "magnusd: launcher: children still present "
-                            "after SIGKILL; giving up waiting\n");
+            magnus_diag("magnusd: launcher: children still present "
+                        "after SIGKILL; giving up waiting\n");
     }
     for (int i = 0; i < magnusd_workers; i++) {
         slots[i].running = false;
         slots[i].pid = -1;
         slots[i].pgid = 0;
     }
-    fprintf(stderr, "magnusd: launcher stopped\n");
+    magnus_diag("magnusd: launcher stopped\n");
     if (!magnusd_running) return 0;
     return had_fatal_exit ? 2 : 1;
 
@@ -3155,8 +3806,8 @@ fail:
      * the supervision loop above; a genuine startup failure still exits
      * 1 so `magnusd --workers N` under a unit file still reports it. */
     if (!magnusd_running) {
-        fprintf(stderr, "magnusd: launcher: shutdown signalled during "
-                        "startup; stopped what had already been spawned\n");
+        magnus_diag("magnusd: launcher: shutdown signalled during "
+                    "startup; stopped what had already been spawned\n");
         return 0;
     }
     return 1;
@@ -3170,7 +3821,7 @@ main(int argc, char **argv)
     int listener;
 
     magnusd_ensure_standard_fds();
-    magnusd_cloexec_inherited_fds();
+    magnusd_close_inherited_fds(argc, argv);
 
     if (argc == 4 && (strcmp(argv[1], "--log-cell") == 0
                       || strcmp(argv[1], "--dns-cell") == 0
@@ -3252,14 +3903,14 @@ main(int argc, char **argv)
     } else if (snprintf(magnusd_rollback_path, sizeof(magnusd_rollback_path),
                 "%s.last-good", magnusd_config_path)
         >= (int) sizeof(magnusd_rollback_path)) {
-        fprintf(stderr, "magnusd: config path too long\n");
+        magnus_diag("magnusd: config path too long\n");
         return 2;
     }
     if (snprintf(magnusd_upgrade_socket_path,
                 sizeof(magnusd_upgrade_socket_path), "%s.upgrade",
                 magnusd_socket_path)
         >= (int) sizeof(magnusd_upgrade_socket_path)) {
-        fprintf(stderr, "magnusd: socket path too long\n");
+        magnus_diag("magnusd: socket path too long\n");
         return 2;
     }
     if (snprintf(magnusd_log_cell.socket_path,
@@ -3274,7 +3925,7 @@ main(int argc, char **argv)
                     sizeof(magnusd_health_cell.socket_path), "%s.health",
                     magnusd_socket_path)
             >= (int) sizeof(magnusd_health_cell.socket_path)) {
-        fprintf(stderr, "magnusd: socket path too long\n");
+        magnus_diag("magnusd: socket path too long\n");
         return 2;
     }
     /* cycle0431 H-1 + cycle1031 H-4: the endpoints magnusd derives *later*
@@ -3312,9 +3963,9 @@ main(int argc, char **argv)
                     >= sizeof(magnusd_audit_log_path)
                 || strlen(magnusd_rollback_path) + (size_t) worker_suffix_len
                     >= sizeof(magnusd_rollback_path)) {
-                fprintf(stderr, "magnusd: --workers %d: --audit-log or "
-                                "--rollback-path too long once the \"%s\" "
-                                "worker suffix is appended\n",
+                magnus_diag("magnusd: --workers %d: --audit-log or "
+                            "--rollback-path too long once the \"%s\" "
+                            "worker suffix is appended\n",
                         magnusd_workers, worker_widest);
                 return 2;
             }
@@ -3335,7 +3986,7 @@ main(int argc, char **argv)
         if (offender != NULL) {
             if (budget < 0) budget = 0;
             if (magnusd_workers > 1) {
-                fprintf(stderr, "magnusd: --socket path too long (%lld bytes) "
+                magnus_diag("magnusd: --socket path too long (%lld bytes) "
                         "for --workers %d (widest worker suffix \"%s\"): the "
                         "derived %s does not fit the %zu-byte "
                         "sockaddr_un.sun_path limit; keep --socket at most "
@@ -3343,7 +3994,7 @@ main(int argc, char **argv)
                         socket_len, magnusd_workers, worker_widest, offender,
                         (size_t) MAGNUSD_SUN_PATH_MAX, budget);
             } else {
-                fprintf(stderr, "magnusd: --socket path too long (%lld bytes): "
+                magnus_diag("magnusd: --socket path too long (%lld bytes): "
                         "the derived %s does not fit the %zu-byte "
                         "sockaddr_un.sun_path limit, so every reload/upgrade "
                         "would fail permanently; keep --socket at most %lld "
@@ -3367,15 +4018,15 @@ main(int argc, char **argv)
                 >= MAGNUSD_SUN_PATH_MAX
             || strlen(magnusd_health_cell.socket_path)
                 + (size_t) worker_suffix_len >= MAGNUSD_SUN_PATH_MAX) {
-            fprintf(stderr, "magnusd: --socket path too long for the derived "
-                            "log/dns/health cell sockets\n");
+            magnus_diag("magnusd: --socket path too long for the derived "
+                        "log/dns/health cell sockets\n");
             return 2;
         }
     }
 
     if (magnus_config_load(magnusd_config_path, &config, error, sizeof(error))
         != MAGNUS_CONFIG_OK) {
-        fprintf(stderr, "magnusd: initial config invalid: %s\n", error);
+        magnus_diag("magnusd: initial config invalid: %s\n", error);
         return 2;
     }
     magnusd_port = config.port;
@@ -3394,10 +4045,10 @@ main(int argc, char **argv)
          * letting N-1 of them silently fail to bind admin_socket at
          * startup. */
         if (config.has_admin_socket) {
-            fprintf(stderr, "magnusd: --workers %d: config's admin_socket "
-                            "is a single shared path all workers would "
-                            "collide on binding; disable admin_socket in "
-                            "the config to run a multi-worker pool\n",
+            magnus_diag("magnusd: --workers %d: config's admin_socket "
+                        "is a single shared path all workers would "
+                        "collide on binding; disable admin_socket in "
+                        "the config to run a multi-worker pool\n",
                     magnusd_workers);
             return 2;
         }
@@ -3424,8 +4075,8 @@ main(int argc, char **argv)
         for (size_t i = 0; i < sizeof(live_checks) / sizeof(live_checks[0]); i++) {
             if (magnusd_unix_socket_live(live_checks[i].path,
                                          live_checks[i].socktype)) {
-                fprintf(stderr, "magnusd: %s '%s' is already in use by a live "
-                                "process; refusing to start\n",
+                magnus_diag("magnusd: %s '%s' is already in use by a live "
+                            "process; refusing to start\n",
                         live_checks[i].label, live_checks[i].path);
                 return 1;
             }
@@ -3469,31 +4120,55 @@ main(int argc, char **argv)
      * before the loop is entered is coalesced into a single pending
      * delivery and must not be the only record of an exit. */
     magnusd_child_reaped = 1;
+    /* cycle1431 RT-111, and for the same reason as the handlers above:
+     * from the first fork() on this process owes the outside world
+     * progress, so its own stderr output switches here from "block
+     * until delivered" to the no-stall contract -- written whole, or
+     * dropped whole and counted (src/magnus_diag.h). Measured on
+     * 2.57.0 with a full pty as stderr: magnusd blocked writing its own
+     * "magnusd: supervising pid=... socket=..." banner and then ignored
+     * SIGTERM for as long as the consumer stayed stalled, holding its
+     * worker and all three cells up with it; it exited 0.13s after the
+     * consumer drained.
+     *
+     * That deliberately puts the six startup-FAILURE reasons below this
+     * line (each cell's spawn failure, the worker's, "did not become
+     * healthy at startup", the control-socket bind) under the same
+     * contract, which is the right trade once children exist: every one
+     * of them is followed by an exit, and a supervisor that cannot
+     * exit -- while its worker keeps serving and its cells keep running
+     * unsupervised -- is strictly worse than a line nobody could read
+     * anyway, since the consumer that would have read it is by
+     * definition not draining. Everything ABOVE this line (configuration
+     * errors, path-length rejections, the duplicate-instance guard)
+     * still blocks until delivered: nothing has been forked yet, so
+     * dying with the reason unsaid costs more than waiting. */
+    magnus_diag_set_bounded(true);
     if (!magnusd_running) return magnusd_startup_abort();
 
     if (!magnusd_spawn_cell(&magnusd_log_cell)) {
         /* Not fatal: magnus still gets --log-socket and drops (counted)
          * until the supervision tick manages to spawn the cell. */
-        fprintf(stderr, "magnusd: log-cell spawn failed: %s\n",
+        magnus_diag("magnusd: log-cell spawn failed: %s\n",
                 strerror(errno));
     }
     if (!magnusd_running) return magnusd_startup_abort();
     if (!magnusd_spawn_cell(&magnusd_dns_cell)) {
         /* Not fatal either: magnus keeps last known addresses and
          * retries until the supervision tick spawns the cell. */
-        fprintf(stderr, "magnusd: dns-cell spawn failed: %s\n",
+        magnus_diag("magnusd: dns-cell spawn failed: %s\n",
                 strerror(errno));
     }
     if (!magnusd_running) return magnusd_startup_abort();
     if (!magnusd_spawn_cell(&magnusd_health_cell)) {
         /* Not fatal: active-health state freezes (passive health
          * still applies) until the supervision tick spawns the cell. */
-        fprintf(stderr, "magnusd: health-cell spawn failed: %s\n",
+        magnus_diag("magnusd: health-cell spawn failed: %s\n",
                 strerror(errno));
     }
     if (!magnusd_running) return magnusd_startup_abort();
     if (!magnusd_spawn_child()) {
-        fprintf(stderr, "magnusd: failed to spawn magnus\n");
+        magnus_diag("magnusd: failed to spawn magnus\n");
         magnusd_stop_cell(&magnusd_log_cell);
         magnusd_stop_cell(&magnusd_dns_cell);
         magnusd_stop_cell(&magnusd_health_cell);
@@ -3505,7 +4180,7 @@ main(int argc, char **argv)
          * worker: stopping on request is not a startup failure and must
          * not be audited as one. */
         if (!magnusd_running) return magnusd_startup_abort();
-        fprintf(stderr, "magnusd: magnus did not become healthy at startup\n");
+        magnus_diag("magnusd: magnus did not become healthy at startup\n");
         magnusd_audit("start", magnus_config_hash(&config), "failed",
                       "initial health check timeout");
         if (magnusd_child_alive()) magnusd_stop_child();
@@ -3528,7 +4203,7 @@ main(int argc, char **argv)
 
     listener = magnusd_create_socket(magnusd_socket_path);
     if (listener < 0) {
-        fprintf(stderr, "magnusd: failed to create control socket '%s': %s\n",
+        magnus_diag("magnusd: failed to create control socket '%s': %s\n",
                 magnusd_socket_path, strerror(errno));
         magnusd_stop_all();
         return 1;
@@ -3539,7 +4214,7 @@ main(int argc, char **argv)
      * through to the teardown tail below (which also unlinks the control
      * socket this just bound -- the one thing magnusd_startup_abort()
      * must not be used for). */
-    fprintf(stderr, "magnusd: supervising pid=%d socket=%s\n",
+    magnus_diag("magnusd: supervising pid=%d socket=%s\n",
             (int) magnusd_child_pid, magnusd_socket_path);
 
     {
@@ -3568,6 +4243,10 @@ main(int argc, char **argv)
                     .fd = ctl_clients[i].fd, .events = POLLIN, .revents = 0 };
             }
 
+            /* cycle1431 RT-111: as in the cells -- finish a cut
+             * diagnostic line before this turn's wait, never waiting
+             * for it. */
+            magnus_diag_pump();
             ready = poll(pfds, (nfds_t) pfd_count, timeout_ms);
             if (!magnusd_running) break;
 
@@ -3646,6 +4325,6 @@ main(int argc, char **argv)
     magnusd_stop_all();
     close(listener);
     unlink(magnusd_socket_path);
-    fprintf(stderr, "magnusd: stopped\n");
+    magnus_diag("magnusd: stopped\n");
     return 0;
 }

@@ -41,13 +41,16 @@ $(error HTTP3 must be on or off)
 endif
 
 SOURCES := src/magnus.c src/magnus_base64.c src/magnus_cache.c \
-           src/magnus_cell.c src/magnus_cell_proto.c src/magnus_epoll.c \
+           src/magnus_cell.c src/magnus_cell_proto.c src/magnus_diag.c \
+           src/magnus_epoll.c \
            src/magnus_compression.c \
            src/magnus_config.c src/magnus_dns.c src/magnus_fastcgi.c \
+           src/magnus_fdguard.c \
            src/magnus_h2.c \
            src/magnus_http.c src/magnus_phase.c src/magnus_policy.c \
            src/magnus_proxy.c $(HTTP3_SOURCE) src/magnus_realip.c \
            src/magnus_route.c src/magnus_scgi.c src/magnus_sni.c \
+           src/magnus_tls_pem.c \
            src/magnus_uwsgi.c src/magnus_ws.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
 
@@ -274,19 +277,33 @@ build/magnus-phase-block-required: build/magnus-phase-block-required.o \
 
 build/magnusd: src/magnusd.c src/magnus_cell.c src/magnus_cell_proto.c src/magnus_epoll.c \
 		src/magnus_cell.h src/magnus_cell_proto.h src/magnus_epoll.h \
-		src/magnus_config.c src/magnus_config.h \
+		src/magnus_diag.c src/magnus_diag.h \
+		src/magnus_config.c src/magnus_config.h src/magnus_tls_pem.h \
+		src/magnus_fdguard.c src/magnus_fdguard.h \
 		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusd.c src/magnus_cell.c \
-		src/magnus_cell_proto.c src/magnus_epoll.c \
-		src/magnus_config.c \
+		src/magnus_cell_proto.c src/magnus_epoll.c src/magnus_diag.c \
+		src/magnus_config.c src/magnus_fdguard.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -lssl -lcrypto -o $@
 
+# cycle0231 RT-119: magnusctl now links the TLS loaders (and therefore
+# -lssl -lcrypto) so that `magnusctl check` loads the certificate, key
+# and CA bundle a config names instead of only stat()ing them -- fifteen
+# measured configurations used to pass here and then stop the worker.
+# The package pays nothing for it: build/magnus and build/magnusd in this
+# same Makefile already link both and ship in the same RPM, so the
+# generated ELF dependency is one the package already has. Still no
+# QUIC and no $(LDLIBS) here -- packaging/magnus.spec's quic-off guard
+# checks this binary too.
 build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
+		src/magnus_tls_pem.c src/magnus_tls_pem.h \
 		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusctl.c src/magnus_config.c \
-		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
+		src/magnus_tls_pem.c \
+		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -lssl -lcrypto \
+		-o $@
 
 # Cross-review H-1 static wiring guard (the first nine lines of the
 # recipe below, right after the existing epoll_ctl one): the phase
@@ -425,9 +442,11 @@ build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 # hook silently bypassed, which is H-1 all over again one phase later.
 test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/magnus-profile-required build/magnus-profile-off \
-		build/test-epoll build/test-dispatch build/test-cell build/test-http \
+		build/test-epoll build/test-dispatch build/test-cell build/test-diag \
+		build/test-http \
 		build/test-phase build/test-auth-profile \
 		build/test-policy build/test-proxy build/test-config \
+		build/test-tls-pem \
 		build/test-route build/test-dns build/test-ws build/test-h2 \
 		build/test-base64 build/test-compression build/test-realip \
 		build/test-ipv6-identity build/test-ipv6-cidr \
@@ -620,6 +639,220 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -c 'magnus_phase_request_credential(&' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_phase_request_context(&' src/magnus.c)" = 2
 	test "$$(grep -c 'magnus_phase_request_context(&' src/magnus_quic.c)" = 1
+# Cycle1831 RT-113 item 2: ...and each of those three call sites is the
+# ONE statement its needs_context gate guards. cycle1631's follow-up made
+# the context snapshot conditional so a shipped build (one INGRESS hook,
+# no AUTH/RESPONSE/LOG hook) stops paying for a view nothing can observe.
+# Two ways that goes wrong, neither of which fails loudly: a protocol
+# that keeps the gate but loses the call pays nothing and shows an AUTH
+# hook an empty host/client_address/route_name/route_index -- which a
+# host-, peer- or route-keyed hook reads as "no match -> admit", i.e. it
+# fails OPEN on that protocol alone (the H-1 shape one layer up); and a
+# protocol that keeps the call but loses the gate silently un-does the
+# optimisation. The adjacency check is what pins both: the line
+# immediately after each gate must be the context call itself.
+# tests/test-phase.c carries the engine-side matrix (all 32 phase
+# subsets x both registration orders, plus every registration-failure
+# path) and tests/test-pentest.sh RT-114 the live, per-protocol half.
+	test "$$(grep -c 'if (magnus_phase_engine.needs_context) {' src/magnus.c)" = 2
+	test "$$(grep -c 'if (magnus_phase_engine.needs_context) {' src/magnus_quic.c)" = 1
+	test "$$(grep -A1 'if (magnus_phase_engine.needs_context) {' src/magnus.c | grep -c 'magnus_phase_request_context(&')" = 2
+	test "$$(grep -A1 'if (magnus_phase_engine.needs_context) {' src/magnus_quic.c | grep -c 'magnus_phase_request_context(&')" = 1
+# Cycle1831 RT-113 item 1: the log cell counts every batch it gives up
+# on, and publishes the aggregate only from a record boundary.
+#   - Five mentions of magnusd_log_cell_note_abandon(): its definition
+#     plus the FOUR give-up sites in the relay (fd 2 DEAD, poll()
+#     failure, POLLERR/POLLHUP/POLLNVAL, REFUSE_MS). A fifth give-up
+#     site added without accounting is a silently lost record, which is
+#     the whole defect this closed -- a batch abandoned at offset 0
+#     leaves no truncated record to notice and the cell has no /metrics.
+#   - One report call, inside the one boundary gate. The report is the
+#     second writer on fd 2, so publishing it mid-record (or ahead of a
+#     parked diagnostic tail) is the forged record cycle1631 RT-112's
+#     framing exists to prevent -- and moving it to the give-up site
+#     itself, which is where it would naturally be written, is exactly
+#     that mistake.
+# tests/test-pentest.sh RT-113 carries the behavioural half.
+	test "$$(grep -c 'magnusd_log_cell_note_abandon(' src/magnusd.c)" = 5
+	test "$$(grep -c 'magnusd_log_cell_report_abandon();' src/magnusd.c)" = 1
+	test "$$(grep -c 'if (!sink_cut && !magnus_diag_parked()) {' src/magnusd.c)" = 1
+# Cycle1831 RT-113 item 3: magnusd's audit log is written finitely.
+# fopen(path, "a") blocks inside open(2) forever on a FIFO nobody reads
+# and inside write(2) on any consumer that stops reading -- and the first
+# caller on that path is magnusd_kill_cell(), so a stalled audit sink
+# wedged the SUPERVISOR exactly when a cell had just been found stalled
+# (RT-112's defect, one layer up). The open must stay O_NONBLOCK and no
+# stdio handle may be opened on that path again. The DNS and health
+# cells' replies carry MSG_DONTWAIT so their never-wait property is a
+# property of the call rather than of a flag set three frames away in
+# magnus_cell_accept_round(): 2 in magnusd_beat() + 1 dns reply + 1
+# health reply, and 1 in magnus_cell_client_send().
+# tests/test-pentest.sh RT-115 carries the behavioural half.
+	! grep -nE 'f(open|printf|puts|write)[[:space:]]*\(.*magnusd_audit_log_path' src/magnusd.c
+	test "$$(grep -c 'O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NONBLOCK' src/magnusd.c)" = 1
+# Cycle2231 RT-117: ...and the worker's TLS material is READ finitely too.
+# SSL_CTX_use_certificate_chain_file(), SSL_CTX_use_certificate_file(),
+# SSL_CTX_use_PrivateKey_file(), SSL_CTX_load_verify_locations() and
+# SSL_CTX_load_verify_file() all open their path through BIO_new_file(),
+# i.e. fopen(), i.e. the same blocking open one layer further out --
+# a FIFO with no writer parks the WORKER inside its TLS init, at startup
+# before the listener exists and again on every SIGHUP reload.
+# Cycle2031 RT-116 only stat()ed the path first, which left a stat/open
+# window; src/magnus_tls_pem.c reads the bytes once and parses them from
+# a memory BIO, so no path in this tree reaches an OpenSSL file loader
+# at all. The leading character class excludes both the prose in
+# src/magnus_tls_pem.h that names these functions to say what it
+# replaced (a comment line reaches a `*`) and the two QUIC diagnostics
+# whose own format strings still spell the OpenSSL name the operator
+# used to see, for error-message compatibility (a string reaches a
+# quote). A new real call anywhere is the window reopened.
+# tests/test-pentest.sh RT-117 A carries the behavioural half, and
+# tests/test-tls-pem.c pins the replacements' parity with them.
+	! grep -nE '^[^*"]*SSL_CTX_(use_certificate(_chain)?_file|use_PrivateKey_file|load_verify_(locations|file))[[:space:]]*\(' $(wildcard src/*.c) $(wildcard src/*.h)
+# ...and each of the three replacements stays on the one finite reader
+# (magnus_config_read_file(), src/magnus_config.c) rather than growing an
+# open(2) of its own: 3 loaders, 1 shared read helper, 1 call to the
+# reader inside it.
+	test "$$(grep -c 'pem = magnus_tls_pem_read(path, MAGNUS_TLS_PEM_' src/magnus_tls_pem.c)" = 3
+	test "$$(grep -c 'magnus_config_read_file_limited(path, limit, out_length,' src/magnus_tls_pem.c)" = 1
+	! grep -nE '^[^*]*\bopen[[:space:]]*\(' src/magnus_tls_pem.c
+# ...and cycle0031 RT-118's three decisions, each of which is invisible
+# in a run that only loads good material.
+#   1. No TLS loader resolves its passphrase callback to OpenSSL's
+#      PEM_def_callback, which opens /dev/tty and read(2)s it -- that is
+#      what a NULL callback means, and all three loaders used to pass
+#      SSL_CTX_get_default_passwd_cb()'s NULL straight through. Each one
+#      must go through magnus_tls_pem_passphrase() (3 calls, one per
+#      loader), which substitutes the refusal, and NOTHING under src/ may
+#      install an SSL_CTX passphrase callback -- if one is ever added it
+#      has to come with a passphrase SOURCE and its own tests, not quietly
+#      re-enable the terminal read.
+	test "$$(grep -c 'magnus_tls_pem_passphrase(context, &passphrase_demanded,' src/magnus_tls_pem.c)" = 3
+	! grep -nE '^[^*"]*SSL_CTX_set_default_passwd_cb' $(wildcard src/*.c) $(wildcard src/*.h)
+#   2. The CA bundle needs an ANCHOR, not merely an object: `added`
+#      counts certificates and CRLs (OpenSSL's own zero-count rule),
+#      `anchors` counts certificates only, and both gates stay.
+	test "$$(grep -c 'if (anchors == 0) {' src/magnus_tls_pem.c)" = 1
+	test "$$(grep -c 'if (added == 0) {' src/magnus_tls_pem.c)" = 1
+#   3. TLS material no longer shares the config ceiling: the two TLS
+#      numbers are defined in src/magnus_tls_pem.h and MAGNUS_CONFIG_FILE_MAX
+#      stays 1 MiB for config text. A TLS loader naming the config
+#      ceiling again is the coupling restored.
+	test "$$(grep -c 'define MAGNUS_TLS_PEM_MATERIAL_MAX 65536u' src/magnus_tls_pem.h)" = 1
+	test "$$(grep -c 'define MAGNUS_TLS_PEM_BUNDLE_MAX 1048576u' src/magnus_tls_pem.h)" = 1
+	test "$$(grep -c 'define MAGNUS_CONFIG_FILE_MAX 1048576u' src/magnus_config.h)" = 1
+	! grep -n 'MAGNUS_CONFIG_FILE_MAX' src/magnus_tls_pem.c
+# ...and cycle0231 RT-119's three, which keep `magnusctl check` and the
+# worker from drifting back apart.
+#   1. `check` runs the material pass at all. Deleting the call turns
+#      the command back into a stat() of three paths while still
+#      printing OK -- the whole RT-119 defect, and invisible in any run
+#      whose fixtures are valid PEM (which is nearly all of them).
+	test "$$(grep -c 'magnus_tls_pem_check_config(&config, tls_error,' src/magnusctl.c)" = 1
+#   2. The CA-bundle gating is ONE predicate, asked by both judges. A
+#      worker reads upstream_tls_ca_file only when some upstream speaks
+#      https AND upstream_tls_verify is on; a `check` that inlined its
+#      own copy of that and got it wrong would reject configurations the
+#      worker starts on, which is worse than the divergence it fixes
+#      (tests/test-pentest.sh RT-119 A rows U6/U7 are the negative
+#      controls). magnus.c asks for the https:// half, magnusctl.c for
+#      the whole condition, and neither re-derives it.
+	test "$$(grep -c 'magnus_tls_pem_config_has_tls_upstream(config)' src/magnus.c)" = 1
+	test "$$(grep -c 'magnus_tls_pem_config_loads_ca_bundle(' src/magnusctl.c)" = 2
+#      ...and the inline conditional the predicate replaced may not come
+#      back. (The bare field read a few lines further down -- copying
+#      .tls onto the cluster endpoint -- is a different question and is
+#      deliberately not caught by this.)
+	! grep -nE '^[^*]*if \(config->upstreams\[index\]\.tls\)' src/magnus.c
+# ...and cycle0631 RT-121's four, which keep the inherited-descriptor
+# sweep a sweep and keep the CLOEXEC audit from un-rotting.
+#   1. BOTH binaries sweep, and each does it from the top of its own
+#      main(). A binary that merely links the module and never calls it
+#      keeps every stray for its whole life (the pre-RT-121 behaviour on
+#      `magnus`, and the pre-RT-121 half-measure on `magnusd`, which only
+#      marked them FD_CLOEXEC and so still pinned the invoker's lock
+#      itself -- round 49's 22-minute wait).
+	test "$$(grep -c 'magnus_close_inherited_fds(argc, argv);' src/magnus.c)" = 1
+	test "$$(grep -c 'magnusd_close_inherited_fds(argc, argv);' src/magnusd.c)" = 1
+#   2. The keep set is derived from argv, not from the parsed globals.
+#      magnus_parse_options() loads a config file and starts the first
+#      hostname resolution before it ever writes `magnus_ready_fd`, so a
+#      sweep ordered after it would already have closed the descriptor it
+#      is trying to protect. Pinned as "the sweep call precedes the parse
+#      call in main()" rather than by shape, because that ordering is the
+#      whole correctness argument.
+	test "$$(grep -n 'magnus_close_inherited_fds(argc, argv);\|port = magnus_parse_options(argc, argv);' src/magnus.c | head -1 | grep -c 'magnus_close_inherited_fds')" = 1
+#   3. Nothing in this tree creates a descriptor with a loader that
+#      cannot carry CLOEXEC. dup(2) never copies FD_CLOEXEC (the
+#      duplicate always comes back with it clear) and mkstemp(3) never
+#      sets it; F_DUPFD_CLOEXEC and mkostemp(O_CLOEXEC) are the
+#      replacements. The `^[^*]*` prefix excludes the comment blocks that
+#      name both to say what they replaced. A new call to either is the
+#      audit hole reopened, and silently: the fd works perfectly, right
+#      up until something in the tree exec()s.
+	! grep -nE '^[^*]*[^_a-zA-Z]dup[[:space:]]*\(' $(wildcard src/*.c)
+	! grep -nE '^[^*]*[^o]mkstemp[[:space:]]*\(' $(wildcard src/*.c)
+#   4. ...and every socket() in the data plane asks for SOCK_CLOEXEC.
+#      magnus_quic_create_listener() was the one that did not, which left
+#      the HTTP/3 listener as the single data-plane descriptor that would
+#      survive an exec() from a worker.
+	! grep -nE '^[^*]*socket[[:space:]]*\([^)]*SOCK_(STREAM|DGRAM|SEQPACKET)[^)]*\)' $(wildcard src/*.c) | grep -v SOCK_CLOEXEC
+#   3. A parse failure names its cause on all three TLS call sites, and
+#      the mismatched cert/key pair is its own message rather than a
+#      shared one. _PARSE used to fall through to a silent return on the
+#      two server-material paths, so an empty or non-PEM certificate
+#      produced no reason anywhere -- the operator saw only the caller's
+#      generic "a referenced root/tls resource could not be opened",
+#      which is not what happened. The three are tls_cert/tls_key,
+#      upstream_tls_ca_file, and the --tls-cert/--tls-key flag path.
+	test "$$(grep -c 'is unusable ' src/magnus.c)" = 3
+	test "$$(grep -cE 'tls.key do not ' src/magnus.c)" = 2
+# ...and cycle0431 RT-120's four, which keep the validity report a
+# REPORT and keep it quiet on healthy material.
+#   1. The notice window is one number, named once, and the operator
+#      text quotes the macro rather than a literal -- a warning that
+#      said "30-day" while the code used another figure is worse than
+#      no warning. (The second read of the material that would let the
+#      dates and the verdict disagree is already impossible: the
+#      "= 3" magnus_tls_pem_read() guard above is the whole budget, and
+#      the report is taken from the SSL_CTX the pass filled.)
+	test "$$(grep -c 'define MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS 30' src/magnus_tls_pem.h)" = 1
+	test "$$(grep -c 'MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS' src/magnusctl.c)" = 1
+	! grep -nE '^[^*/]*"[^"]*30-day' src/magnusctl.c
+#   2. The report comes out of the loaded context, both halves of the
+#      presented chain. Dropping SSL_CTX_get0_chain_certs() would make
+#      an expired INTERMEDIATE silent while every assertion about the
+#      leaf still passed.
+	test "$$(grep -c 'magnus_tls_pem_judge_certificate(SSL_CTX_get0_certificate' src/magnus_tls_pem.c)" = 1
+	test "$$(grep -c 'SSL_CTX_get0_chain_certs(context, &chain)' src/magnus_tls_pem.c)" = 1
+#   3. The upcoming-expiry notice keeps BOTH conditions. With only the
+#      "close to notAfter" half it fires on every short-lived
+#      certificate from issuance to expiry -- including every `-days 1`
+#      fixture in this tree -- which is the failure mode that teaches an
+#      operator to skip warning lines (tests/test-pentest.sh RT-120 C,
+#      tests/test-tls-pem.c J5).
+	test "$$(grep -c 'gap <= window' src/magnus_tls_pem.c)" = 1
+	test "$$(grep -c 'span > window' src/magnus_tls_pem.c)" = 1
+#   4. The WORKER is not changed by any of this. magnus.c must not
+#      learn about the report: refusing an expired certificate there
+#      would kill the gateway at the instant of expiry and re-open the
+#      check/worker divergence RT-119 closed, so the report exists only
+#      on the `magnusctl check` side.
+	! grep -n 'magnus_tls_pem_validity' src/magnus.c
+	test "$$(grep -c 'magnus_tls_pem_validity_report_t' src/magnusctl.c)" = 2
+# ...and magnusctl's three staged-reload opens stay finite the same way
+# (cycle2231 RT-117 part 2): the rollback snapshot of the live config,
+# the staged source, and the staged destination. A plain fopen() on any
+# of the three parks the CLI inside open(2) on a FIFO -- milder than the
+# supervisor's own grade, same defect -- so the file may contain no
+# fopen() at all; magnusctl_fopen_regular() is the one way in, and its
+# own open carries O_NONBLOCK with the fstat() on the fd it returned.
+# tests/test-pentest.sh RT-117 D carries the behavioural half.
+	! grep -nE '^[^*]*\bfopen[[:space:]]*\(' src/magnusctl.c
+	test "$$(grep -c '= magnusctl_fopen_regular(' src/magnusctl.c)" = 3
+	test "$$(grep -c 'O_CLOEXEC | O_NONBLOCK, 0666' src/magnusctl.c)" = 1
+	test "$$(grep -c 'MSG_DONTWAIT | MSG_NOSIGNAL' src/magnusd.c)" = 4
+	test "$$(grep -c 'MSG_DONTWAIT | MSG_NOSIGNAL' src/magnus_cell.c)" = 1
 	test "$$(grep -c 'decision.route_index' src/magnus.c)" = 2
 	test "$$(grep -c 'decision.route_index' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'out->route_index = ' src/magnus.c)" = 2
@@ -684,15 +917,31 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 # network (the cache is GET-only) -- see the script's own header.
 	./tests/test-cached-response-lifetime.sh
 	./tests/test-sanitize-target.sh
+# cycle1631 RT-112: a static ceiling on every diagnostic's length.
+# magnus_diag_v() formats into char[MAGNUS_DIAG_MAX] (PIPE_BUF, 4096) and
+# falls back to a BLOCKING vfprintf() for anything longer -- one
+# over-long message therefore reopens the whole stall hole cycle1431
+# RT-111 closed, and on the log cell that means magnusd's 15s watchdog
+# SIGKILLs it. A source check rather than a wire test because the
+# failure is invisible until a stalled consumer happens to coincide with
+# the one message that is too long; tests/test-pentest.sh RT-112 D runs
+# the same script plus the mutations that must make it fail.
+	./tests/check-diag-format.sh
+# SPDX header audit tool unit tests.  This runs the tool's own tests
+# only; the --strict tree-wide gate stays off until headers are added
+# (see docs/spdx-license-audit.md).
+	python3 tests/test-spdx-audit.py
 	./build/test-epoll
 	./build/test-dispatch
 	./build/test-cell
+	./build/test-diag
 	./build/test-http
 	./build/test-phase
 	./build/test-auth-profile
 	./build/test-policy
 	./build/test-proxy
 	./build/test-config
+	./build/test-tls-pem
 ifeq ($(HTTP3),off)
 	@if ./build/magnus --quic-port 9093 >build/quic-cli.log 2>&1; then exit 1; fi
 	grep -F -- '--quic-port unsupported in this build (HTTP3=off)' build/quic-cli.log
@@ -761,6 +1010,13 @@ endif
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
 	./tests/test-workers-lifecycle.sh
+# cycle0631 RT-121: inherited descriptors. Standalone magnus and the whole
+# supervised tree (supervisor included) must drop every fd they were
+# handed by accident, keep the three the CLI defines as deliberate
+# (--gate-fd, --ready-fd, a cell's heartbeat fd), and release the
+# starting shell's flock the moment that shell exits -- the round-49
+# incident, reproduced end to end.
+	./tests/test-fd-inherit.sh
 # cycle1631: SIGINT/SIGTERM delivered *during* magnusd startup -- before,
 # between and after the cell forks, and during the startup health wait --
 # must leave no orphaned cell, magnus child or worker tree behind. The
@@ -768,16 +1024,25 @@ endif
 # script sweeps the whole startup window 60 times and asserts 0 orphans.
 	./tests/test-shutdown-race.sh
 
-build/test-epoll build/test-dispatch: build/test-%: tests/test-%.c src/magnus_epoll.c src/magnus_epoll.h
+build/test-epoll build/test-dispatch: build/test-%: tests/test-%.c src/magnus_epoll.c src/magnus_epoll.h \
+		src/magnus_diag.c src/magnus_diag.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DMAGNUS_EP_TEST -Isrc $< src/magnus_epoll.c $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DMAGNUS_EP_TEST -Isrc $< src/magnus_epoll.c \
+		src/magnus_diag.c $(LDFLAGS) -o $@
+
+build/test-diag: tests/test-diag.c src/magnus_diag.c src/magnus_diag.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-diag.c src/magnus_diag.c \
+		$(LDFLAGS) -lutil -o $@
 
 build/test-cell: tests/test-cell.c src/magnus_cell.c src/magnus_cell_proto.c \
-		src/magnus_epoll.c src/magnus_cell.h src/magnus_cell_proto.h \
+		src/magnus_epoll.c src/magnus_diag.c src/magnus_diag.h \
+		src/magnus_cell.h src/magnus_cell_proto.h \
 		src/magnus_epoll.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-cell.c src/magnus_cell.c \
-		src/magnus_cell_proto.c src/magnus_epoll.c $(LDFLAGS) -o $@
+		src/magnus_cell_proto.c src/magnus_epoll.c src/magnus_diag.c \
+		$(LDFLAGS) -o $@
 
 build/fuzz-cell-proto: tests/fuzz-cell-proto.c src/magnus_cell_proto.c \
 		src/magnus_cell_proto.h
@@ -822,6 +1087,20 @@ build/test-config: tests/test-config.c src/magnus_config.c src/magnus_config.h \
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-config.c src/magnus_config.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
+
+# cycle2231 RT-117: the memory-BIO replacements for OpenSSL's *_file()
+# loaders. Links src/magnus_config.c for the one finite reader they all
+# sit on (and magnus_route.c/magnus_http.c, which magnus_config.c itself
+# needs), and -lssl -lcrypto because this is the one test that compares
+# the replacements against the OpenSSL loaders they stand in for -- the
+# `test` target's RT-117 grep forbids those loaders under src/ only.
+build/test-tls-pem: tests/test-tls-pem.c src/magnus_tls_pem.c \
+		src/magnus_tls_pem.h src/magnus_config.c src/magnus_config.h \
+		src/magnus_route.c src/magnus_http.c
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-tls-pem.c \
+		src/magnus_tls_pem.c src/magnus_config.c src/magnus_route.c \
+		src/magnus_http.c -lssl -lcrypto $(LDFLAGS) -o $@
 
 build/test-route: tests/test-route.c src/magnus_route.c src/magnus_route.h \
 		src/magnus_http.c src/magnus_http.h src/magnus_ipaddr.h

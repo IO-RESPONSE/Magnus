@@ -2,6 +2,7 @@
  * importantly, what it deliberately does not. */
 #include "magnus_epoll.h"
 #include "magnus_cell.h"
+#include "magnus_diag.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -172,8 +173,18 @@ bool
 magnus_cell_client_send(magnus_cell_client_t *client,
                         const void *packet, size_t length)
 {
+    /* MSG_DONTWAIT alongside the socket's own O_NONBLOCK (cycle1831
+     * RT-113): this is the worker's write to a cell, and the log cell's
+     * peer end is read by a process that can be parked on a stalled
+     * sink for as long as that sink takes. Making the never-wait
+     * property per-call rather than per-description means it cannot be
+     * lost by a future caller that hands in a socket of its own -- the
+     * same reason src/magnus_diag.h writes a socket stderr with
+     * MSG_DONTWAIT instead of setting a flag on it. A refused send is
+     * already a counted failure and each cell's own drop/freeze policy
+     * runs on it. */
     if (client->fd < 0
-        || send(client->fd, packet, length, MSG_NOSIGNAL)
+        || send(client->fd, packet, length, MSG_DONTWAIT | MSG_NOSIGNAL)
                != (ssize_t) length) {
         client->failures++;
         return false;
@@ -353,12 +364,11 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
     if (pending_rejected > 0 || pending_full > 0) {
         int64_t now = magnus_cell_now_ms();
         if (magnus_cell_steady_elapsed(now, last_report_ms, 1000)) {
-            fprintf(stderr,
-                    "magnus: %s accept: turned away %llu peer(s) on bad "
-                    "credentials and %llu with the client table full "
-                    "(cumulative %llu / %llu); %d placed this round\n",
-                    cell_name, pending_rejected, pending_full,
-                    rejected_total, full_total, placed);
+            magnus_diag("magnus: %s accept: turned away %llu peer(s) on bad "
+                        "credentials and %llu with the client table full "
+                        "(cumulative %llu / %llu); %d placed this round\n",
+                        cell_name, pending_rejected, pending_full,
+                        rejected_total, full_total, placed);
             pending_rejected = 0;
             pending_full = 0;
             last_report_ms = now;

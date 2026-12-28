@@ -1,4 +1,5 @@
 #include "magnus_epoll.h"
+#include "magnus_diag.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -38,7 +39,7 @@ int magnus_ep_ctl(int ep, int op, int fd, const struct epoll_event *ev)
     if (op == EPOLL_CTL_ADD) {
         if (g == GEN_MAX) {
             if (!exhausted)
-                fprintf(stderr, "magnus: epoll generation exhausted on fd %d, replacing worker\n", fd);
+                magnus_diag("magnus: epoll generation exhausted on fd %d, replacing worker\n", fd);
             exhausted = true;
             errno = EOVERFLOW;
             return -1;

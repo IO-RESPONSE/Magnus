@@ -145,7 +145,7 @@ void magnus_turn_compress_charge(size_t bytes);
  * shared string constant and this was the simplest way to give magnus.c
  * and magnus_quic.c one shared definition instead of two that could
  * drift. */
-#define MAGNUS_VERSION "2.56.0"
+#define MAGNUS_VERSION "2.66.0"
 
 /* Whether this build links the real QUIC/HTTP3 transport
  * (src/magnus_quic.c) or the fail-closed stub (src/magnus_quic_stub.c,
