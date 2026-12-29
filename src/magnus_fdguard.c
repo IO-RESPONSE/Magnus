@@ -26,6 +26,7 @@
 static bool
 magnus_fdguard_kept(const int *kept, size_t count, int fd)
 {
+    if (kept == NULL) return false;
     for (size_t index = 0; index < count; index++)
         if (kept[index] == fd) return true;
     return false;
@@ -57,18 +58,18 @@ magnus_fdguard_close_range(unsigned low, unsigned high)
 static bool
 magnus_fdguard_close_via_proc(const int *kept, size_t count)
 {
-    int batch[256];
+    int batch[256] = {0};
     DIR *dir = opendir("/proc/self/fd");
-    int dir_fd;
+    int dir_fd = -1;
     if (dir == NULL) return false;
     dir_fd = dirfd(dir);
     for (int pass = 0; pass < MAGNUS_FDGUARD_MAX_PASSES; pass++) {
-        struct dirent *entry;
+        struct dirent *entry = NULL;
         size_t found = 0;
         rewinddir(dir);
         while (found < 256
                && (entry = readdir(dir)) != NULL) {
-            char *end;
+            char *end = NULL;
             long fd = strtol(entry->d_name, &end, 10);
             if (entry->d_name[0] == '\0' || *end != '\0') continue;
             if (fd <= STDERR_FILENO || fd > INT_MAX) continue;
@@ -90,7 +91,7 @@ magnus_fdguard_close_via_proc(const int *kept, size_t count)
 static void
 magnus_fdguard_close_by_limit(const int *kept, size_t count)
 {
-    struct rlimit limit;
+    struct rlimit limit = {0};
     long ceiling = MAGNUS_FDGUARD_BRUTE_MAX;
     /* The HARD limit, not the soft one (cycle1231 RT-122). setrlimit(2)
      * closes nothing: a parent that opened fd 5000 and then lowered its
@@ -109,7 +110,8 @@ magnus_fdguard_close_by_limit(const int *kept, size_t count)
         && limit.rlim_max != RLIM_INFINITY) {
         rlim_t highest = limit.rlim_max > limit.rlim_cur ? limit.rlim_max
                                                          : limit.rlim_cur;
-        if ((unsigned long long) highest < (unsigned long long) ceiling)
+        if (highest <= (rlim_t) LONG_MAX
+            && (unsigned long long) highest < (unsigned long long) ceiling)
             ceiling = (long) highest;
     }
     for (long fd = STDERR_FILENO + 1; fd < ceiling; fd++) {
@@ -121,9 +123,9 @@ magnus_fdguard_close_by_limit(const int *kept, size_t count)
 void
 magnus_fdguard_close_inherited(const int *keep, size_t keep_count)
 {
-    int kept[MAGNUS_FDGUARD_MAX_KEEP];
+    int kept[MAGNUS_FDGUARD_MAX_KEEP] = {0};
     size_t count = 0;
-    unsigned low;
+    unsigned low = 0;
     bool swept = true;
     int saved_errno = errno;
 
@@ -144,7 +146,7 @@ magnus_fdguard_close_inherited(const int *keep, size_t keep_count)
     if (keep == NULL) keep_count = 0;
     for (size_t index = keep_count; index-- > 0;) {
         int fd = keep[index];
-        size_t slot;
+        size_t slot = 0;
         if (fd <= STDERR_FILENO) continue;
         if (magnus_fdguard_kept(kept, count, fd)) continue;
         if (count == MAGNUS_FDGUARD_MAX_KEEP) continue;
@@ -161,6 +163,7 @@ magnus_fdguard_close_inherited(const int *keep, size_t keep_count)
     for (size_t index = 0; index < count && swept; index++) {
         unsigned fd = (unsigned) kept[index];
         if (fd > low) swept = magnus_fdguard_close_range(low, fd - 1u);
+        if (fd == UINT_MAX) { low = UINT_MAX; break; }
         low = fd + 1u;
     }
     if (swept) swept = magnus_fdguard_close_range(low, UINT_MAX);

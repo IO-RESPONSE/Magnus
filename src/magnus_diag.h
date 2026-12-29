@@ -118,6 +118,26 @@ void magnus_diag_v(const char *format, va_list args);
 /* perror() replacement: "<context>: <strerror(errno)>\n", errno intact. */
 void magnus_diag_errno(const char *context);
 
+/* Log-injection sanitizer for one externally influenced field (a path,
+ * hostname, header value, config token, error string, ...). Copies
+ * `src` into `dst` (capacity includes the NUL), replacing every byte
+ * that could forge or splice a log record -- C0 controls including
+ * CR, LF and TAB, DEL, the UTF-8 encoding of a C1 control, and
+ * U+2028/U+2029 -- with '?'. Printable and multibyte text (Hangul
+ * included) is copied byte for byte. A NULL `src` becomes "(null)".
+ * Returns the length written, excluding the NUL; 0 when `dst` is NULL
+ * or `dst_capacity` is 0. Truncation never splits the result into a
+ * second record: the copy is one bounded, control-free field.
+ *
+ * magnus_diag() additionally applies the same replacement to the
+ * whole formatted message at the sink (preserving its single
+ * trailing LF), so a caller that interpolates an external string
+ * with %s cannot forge a record even if it forgets this helper.
+ * Callers building a log record outside magnus_diag() (access log,
+ * audit log) sanitize each external field with this helper. */
+size_t magnus_diag_sanitize_log(char *dst, size_t dst_capacity,
+                                const char *src);
+
 /* Switch from "block until delivered" to the no-stall contract. Called
  * once per process, as it enters the loop that owes the outside world
  * progress. Never switched back: a shutdown diagnostic is exactly the

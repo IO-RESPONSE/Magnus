@@ -134,6 +134,21 @@ const char *magnus_fastcgi_find_body(const char *data, size_t length,
  * own access-log line needs the real code, not just the bytes written,
  * and re-deriving it a second time from `out` would mean re-parsing
  * what this function already parsed once. */
+/* Same as magnus_fastcgi_translate_headers(), plus
+ * `affinity_cookie_secure`: when true the affinity Set-Cookie carries
+ * Secure. Callers whose client-facing transport is TLS must pass
+ * true (magnus.c judges by `connection->tls != NULL`); the plain form
+ * below is the explicit plaintext form and passes false. */
+int magnus_fastcgi_translate_headers_ex(const char *header_text,
+                                     size_t header_text_length,
+                                     size_t body_length,
+                                     bool close_connection,
+                                     const char *affinity_cookie_value,
+                                     bool affinity_cookie_secure,
+                                     const char *via,
+                                     char *out, size_t out_capacity,
+                                     unsigned *out_status);
+
 int magnus_fastcgi_translate_headers(const char *header_text,
                                      size_t header_text_length,
                                      size_t body_length, bool close_connection,

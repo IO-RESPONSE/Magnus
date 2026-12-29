@@ -165,10 +165,11 @@ magnus_fastcgi_is_hop_by_hop(const char *name)
 }
 
 int
-magnus_fastcgi_translate_headers(const char *header_text,
+magnus_fastcgi_translate_headers_ex(const char *header_text,
                                  size_t header_text_length,
                                  size_t body_length, bool close_connection,
                                  const char *affinity_cookie_value,
+                                 bool affinity_cookie_secure,
                                  const char *via,
                                  char *out, size_t out_capacity,
                                  unsigned *out_status)
@@ -302,8 +303,9 @@ magnus_fastcgi_translate_headers(const char *header_text,
     if (affinity_cookie_value != NULL) {
         written = snprintf(out + total, out_capacity - total,
                            "Set-Cookie: " MAGNUS_AFFINITY_COOKIE_NAME
-                           "=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
-                           affinity_cookie_value);
+                           "=%s; Path=/; HttpOnly; SameSite=Lax%s\r\n",
+                           affinity_cookie_value,
+                           affinity_cookie_secure ? "; Secure" : "");
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
@@ -314,4 +316,23 @@ magnus_fastcgi_translate_headers(const char *header_text,
 
     if (out_status != NULL) *out_status = status;
     return (int) total;
+}
+
+/* Plaintext-transport form: no Secure attribute (a Secure cookie set
+ * over plain HTTP is dropped by browsers). TLS callers must use the
+ * _ex form with affinity_cookie_secure=true -- in magnus.c the
+ * judgment is `connection->tls != NULL`, the same client-facing TLS
+ * leg test that sets the HTTPS CGI variable. */
+int
+magnus_fastcgi_translate_headers(const char *header_text,
+                                 size_t header_text_length,
+                                 size_t body_length, bool close_connection,
+                                 const char *affinity_cookie_value,
+                                 const char *via,
+                                 char *out, size_t out_capacity,
+                                 unsigned *out_status)
+{
+    return magnus_fastcgi_translate_headers_ex(
+        header_text, header_text_length, body_length, close_connection,
+        affinity_cookie_value, false, via, out, out_capacity, out_status);
 }
