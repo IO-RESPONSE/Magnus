@@ -92,10 +92,26 @@ magnus_fdguard_close_by_limit(const int *kept, size_t count)
 {
     struct rlimit limit;
     long ceiling = MAGNUS_FDGUARD_BRUTE_MAX;
+    /* The HARD limit, not the soft one (cycle1231 RT-122). setrlimit(2)
+     * closes nothing: a parent that opened fd 5000 and then lowered its
+     * own RLIMIT_NOFILE soft limit to 1024 before exec() hands that
+     * descriptor down still open and still numbered 5000, and a ceiling
+     * taken from rlim_cur would walk 3..1023 and leave it held for the
+     * whole life of the gateway -- the very outcome this module exists
+     * to prevent, on the one path where nothing else can see the fd
+     * (no close_range(2), no /proc). rlim_max bounds what any
+     * descriptor THIS process could allocate and is what a sane parent's
+     * own fds were allocated under; MAGNUS_FDGUARD_BRUTE_MAX still caps
+     * it, so the worst case is unchanged from a host whose soft limit is
+     * already at or above that cap. */
     if (getrlimit(RLIMIT_NOFILE, &limit) == 0
         && limit.rlim_cur != RLIM_INFINITY
-        && (long long) limit.rlim_cur < (long long) ceiling)
-        ceiling = (long) limit.rlim_cur;
+        && limit.rlim_max != RLIM_INFINITY) {
+        rlim_t highest = limit.rlim_max > limit.rlim_cur ? limit.rlim_max
+                                                         : limit.rlim_cur;
+        if ((unsigned long long) highest < (unsigned long long) ceiling)
+            ceiling = (long) highest;
+    }
     for (long fd = STDERR_FILENO + 1; fd < ceiling; fd++) {
         if (magnus_fdguard_kept(kept, count, (int) fd)) continue;
         (void) close((int) fd);
@@ -115,8 +131,18 @@ magnus_fdguard_close_inherited(const int *keep, size_t keep_count)
      * below fd 2 is ever swept, and -1 is this codebase's "flag not
      * given" sentinel for every one of these), drop duplicates, and
      * insert in ascending order so the range walk below is a single
-     * pass. */
-    for (size_t index = 0; index < keep_count && keep != NULL; index++) {
+     * pass.
+     *
+     * Walked from the END of `keep` backwards (cycle1231 RT-122) so that
+     * a caller supplying more than MAGNUS_FDGUARD_MAX_KEEP entries keeps
+     * its LAST ones rather than its first. Every option parser in this
+     * tree resolves a repeated flag to its last occurrence, so the last
+     * entry an argv pre-scan appended is the descriptor the parse will
+     * actually go on to use -- clamping from the front closed exactly
+     * that one. Order is irrelevant to everything below this loop (it
+     * sorts), so this costs nothing. */
+    if (keep == NULL) keep_count = 0;
+    for (size_t index = keep_count; index-- > 0;) {
         int fd = keep[index];
         size_t slot;
         if (fd <= STDERR_FILENO) continue;

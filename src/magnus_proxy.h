@@ -27,19 +27,16 @@ typedef struct {
      * own separate merits. */
     bool upstream_poolable;
     /* True if exactly one well-formed Content-Length was present and no
-     * Transfer-Encoding was (chunked upstream responses are not decoded
-     * yet, so they are always treated as length-unknown, same as no
-     * Content-Length at all). content_length is only meaningful when
-     * this is true; magnus.c uses it to know exactly how many body bytes
+     * Transfer-Encoding was (chunked is length-unknown).
+     * content_length is only meaningful when this is true;
+     * magnus.c uses it to know exactly how many body bytes
      * to relay before the response is complete, independent of whether
      * the upstream ever closes its end. */
     bool has_content_length;
     unsigned long content_length;
-    /* True if any Transfer-Encoding header appeared in the upstream
-     * response block (cycle1031 M-1: lets protocol layers that cannot
-     * decode chunked framing -- HTTP/3 in particular -- fail closed
-     * with 502 if a non-compliant upstream sends Transfer-Encoding
-     * despite an HTTP/1.0 outbound request). */
+    /* Only a single HTTP/1.1 chunked coding without CL is decodable. */
+    bool chunked;
+    bool drop_grpc_status;
     bool has_transfer_encoding;
     /* True if one or more Cache-Control or Vary headers exceeded the
      * fixed capture buffers below (cycle1031 M-4): callers must treat
@@ -164,5 +161,22 @@ int magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
                                            const char *compressed_content_encoding,
                                            magnus_proxy_response_info_t *info,
                                            size_t *out_cacheable_prefix_length);
+
+/* RT-131. Per response, bounded independently of total payload size.
+ * Decode in place before any body reaches a protocol writer. Only the
+ * final empty trailer line completes a chunked response, never socket EOF. */
+typedef struct {
+    enum { CH_SIZE, CH_DATA, CH_CR, CH_LF, CH_TRAILER, CH_DONE } phase;
+    bool active, cr, drop_grpc_status;
+    size_t remaining, used, trailer_bytes;
+    char line[1024];
+    char grpc_status[11];
+} magnus_chunks_t;
+
+bool magnus_chunks_start(magnus_chunks_t *chunks,
+                         magnus_proxy_response_info_t *info, bool head,
+                         char *data, size_t *length, bool *eof);
+bool magnus_chunks_read(magnus_chunks_t *chunks, char *data, size_t *length,
+                        bool *eof);
 
 #endif

@@ -25,11 +25,16 @@
  * `Expires` for this shared cache per RFC 9111 5.2.2.10, `max-age`, or
  * `Expires`), `no-store`/`private`/a
  * response carrying `Set-Cookie` excluded outright (a shared cache must
- * never serve one client's own session state to another), a `Vary` other
- * than (absent or) `Accept-Encoding` excluded (supporting arbitrary Vary
- * dimensions is real complexity, deferred), and conditional-GET
- * revalidation (`If-None-Match`/`If-Modified-Since`) once a stored entry
- * expires but still carries an `ETag`/`Last-Modified` validator. */
+ * never serve one client's own session state to another), ANY non-empty
+ * `Vary` excluded (cycle1831 RT-125 F4: this cache's key is the primary
+ * key alone -- see magnus_cache_normalize_key() -- so it has no secondary
+ * key to match a variation axis against, and RFC 9111 4.1 permits reuse
+ * only for a request whose listed fields match; `Accept-Encoding` used to
+ * be admitted as a degenerate axis and no longer is, which only ever
+ * *removes* entries -- `Vary: *` and `Vary: Authorization`/`Cookie` were
+ * refused before and still are), and conditional-GET revalidation
+ * (`If-None-Match`/`If-Modified-Since`) once a stored entry expires but
+ * still carries an `ETag`/`Last-Modified` validator. */
 
 /* Operator-configurable budget (roadmap 2.1.0), the same role nginx's own
  * `proxy_cache_path ... keys_zone=name:size max_size=size` plays: a real
@@ -142,11 +147,34 @@ uint64_t magnus_cache_now_ms(void);
  *
  * Returns false (writing nothing callers should rely on) if either input
  * is NULL, `target` is un-normalizable (malformed/truncated percent-
- * escape, control byte or DEL in path or query, ".." climbing above the
+ * escape, control byte or DEL in path or query, a raw '#' in path or
+ * query -- cycle1831 RT-125 F3, so a fragment can never split one
+ * resource across cache slots -- ".." climbing above the
  * root, or not starting with '/'), `host` contains a control byte or DEL,
  * or either normalized output would not fit in its destination buffer
  * (never silently truncates). Callers treat false as a cache bypass
- * without interfering with the dispatch admission gate's 400 policy. */
+ * without interfering with the dispatch admission gate's 400 policy.
+ *
+ * KEY vs. FETCHED URI (cycle0431 RT-134). The normalized key this function
+ * builds is only the same resource the gateway actually fetched when the
+ * raw forward target was already canonical -- the gateway forwards the RAW
+ * request-target upstream, so for `/evil/../x` this function returns the
+ * key for `/x` while the origin is asked for `/evil/../x`. Every caller
+ * therefore gates on magnus_http_target_is_canonical(forward_path) FIRST
+ * (src/magnus_http.h carries the measured defect and the rejected
+ * alternatives), which makes the gated invariant exact: out_target is
+ * byte-identical to the forwarded request-target, and out_host differs
+ * from the forwarded Host only in ASCII case, which RFC 9110 4.2.3 makes
+ * insensitive. The normalization rules above -- single-pass decode, the
+ * 0x1F separator, the query riding through verbatim -- are unchanged by
+ * that gate; it narrows which requests reach this function, not what it
+ * computes. The verbatim query is in fact what the invariant needs: the
+ * query is relayed upstream byte for byte, so keying it byte for byte is
+ * what keeps key and URI equal. Normalizing it (sorting parameters,
+ * decoding, dropping empties) would reintroduce exactly RT-134 in the
+ * query dimension, and the price -- `?a=1&b=2` and `?b=2&a=1` taking two
+ * slots -- is hit rate, not correctness (RFC 9111 4.1 keys on the target
+ * URI as presented). */
 bool magnus_cache_normalize_key(const char *host, const char *target,
                                 char *out_host, size_t out_host_capacity,
                                 char *out_target, size_t out_target_capacity);

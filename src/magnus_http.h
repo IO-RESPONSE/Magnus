@@ -76,12 +76,31 @@ typedef struct {
     bool close_connection;
     bool head_only;
     char affinity_key[64];
-    /* Content-Length, if the request carried exactly one well-formed one.
-     * Transfer-Encoding is rejected outright (MAGNUS_HTTP_BAD_REQUEST) --
-     * chunked request bodies are not yet supported, and accepting the
-     * header without honoring it would be a framing hazard. */
+    /* Content-Length, if the request carried exactly one well-formed one. */
     bool has_content_length;
     unsigned long content_length;
+    /* cycle2231 RT-132: the request's content is framed by HTTP/1.1
+     * chunked transfer coding (RFC 9112 7.1) rather than by
+     * Content-Length -- i.e. it carried exactly one `Transfer-Encoding`
+     * field whose entire value is the single token `chunked`, on an
+     * HTTP/1.1 request line, with no Content-Length beside it and on a
+     * method for which content has defined semantics.
+     *
+     * EVERY other Transfer-Encoding spelling is still MAGNUS_HTTP_BAD_
+     * REQUEST, exactly as every one of them was before this field
+     * existed -- see magnus_http_parse()'s own `transfer-encoding`
+     * branch and the post-loop framing decision for the complete list
+     * and the smuggling reasoning behind each. Only HTTP/1.1 sets this;
+     * HTTP/2 and HTTP/3 frame content with DATA frames and have no
+     * transfer coding at all (RFC 9113 8.2.2 / RFC 9114 4.2 make
+     * `transfer-encoding` a malformed field on both), so their parsers
+     * never touch it.
+     *
+     * The de-framer itself is magnus_chunked_decode() in src/magnus.c;
+     * what reaches an upstream is always re-framed with a
+     * Content-Length recomputed from the decoded body
+     * (magnus_proxy_build_request()), never relayed as chunked. */
+    bool has_chunked_body;
     /* The request's effective authority: HTTP/1.1's `Host`, or h2/h3's
      * `:authority` with their regular `host` field as the fallback. Only
      * ever written through magnus_http_set_authority(), which is the one
@@ -138,10 +157,91 @@ typedef struct {
      * non-OWS-only, control-byte-free Authorization header regardless of
      * whether an earlier unrelated header already latched proxy_invalid. */
     bool auth_nonempty, auth_invalid;
+    /* RT-128 (cycle2031): the request carried a `Range`, respectively any
+     * of the five RFC 9110 13.1 conditional fields. Both are forwarded
+     * upstream now, and both make the request ineligible for the
+     * reverse-proxy cache -- see magnus_http_proxy_cache_bypass(). */
+    bool has_range, has_conditional;
 } magnus_http_request_t;
 
 void magnus_proxy_field(magnus_http_request_t *, const char *, size_t,
                         const char *, size_t);
+
+/* Completes the upstream-bound header block `magnus_proxy_field()` built
+ * one field at a time, and must be called exactly once per request after
+ * its field section has ended and before anything reads `proxy_fields`
+ * or `proxy_invalid`: HTTP/1.1 from magnus_http_parse() itself, HTTP/2
+ * from magnus_h2_dispatch(), HTTP/3 from magnus_quic_http_dispatch().
+ *
+ * What it does is RFC 9110 7.6.1's other half: besides the hop-by-hop
+ * fields magnus_proxy_field() refuses by name, every field name *listed
+ * in* a request's own `Connection` header is connection-specific and may
+ * not be relayed. That cannot be decided field by field -- `Connection:
+ * x-thing` may arrive after `X-Thing: 1` -- so the named lines are
+ * removed from the assembled block here instead. A `Connection` value
+ * too long to have been retained whole fails the request closed
+ * (proxy_invalid, i.e. 400 on every protocol) rather than leaving
+ * unstrippable fields in the block. Idempotent and safe on a request
+ * that was never destined for an upstream. */
+void magnus_http_proxy_finalize(magnus_http_request_t *request);
+
+/* True when `request` must neither be answered from nor stored into the
+ * reverse-proxy cache. The single definition of that gate, shared by
+ * HTTP/1.1 (magnus_proxy_pick_and_start()), HTTP/2
+ * (magnus_h2_proxy_start()) and HTTP/3 (magnus_quic_proxy_start()),
+ * which each spelled it out separately before RT-128.
+ *
+ * `Authorization`/`Cookie`/`Content-Type`/`proxy_invalid` are the
+ * pre-existing members (a shared cache must never serve one client's
+ * credentialed or session-scoped response to another; see
+ * tests/test-pentest.sh's cache-poisoning group). RT-128 adds `Range`
+ * and the conditional fields, which only became reachable once they are
+ * forwarded at all: this cache's key is the (host, target) primary key
+ * alone -- magnus_cache_normalize_key(), no secondary key, see
+ * magnus_cache.h -- so a 206 or a 304 has no slot of its own, and a
+ * client's own `If-None-Match` would otherwise be indistinguishable on
+ * the wire from the one magnus_proxy_pick_and_start() injects itself to
+ * revalidate a stale entry, whose 304 it then credits to that entry. */
+bool magnus_http_proxy_cache_bypass(const magnus_http_request_t *request);
+void magnus_http_proxy_drop_client_conditional(magnus_http_request_t *request);
+
+/* RT-135 (cycle0431): removes `Sec-WebSocket-Key`/`Sec-WebSocket-Version`
+ * from the relayed block, for the one path that re-emits both itself from
+ * its own validated copies -- the WebSocket upgrade builder in
+ * magnus_proxy_pick_and_start(). See the function's own comment for why
+ * these two are not in magnus_proxy_field_blocked()'s gateway-owned
+ * class instead. */
+void magnus_http_proxy_drop_upgrade_fields(magnus_http_request_t *request);
+
+/* RT-135 (cycle0431): the RFC 3875 HTTP_* request-metavariable
+ * translation the FastCGI/SCGI/uwsgi dispatch paths share. The full
+ * policy -- which fields are translated, why `Authorization` is among
+ * them, how duplicates are combined, and why a field name carrying `_`
+ * or any other non-[A-Za-z0-9-] tchar is dropped from this set -- is in
+ * src/magnus_http.c, above magnus_http_cgi_meta_name().
+ *
+ * magnus_http_cgi_meta_name() writes `HTTP_` + `field_name` upper-cased
+ * with `-` mapped to `_` into `out` and returns its length, or 0 when the
+ * name does not fit, is empty, carries a character this mapping refuses,
+ * or is one of CONTENT_TYPE/CONTENT_LENGTH (RFC 3875 4.1.2/4.1.3's two
+ * prefix-free names, which each caller emits itself).
+ *
+ * magnus_http_cgi_http_meta() calls `emit` once per distinct forwarded
+ * field name, with the already-combined value, plus once for
+ * HTTP_COOKIE. It returns false -- and stops -- as soon as `emit`
+ * returns false, on a combined value that does not fit, or on a request
+ * whose `proxy_invalid` is latched; the caller must then fail the
+ * request closed rather than send a partial metavariable block. */
+size_t magnus_http_cgi_meta_name(const char *field_name,
+                                 size_t field_name_length,
+                                 char *out, size_t out_capacity);
+
+typedef bool (*magnus_http_cgi_meta_emit_fn)(void *context, const char *name,
+                                             const char *value);
+
+bool magnus_http_cgi_http_meta(const magnus_http_request_t *request,
+                               magnus_http_cgi_meta_emit_fn emit,
+                               void *context);
 
 /* True iff `request` carried exactly one syntactically valid Authorization
  * header containing at least one non-OWS character. Empty/OWS-only values,
@@ -170,6 +270,8 @@ bool magnus_http_has_credential(const magnus_http_request_t *request);
  * widening those to every route kind is a different decision from this
  * one. See docs/auth-phase.md section 6. */
 bool magnus_http_auth_malformed(const magnus_http_request_t *request);
+
+bool magnus_http_expect_continue(const magnus_http_request_t *request);
 
 /* Case-insensitive lookup of the *first* occurrence of a header field's
  * value. Appropriate only where a repeated field is either impossible or
@@ -266,8 +368,12 @@ bool magnus_http_extract_cookie(const char *value, size_t value_length,
  * is free of every construct this codebase treats as a path-traversal
  * hazard when a request path is turned into a filesystem path or handed
  * to an upstream that will itself resolve it against a document root:
- * a percent-escape of any kind (`%`), an empty segment (`//`), and a
- * "." or ".." segment anywhere, including a trailing "/." or "/..".
+ * a percent-escape of any kind (`%`), a backslash (`\\`, cycle1831
+ * RT-124 -- a segment separator to magnus_http_normalize_target() but
+ * not to the '/'-splitting this function's callers do, so a path
+ * carrying one would mean two different things to the matcher and to
+ * the file opener), an empty segment (`//`), and a "." or ".." segment
+ * anywhere, including a trailing "/." or "/..".
  * The query string is deliberately exempt -- it never becomes part of
  * a filesystem path, and `//` inside a query value (`?next=http://x`)
  * is ordinary, legitimate traffic.
@@ -289,15 +395,28 @@ bool magnus_http_extract_cookie(const char *value, size_t value_length,
 bool magnus_http_path_traversal_safe(const char *target);
 
 /* Writes `target`'s canonical form into `out`: the path portion
- * percent-decoded, duplicate '/' separators merged, "." segments
- * dropped and ".." segments resolved, followed by the query string (if
- * any) copied through verbatim and undecoded. A trailing '/' on the
- * path is preserved (it is meaningful to upstreams). Returns false --
+ * percent-decoded, every backslash folded to '/', duplicate '/'
+ * separators merged, "." segments dropped and ".." segments resolved,
+ * followed by the query string (if any) copied through verbatim and
+ * undecoded. A trailing '/' on the path is preserved (it is meaningful
+ * to upstreams). Returns false --
  * writing nothing useful into `out` -- when `target` has no single
  * canonical meaning at all: it does not start with '/', it carries a
- * malformed percent-escape ("%zz", or a truncated one at the end), an
- * escape decodes to NUL/a control character/DEL, a ".." segment would
- * escape above the root, or the result does not fit in `out_capacity`.
+ * raw '#' anywhere (see below), it carries a malformed percent-escape
+ * ("%zz", or a truncated one at the end), an escape decodes to NUL/a
+ * control character/DEL, a ".." segment would escape above the root, or
+ * the result does not fit in `out_capacity`.
+ *
+ * Fragments (cycle1831 RT-125, F3): a request target carrying a raw '#'
+ * is REFUSED, not stripped. RFC 9112 3.2's origin-form is
+ * `absolute-path [ "?" query ]` and RFC 3986 3.5 separates the fragment
+ * off before any dereference, so '#' on the wire is malformed input;
+ * stripping it would make the gateway answer for a target the client
+ * never sent and would have to be repeated identically in the cache key,
+ * the upstream request line and the access log. A percent-encoded `%23`
+ * is untouched -- it is ordinary path data and still decodes to '#'.
+ * The full rationale, with the measured 2.68.0 behaviour it replaces, is
+ * on the function's own body in src/magnus_http.c.
  *
  * Every protocol's dispatch (HTTP/1.1, HTTP/2, HTTP/3) calls this once
  * per request purely as an *admission* check and answers 400 when it
@@ -308,9 +427,106 @@ bool magnus_http_path_traversal_safe(const char *target);
  * be slipped past with `/%61dmin`, `/./admin`, `//admin`,
  * `/x/../admin`, or `/admin%2fusers` -- all of which an upstream or
  * application framework would resolve to the protected path while a
- * raw byte-prefix comparison would not. */
+ * raw byte-prefix comparison would not.
+ *
+ * The backslash fold is cycle1831 RT-124 (defect F2) and covers both
+ * spellings -- a raw '\\' byte and a %5C escape -- in the path only,
+ * never in the query string (a backslash in a query value is
+ * application data, not syntax). It is the same judgement %2F already
+ * carries here: '\\' is not a pchar in RFC 3986's path grammar at all,
+ * the WHATWG URL standard folds it for every special scheme (so
+ * browsers never send it unfolded), and Windows/IIS origins and Java
+ * servlet containers read it as the native separator -- so a policy
+ * that guards a path has to read it that way too. On the 2.68.0
+ * baseline `/\\admin`, `/%5cadmin` and `/x/..\\admin` each missed
+ * `path_prefix=/admin; action=deny` outright and were relayed to the
+ * upstream, which resolved all three back to /admin. Note the
+ * consequence for anything keyed on this function (route matching, the
+ * HTTP/1.1+h2+h3 admission gate, and magnus_cache_normalize_key()): the
+ * backslash and slash spellings of a path now share ONE canonical form,
+ * exactly as `/a%2fb` and `/a/b` already did. */
 bool magnus_http_normalize_target(const char *target, char *out,
                                   size_t out_capacity);
+
+/* True when `target` is ALREADY in the canonical form
+ * magnus_http_normalize_target() produces -- i.e. normalizing it is a
+ * no-op, byte for byte. False both for a target that normalization would
+ * change (a percent-escape of any kind, a backslash, a duplicate '/', a
+ * "." or ".." segment) and for one it refuses outright (malformed escape,
+ * control byte, raw '#', a ".." above the root, over-long result).
+ *
+ * This is cycle0431 RT-134's gate on the reverse-proxy response cache,
+ * and the property it exists to protect is a single sentence: the cache
+ * key must name the SAME resource the gateway actually fetched from the
+ * origin. magnus_cache_normalize_key() keys on the NORMALIZED path while
+ * magnus_proxy_build_request() (and its h2/h3 twins) put the RAW
+ * request-target on the upstream request line, so for any target where
+ * the two spellings differ the gateway stores an origin response for
+ * `/evil/../x` under the key for `/x` -- and hands it to the next client
+ * who asks for `/x` as an `X-Cache: HIT`. Measured on the 2.72.0 baseline
+ * against an origin that echoes its own request-line target: twelve of
+ * twelve probes poisoned (HTTP/1.1, cleartext h2, TLS h2 and HTTP/3, each
+ * x dot-segment `/evil/../r`, duplicate slash `//r` and percent-encoding
+ * `/%72`), with the origin fetched exactly once -- for the attacker's
+ * spelling -- and the victim's canonical request answered from it.
+ *
+ * Gating the cache on this predicate makes "key == fetched URI" true by
+ * construction rather than by argument: when it holds, the normalized key
+ * target is byte-identical to the forwarded request-target, and the only
+ * remaining difference between key and effective URI is the host's ASCII
+ * case, which RFC 9110 4.2.3 makes insensitive anyway (and which route
+ * matching already folds -- MAGNUS_ROUTE_MATCH_HOST). The two alternatives
+ * were weighed and rejected:
+ *
+ *   - Key on the RAW target instead. That equalizes key and URI too, but
+ *     by giving up the canonical key entirely: `/a`, `//a`, `/a/.`,
+ *     `/%61` and `/a%2fb` would each take their own slot for one origin
+ *     resource, which is unbounded cache-busting from a byte the resource
+ *     identity does not contain -- precisely the half of cycle1831 RT-125
+ *     (F3) that was closed for the fragment spelling, pointed the other
+ *     way. It would also split the key off from route matching, so the
+ *     cache and the matcher would no longer agree about what a path is.
+ *   - Normalize the UPSTREAM target instead, so the origin sees the
+ *     canonical form. That keeps every spelling cacheable, but the
+ *     canonical form is percent-DECODED: forwarding it needs the
+ *     re-encoding table magnus_http_literal_proxy_target() carries, it
+ *     changes the resource the origin is asked for on every proxy route
+ *     (cached or not, all three protocols) -- `/a%2fb` becomes `/a/b`,
+ *     which RFC 3986 3.3 makes a different resource -- and it rewrites
+ *     the request-target of traffic that has nothing to do with caching.
+ *     A cache defect may not be paid for by changing what every origin is
+ *     asked.
+ *
+ * So a non-canonical target is a cache BYPASS: it is relayed to the origin
+ * verbatim, exactly as before, and is neither answered from nor stored in
+ * the cache. It is the fail-closed direction -- the gateway declines to key
+ * a response it cannot name -- and an attacker can force a bypass, but a
+ * bypass is an ordinary miss, so what bounds origin load is the per-IP rate
+ * limiter, not the cache.
+ *
+ * The cost is a hit-rate loss, and it is worth being concrete about which
+ * traffic pays it, because "any percent-escape at all" is a wider net than
+ * "attack traffic". A path that percent-encodes an ordinary non-ASCII
+ * filename -- `/img/%ED%95%9C%EA%B8%80.png`, `/docs/My%20Report.pdf` -- is
+ * non-canonical by this rule (pass 1 decodes the escape, so the canonical
+ * form differs from the wire form) and is therefore NOT cacheable, even
+ * though nothing about it is hostile. An internationalized site can lose a
+ * material share of its cacheable traffic that way. The narrower rule that
+ * would recover it is to stop percent-decoding when BUILDING the key and
+ * gate only on the structural rewrites (duplicate '/', "."/"..", the
+ * backslash fold) -- then `/img/%ED%95%9C.png` keys as itself and still
+ * equals the fetched URI. That is deliberately NOT done here: it changes
+ * the key FORM rather than who may use it, so `/a%2fb` and `/a/b` would
+ * stop sharing one slot and cycle1831 RT-124's "a separator the origin will
+ * see as a separator is a separator" would hold for the matcher but no
+ * longer for the cache -- a decision this fix has no mandate to reopen, and
+ * one tests/test-cache.c pins byte-exactly. It is the documented follow-up
+ * if the hit rate on encoded paths ever proves to matter more than the
+ * one-reading property does. Normalization itself is unchanged, so
+ * RT-124's deny/routing reading and RT-125's key form both stand exactly
+ * as they were -- this narrows which requests may USE the cache, not what
+ * the key is. */
+bool magnus_http_target_is_canonical(const char *target);
 
 /* For literal /proxy or /proxy/... only, after explicit route selection. */
 bool magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity);
@@ -436,6 +652,7 @@ bool magnus_http_header_lines_malformed(const magnus_http_header_lines_t *lines)
 typedef enum {
     MAGNUS_HTTP_OK = 0,
     MAGNUS_HTTP_BAD_REQUEST,
+    MAGNUS_HTTP_UNSUPPORTED_METHOD,
     MAGNUS_HTTP_URI_TOO_LONG,
     MAGNUS_HTTP_VERSION_UNSUPPORTED,
     /* 431 Request Header Fields Too Large (RFC 6585 5), cycle1031 H-2:
@@ -465,7 +682,81 @@ bool magnus_http_token_char(unsigned char value);
  * unrecognized tokens so none can be relayed to an upstream. */
 bool magnus_http_method_allowed(const char *method);
 
+/* ---- Byte ranges (RFC 9110 14, cycle2031 RT-129) ------------------
+ *
+ * What a request's `Range` field amounts to for a selected
+ * representation of a known size. Parsing lives here, next to every
+ * other request-field reader, rather than in magnus.c, for the same
+ * reason magnus_http_path_traversal_safe() does: HTTP/1.1, HTTP/2 and
+ * HTTP/3 static dispatch each have to reach the identical verdict, and
+ * the only way to guarantee that is for there to be exactly one
+ * implementation of it. It is also pure (no I/O, no globals), so
+ * tests/test-http.c can pin every boundary directly. */
+typedef enum {
+    /* No `Range` field at all. Serve the whole representation (200). */
+    MAGNUS_RANGE_NONE = 0,
+    /* Present, but not actionable: a range unit other than `bytes`, a
+     * syntactically invalid range-set, or more than one `Range` field on
+     * the request. RFC 9110 14.2 says an origin server MUST ignore a
+     * Range it does not understand, so this is also a 200 with the whole
+     * representation -- deliberately NOT a 416, which is reserved for a
+     * well-formed request the representation simply cannot satisfy. */
+    MAGNUS_RANGE_IGNORE,
+    /* A well-formed range-set naming two or more ranges. Magnus does not
+     * emit multipart/byteranges, and RFC 9110 14.2 explicitly permits a
+     * server to ignore a Range field, so this is answered with the whole
+     * representation (200) exactly like MAGNUS_RANGE_IGNORE. It is its
+     * own value rather than being folded into that one so the refusal is
+     * a decision stated in the code and pinned by a test, not an
+     * accident of the parser falling through. */
+    MAGNUS_RANGE_MULTI,
+    /* Exactly one satisfiable range; out_first and out_last are inclusive
+     * byte offsets into the representation, already clamped to it. */
+    MAGNUS_RANGE_SINGLE,
+    /* Well-formed, single, and entirely outside the representation:
+     * answered with 416 and a Content-Range whose range portion is the
+     * unsatisfied-range form -- an asterisk, then the complete length
+     * (RFC 9110 14.4 / 15.5.17). */
+    MAGNUS_RANGE_UNSATISFIABLE
+} magnus_range_result_t;
+
+/* Parses one `Range` field value against a representation of `size`
+ * bytes. `value` is the raw field value ("bytes=0-499"); `size` is the
+ * selected representation's complete length (st_size for a static file).
+ * `out_first`/`out_last` are only meaningful on MAGNUS_RANGE_SINGLE, and
+ * are always written (zeroed first) so no caller can read a stale
+ * offset. A NULL `value` is MAGNUS_RANGE_NONE.
+ *
+ * Satisfiability follows RFC 9110 14.1.2 exactly: a last-byte-pos past
+ * the end is clamped to size-1 rather than refused; a suffix-length
+ * larger than the representation yields the whole representation; a
+ * first-byte-pos at or past the end is unsatisfiable; and every range
+ * against a zero-length representation (including `bytes=0-`) is
+ * unsatisfiable, since there is no byte 0 to return. `bytes=-0` asks for
+ * the last zero bytes and is likewise unsatisfiable. A last-byte-pos
+ * below the first-byte-pos makes the byte-range-spec invalid
+ * (14.1.1), which invalidates the whole field -- MAGNUS_RANGE_IGNORE,
+ * not 416. Digit runs that overflow are saturated, never wrapped: an
+ * astronomically large first-byte-pos is unsatisfiable and an
+ * astronomically large last-byte-pos clamps, which is what those same
+ * values mean arithmetically. */
+magnus_range_result_t magnus_http_parse_range(const char *value,
+                                              long long size,
+                                              long long *out_first,
+                                              long long *out_last);
+
 magnus_http_result_t magnus_http_parse(const char *data, size_t length,
                                        magnus_http_request_t *request);
+
+struct stat;
+typedef struct {
+    char date[32], modified[32], etag[96];
+} magnus_file_validators_t;
+
+void magnus_file_validators(const struct stat *st, magnus_file_validators_t *v);
+bool magnus_not_modified(const magnus_http_request_t *request,
+                         const char *etag, const char *modified);
+/* Rewrites a private cached header block in place. Reserve 96 extra bytes. */
+size_t magnus_cached_304(char *block, size_t length);
 
 #endif

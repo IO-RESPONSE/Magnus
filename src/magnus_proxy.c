@@ -160,6 +160,7 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     bool content_length_seen = false;
     bool content_length_valid = true;
     bool transfer_encoding_seen = false;
+    bool drop_grpc_status = false;
     bool upstream_wants_close = false;
     unsigned long content_length = 0;
     bool has_set_cookie = false;
@@ -219,6 +220,7 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         return -1;
     }
 
+    bool chunked = strncmp(line, "HTTP/1.1 ", 9) == 0;
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
     if (written < 0 || (size_t) written >= out_capacity) return -1;
     total = (size_t) written;
@@ -259,8 +261,12 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
          * pool actually see is decided from these facts, not by passing
          * the upstream's own header through. */
         if (strcasecmp(name, "connection") == 0) {
+            if (strcasestr(value, "grpc-status")) drop_grpc_status = true;
             if (strcasestr(value, "close") != NULL) upstream_wants_close = true;
         } else if (strcasecmp(name, "transfer-encoding") == 0) {
+            if (transfer_encoding_seen || strncasecmp(value, "chunked", 7)
+                || value[7 + strspn(value + 7, " \t")] != 0)
+                chunked = false;
             transfer_encoding_seen = true;
         } else if (strcasecmp(name, "content-length") == 0) {
             char *end;
@@ -392,6 +398,8 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     if (vary_overflow) strcpy(vary, "*");
 
     info->status = status;
+    info->drop_grpc_status = drop_grpc_status;
+    info->chunked = transfer_encoding_seen && chunked && !content_length_seen;
     info->has_transfer_encoding = transfer_encoding_seen;
     info->cache_header_overflow = cache_control_overflow || vary_overflow;
     info->has_content_length = content_length_seen && !transfer_encoding_seen;
@@ -423,4 +431,129 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     total += (size_t) written;
 
     return (int) total;
+}
+
+/* Extensions are consumed locally. Validate token and quoted-string
+ * boundaries so a malformed size line cannot change the body boundary. */
+static bool
+chunk_extensions(const char *p)
+{
+    while (*p) {
+        p += strspn(p, " \t");
+        if (*p++ != ';') return false;
+        p += strspn(p, " \t");
+        if (!magnus_http_token_char((unsigned char) *p)) return false;
+        while (magnus_http_token_char((unsigned char) *p)) p++;
+        p += strspn(p, " \t");
+        if (*p != '=') continue;
+        p++;
+        p += strspn(p, " \t");
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && !*++p) return false;
+                p++;
+            }
+            if (!*p++) return false;
+        } else {
+            if (!magnus_http_token_char((unsigned char) *p)) return false;
+            while (magnus_http_token_char((unsigned char) *p)) p++;
+        }
+    }
+    return true;
+}
+
+static bool
+chunk_line(magnus_chunks_t *c)
+{
+    char *p = c->line;
+    if (c->phase == CH_SIZE) {
+        if (!isxdigit((unsigned char) *p)) return false;
+        while (isxdigit((unsigned char) *p)) {
+            size_t d = *p <= '9' ? *p - '0' : tolower(*p) - 'a' + 10;
+            if (c->remaining > ((size_t) -1 - d) / 16) return false;
+            c->remaining = c->remaining * 16 + d;
+            p++;
+        }
+        if (!chunk_extensions(p)) return false;
+        c->phase = c->remaining ? CH_DATA : CH_TRAILER;
+    } else if (!*p) {
+        c->phase = CH_DONE;
+    } else {
+        /* Allowlist only the numeric RPC result. Never merge arbitrary
+         * trailers into headers, cache metadata or downstream framing. */
+        while (magnus_http_token_char((unsigned char) *p)) p++;
+        if (p == c->line || *p != ':') return false;
+        *p++ = 0;
+        if (!c->drop_grpc_status && !strcasecmp(c->line, "grpc-status")) {
+            p += strspn(p, " \t");
+            size_t n = strspn(p, "0123456789");
+            if (c->grpc_status[0] || !n || n >= sizeof(c->grpc_status)
+                || p[n + strspn(p + n, " \t")]) return false;
+            memcpy(c->grpc_status, p, n);
+        }
+    }
+    return true;
+}
+
+bool
+magnus_chunks_read(magnus_chunks_t *c, char *data, size_t *length, bool *eof)
+{
+    size_t out = 0;
+    if (!c->active) return true;
+    for (size_t i = 0; i < *length;) {
+        if (c->phase == CH_DATA) {
+            size_t n = *length - i;
+            if (n > c->remaining) n = c->remaining;
+            memmove(data + out, data + i, n);
+            i += n;
+            out += n;
+            c->remaining -= n;
+            if (!c->remaining) c->phase = CH_CR;
+            continue;
+        }
+        unsigned char ch = data[i++];
+        if (c->phase == CH_DONE) return false;
+        if (c->phase == CH_CR || c->phase == CH_LF) {
+            if (ch != (c->phase == CH_CR ? '\r' : '\n')) return false;
+            c->phase = c->phase == CH_CR ? CH_LF : CH_SIZE;
+            continue;
+        }
+        if (c->phase == CH_TRAILER && ++c->trailer_bytes > 8192) return false;
+        if (c->cr) {
+            if (ch != '\n') return false;
+            c->line[c->used] = 0;
+            if (!chunk_line(c)) return false;
+            c->used = 0;
+            c->cr = false;
+        } else if (ch == '\r') {
+            c->cr = true;
+        } else {
+            if ((ch < 32 && ch != '\t') || ch == 127
+                || c->used == sizeof(c->line) - 1) return false;
+            c->line[c->used++] = (char) ch;
+        }
+    }
+    *length = out;
+    *eof = c->phase == CH_DONE;
+    return true;
+}
+
+bool
+magnus_chunks_start(magnus_chunks_t *c, magnus_proxy_response_info_t *info,
+                    bool head, char *data, size_t *length, bool *eof)
+{
+    *c = (magnus_chunks_t) {0};
+    if (info->has_transfer_encoding && (!info->chunked || info->status < 200
+                                        || info->status == 204)) return false;
+    if (head || info->status == 204 || info->status == 304) {
+        info->upstream_poolable = false;
+        *length = 0;
+        return true;
+    }
+    if (info->has_content_length && *length > info->content_length)
+        info->upstream_poolable = false;
+    c->drop_grpc_status = info->drop_grpc_status;
+    c->active = info->chunked;
+    return magnus_chunks_read(c, data, length, eof);
 }

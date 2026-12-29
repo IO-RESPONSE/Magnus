@@ -1,7 +1,10 @@
 #include "magnus_http.h"
+#include <sys/stat.h>
+#include <time.h>
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -57,6 +60,398 @@ magnus_equal_ci(const char *left, size_t left_length, const char *right)
         && strncasecmp(left, right, left_length) == 0;
 }
 
+/* RT-128: field names this gateway never relays to an upstream. See
+ * magnus_proxy_field()'s own comment for what each group is and why.
+ * Kept as one table rather than a chain of magnus_equal_ci() calls so
+ * the policy is readable as a list and so H1/H2/H3 cannot drift: all
+ * three protocols reach it through magnus_proxy_field(). */
+static bool
+magnus_proxy_field_blocked(const char *name, size_t n)
+{
+    static const char *const blocked[] = {
+        /* (1) hop-by-hop, RFC 9110 7.6.1 */
+        "connection", "keep-alive", "proxy-authenticate",
+        "proxy-authorization", "proxy-connection", "te", "trailer",
+        "transfer-encoding", "upgrade",
+        /* (2) written by the gateway itself on the upstream request */
+        "accept-encoding", "content-length", "expect", "host",
+        "x-magnus-request-id",
+        /* (3) client-forgeable forwarding chain (distrusted on ingress by
+         * magnus_realip.c, never emitted by this gateway) */
+        "forwarded", "via", "x-forwarded-for", "x-forwarded-host",
+        "x-forwarded-port", "x-forwarded-proto", "x-real-ip",
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++)
+        if (magnus_equal_ci(name, n, blocked[i])) return true;
+    return false;
+}
+
+/* The conditional fields this cache cannot answer itself (RT-128 x
+ * RT-130 merge): If-Match/If-Unmodified-Since carry 412 semantics and
+ * If-Range a 206-or-200 choice, none storable under the primary-only
+ * key. If-None-Match/If-Modified-Since are deliberately absent: the
+ * cache answers those from the stored validators (304 on a fresh hit,
+ * cache_client_match on revalidation), and on a miss they are simply
+ * forwarded upstream. */
+static bool
+magnus_proxy_field_conditional(const char *name, size_t n)
+{
+    return magnus_equal_ci(name, n, "if-match")
+        || magnus_equal_ci(name, n, "if-range")
+        || magnus_equal_ci(name, n, "if-unmodified-since");
+}
+
+/* Length-delimited on both sides, unlike magnus_equal_ci() above, for
+ * comparing a `Connection` connection-option token against a field name
+ * already written into proxy_fields. */
+static bool
+magnus_equal_ci_n(const char *left, size_t left_length, const char *right,
+                  size_t right_length)
+{
+    return left_length == right_length
+        && strncasecmp(left, right, left_length) == 0;
+}
+
+/* Removes every "<name>: ...\r\n" line from `r->proxy_fields` whose field
+ * name is `name`. Used only by magnus_http_proxy_finalize() below, for
+ * the field names a request's own `Connection` header declares
+ * connection-specific (RFC 9110 7.6.1). Rewrites in place; proxy_fields
+ * stays a NUL-terminated CRLF-separated block either way. */
+static void
+magnus_proxy_drop_field(magnus_http_request_t *r, const char *name, size_t n)
+{
+    char *read_at = r->proxy_fields;
+    char *write_at = r->proxy_fields;
+    if (n == 0) return;
+    while (*read_at != '\0') {
+        char *line_end = strstr(read_at, "\r\n");
+        char *colon = memchr(read_at, ':',
+                             line_end != NULL ? (size_t) (line_end - read_at)
+                                              : strlen(read_at));
+        size_t line_length;
+        if (line_end == NULL) break; /* never happens: every line is CRLF-terminated */
+        line_length = (size_t) (line_end - read_at) + 2;
+        if (colon != NULL
+            && magnus_equal_ci_n(read_at, (size_t) (colon - read_at), name, n)) {
+            read_at += line_length;
+            continue;
+        }
+        if (write_at != read_at) memmove(write_at, read_at, line_length);
+        write_at += line_length;
+        read_at += line_length;
+    }
+    *write_at = '\0';
+}
+
+void
+magnus_http_proxy_finalize(magnus_http_request_t *r)
+{
+    size_t cursor = 0;
+    const magnus_http_header_t *field;
+    if (r == NULL || r->proxy_invalid) return;
+    while ((field = magnus_http_header_next(r, "connection", &cursor))
+           != NULL) {
+        const char *p;
+        /* A `Connection` value longer than the 191-byte retained slot
+         * leaves an unknown tail of connection-option tokens invisible
+         * here, i.e. header fields this gateway is required to strip
+         * and cannot see. Drop the whole relayed block (and the cookie)
+         * instead of refusing the request: nothing named in the unseen
+         * tail can leak upstream, and a WebSocket upgrade whose
+         * `upgrade` token sits before the cut still proceeds. Since
+         * cycle0431 RT-135 that handshake DOES read proxy_fields (it
+         * relays the same block every other proxied request does), so
+         * the clearing above now applies to it as well: such an upgrade
+         * reaches the upstream with the gateway-owned handshake fields
+         * and no relayed client fields at all -- fail-closed, which is
+         * the same answer the ordinary proxy path has always given a
+         * request with an unreadable `Connection` value.
+         * (RT-128 x RT-36/39 x RT-135.) */
+        if (field->value_truncated) {
+            r->proxy_fields[0] = '\0';
+            r->proxy_cookie[0] = '\0';
+            r->has_cookie = false;
+            return;
+        }
+        p = field->value;
+        while (*p != '\0') {
+            const char *start;
+            const char *end;
+            while (*p == ' ' || *p == '\t' || *p == ',') p++;
+            if (*p == '\0') break;
+            start = p;
+            while (*p != '\0' && *p != ',') p++;
+            end = p;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            magnus_proxy_drop_field(r, start, (size_t) (end - start));
+        }
+    }
+}
+
+bool
+magnus_http_proxy_cache_bypass(const magnus_http_request_t *r)
+{
+    return r == NULL || r->has_auth || r->has_cookie || r->has_type
+        || r->proxy_invalid || r->has_conditional || r->has_range;
+}
+
+void
+magnus_http_proxy_drop_client_conditional(magnus_http_request_t *r)
+{
+    /* Revalidation injects this proxy's own If-None-Match/
+     * If-Modified-Since; the client's copies must not ride along, or
+     * an upstream 304 answering the client's validator would be
+     * credited to the stored entry. The client's question is kept
+     * separately (cache_client_match) and answered from the entry. */
+    magnus_proxy_drop_field(r, "if-none-match", 13);
+    magnus_proxy_drop_field(r, "if-modified-since", 17);
+}
+
+void
+magnus_http_proxy_drop_upgrade_fields(magnus_http_request_t *r)
+{
+    /* Cycle0431 RT-135 (F3): the WebSocket upgrade builder in
+     * magnus_proxy_pick_and_start() writes the single validated 24-char
+     * `Sec-WebSocket-Key` and a canonical `Sec-WebSocket-Version: 13`
+     * itself -- those two are gateway-owned on that one path, the same
+     * way `Host` and `Content-Length` are on every path -- so the
+     * client's own copies must not also ride along in the relayed block.
+     * They are not in magnus_proxy_field_blocked()'s gateway-owned class
+     * because on any OTHER path they are ordinary request fields with
+     * nothing to contradict: a request carrying `Sec-WebSocket-Key`
+     * without the Upgrade/Connection tokens that make it a handshake is
+     * a plain proxied request, and forward-by-default applies to it.
+     * Same reasoning, and same mechanism, as
+     * magnus_http_proxy_drop_client_conditional() above.
+     *
+     * `Upgrade` and `Connection` need no line here: both are already
+     * hop-by-hop and were never in the block. */
+    magnus_proxy_drop_field(r, "sec-websocket-key", 17);
+    magnus_proxy_drop_field(r, "sec-websocket-version", 21);
+}
+
+/* ---- RT-135 (cycle0431): RFC 3875 HTTP_* request metavariables ------
+ *
+ * The CGI-family dispatch paths (action=fastcgi / action=scgi /
+ * action=uwsgi) each build a metavariable block for their application
+ * server. Through 2.72.0 that block carried REQUEST_METHOD, the script/
+ * path pair, QUERY_STRING, REQUEST_URI, the SERVER_* set, REMOTE_ADDR,
+ * CONTENT_LENGTH, CONTENT_TYPE, GATEWAY_INTERFACE and HTTPS -- and NOT
+ * ONE request header field. Measured on the 2.72.0 baseline against a
+ * capturing FastCGI/SCGI/uwsgi responder, a request carrying `Origin`,
+ * `Cookie`, `Authorization`, `User-Agent`, `Accept-Language` and a
+ * custom `X-Custom-Trace` reached the application with every one of them
+ * absent: no HTTP_* metavariable of any kind existed. An application
+ * behind the gateway could therefore not see its client's session, its
+ * credential, its content negotiation or its tracing context -- the same
+ * defect the reverse-proxy path had until RT-128 (cycle2031) replaced
+ * its allowlist with forward-by-default, and the CGI-family analogue of
+ * it.
+ *
+ * This is the shared translation. RFC 3875 4.1.18: a request header
+ * field becomes `HTTP_` + the field name upper-cased with `-` mapped to
+ * `_`, and 4.1.2/4.1.3 reserve CONTENT_LENGTH/CONTENT_TYPE as the two
+ * prefix-free names, so those two are skipped here and emitted by each
+ * caller from its own already-computed values.
+ *
+ * WHAT IT TRANSLATES -- `request->proxy_fields` plus
+ * `request->proxy_cookie`, i.e. exactly the block RT-128's
+ * magnus_proxy_field() already assembled for the reverse-proxy path, and
+ * therefore exactly RT-128's forwarding policy and its four exception
+ * classes, with no second opinion about any of it:
+ *
+ *   (1) hop-by-hop fields (RFC 9110 7.6.1) are already absent, including
+ *       the ones a request's own `Connection` header named, which
+ *       magnus_http_proxy_finalize() removed;
+ *   (2) gateway-owned fields (`Host`, `Content-Length`, `Expect`,
+ *       `Accept-Encoding`, `X-Magnus-Request-Id`) are already absent --
+ *       SERVER_NAME/CONTENT_LENGTH carry what the gateway itself decided
+ *       instead;
+ *   (3) the client-forgeable forwarding chain (`Forwarded`, `Via`,
+ *       `X-Forwarded-*`, `X-Real-IP`) is already absent, so an
+ *       application cannot be handed the spoofed client address the
+ *       ingress side (src/magnus_realip.c) declines to believe --
+ *       REMOTE_ADDR remains the one answer to "who is the client";
+ *   (4) `Authorization`, `Cookie` and `Content-Type` keep their RT-128
+ *       treatment: a single, OWS-trimmed, control-byte-free credential;
+ *       every `Cookie` occurrence joined with "; "; a single
+ *       `Content-Type`.
+ *
+ * AUTHORIZATION IS FORWARDED, as HTTP_AUTHORIZATION. Stated here because
+ * it is a policy choice, not a default: Apache's CGIPassAuth is off by
+ * default and nginx forwards it only if a `fastcgi_param
+ * HTTP_AUTHORIZATION` line says so, both on the reasoning that a *local*
+ * script should not see credentials the server itself consumed. Magnus
+ * consumes none -- MAGNUS_PHASE_AUTH registers no hook in a shipped
+ * build (see docs/auth-phase.md), the `Authorization` header is relayed
+ * verbatim on the reverse-proxy path, and an action=fastcgi route is a
+ * dispatch target of the same gateway, not a local script directory. An
+ * application that needs to authenticate its own client is the normal
+ * case here, and the alternative -- silently withholding the credential
+ * from one route kind while relaying it on another -- is the kind of
+ * per-path divergence this codebase's "one place, every protocol" rule
+ * exists to prevent. A malformed `Authorization` never reaches here at
+ * all: magnus_http_auth_malformed() already answers 400 for every route
+ * kind.
+ *
+ * DUPLICATE FIELDS ARE COMBINED, not repeated: RFC 3875 4.1.18 gives one
+ * metavariable per field name, so several occurrences must become one
+ * value. They are joined in wire order with ", " (RFC 9110 5.3's own
+ * definition of combining a repeated field), except `Cookie`, which
+ * arrives already joined with "; " in `proxy_cookie` (RFC 6265 5.4).
+ * This is the one place the CGI-family block differs from the
+ * reverse-proxy block, which relays duplicates as separate field lines
+ * because on an HTTP upstream it can.
+ *
+ * A FIELD NAME THAT IS NOT [A-Za-z0-9-] IS DROPPED from this set. RFC
+ * 9110 5.6.2 tchar also admits `_`, `.`, `$`, `^` and nine more, and
+ * mapping those into a metavariable name is where CGI's own
+ * dash-to-underscore folding becomes an injection: a client field named
+ * `X_Custom_Trace` folds onto the identical `HTTP_X_CUSTOM_TRACE` as the
+ * legitimate `X-Custom-Trace`, and which one an application then reads
+ * is decided by header order rather than by anything either party meant.
+ * nginx's `underscores_in_headers off` default drops such a field for
+ * exactly this reason; Magnus drops it from the HTTP_* set only -- the
+ * reverse-proxy path still relays it verbatim, where HTTP's own
+ * namespace keeps the two apart and there is nothing to collide. */
+static bool
+magnus_cgi_meta_name_character(unsigned char value)
+{
+    return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z')
+        || (value >= '0' && value <= '9') || value == '-';
+}
+
+size_t
+magnus_http_cgi_meta_name(const char *field_name, size_t field_name_length,
+                          char *out, size_t out_capacity)
+{
+    size_t i;
+    if (field_name == NULL || field_name_length == 0) return 0;
+    if (field_name_length + sizeof("HTTP_") > out_capacity) return 0;
+    /* CONTENT_LENGTH/CONTENT_TYPE are RFC 3875 4.1.2/4.1.3's prefix-free
+     * names; each caller emits them from the value it already has (the
+     * recomputed body length, the single validated Content-Type), so a
+     * second HTTP_-prefixed copy here would be a contradicting duplicate. */
+    if (magnus_equal_ci(field_name, field_name_length, "content-type")
+        || magnus_equal_ci(field_name, field_name_length, "content-length"))
+        return 0;
+    memcpy(out, "HTTP_", 5);
+    for (i = 0; i < field_name_length; i++) {
+        unsigned char ch = (unsigned char) field_name[i];
+        if (!magnus_cgi_meta_name_character(ch)) return 0;
+        if (ch == '-') ch = '_';
+        else if (ch >= 'a' && ch <= 'z') ch = (unsigned char) (ch - 'a' + 'A');
+        out[5 + i] = (char) ch;
+    }
+    out[5 + field_name_length] = '\0';
+    return 5 + field_name_length;
+}
+
+/* Walks `request->proxy_fields`, which magnus_proxy_field() built as a
+ * NUL-terminated block of "Name: value\r\n" lines in wire order. `*cursor`
+ * must start at 0. Returns false once the block is exhausted (or on a line
+ * with no colon, which magnus_proxy_field() never writes). */
+static bool
+magnus_proxy_field_line(const magnus_http_request_t *request, size_t *cursor,
+                        const char **name, size_t *name_length,
+                        const char **value, size_t *value_length)
+{
+    const char *line = request->proxy_fields + *cursor;
+    const char *line_end;
+    const char *colon;
+    if (*cursor >= sizeof(request->proxy_fields) || *line == '\0') return false;
+    line_end = strstr(line, "\r\n");
+    if (line_end == NULL) return false;
+    colon = memchr(line, ':', (size_t) (line_end - line));
+    if (colon == NULL) return false;
+    *name = line;
+    *name_length = (size_t) (colon - line);
+    *value = colon + 1;
+    while (*value < line_end && (**value == ' ' || **value == '\t')) (*value)++;
+    *value_length = (size_t) (line_end - *value);
+    *cursor = (size_t) (line_end - request->proxy_fields) + 2;
+    return true;
+}
+
+bool
+magnus_http_cgi_http_meta(const magnus_http_request_t *request,
+                          magnus_http_cgi_meta_emit_fn emit, void *context)
+{
+    size_t cursor = 0;
+    const char *name;
+    size_t name_length;
+    const char *value;
+    size_t value_length;
+    if (request == NULL || emit == NULL) return false;
+    /* Fail closed rather than translate half a block: proxy_invalid means
+     * magnus_proxy_field() stopped assembling partway through, so what is
+     * in proxy_fields is a prefix of the request's fields, not the
+     * request's fields. Every caller is already gated on this at dispatch
+     * (400); this is the backstop. */
+    if (request->proxy_invalid) return false;
+    while (magnus_proxy_field_line(request, &cursor, &name, &name_length,
+                                   &value, &value_length)) {
+        char meta_name[sizeof("HTTP_") + sizeof(((magnus_http_header_t *) 0)->name)];
+        char combined[sizeof(request->proxy_fields)];
+        size_t combined_length = 0;
+        size_t scan = 0;
+        const char *other_name;
+        size_t other_name_length;
+        const char *other_value;
+        size_t other_value_length;
+        bool already_emitted = false;
+
+        if (magnus_http_cgi_meta_name(name, name_length, meta_name,
+                                      sizeof(meta_name)) == 0)
+            continue;
+        /* One metavariable per field name: an occurrence whose name
+         * already appeared earlier in the block was folded into that
+         * earlier one's combined value below, so skip it here. O(n^2)
+         * over at most MAGNUS_HTTP_MAX_HEADERS (48) lines. */
+        while (scan < cursor
+               && magnus_proxy_field_line(request, &scan, &other_name,
+                                          &other_name_length, &other_value,
+                                          &other_value_length)) {
+            if (other_name == name) break;
+            if (magnus_equal_ci_n(other_name, other_name_length, name,
+                                  name_length)) {
+                already_emitted = true;
+                break;
+            }
+        }
+        if (already_emitted) continue;
+
+        scan = 0;
+        while (magnus_proxy_field_line(request, &scan, &other_name,
+                                       &other_name_length, &other_value,
+                                       &other_value_length)) {
+            size_t separator = combined_length == 0 ? 0 : 2;
+            if (!magnus_equal_ci_n(other_name, other_name_length, name,
+                                   name_length))
+                continue;
+            if (combined_length + separator + other_value_length
+                >= sizeof(combined))
+                return false;
+            if (separator != 0) {
+                memcpy(combined + combined_length, ", ", 2);
+                combined_length += 2;
+            }
+            memcpy(combined + combined_length, other_value, other_value_length);
+            combined_length += other_value_length;
+        }
+        combined[combined_length] = '\0';
+        if (!emit(context, meta_name, combined)) return false;
+    }
+    /* `Cookie` lives in its own buffer (magnus_proxy_field() routes it
+     * there so every occurrence survives the 191-byte header slot), and
+     * it is already "; "-joined per RFC 6265 5.4 -- never ", "-joined
+     * like the fields above. */
+    if (request->has_cookie
+        && !emit(context, "HTTP_COOKIE", request->proxy_cookie))
+        return false;
+    return true;
+}
+
 /* RFC 9110 5.6.1 comma-separated token check within a single header value. */
 static bool
 magnus_list_has_token(const char *value, size_t value_length, const char *token)
@@ -79,6 +474,127 @@ magnus_list_has_token(const char *value, size_t value_length, const char *token)
     return false;
 }
 
+/* ---- RT-128: request header forwarding (cycle2031) -----------------
+ *
+ * Through 2.69.0 this function was an *allowlist*: `Authorization`,
+ * `Cookie` and `Content-Type` were relayed to the upstream, `Host` was
+ * length-checked and re-emitted from the request's effective authority,
+ * and every other request header field was silently dropped. Measured on
+ * the 2.69.0 baseline, byte-exact against an echoing upstream, on all
+ * three protocols (H1/H2/H3 identical):
+ *
+ *   forwarded : authorization, cookie, content-type  (+ host, rewritten)
+ *   dropped   : accept, accept-language, accept-charset, range,
+ *               if-none-match, if-modified-since, if-match,
+ *               if-unmodified-since, if-range, user-agent, referer,
+ *               origin, cache-control, pragma, and every x-* / vendor
+ *               field a client or an application protocol defines
+ *
+ * So content negotiation (`Accept`, `Accept-Language`), partial
+ * responses (`Range`) and conditional caching (`If-None-Match` /
+ * `If-Modified-Since`) were all inert the moment a request was relayed
+ * upstream, and no application behind the gateway could see who its
+ * client was (`User-Agent`, `Referer`, `Origin`) or anything a custom
+ * header carried. That is the defect RT-128 fixes: the default is now to
+ * forward, with four named exception classes below.
+ *
+ * (1) HOP-BY-HOP (RFC 9110 7.6.1). The upstream leg is its own HTTP/1.1
+ *     connection (magnus_proxy_build_request() and its h2/h3 twins), so a
+ *     field that describes the *client's* connection has no meaning on it
+ *     and several are outright framing hazards: `Connection`,
+ *     `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`,
+ *     `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`,
+ *     `Upgrade`. RFC 9110 7.6.1 also makes every field name *listed in*
+ *     `Connection` connection-specific; those are removed by
+ *     magnus_http_proxy_finalize() below, which runs once the field
+ *     section is complete (a `Connection` field can name a header that
+ *     arrived before it, so this cannot be decided one field at a time).
+ *
+ * (2) GATEWAY-OWNED. Fields the gateway writes itself on the upstream
+ *     request, where a relayed client copy would duplicate or contradict
+ *     it: `Host` (the effective authority, already validated by
+ *     magnus_http_set_authority()), `Content-Length` (recomputed from the
+ *     body actually being relayed), `X-Magnus-Request-Id` (this
+ *     gateway's own correlation id -- a client-supplied one must never
+ *     reach an upstream looking like the gateway's), and `Expect`
+ *     (request bodies are already buffered and interim responses are
+ *     not relayed).
+ *
+ *     `Accept-Encoding` is in this class too, and that is the one
+ *     deliberate narrowing of "forward by default". Magnus terminates
+ *     content-coding negotiation itself: magnus_negotiate_encoding()
+ *     reads the client's `Accept-Encoding` and
+ *     src/magnus_compression.c compresses the *response* on the way
+ *     back. Relaying it would let the upstream return an already-encoded
+ *     body, and this reverse-proxy cache is keyed on
+ *     (host, target) alone -- magnus_cache_normalize_key(), with no
+ *     secondary key at all -- so an encoding-dependent body would be
+ *     stored under a key that does not mention the encoding and replayed
+ *     to clients that negotiated nothing. That is exactly the coupling
+ *     cycle1831 RT-125 (F4) closed from the response side
+ *     (magnus_cache_vary_ok() refuses to store ANY response declaring a
+ *     `Vary`), and its own comment names this request side as the thing
+ *     that must not change underneath it. Keeping `Accept-Encoding` on
+ *     the gateway keeps the stored body identity-coded by construction
+ *     rather than by an upstream's good manners.
+ *
+ * (3) CLIENT-FORGEABLE FORWARDING CHAIN. `Forwarded`, `Via`,
+ *     `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`,
+ *     `X-Forwarded-Proto`, `X-Real-IP`. Magnus already refuses to
+ *     *trust* these on ingress unless the peer is a configured trusted
+ *     proxy (src/magnus_realip.c), and it does not emit its own. Relaying
+ *     a client-authored chain would hand the backend precisely the
+ *     spoofed client address, scheme and authority the ingress side
+ *     declines to believe -- and tests/test-pentest.sh's own cache
+ *     poisoning group (`X-Forwarded-Host` isolation) depends on them not
+ *     reaching the upstream. The 53rd-round decision to distrust them is
+ *     therefore kept verbatim; RT-128 widens what is forwarded, not what
+ *     is believed.
+ *
+ * (4) THE THREE FIELDS WITH THEIR OWN BRANCHES above -- `Authorization`
+ *     (trimmed, single-occurrence, control-byte-free, cache-bypassing),
+ *     `Cookie` (every occurrence joined with "; " into proxy_cookie) and
+ *     `Content-Type` (single occurrence) -- keep their existing
+ *     behaviour untouched. RT-128 changes nothing about them.
+ *
+ * SEMANTICS OF WHAT IS FORWARDED, pinned deliberately:
+ *
+ *   - Field names are emitted LOWERCASE. H2 and H3 deliver names already
+ *     lowercased (RFC 9113 8.2.1 / RFC 9114 4.2), HTTP/1.1 delivers
+ *     whatever case the client wrote, and this gateway's existing
+ *     relayed fields all use one fixed spelling regardless of the
+ *     client's. Lowercasing is the only choice that makes the upstream
+ *     request byte-identical across H1/H2/H3 for the same logical
+ *     request, which is this codebase's standing "one place, every
+ *     protocol" rule for anything that reaches a backend.
+ *   - Duplicate fields are relayed as separate occurrences in wire
+ *     order, never joined (RFC 9110 5.3 lets a recipient combine them;
+ *     doing so here would change `Set-Cookie`-shaped fields' meaning and
+ *     is the upstream's decision, not the gateway's).
+ *   - A field name that is not a token (RFC 9110 5.6.2), or a value
+ *     carrying a CTL other than HTAB or a DEL, fails the request closed
+ *     (proxy_invalid -> 400 on every protocol). obs-text (>= 0x80) is
+ *     allowed, matching exactly what magnus_http_parse() accepts on the
+ *     wire, so nothing the parser admits is rejected only here.
+ *   - SIZE AND COUNT CEILINGS. The number of fields is already bounded
+ *     by MAGNUS_HTTP_MAX_HEADERS (48, 431 past it); the forwarded block
+ *     is bounded by sizeof(proxy_fields) (4 KiB) with `Cookie` getting
+ *     its own 2 KiB proxy_cookie, and a block that does not fit fails
+ *     closed to proxy_invalid -> 400 rather than being relayed
+ *     truncated. 4 KiB + 2 KiB + the request line and gateway-owned
+ *     fields stay inside the 8 KiB proxy_request buffers all three
+ *     protocols build into, so a request that fits here always fits
+ *     there.
+ *
+ * CACHE INTERACTION. `Range` and the five conditional request fields are
+ * forwarded, and a request carrying any of them now bypasses the
+ * reverse-proxy cache entirely (magnus_http_proxy_cache_bypass()): a 206
+ * or 304 was never storable anyway (only 200 is stored), but a client's
+ * own `If-None-Match` would otherwise collide with the conditional
+ * headers this proxy injects itself when revalidating a stale entry --
+ * two different questions sharing one header, whose single 304 answer
+ * the revalidation path would read as "my stored entry is still good".
+ */
 void
 magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
                    const char *v, size_t len)
@@ -189,8 +705,69 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
         r->has_type = true;
         prefix = "Content-Type: ";
     } else {
-        if (magnus_equal_ci(name, n, "host") && len >= sizeof(r->host))
+        /* `Host` is rewritten by each protocol's own upstream request
+         * builder from the request's effective authority, so the client's
+         * own copy is never relayed -- only length-checked here, exactly
+         * as before RT-128. */
+        if (magnus_equal_ci(name, n, "host")) {
+            if (len >= sizeof(r->host)) r->proxy_invalid = true;
+            return;
+        }
+        if (magnus_proxy_field_blocked(name, n)) return;
+        /* Noted here, at the one point every protocol funnels through,
+         * rather than re-derived per protocol at dispatch: a request that
+         * asks a question of its own about ranges or validators must not
+         * be answered from -- or stored into -- a cache whose key is the
+         * (host, target) primary key alone. See
+         * magnus_http_proxy_cache_bypass(). */
+        if (magnus_equal_ci(name, n, "range")) r->has_range = true;
+        else if (magnus_proxy_field_conditional(name, n))
+            r->has_conditional = true;
+        /* Generic relay. Defence in depth on both halves even though
+         * every protocol's parser has already validated them (RFC 9110
+         * 5.6.2 tchar names on H1, nghttp2/nghttp3 on H2/H3): this is the
+         * single place a client-authored byte is re-emitted onto an
+         * upstream socket, so nothing gets there unexamined. obs-text
+         * (>= 0x80) is accepted, matching magnus_http_parse(). */
+        if (n == 0) {
             r->proxy_invalid = true;
+            return;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!magnus_token_character((unsigned char) name[i])) {
+                r->proxy_invalid = true;
+                return;
+            }
+        }
+        for (size_t i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char) v[i];
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7f) {
+                r->proxy_invalid = true;
+                return;
+            }
+        }
+        {
+            size_t at = strlen(dst);
+            /* "<name>" ": " <value> CRLF, plus the NUL. Fails closed --
+             * never relayed truncated -- when the block is full. */
+            if (n + 2 + len + 2 >= cap - at) {
+                r->proxy_invalid = true;
+                return;
+            }
+            for (size_t i = 0; i < n; i++) {
+                unsigned char ch = (unsigned char) name[i];
+                dst[at + i] = (char) (ch >= 'A' && ch <= 'Z'
+                                      ? ch - 'A' + 'a' : ch);
+            }
+            at += n;
+            dst[at++] = ':';
+            dst[at++] = ' ';
+            memcpy(dst + at, v, len);
+            at += len;
+            dst[at++] = '\r';
+            dst[at++] = '\n';
+            dst[at] = '\0';
+        }
         return;
     }
     size_t used = strlen(dst);
@@ -245,6 +822,19 @@ magnus_http_path_traversal_safe(const char *target)
     if (target == NULL || target[0] != '/') return false;
     path_length = strcspn(target, "?");
     if (memchr(target, '%', path_length) != NULL) return false;
+    /* cycle1831 RT-124 (F2): a backslash too, for exactly the reason '%'
+     * is here. Since RT-124, '\\' is a segment separator to
+     * magnus_http_normalize_target() -- and therefore to route matching
+     * and the cache key -- while this function's callers split a path on
+     * '/' alone and hand the rest to openat(2) or to an application
+     * server as SCRIPT_FILENAME. Without this line the two layers read
+     * "/Assets\\logo.txt" differently: the matcher as "/Assets/logo.txt",
+     * the file opener as a single component literally named
+     * "Assets\\logo.txt". Refusing it keeps this function's own contract
+     * -- a request that needs normalizing to be understood is a request
+     * no filesystem-path synthesis should accept -- true for the
+     * separator as well as for the escape. */
+    if (memchr(target, '\\', path_length) != NULL) return false;
     while (index < path_length) {
         size_t segment_start;
         size_t segment_length;
@@ -286,6 +876,55 @@ magnus_http_normalize_target(const char *target, char *out,
     if (target == NULL || out == NULL || out_capacity < 2
         || target[0] != '/')
         return false;
+
+    /* cycle1831 RT-125 (F3) -- a raw '#' anywhere in the request target
+     * makes the whole target un-normalizable, exactly like a malformed
+     * percent-escape below.
+     *
+     * RFC 9112 3.2 writes origin-form as `absolute-path [ "?" query ]`
+     * and RFC 3986 3.5 puts the fragment *outside* the URI a client puts
+     * on the wire ("the fragment identifier is separated from the rest of
+     * the URI prior to a dereference"), so a '#' that reaches a server at
+     * all is a malformed request-target, not a construct with a meaning
+     * to recover.
+     *
+     * Refusing rather than silently stripping, for three reasons:
+     *
+     *   - Stripping is a rewrite. The gateway would answer for a resource
+     *     whose bytes the client never asked for, and the rewrite would
+     *     have to be replicated in three independent places -- the cache
+     *     key (src/magnus_cache.c), the upstream request line
+     *     (magnus_proxy_pick_and_start()/magnus_http_literal_proxy_target())
+     *     and the access log -- any one of which drifting back is this
+     *     same defect again. One admission gate is one place.
+     *   - Intermediaries disagree on what a raw '#' means (fragment
+     *     start, a literal path byte, or something to percent-encode). A
+     *     gateway that picks one reading and forwards the result hands
+     *     the origin a path it may itself read the other way -- the same
+     *     "no safe way to pick between Magnus's reading of such a target
+     *     and the upstream's" this function already states for every
+     *     other ambiguous target.
+     *   - Measured on 2.68.0, the pre-fix behaviour was both halves of
+     *     F3 at once: `GET /api/frag#secret` reached the upstream as the
+     *     verbatim `/api/frag#secret`, and `/cache-x`, `/cache-x#a`,
+     *     `/cache-x#b` each took their own cache slot -- unbounded cache
+     *     busting from a byte that is not part of the resource's identity.
+     *
+     * Only a *raw* '#' is refused. `%23` is an ordinary percent-encoded
+     * octet of path data (RFC 3986 2.1) and still decodes to '#' in pass
+     * 1 below, so `/a%23b` stays the distinct, legitimate resource it
+     * always was. The check therefore runs here, before decoding, and
+     * scans the query string too -- `/a?q=1#f` is as malformed as
+     * `/a#f`.
+     *
+     * Placed in this function because all three protocols funnel their
+     * path-admission check through it (HTTP/1.1 magnus_dispatch_request(),
+     * HTTP/2 magnus_h2_dispatch(), HTTP/3 magnus_quic_http_dispatch(), all
+     * answering 400), and so do route matching (src/magnus_route.c) and
+     * the cache key (magnus_cache_normalize_key()) -- one rule, every
+     * protocol, every consumer. */
+    if (strchr(target, '#') != NULL) return false;
+
     path_length = strcspn(target, "?");
 
     /* Pass 1 -- single-pass percent-decoding. A malformed or truncated
@@ -299,7 +938,30 @@ magnus_http_normalize_target(const char *target, char *out,
      * on the raw target disagreed with them. Decoding runs strictly
      * once (never recursively), so double-encoded input such as
      * "/a/%252e%252e/x" decodes to "/a/%2e%2e/x" and is NOT collapsed
-     * into a parent path in pass 2. */
+     * into a parent path in pass 2.
+     *
+     * A backslash folds to '/' here too (cycle1831 RT-124, defect F2),
+     * in both spellings -- the raw byte and a %5C escape -- and only
+     * inside the path, never in the query string. '\\' is not a pchar
+     * at all in RFC 3986's path grammar, so a request-target carrying
+     * one is already off-grammar; what matters is what the thing behind
+     * the gateway does with it, and the mainstream answer is to read it
+     * as a separator: the WHATWG URL standard folds it for every
+     * "special" scheme (so browsers send it folded in the first place),
+     * Windows/IIS-hosted origins treat it as the native one, and Java
+     * servlet containers normalize it. Before this fold, matching read
+     * "/\\admin" and "/x/..\\admin" as ordinary one-segment paths that
+     * missed `path_prefix=/admin; action=deny` entirely while the origin
+     * resolved both back to /admin -- measured on the 2.68.0 baseline as
+     * a 200 from the upstream, on H1 and TLS/H2 alike. Folding here
+     * rather than at each matcher is what keeps the three protocols and
+     * the cache key on one reading, and it is deliberately the same
+     * decision %2F already carries: a separator the origin will see as
+     * a separator is a separator to the policy that guards it. The cost
+     * is the mirror image of %2F's -- an origin that treats '\\' as
+     * ordinary path *data* now shares one canonical form (and so one
+     * cache key) with the slash spelling, which is the fail-closed
+     * direction for a deny rule and the documented trade. */
     for (index = 0; index < path_length; index++) {
         unsigned char byte = (unsigned char) target[index];
         if (byte == '%') {
@@ -313,6 +975,7 @@ magnus_http_normalize_target(const char *target, char *out,
             index += 2;
         }
         if (byte < 0x20 || byte == 0x7f) return false;
+        if (byte == '\\') byte = '/';
         if (decoded_length + 1 >= sizeof(decoded)) return false;
         decoded[decoded_length++] = (char) byte;
     }
@@ -380,15 +1043,56 @@ magnus_http_normalize_target(const char *target, char *out,
 }
 
 bool
+magnus_http_target_is_canonical(const char *target)
+{
+    char normalized[MAGNUS_HTTP_NORMALIZED_MAX];
+
+    if (target == NULL) return false;
+    if (!magnus_http_normalize_target(target, normalized, sizeof(normalized)))
+        return false;
+    /* magnus_http_normalize_target() copies the query string through
+     * verbatim from the same '?' onward in both strings, so a whole-string
+     * comparison is exactly a comparison of the two PATH portions -- and
+     * the raw path can never itself contain a '?' (strcspn() cut there).
+     * A normalized path that gained a '?' from a decoded %3F therefore
+     * differs from the raw one and is reported non-canonical, which is
+     * what this function's callers need: see src/magnus_cache.h on the
+     * 0x1F unit separator that exists only for such a key. */
+    return strcmp(normalized, target) == 0;
+}
+
+bool
 magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
 {
     static const char hex[] = "0123456789ABCDEF";
     char full[MAGNUS_HTTP_NORMALIZED_MAX];
     char suffix[MAGNUS_HTTP_NORMALIZED_MAX];
+    char remainder[MAGNUS_HTTP_NORMALIZED_MAX];
     const char *raw = target + 6;
     const char *query = raw + strcspn(raw, "?");
     size_t query_length = strlen(query);
+    const char *suffix_source;
     size_t used = 0;
+
+    /* The remainder past the mount is normalized on its own, and
+     * magnus_http_normalize_target() demands a leading '/' *before* its
+     * own pass-1 backslash fold (cycle1831 RT-124) can turn one into
+     * the separator it already is everywhere else in a path. So the
+     * mount boundary's own separator is folded here, in the one place
+     * that hands this function a path fragment rather than a whole
+     * request target -- "/proxy\\foo" is "/proxy/foo", exactly as the
+     * full normalization below already reads it. */
+    if (*raw == '\0' || *raw == '?') {
+        suffix_source = "/";
+    } else if (*raw == '\\') {
+        size_t raw_length = strlen(raw);
+        if (raw_length >= sizeof(remainder)) return false;
+        remainder[0] = '/';
+        memcpy(remainder + 1, raw + 1, raw_length);  /* NUL included */
+        suffix_source = remainder;
+    } else {
+        suffix_source = raw;
+    }
 
     /* A pop across the mount point is invalid even if later segments
      * rebuild /proxy. Check the suffix independently before stripping
@@ -396,8 +1100,7 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
      * verbatim in both normalizations, so compare path parts only: a
      * bare "/proxy?x=1" has an empty remainder whose canonical forward
      * path is "/" plus the query, never an empty request-target. */
-    if (!magnus_http_normalize_target(*raw && *raw != '?' ? raw : "/",
-                                      suffix, sizeof(suffix))
+    if (!magnus_http_normalize_target(suffix_source, suffix, sizeof(suffix))
         || !magnus_http_normalize_target(target, full, sizeof(full))
         || strncmp(full, "/proxy", 6) != 0
         || (full[6] != '\0' && full[6] != '/' && full[6] != '?'))
@@ -412,9 +1115,12 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
         return false;
 
     /* Serialize path data safely. Only the original query is a query,
-     * even if the decoded path itself contains a '?' or a '%'; a
-     * backslash is escaped too so no upstream can read it as a
-     * separator the route decision never saw. */
+     * even if the decoded path itself contains a '?' or a '%'. The
+     * backslash row of this table is unreachable since cycle1831
+     * RT-124 made '\\' fold to '/' in pass 1 above -- a canonical path
+     * no longer contains one -- and is kept because the invariant it
+     * states is the point: no upstream may read a separator the route
+     * decision never saw. */
     for (size_t i = 0; i < length; i++) {
         unsigned char c = (unsigned char) path[i];
         if (c == ' ' || c == '?' || c == '#' || c == '%' || c == '\\'
@@ -776,6 +1482,16 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
     const char *space;
     const char *line_end;
     size_t field_length;
+    /* cycle2231 RT-132: whether a `Transfer-Encoding` field was seen at
+     * all, and whether the one that was seen was the single token
+     * `chunked`. Latched rather than acted on in place, because the two
+     * remaining refusals this header takes part in cannot be decided one
+     * field at a time: Content-Length may arrive AFTER it (the CL+TE
+     * smuggling pair), and the request line's own version is already
+     * known but the method's body semantics are judged below with the
+     * Content-Length rule they share. */
+    bool te_seen = false;
+    bool te_chunked = false;
 
     memset(request, 0, sizeof(*request));
     line_end = memmem(cursor, (size_t) (end - cursor), "\r\n", 2);
@@ -783,10 +1499,14 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
     space = memchr(cursor, ' ', (size_t) (line_end - cursor));
     if (space == NULL || space == cursor) return MAGNUS_HTTP_BAD_REQUEST;
     field_length = (size_t) (space - cursor);
-    if (field_length >= sizeof(request->method)) return MAGNUS_HTTP_BAD_REQUEST;
     for (size_t i = 0; i < field_length; i++)
         if (!magnus_token_character((unsigned char) cursor[i]))
             return MAGNUS_HTTP_BAD_REQUEST;
+    /* Validate the entire token before classifying it. All allowed methods
+     * fit this field. As on H2/H3, overflow never enters routing, so a
+     * method= condition cannot authorize an extension or match a truncation. */
+    if (field_length >= sizeof(request->method))
+        return MAGNUS_HTTP_UNSUPPORTED_METHOD;
     memcpy(request->method, cursor, field_length);
 
     cursor = space + 1;
@@ -858,8 +1578,10 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
          * Deliberately NOT applied to the three fields parsed below from
          * `line_end`: `Content-Length: 5 ` stays a 400 (a smuggling-surface
          * refusal this product makes on purpose, see magnus_proxy_field()),
-         * Connection does its own OWS-tolerant token walk, and any
-         * Transfer-Encoding is refused outright. Host already trimmed its
+         * Connection does its own OWS-tolerant token walk, and
+         * Transfer-Encoding is compared against its own untrimmed value
+         * for the same reason Content-Length is (cycle2231 RT-132). Host
+         * already trimmed its
          * own tail for magnus_http_set_authority()'s sake and now shares
          * this one. */
         const char *value_end = line_end;
@@ -940,12 +1662,47 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
             request->has_content_length = true;
         }
         if (magnus_equal_ci(cursor, name_length, "transfer-encoding")) {
-            /* Chunked request bodies are not implemented yet. Rejecting
-             * any Transfer-Encoding outright (rather than only unknown
-             * codings) also means a request can never carry both it and
-             * Content-Length past this point -- one fewer smuggling
-             * ambiguity to reason about. */
-            return MAGNUS_HTTP_BAD_REQUEST;
+            /* cycle2231 RT-132. This branch used to `return
+             * MAGNUS_HTTP_BAD_REQUEST` for ANY Transfer-Encoding at all,
+             * which is what made a perfectly valid `Transfer-Encoding:
+             * chunked` request body a 400 -- the defect RT-132 fixes.
+             * What is accepted now is exactly one spelling, and
+             * everything the old blanket refusal covered is still
+             * refused:
+             *
+             *   - A SECOND Transfer-Encoding field, identical or not. Two
+             *     framing declarations are a smuggling vector, not
+             *     something to resolve by picking one -- the same
+             *     judgement the Content-Length branch above already
+             *     makes, for the same reason.
+             *   - Any value that is not the single token `chunked`:
+             *     `identity`, `gzip`, `gzip, chunked`, `chunked, chunked`,
+             *     `chunked;q=1`, an empty value. RFC 9112 6.1 requires
+             *     chunked to be the FINAL coding and this gateway
+             *     implements no other one, so a stacked coding has no
+             *     honest reading here; refusing beats decoding a prefix.
+             *   - Trailing OWS (`chunked `), because the comparison runs
+             *     against `line_end` rather than the OWS-trimmed
+             *     `value_end` -- deliberately, and for the same reason
+             *     `Content-Length: 5 ` stays a 400 above: padded framing
+             *     headers are an obfuscation probe, and matching this
+             *     product's existing strictness on the other framing
+             *     header is worth more than tolerating a spelling no real
+             *     client emits.
+             *   - Every obfuscation that never reaches this branch at
+             *     all, unchanged: `Transfer-Encoding : chunked` and
+             *     `Transfer-Encoding\x0b: chunked` fail the field-name
+             *     token check at the top of this loop, and a folded or
+             *     CR-bearing field fails the CTL check beside it.
+             *
+             * The two refusals that need the whole field section --
+             * CL+TE, and a method/version for which chunked content has
+             * no defined semantics -- are made after the loop. */
+            if (te_seen) return MAGNUS_HTTP_BAD_REQUEST;
+            te_seen = true;
+            if (!magnus_equal_ci(value, (size_t) (line_end - value), "chunked"))
+                return MAGNUS_HTTP_BAD_REQUEST;
+            te_chunked = true;
         }
         cursor = line_end + 2;
     }
@@ -973,6 +1730,43 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
          || strcmp(request->method, "HEAD") == 0)
         && request->has_content_length && request->content_length > 0)
         return MAGNUS_HTTP_BAD_REQUEST;
+    /* cycle2231 RT-132: the three Transfer-Encoding refusals that need the
+     * complete field section (and the request line) to decide, which is
+     * why they are here rather than in the branch above.
+     *
+     * (a) CL + TE, in either order. RFC 9112 6.1 says a message with both
+     *     "ought to be handled as an error", and resolving it by
+     *     preferring one is the canonical request-smuggling primitive:
+     *     this gateway and the upstream behind it would frame two
+     *     different requests out of the same bytes. Refused outright --
+     *     the one guarantee the pre-RT-132 blanket refusal gave for free
+     *     and that RT-132 keeps verbatim.
+     *
+     * (b) Chunked on an HTTP/1.0 request line. Chunked transfer coding
+     *     was introduced by HTTP/1.1 and an HTTP/1.0 recipient has no
+     *     definition for it, so a client that announces 1.0 and then
+     *     frames its content with 1.1 machinery is either broken or
+     *     probing for exactly the version-dependent framing split a
+     *     downstream 1.0 hop would create. This gateway terminates the
+     *     client connection itself, so refusing costs nothing a real 1.0
+     *     client could want.
+     *
+     * (c) GET/HEAD with chunked content, for precisely the reasons the
+     *     Content-Length rule immediately above gives -- RFC 9110
+     *     9.3.1/9.3.2 leave the content with no defined semantics, and an
+     *     upstream that skips it leaves the bytes queued on a pooled
+     *     connection for the next client's request. Unlike
+     *     `Content-Length: 0`, there is no "frames no content at all"
+     *     spelling to carve out here: whether a chunked body is empty
+     *     cannot be known without consuming the very bytes that would do
+     *     the smuggling, so the refusal is unconditional. */
+    if (te_seen && request->has_content_length) return MAGNUS_HTTP_BAD_REQUEST;
+    if (te_seen && !request->http_11) return MAGNUS_HTTP_BAD_REQUEST;
+    if (te_chunked
+        && (strcmp(request->method, "GET") == 0
+            || strcmp(request->method, "HEAD") == 0))
+        return MAGNUS_HTTP_BAD_REQUEST;
+    request->has_chunked_body = te_chunked;
     /* Affinity key read from the *combined* cookie value (cycle1031
      * H-2), so a client whose MAGNUS_AFFINITY pair sits in a second
      * `Cookie:` field, or past byte 191 of a long one, still lands on the
@@ -984,7 +1778,21 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
                                           request->affinity_key,
                                           sizeof(request->affinity_key));
     request->head_only = strcmp(request->method, "HEAD") == 0;
+    /* RT-128: the field section has ended, so the upstream-bound block
+     * magnus_proxy_field() assembled can now have its `Connection`-named
+     * fields stripped. HTTP/2 and HTTP/3 have no single parse function
+     * to hang this off and call it from their dispatchers instead
+     * (magnus_h2_dispatch(), magnus_quic_http_dispatch()). */
+    magnus_http_proxy_finalize(request);
     return MAGNUS_HTTP_OK;
+}
+
+/* RT-137: ordinary request field on all three transports. */
+bool
+magnus_http_expect_continue(const magnus_http_request_t *request)
+{
+    const char *value = magnus_http_header_find(request, "expect");
+    return value != NULL && strcasecmp(value, "100-continue") == 0;
 }
 
 const char *
@@ -1006,4 +1814,242 @@ magnus_http_header_next(const magnus_http_request_t *request, const char *name,
         if (strcasecmp(field->name, name) == 0) return field;
     }
     return NULL;
+}
+
+/* ---- Byte ranges (RFC 9110 14, cycle2031 RT-129) ------------------ */
+
+/* One run of DIGITs, saturating at LLONG_MAX instead of wrapping.
+ * Returns false if there was no digit at all (the caller turns that into
+ * a syntax error); *out is only written when it returns true, and
+ * *saturated says the real value was larger than any representation this
+ * server could ever have -- which every caller below treats as "past the
+ * end", the one thing such a value can arithmetically mean. */
+static bool
+magnus_range_digits(const char **cursor, long long *out, bool *saturated)
+{
+    const char *p = *cursor;
+    long long value = 0;
+    bool any = false;
+
+    *saturated = false;
+    while (*p >= '0' && *p <= '9') {
+        int digit = *p - '0';
+        any = true;
+        if (value > (LLONG_MAX - digit) / 10) {
+            *saturated = true;
+            value = LLONG_MAX;
+        } else {
+            value = value * 10 + digit;
+        }
+        p++;
+    }
+    *cursor = p;
+    if (any) *out = value;
+    return any;
+}
+
+static void
+magnus_range_skip_ows(const char **cursor)
+{
+    while (**cursor == ' ' || **cursor == '\t') (*cursor)++;
+}
+
+magnus_range_result_t
+magnus_http_parse_range(const char *value, long long size,
+                        long long *out_first, long long *out_last)
+{
+    const char *cursor = value;
+    long long first = 0;
+    long long last = 0;
+    long long suffix_length = 0;
+    bool is_suffix = false;
+    bool has_last = false;
+    bool first_saturated = false;
+    bool last_saturated = false;
+
+    if (out_first != NULL) *out_first = 0;
+    if (out_last != NULL) *out_last = 0;
+    if (value == NULL) return MAGNUS_RANGE_NONE;
+    /* A negative size is not a representation this code can reason
+     * about at all (it cannot come from a successful fstat() of a
+     * regular file); refuse to range it rather than compute offsets
+     * from it. */
+    if (size < 0) return MAGNUS_RANGE_IGNORE;
+
+    /* `Range = range-unit "=" range-set` (RFC 9110 14.2). Leading OWS is
+     * field-value whitespace the HTTP/1.1 parser already trims and that
+     * HPACK/QPACK never carry, tolerated here so this one function
+     * behaves the same whatever fed it. There is deliberately no
+     * tolerance for whitespace around the '=' itself: the grammar has
+     * none there, and accepting it would be this server inventing a
+     * spelling an origin behind it might read differently. */
+    magnus_range_skip_ows(&cursor);
+    if (strncasecmp(cursor, "bytes", 5) != 0) return MAGNUS_RANGE_IGNORE;
+    cursor += 5;
+    if (*cursor != '=') return MAGNUS_RANGE_IGNORE;
+    cursor++;
+    magnus_range_skip_ows(&cursor);
+
+    if (*cursor == '-') {
+        /* suffix-range: "-" suffix-length -- the LAST n bytes. */
+        cursor++;
+        if (!magnus_range_digits(&cursor, &suffix_length, &first_saturated))
+            return MAGNUS_RANGE_IGNORE;
+        is_suffix = true;
+    } else {
+        if (!magnus_range_digits(&cursor, &first, &first_saturated))
+            return MAGNUS_RANGE_IGNORE;
+        if (*cursor != '-') return MAGNUS_RANGE_IGNORE;
+        cursor++;
+        has_last = magnus_range_digits(&cursor, &last, &last_saturated);
+    }
+    magnus_range_skip_ows(&cursor);
+    /* A comma here means a well-formed multi-range set. Magnus answers
+     * it with the whole representation rather than multipart/byteranges
+     * -- see MAGNUS_RANGE_MULTI's own comment in src/magnus_http.h. The
+     * rest of the set is deliberately not validated: the answer is the
+     * same whether or not it parses, and parsing it would only create a
+     * second, weaker opinion about range syntax. */
+    if (*cursor == ',') return MAGNUS_RANGE_MULTI;
+    if (*cursor != '\0') return MAGNUS_RANGE_IGNORE;
+
+    if (is_suffix) {
+        /* "-0" asks for the last zero bytes: well-formed, and nothing
+         * can satisfy it. */
+        if (suffix_length == 0 || size == 0) return MAGNUS_RANGE_UNSATISFIABLE;
+        if (first_saturated || suffix_length >= size) {
+            first = 0;
+        } else {
+            first = size - suffix_length;
+        }
+        last = size - 1;
+    } else {
+        if (size == 0) return MAGNUS_RANGE_UNSATISFIABLE;
+        if (first_saturated || first >= size) return MAGNUS_RANGE_UNSATISFIABLE;
+        /* Checked against the value as written, before any clamping:
+         * clamping only ever lowers last, and the only way clamping
+         * could push it below first is first >= size, already refused. */
+        if (has_last && !last_saturated && last < first)
+            return MAGNUS_RANGE_IGNORE;
+        if (!has_last || last_saturated || last >= size) last = size - 1;
+    }
+    if (out_first != NULL) *out_first = first;
+    if (out_last != NULL) *out_last = last;
+    return MAGNUS_RANGE_SINGLE;
+}
+
+static void
+http_date(char out[32], time_t t)
+{
+    struct tm tm;
+    if (!gmtime_r(&t, &tm) ||
+        !strftime(out, 32, "%a, %d %b %Y %H:%M:%S GMT", &tm))
+        out[0] = 0;
+}
+
+void
+magnus_file_validators(const struct stat *st, magnus_file_validators_t *v)
+{
+    time_t now = time(NULL);
+    http_date(v->date, now);
+    http_date(v->modified, st->st_mtime > now ? now : st->st_mtime);
+    /* Metadata, shared across content codings, only warrants a weak tag. */
+    snprintf(v->etag, sizeof(v->etag), "W/\"%llx-%llx-%lx-%llx\"",
+             (unsigned long long) st->st_ino, (unsigned long long) st->st_mtime,
+             (unsigned long) st->st_mtim.tv_nsec, (unsigned long long) st->st_size);
+}
+
+static bool
+condition_date(const char *s, time_t *t)
+{
+    static const char *const formats[] = {
+        "%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y"
+    };
+    for (size_t i = 0; i < sizeof(formats)/sizeof(*formats); i++) {
+        struct tm tm = {0};
+        char *end = strptime(s, formats[i], &tm);
+        if (!end || end[strspn(end, " \t")]) continue;
+        int day = tm.tm_mday;
+        *t = timegm(&tm);
+        return tm.tm_mday == day;
+    }
+    return false;
+}
+
+/* RFC 9110 13.1.2/13.1.3. INM presence suppresses IMS even on a miss.
+ * Compare quoted opaque bytes (including embedded commas) case-sensitively.
+ * Never trust a partial tag from a truncated request slot. */
+bool
+magnus_not_modified(const magnus_http_request_t *request,
+                    const char *etag, const char *modified)
+{
+    size_t cursor = 0;
+    const magnus_http_header_t *h;
+    bool seen = false, match = false;
+    if (!strncmp(etag, "W/", 2)) etag += 2;
+    while ((h = magnus_http_header_next(request, "if-none-match", &cursor))) {
+        const char *p = h->value;
+        if (h->value_truncated) return false;
+        p += strspn(p, " \t");
+        if (*p == '*')
+            return !seen && !p[1 + strspn(p + 1, " \t")] &&
+                !magnus_http_header_next(request, "if-none-match", &cursor);
+        seen = true;
+        while (*(p += strspn(p, ", \t"))) {
+            if (!strncmp(p, "W/", 2)) p += 2;
+            if (*p != '"') return false;
+            const char *start = p++;
+            while (*p != '"') {
+                if ((unsigned char)*p < 0x21 || *p == 0x7f) return false;
+                p++;
+            }
+            p++;
+            size_t n = (size_t)(p - start);
+            if (strlen(etag) == n && !memcmp(start, etag, n)) match = true;
+            p += strspn(p, " \t");
+            if (*p && *p != ',') return false;
+        }
+    }
+    if (seen) return match;
+    cursor = 0;
+    h = magnus_http_header_next(request, "if-modified-since", &cursor);
+    time_t since, last;
+    return h && !h->value_truncated && *modified &&
+        !magnus_http_header_next(request, "if-modified-since", &cursor) &&
+        condition_date(h->value, &since) && condition_date(modified, &last) &&
+        last <= since;
+}
+
+/* RFC 9110 15.4.5. Keep cache metadata only, regenerate Date and omit
+ * entity framing. The stored 200 and its body remain untouched. */
+size_t
+magnus_cached_304(char *block, size_t length)
+{
+    static const char *const fields[] = {
+        "etag:", "last-modified:", "cache-control:", "expires:",
+        "content-location:", "vary:"
+    };
+    char date[32], prefix[96];
+    http_date(date, time(NULL));
+    size_t n = snprintf(prefix, sizeof(prefix),
+                        "HTTP/1.1 304 Not Modified\r\nDate: %s\r\n", date);
+    size_t used = 0;
+    for (size_t i = 0; i < length;) {
+        char *end = memchr(block + i, '\n', length - i);
+        if (!end) break;
+        size_t len = (size_t)(end - (block + i)) + 1;
+        for (size_t j = 0; j < sizeof(fields)/sizeof(*fields); j++) {
+            size_t k = strlen(fields[j]);
+            if (len >= k && !strncasecmp(block + i, fields[j], k)) {
+                memmove(block + used, block + i, len);
+                used += len;
+                break;
+            }
+        }
+        i += len;
+    }
+    memmove(block + n, block, used);
+    memcpy(block, prefix, n);
+    return n + used;
 }

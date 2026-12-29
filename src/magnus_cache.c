@@ -263,6 +263,16 @@ magnus_cache_normalize_key(const char *host, const char *target,
     for (size_t i = 0; i < raw_query_len; i++) {
         unsigned char c = (unsigned char) raw_query[i];
         if (c < 0x20 || c == 0x7f) return false;
+        /* cycle1831 RT-125 (F3): a raw '#' never reaches a cache key.
+         * magnus_http_normalize_target() refuses it for the path portion
+         * (and every protocol's dispatch already answered 400 before the
+         * cache was consulted at all), but the split above hands the
+         * query portion straight through -- so `/a?q=1#x` and `/a?q=1`
+         * would otherwise take two slots for one resource. Checked here
+         * as well so the key can never depend on a fragment even for a
+         * caller that reaches this function without the dispatch gate
+         * (tests/fuzz-cache.c, a future direct caller). */
+        if (c == '#') return false;
     }
 
     memcpy(raw_path, target, raw_path_len);
@@ -772,39 +782,61 @@ magnus_cache_parse_http_date(const char *value, time_t *out)
     return false;
 }
 
-/* True if `vary`'s value is either absent/empty, or -- after trimming
- * surrounding whitespace -- case-insensitively exactly "Accept-Encoding".
- * A response Vary-ing on anything else (or on more than one header) is
- * not cacheable in this increment: correctly serving a Vary-keyed cache
- * would mean storing one variant per distinct combination of values the
- * varying header(s) take, real complexity deferred to a future increment
- * (see magnus_cache.h's own top comment). Accept-Encoding is special-
- * cased because this codebase's own upstream request never sends one at
- * all (see magnus_proxy_pick_and_start()'s fixed outbound request) --
- * every cached response is therefore always the identity encoding
- * regardless of what a real client asked for, so a Vary: Accept-Encoding
- * response is exactly as safe to cache as one with no Vary at all. */
+/* True only if `vary` names no variation axis at all -- it is NULL,
+ * empty, or (after trimming) a list of nothing but separators. ANY
+ * named field, including "*" and including "Accept-Encoding", makes the
+ * response uncacheable.
+ *
+ * cycle1831 RT-125 (F4). This cache's key is exactly (normalized host,
+ * normalized target) -- magnus_cache_normalize_key() above -- and has no
+ * variant dimension whatsoever. RFC 9111 4.1 only permits reusing a
+ * stored response for a request whose listed header fields match those
+ * of the request the response was stored for; with no secondary key
+ * there is nothing to match on, so storing a response that *declares* a
+ * variation axis and then serving it to every later request on that same
+ * primary key is incorrect by construction, whichever axis it is.
+ *
+ * "Accept-Encoding" used to be admitted here on the argument that
+ * magnus_proxy_pick_and_start()'s outbound request never sends an
+ * Accept-Encoding, so only the identity variant can ever be stored and
+ * the axis is therefore degenerate. Measured on 2.68.0 the stored body
+ * was indeed always identity -- but the premise is an invariant of a
+ * *different* module, which the cache cannot see and does not re-check,
+ * and the stored entry still replays the upstream's own
+ * `Vary: Accept-Encoding` to clients that negotiated nothing. That is
+ * the defect as filed: this cache hands a downstream shared cache a
+ * response keyed on an axis Magnus itself never keyed on, and the day
+ * the proxy starts negotiating an upstream encoding the degenerate axis
+ * silently stops being degenerate while nothing here changes. Failing
+ * closed on every axis removes both the cross-module coupling and the
+ * inconsistency in one rule.
+ *
+ * Deliberately a pure tightening, so nothing that already fails closed
+ * can be loosened by it:
+ *
+ *   - `Vary: *` (RFC 9111 4.1: never matches) stayed uncacheable, and
+ *     still is -- it is just no longer a special case, only a field name
+ *     like any other.
+ *   - CACHE-04 (`Cache-Control: private`, `Vary: Authorization`,
+ *     `Vary: Cookie` never cached; tests/test-pentest.sh) is reached by
+ *     exactly the same `return` as before, on the same inputs.
+ *   - magnus_proxy_sanitize_response()'s overflow policy (a Vary value
+ *     longer than the 127-byte field fails closed to the literal "*")
+ *     keeps working unchanged, since "*" is still refused.
+ *
+ * Note the one Vary Magnus emits itself -- `Vary: Accept-Encoding`
+ * alongside Content-Encoding when it compresses a response -- is written
+ * *after* magnus_proxy_sanitize_response()'s cacheable prefix ends and
+ * is never part of a stored entry (a compressed response is never stored
+ * at all; see magnus_proxy.h's own out_cacheable_prefix_length
+ * contract), so this rule only ever sees an upstream-supplied Vary. */
 static bool
 magnus_cache_vary_ok(const char *vary)
 {
     const char *cursor;
     if (vary == NULL || vary[0] == '\0') return true;
-    cursor = vary;
-    while (*cursor != '\0') {
-        const char *start;
-        const char *end;
-        const char *comma;
-        while (*cursor == ' ' || *cursor == '\t' || *cursor == ',') cursor++;
-        if (*cursor == '\0') break;
-        comma = strchr(cursor, ',');
-        start = cursor;
-        end = comma != NULL ? comma : cursor + strlen(cursor);
-        cursor = end;
-        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
-        if ((size_t) (end - start) != strlen("accept-encoding")
-            || strncasecmp(start, "accept-encoding",
-                           (size_t) (end - start)) != 0)
-            return false;
+    for (cursor = vary; *cursor != '\0'; cursor++) {
+        if (*cursor != ' ' && *cursor != '\t' && *cursor != ',') return false;
     }
     return true;
 }
