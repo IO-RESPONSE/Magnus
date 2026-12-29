@@ -5,6 +5,7 @@
 #include "magnus_diag.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -24,8 +25,14 @@ int64_t
 magnus_cell_now_ms(void)
 {
     struct timespec now = { 0, 0 };
+    int64_t result = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
-    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    if (now.tv_sec < 0) return 0;
+    if (__builtin_mul_overflow((int64_t) now.tv_sec, INT64_C(1000), &result)
+        || __builtin_add_overflow(result,
+                                  (int64_t) (now.tv_nsec / 1000000), &result))
+        return INT64_MAX;
+    return result;
 }
 
 int64_t
@@ -51,6 +58,7 @@ bool
 magnus_cell_client_set_path(magnus_cell_client_t *client,
                             const char *path)
 {
+    if (client == NULL || path == NULL) return false;
     if (strlen(path) >= sizeof(client->path)) return false;
     memcpy(client->path, path, strlen(path) + 1);
     return true;
@@ -59,7 +67,7 @@ magnus_cell_client_set_path(magnus_cell_client_t *client,
 bool
 magnus_cell_client_enabled(const magnus_cell_client_t *client)
 {
-    return client->path[0] != '\0';
+    return client != NULL && client->path[0] != '\0';
 }
 
 bool
@@ -86,7 +94,8 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
 {
     struct sockaddr_un address = {0};
     int64_t now = magnus_cell_now_ms();
-    int fd;
+    int fd = -1;
+    if (client == NULL) { errno = EINVAL; return false; }
     if (client->fd >= 0) {
         if (magnus_cell_peer_matches_uid(client->fd, expected_uid))
             return true;
@@ -163,7 +172,7 @@ magnus_cell_client_connect(magnus_cell_client_t *client, int epoll_fd)
 void
 magnus_cell_client_close(magnus_cell_client_t *client, int epoll_fd)
 {
-    if (client->fd < 0) return;
+    if (client == NULL || client->fd < 0) return;
     if (epoll_fd >= 0)
         magnus_ep_detach(epoll_fd, client->fd);
     magnus_ep_close_detached(&client->fd);
@@ -183,10 +192,12 @@ magnus_cell_client_send(magnus_cell_client_t *client,
      * MSG_DONTWAIT instead of setting a flag on it. A refused send is
      * already a counted failure and each cell's own drop/freeze policy
      * runs on it. */
-    if (client->fd < 0
+    if (client == NULL) return false;
+    if (client->fd < 0 || (packet == NULL && length > 0)
+        || length > (size_t) SSIZE_MAX
         || send(client->fd, packet, length, MSG_DONTWAIT | MSG_NOSIGNAL)
                != (ssize_t) length) {
-        client->failures++;
+        if (client->failures < UINT64_MAX) client->failures++;
         return false;
     }
     return true;
@@ -196,7 +207,8 @@ int
 magnus_cell_listen(const char *path)
 {
     struct sockaddr_un address = {0};
-    int listener;
+    int listener = -1;
+    if (path == NULL) { errno = EINVAL; return -1; }
     if (strlen(path) >= sizeof(address.sun_path)) {
         errno = ENAMETOOLONG;
         return -1;
@@ -285,7 +297,9 @@ int
 magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
                        bool nonblocking, uid_t expected_uid)
 {
-    int client = accept4(listener, NULL, NULL,
+    int client = -1;
+    if (clients == NULL && max_clients > 0) return MAGNUS_CELL_ACCEPT_NONE;
+    client = accept4(listener, NULL, NULL,
                          SOCK_CLOEXEC
                              | (nonblocking ? SOCK_NONBLOCK : 0));
     /* cycle0831 L-7: each of the three "nothing placed" exits now
@@ -328,10 +342,10 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
      * been printed yet; the totals are what the line reports, so a
      * burst suppressed by the throttle is never lost -- it is folded
      * into the next line the same second-granularity throttle allows. */
-    static unsigned long long rejected_total;
-    static unsigned long long full_total;
-    static unsigned long long pending_rejected;
-    static unsigned long long pending_full;
+    static unsigned long long rejected_total = 0;
+    static unsigned long long full_total = 0;
+    static unsigned long long pending_rejected = 0;
+    static unsigned long long pending_full = 0;
     /* Monotonic, like every other interval here: on the wall clock a
      * backward step silenced this diagnostic for the length of the
      * step (now == last_report compares equal only by accident, but
@@ -339,7 +353,7 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
      * let one burst print twice. MAGNUS_CELL_STEADY_NEVER so the very
      * first turned-away peer always reports, whatever the uptime. */
     static int64_t last_report_ms = MAGNUS_CELL_STEADY_NEVER;
-    unsigned rounds;
+    unsigned rounds = 0;
     int placed = 0;
 
     for (rounds = 0; rounds < MAGNUS_CELL_ACCEPT_ROUND_MAX; rounds++) {
@@ -350,13 +364,13 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
             continue;
         }
         if (result == MAGNUS_CELL_ACCEPT_REJECTED) {
-            rejected_total++;
-            pending_rejected++;
+            if (rejected_total < ULLONG_MAX) rejected_total++;
+            if (pending_rejected < ULLONG_MAX) pending_rejected++;
             continue;
         }
         if (result == MAGNUS_CELL_ACCEPT_FULL) {
-            full_total++;
-            pending_full++;
+            if (full_total < ULLONG_MAX) full_total++;
+            if (pending_full < ULLONG_MAX) pending_full++;
             continue;
         }
         break; /* MAGNUS_CELL_ACCEPT_NONE: backlog drained. */

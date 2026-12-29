@@ -1398,6 +1398,14 @@ static SSL_CTX *magnus_tls_context;
  * one presenting no certificate of its own here (no upstream mTLS in
  * this increment -- see docs/development-roadmap.md's own note). */
 static SSL_CTX *magnus_upstream_tls_context;
+/* Peer verification for magnus_upstream_tls_context: ON by default,
+ * turned off only by the explicit `upstream_tls_verify = off` config
+ * opt-out (mirrored here at apply time so magnus_upstream_tls_new()
+ * can arm hostname verification through
+ * magnus_tls_pem_arm_hostname_verify() with the same verdict the
+ * context was built with). The CLI-flag path has no opt-out flag at
+ * all, so it leaves this true. */
+static bool magnus_upstream_tls_verify = true;
 /* True once magnus_apply_config() has actually loaded an
  * upstream_tls_ca_file into magnus_upstream_tls_context -- the
  * condition the anchor gauges below are gated on (cycle1231 RT-123).
@@ -3085,31 +3093,46 @@ magnus_drain_signal_handler(int signal_number)
     magnus_draining = 1;
 }
 
+/* Fills `out` with `length` bytes from getrandom(2), looping over
+ * EINTR and short reads. Returns false when the kernel cannot supply
+ * randomness. There is deliberately NO clock/pid/xorshift fallback:
+ * a predictable trace id or affinity nonce is worse than none, so
+ * callers fail closed (empty token / no affinity cookie) instead of
+ * minting a guessable value. Blocking form (no GRND_NONBLOCK): after
+ * boot the pool is initialized and this returns immediately; during
+ * early boot waiting for entropy is the correct behaviour. */
+static bool
+magnus_random_bytes(unsigned char *out, size_t length)
+{
+    size_t filled = 0;
+    while (filled < length) {
+        ssize_t got = getrandom(out + filled, length - filled, 0);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (got == 0) return false;
+        filled += (size_t) got;
+    }
+    return true;
+}
+
 /* Fills `out[32]` (plus a NUL terminator, so `out` must be at least 33
  * bytes) with a random 128-bit value hex-encoded. Used both for the
- * per-request trace id and for freshly minted cluster affinity tokens. */
+ * per-request trace id and for freshly minted cluster affinity tokens.
+ * On getrandom() failure `out` is emptied (fail closed) rather than
+ * filled from a predictable clock/pid-seeded PRNG. */
 static void
 magnus_generate_token(char *out)
 {
     unsigned char random_bytes[16];
-    if (out == NULL) return;
     static const char hex[] = "0123456789abcdef";
-    static uint64_t fallback_counter = 0;
     size_t index;
 
-    if (getrandom(random_bytes, sizeof(random_bytes), GRND_NONBLOCK)
-        != (ssize_t) sizeof(random_bytes)) {
-        struct timespec now = {0, 0};
-        uint64_t seed;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
-        seed = (uint64_t) now.tv_nsec ^ (uint64_t) now.tv_sec
-               ^ (uint64_t) getpid() ^ ++fallback_counter;
-        for (index = 0; index < sizeof(random_bytes); index++) {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            random_bytes[index] = (unsigned char) seed;
-        }
+    if (out == NULL) return;
+    if (!magnus_random_bytes(random_bytes, sizeof(random_bytes))) {
+        out[0] = '\0';
+        return;
     }
     for (index = 0; index < sizeof(random_bytes); index++) {
         out[index * 2] = hex[random_bytes[index] >> 4];
@@ -3234,16 +3257,22 @@ static int
 magnus_phase_block_test_auth(magnus_request_t *request, void *data)
 {
     (void) data;
-    if (getenv("MAGNUS_PHASE_AUTH_DENY_ALL") != NULL) {
+    if (secure_getenv("MAGNUS_PHASE_AUTH_DENY_ALL") != NULL) {
         request->status = 403;
         return -1;
     }
     {
-        const char *deny_file = getenv("MAGNUS_PHASE_AUTH_DENY_FILE");
+        const char *deny_file = secure_getenv("MAGNUS_PHASE_AUTH_DENY_FILE");
         if (deny_file != NULL && deny_file[0] != '\0'
-            && access(deny_file, F_OK) == 0) {
-            request->status = 403;
-            return -1;
+            && strlen(deny_file) < PATH_MAX) {
+            /* Open the file directly instead of access: no TOCTOU
+             * window between a permission check and a later use. */
+            int deny_fd = open(deny_file, O_RDONLY | O_CLOEXEC);
+            if (deny_fd >= 0) {
+                if (close(deny_fd) != 0) { }
+                request->status = 403;
+                return -1;
+            }
         }
     }
     if (strncmp(request->path, "/phase-deny-auth-403",
@@ -3358,7 +3387,7 @@ static int
 magnus_phase_block_test_log(magnus_request_t *request, void *data)
 {
     (void) data;
-    if (getenv("MAGNUS_PHASE_LOG_TRACE") != NULL) {
+    if (secure_getenv("MAGNUS_PHASE_LOG_TRACE") != NULL) {
         magnus_diag("phase-log method=%s path=%s status=%u request_id=%s\n",
                 request->method, request->path, request->status,
                 request->request_id);
@@ -3711,6 +3740,11 @@ magnus_access_log(const char *request_id, magnus_client_ip_t client_address,
     char forwarded_field[32] = "";
     char safe_method[MAGNUS_ACCESS_LOG_FIELD_MAX];
     char safe_target[MAGNUS_ACCESS_LOG_FIELD_MAX];
+    /* request_id is a generated token at every in-tree caller, but
+     * magnus_record_request_result() is a non-static entry point, so
+     * the field is sanitized here at the record's single chokepoint
+     * like method/target rather than trusted. */
+    char safe_request_id[128] = {0};
     if (!magnus_access_log_enabled) return;
     magnus_access_log_seen++;
     if (magnus_access_log_sample > 1
@@ -3721,6 +3755,9 @@ magnus_access_log(const char *request_id, magnus_client_ip_t client_address,
     if (!magnus_cell_proto_escape_log_field(target, safe_target,
                                             sizeof(safe_target)))
         memcpy(safe_target, "-", sizeof("-"));
+    if (magnus_diag_sanitize_log(safe_request_id, sizeof(safe_request_id),
+                                 request_id) == 0)
+        memcpy(safe_request_id, "-", sizeof("-"));
     magnus_client_ip_text(&client_address, client_ip, sizeof(client_ip));
     if (client_ip[0] == '\0') memcpy(client_ip, "-", sizeof("-"));
     if (grpc_status >= 0)
@@ -3730,7 +3767,7 @@ magnus_access_log(const char *request_id, magnus_client_ip_t client_address,
     written = snprintf(magnus_access_log_buffer + magnus_access_log_length,
         sizeof(magnus_access_log_buffer) - magnus_access_log_length,
         "access request_id=%s method=%s target=%s status=%u "
-        "latency_ms=%.2f %sclient_ip=%s%s\n", request_id, safe_method,
+        "latency_ms=%.2f %sclient_ip=%s%s\n", safe_request_id, safe_method,
         safe_target, status, latency_ms, grpc_field, client_ip,
         forwarded_field);
     if (written < 0) return;
@@ -3757,7 +3794,7 @@ magnus_access_log(const char *request_id, magnus_client_ip_t client_address,
         written = snprintf(magnus_access_log_buffer + magnus_access_log_length,
             sizeof(magnus_access_log_buffer) - magnus_access_log_length,
             "access request_id=%s method=%s target=%s status=%u "
-            "latency_ms=%.2f %sclient_ip=%s%s\n", request_id, safe_method,
+            "latency_ms=%.2f %sclient_ip=%s%s\n", safe_request_id, safe_method,
             safe_target, status, latency_ms, grpc_field, client_ip,
             forwarded_field);
         if (written < 0
@@ -4207,7 +4244,8 @@ magnus_affinity_secret_init(void)
     ssize_t got = getrandom(magnus_affinity_secret,
                             sizeof(magnus_affinity_secret), 0);
     if (got != (ssize_t) sizeof(magnus_affinity_secret)) {
-        if (fprintf(stderr, "magnus: cannot obtain session affinity key: %s\n", strerror(errno)) < 0) { }
+        magnus_diag("magnus: cannot obtain session affinity key: %s\n",
+                    strerror(errno));
         exit(1);
     }
 }
@@ -4390,26 +4428,13 @@ magnus_encode_affinity_cookie(char *out, size_t out_capacity,
         out[0] = '\0';
         return;
     }
-    if (getrandom(nonce, sizeof(nonce), GRND_NONBLOCK)
-        != (ssize_t) sizeof(nonce)) {
-        /* Same fallback shape magnus_generate_token() uses for a
-         * getrandom() that would block -- the nonce only has to be
-         * unique, not unguessable (the mac, keyed by a secret drawn once
-         * at startup from a blocking getrandom(), is what makes the value
-         * unforgeable), so a clock/pid mix is a sound degradation here in
-         * a way it would not be for the key itself. */
-        struct timespec now = {0, 0};
-        uint64_t seed;
-        static uint64_t fallback_counter = 0;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
-        seed = (uint64_t) now.tv_nsec ^ ((uint64_t) now.tv_sec << 20)
-               ^ (uint64_t) getpid() ^ ++fallback_counter;
-        for (index = 0; index < sizeof(nonce); index++) {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            nonce[index] = (unsigned char) seed;
-        }
+    if (!magnus_random_bytes(nonce, sizeof(nonce))) {
+        /* Fail closed, exactly like the mac-failure path below: no
+         * clock/pid/xorshift nonce. An empty value means "issue no
+         * Set-Cookie" to every sanitize/translate caller, so the
+         * response simply carries no affinity hint. */
+        out[0] = '\0';
+        return;
     }
     if (snprintf(value, sizeof(value), "%02zx-", endpoint_index & 0xff) < 0) (value)[0] = 0;
     for (index = 0; index < sizeof(nonce); index++) {
@@ -5422,7 +5447,7 @@ magnus_proxy_finish_compression(magnus_connection_t *connection)
         free(connection->proxy_compress_raw_headers);
         connection->proxy_compress_raw_headers = NULL;
         connection->proxy_compress_raw_headers_length = 0;
-        sanitized_length = magnus_proxy_sanitize_response_headers(
+        sanitized_length = magnus_proxy_sanitize_response_headers_ex(
             sanitize_scratch, raw_headers_length, sanitized,
             sizeof(sanitized),
             connection->proxy_issue_affinity_cookie
@@ -5432,7 +5457,7 @@ magnus_proxy_finish_compression(magnus_connection_t *connection)
             compressed_ok
                 ? magnus_encoding_name(connection->proxy_compress_encoding)
                 : NULL,
-            &info, NULL);
+            &info, NULL, connection->tls != NULL);
     }
     if (sanitized_length < 0) {
         free(compressed);
@@ -6029,7 +6054,7 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
      * which relays it verbatim rather than using sanitize's output at
      * all. */
     memcpy(sanitize_scratch, header_copy, header_length + 1);
-    sanitized_length = magnus_proxy_sanitize_response_headers(sanitize_scratch,
+    sanitized_length = magnus_proxy_sanitize_response_headers_ex(sanitize_scratch,
         header_length, sanitized, sizeof(sanitized),
         connection->proxy_issue_affinity_cookie
             ? connection->proxy_affinity_key : NULL,
@@ -6038,7 +6063,8 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
                      * ever learns the *uncompressed* framing/content-
                      * type -- see magnus_proxy_finish_compression()'s
                      * own second call for the compressed one */,
-        NULL, &info, &cacheable_prefix_length);
+        NULL, &info, &cacheable_prefix_length,
+        connection->tls != NULL);
     if (sanitized_length < 0 || !magnus_chunks_start(&connection->chunks,
             &info, connection->proxy_head_only, body_start, &leftover,
             &connection->proxy_eof)
@@ -6335,7 +6361,7 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
         int stream_sanitized_length;
 
         memcpy(stream_sanitize_scratch, header_copy, header_length + 1);
-        stream_sanitized_length = magnus_proxy_sanitize_response_headers(
+        stream_sanitized_length = magnus_proxy_sanitize_response_headers_ex(
             stream_sanitize_scratch, header_length, stream_sanitized,
             sizeof(stream_sanitized),
             connection->proxy_issue_affinity_cookie
@@ -6347,7 +6373,7 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
                          * magnus_proxy_sanitize_response_headers()'s
                          * own doc comment */,
             magnus_encoding_name(connection->proxy_accept_encoding),
-            &stream_info, NULL);
+            &stream_info, NULL, connection->tls != NULL);
         if (stream_sanitized_length < 0) {
             magnus_stream_compress_end(connection->proxy_stream_compress);
             connection->proxy_stream_compress = NULL;
@@ -7035,13 +7061,26 @@ magnus_upstream_tls_new(size_t endpoint_index, const char *address, int fd)
         SSL_free(tls);
         return NULL;
     }
-    if (endpoint_index < MAGNUS_MAX_UPSTREAMS
-        && magnus_dns_hostname_endpoint[endpoint_index]) {
-        const char *hostname = magnus_dns_endpoint_hostname[endpoint_index];
-        (void) SSL_set_tlsext_host_name(tls, hostname);
-        (void) SSL_set1_host(tls, hostname);
-    } else {
-        (void) X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls), address);
+    {
+        /* Checked arming through the shared helper: an unchecked
+         * SSL_set1_host()/X509_VERIFY_PARAM_set1_ip_asc() failure
+         * would silently connect unverified even with
+         * SSL_VERIFY_PEER on the context, so failure here is a hard
+         * NULL (caller tears the attempt down), never a degraded
+         * connect. `verify` is the same explicit-opt-out verdict
+         * the context was built with; default is ON. A hostname
+         * endpoint verifies against the original configured
+         * hostname; a literal-IP endpoint against the address. */
+        const char *verify_name =
+            (endpoint_index < MAGNUS_MAX_UPSTREAMS
+             && magnus_dns_hostname_endpoint[endpoint_index])
+                ? magnus_dns_endpoint_hostname[endpoint_index]
+                : address;
+        if (!magnus_tls_pem_arm_hostname_verify(
+                tls, verify_name, magnus_upstream_tls_verify)) {
+            SSL_free(tls);
+            return NULL;
+        }
     }
     return tls;
 }
@@ -7496,7 +7535,7 @@ magnus_prepare_streaming_compressed_file_response(
     request->status = 200;
     magnus_requests_total++;
     written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
-        "HTTP/1.1 200 OK\r\nServer: Magnus/%s\r\nContent-Type: %s\r\n"
+        "HTTP/1.1 200 OK\r\nServer: Magnus\r\nContent-Type: %s\r\n"
         "Content-Encoding: %s\r\n%s"
         "Transfer-Encoding: chunked\r\nConnection: %s\r\n"
         /* cycle2031 RT-129: every static-file response on every protocol
@@ -7508,7 +7547,7 @@ magnus_prepare_streaming_compressed_file_response(
          * identity bytes (see magnus_prepare_file_response()). */
         "Accept-Ranges: bytes\r\n"
         "X-Magnus-Engine: native-c17/0.1\r\nX-Magnus-Request-Id: %s\r\n\r\n",
-        MAGNUS_VERSION, content_type, magnus_encoding_name(encoding), validators,
+        content_type, magnus_encoding_name(encoding), validators,
         close_connection ? "close" : "keep-alive", request->request_id);
     if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
         magnus_stream_compress_end(connection->stream_compress);
@@ -7570,7 +7609,7 @@ magnus_prepare_range_not_satisfiable(magnus_connection_t *connection,
         return;
     }
     written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
-        "HTTP/1.1 416 Range Not Satisfiable\r\nServer: Magnus/%s\r\n"
+        "HTTP/1.1 416 Range Not Satisfiable\r\nServer: Magnus\r\n"
         "Content-Type: text/plain\r\nContent-Length: %zu\r\n"
         "Content-Range: bytes */%lld\r\nAccept-Ranges: bytes\r\n"
         /* cycle1831 RT-142: no X-Magnus-Engine here -- a 416 is an error
@@ -7579,7 +7618,7 @@ magnus_prepare_range_not_satisfiable(magnus_connection_t *connection,
          * because this builder's status is the constant 416. */
         "Connection: %s\r\n"
         "X-Magnus-Request-Id: %s\r\n\r\n%s",
-        MAGNUS_VERSION, sizeof(body) - 1, size,
+        sizeof(body) - 1, size,
         close_connection ? "close" : "keep-alive", request->request_id,
         head_only ? "" : body);
     if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
@@ -7715,12 +7754,12 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
         return;
     }
     written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
-        "HTTP/1.1 %s\r\nServer: Magnus/%s\r\nContent-Type: %s\r\n"
+        "HTTP/1.1 %s\r\nServer: Magnus\r\nContent-Type: %s\r\n"
         "Content-Length: %lld\r\n%s%s%sConnection: %s\r\n"
         "Accept-Ranges: bytes\r\n"
         "X-Magnus-Engine: native-c17/0.1\r\nX-Magnus-Request-Id: %s\r\n\r\n",
         partial ? "206 Partial Content" : "200 OK",
-        MAGNUS_VERSION, content_type, response_length,
+        content_type, response_length,
         content_range,
         content_encoding_header,
         validators,
@@ -8569,7 +8608,7 @@ magnus_h2_submit_response(magnus_connection_t *connection,
             magnus_generate_token(stream->request_id);
         stream->phase_error_sent = 0;
         blocked[0] = magnus_h2_nv(":status", "500");
-        blocked[1] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+        blocked[1] = magnus_h2_nv("server", "Magnus");
         blocked[2] = magnus_h2_nv("content-type", "text/plain");
         blocked[3] = magnus_h2_nv("content-length", "12");
         blocked[4] = magnus_h2_nv("x-magnus-request-id", stream->request_id);
@@ -8595,7 +8634,7 @@ magnus_h2_submit_status(magnus_connection_t *connection,
     if (stream != NULL && stream->request_id[0] == '\0')
         magnus_generate_token(stream->request_id);
     headers[0] = magnus_h2_nv(":status", status);
-    headers[1] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[1] = magnus_h2_nv("server", "Magnus");
     if (stream != NULL && stream->request_id[0] != '\0') {
         headers[count++] = magnus_h2_nv("x-magnus-request-id",
                                         stream->request_id);
@@ -8902,7 +8941,7 @@ magnus_h2_dispatch_static_streaming(magnus_connection_t *connection,
     stream->stream_compress_inbuf_sent = 0;
     stream->stream_compress_input_eof = false;
     headers[0] = magnus_h2_nv(":status", "200");
-    headers[1] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[1] = magnus_h2_nv("server", "Magnus");
     headers[2] = magnus_h2_nv("content-type", content_type);
     headers[3] = magnus_h2_nv("content-encoding", magnus_encoding_name(encoding));
     headers[4] = magnus_h2_nv("vary", "Accept-Encoding");
@@ -9004,7 +9043,7 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
         close(fd);
         if (snprintf(content_range, sizeof(content_range), "bytes */%lld", (long long) metadata.st_size) < 0) (content_range)[0] = 0;
         headers[0] = magnus_h2_nv(":status", "416");
-        headers[1] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+        headers[1] = magnus_h2_nv("server", "Magnus");
         headers[2] = magnus_h2_nv("content-range", content_range);
         headers[3] = magnus_h2_nv("accept-ranges", "bytes");
         header_count = 4;
@@ -9033,7 +9072,7 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
     if (snprintf(content_length, sizeof(content_length), "%lld", (long long) (stream->file_length - stream->file_offset)) < 0) (content_length)[0] = 0;
     status = partial ? 206u : 200u;
     headers[header_count++] = magnus_h2_nv(":status", partial ? "206" : "200");
-    headers[header_count++] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[header_count++] = magnus_h2_nv("server", "Magnus");
     headers[header_count++] = magnus_h2_nv("content-type", content_type);
     headers[header_count++] = magnus_h2_nv("content-length", content_length);
     headers[header_count++] = magnus_h2_nv("accept-ranges", "bytes");
@@ -11274,7 +11313,7 @@ magnus_h2_submit_text(magnus_connection_t *connection,
 
     if (snprintf(content_length, sizeof(content_length), "%zu", body_length) < 0) (content_length)[0] = 0;
     headers[0] = magnus_h2_nv(":status", status);
-    headers[1] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[1] = magnus_h2_nv("server", "Magnus");
     headers[2] = magnus_h2_nv("content-type", content_type);
     headers[3] = magnus_h2_nv("content-length", content_length);
     if (stream->request_id[0] != '\0') {
@@ -11552,14 +11591,14 @@ magnus_h2_proxy_finish_compression(struct magnus_h2_stream *stream)
         == 0;
     memcpy(sanitize_scratch, stream->compress_raw_headers,
           stream->compress_raw_headers_length + 1);
-    sanitized_length = magnus_proxy_sanitize_response_headers(sanitize_scratch,
+    sanitized_length = magnus_proxy_sanitize_response_headers_ex(sanitize_scratch,
         stream->compress_raw_headers_length, sanitized, sizeof(sanitized),
         stream->issue_affinity_cookie ? stream->affinity_key : NULL,
         true /* client_wants_close: N/A for h2, same reasoning as the
               * first sanitize call already had */,
         compressed_ok ? compressed_length : (size_t) -1,
         compressed_ok ? magnus_encoding_name(stream->compress_encoding) : NULL,
-        &info, NULL);
+        &info, NULL, connection->tls != NULL);
     if (sanitized_length < 0) {
         free(compressed);
         return -1;
@@ -11777,7 +11816,7 @@ magnus_h2_proxy_receive_headers(magnus_connection_t *connection,
      * how this latent aliasing surfaced as 502s on compressed h2 proxy
      * responses. */
     memcpy(sanitize_scratch, header_copy, header_length + 1);
-    sanitized_length = magnus_proxy_sanitize_response_headers(sanitize_scratch,
+    sanitized_length = magnus_proxy_sanitize_response_headers_ex(sanitize_scratch,
         header_length, sanitized, sizeof(sanitized),
         stream->issue_affinity_cookie ? stream->affinity_key : NULL,
         true /* client_wants_close: N/A for h2 -- see magnus_h2_proxy_submit_response()'s
@@ -11788,7 +11827,7 @@ magnus_h2_proxy_receive_headers(magnus_connection_t *connection,
                      * type -- see magnus_h2_proxy_finish_compression()'s
                      * own second call for the compressed one (roadmap
                      * 2a-3) */, NULL, &info,
-        &cacheable_prefix_length);
+        &cacheable_prefix_length, connection->tls != NULL);
     if (sanitized_length < 0 || !magnus_chunks_start(&stream->chunks,
             &info, stream->head_only, body_start, &leftover, &stream->upstream_eof)
         || info.status < 200) {
@@ -12037,13 +12076,13 @@ magnus_h2_proxy_receive_headers(magnus_connection_t *connection,
          * compression() already relies on for compress_raw_headers). */
         char stream_sanitized[MAGNUS_PROXY_SANITIZED_LIMIT];
         magnus_proxy_response_info_t stream_info = {0};
-        int stream_sanitized_length = magnus_proxy_sanitize_response_headers(
+        int stream_sanitized_length = magnus_proxy_sanitize_response_headers_ex(
             header_copy, header_length, stream_sanitized,
             sizeof(stream_sanitized),
             stream->issue_affinity_cookie ? stream->affinity_key : NULL,
             true, (size_t) -2,
             magnus_encoding_name(stream->compress_encoding), &stream_info,
-            NULL);
+            NULL, connection->tls != NULL);
         if (stream_sanitized_length < 0) {
             magnus_h2_proxy_connect_failed(connection, stream, "502");
             return true;
@@ -12716,7 +12755,7 @@ magnus_h2_grpc_submit_headers(magnus_connection_t *connection,
         ? stream->grpc_response_status : "200";
 
     headers[count++] = magnus_h2_nv(":status", status_text);
-    headers[count++] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[count++] = magnus_h2_nv("server", "Magnus");
     if (stream->issue_affinity_cookie) {
         /* Session affinity (roadmap 2c-4) -- same MAGNUS_AFFINITY cookie
          * attributes the h1/h2-proxy paths already issue (see
@@ -12724,7 +12763,7 @@ magnus_h2_grpc_submit_headers(magnus_connection_t *connection,
          * line). Harmless if the client never round-trips it (most real
          * gRPC clients have no automatic cookie jar) -- see
          * magnus_h2_grpc_start()'s own comment. */
-        if (snprintf(cookie_value, sizeof(cookie_value), "%s=%s; Path=/; HttpOnly; SameSite=Lax", MAGNUS_AFFINITY_COOKIE_NAME, stream->affinity_key) < 0) (cookie_value)[0] = 0;
+        if (snprintf(cookie_value, sizeof(cookie_value), "%s=%s; Path=/; HttpOnly; SameSite=Lax%s", MAGNUS_AFFINITY_COOKIE_NAME, stream->affinity_key, connection->tls != NULL ? "; Secure" : "") < 0) (cookie_value)[0] = 0;
         headers[count++] = magnus_h2_nv("set-cookie", cookie_value);
     }
     for (size_t i = 0; i < stream->grpc_response_header_count
@@ -14072,8 +14111,8 @@ magnus_find_header_end(char *buffer, size_t length)
  * contract on the success path -- tests/test-core.sh and
  * scripts/test-image.sh both pin `X-Magnus-Engine: native-c17/0.1` on a
  * 200. Stripping it there would be a separate product decision about
- * `Server:`-style fingerprinting (which `Server: Magnus/<version>` makes
- * on every response anyway), not this defect.
+ * `Server:`-style fingerprinting (which `Server: Magnus` makes
+ * on every response anyway; the version is deliberately not sent), not this defect.
  *
  * WHY X-MAGNUS-REQUEST-ID STAYS ON ERRORS. It is a per-request, randomly
  * minted, opaque 128-bit id. It names nothing about the build, carries no
@@ -14148,14 +14187,14 @@ magnus_prepare_response(magnus_connection_t *connection, unsigned status,
     }
     written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
         "HTTP/1.1 %u %s\r\n"
-        "Server: Magnus/%s\r\n"
+        "Server: Magnus\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "Connection: %s\r\n"
         "%s"
         "X-Magnus-Request-Id: %s\r\n"
         "\r\n%s",
-        status, reason, MAGNUS_VERSION, content_type, body_length,
+        status, reason, content_type, body_length,
         close_connection ? "close" : "keep-alive",
         magnus_response_diagnostic_headers(status), request->request_id,
         head_only ? "" : body);
@@ -14959,11 +14998,11 @@ magnus_fastcgi_fail(int epoll_fd, magnus_connection_t *connection,
  * resolves inside `root`. Lexical containment first (prefix plus a '/'
  * or end-of-string boundary, so "/var/www/app-evil" is never accepted
  * for root "/var/www/app"), then, when both ends actually exist on
- * disk, realpath()-based containment as well, which is what catches a
+ * disk, canonicalize_file_name()-based containment as well, which is what catches a
  * symlink inside the root pointing out of it -- something no amount of
  * string checking on the request path can see.
  *
- * A candidate that does not exist (realpath fails with ENOENT) passes
+ * A candidate that does not exist (canonicalization fails with ENOENT) passes
  * on the lexical check alone, deliberately: FastCGI paths are
  * legitimately virtual (PATH_INFO-style "/index.php/a/b" never names a
  * real file), and the upstream answers 404 for a genuinely missing
@@ -14978,8 +15017,8 @@ magnus_fastcgi_fail(int epoll_fd, magnus_connection_t *connection,
 static bool
 magnus_path_within_root(const char *root, const char *candidate)
 {
-    char resolved_root[PATH_MAX];
-    char resolved_candidate[PATH_MAX];
+    char *resolved_root = NULL;
+    char *resolved_candidate = NULL;
     size_t root_length;
     size_t resolved_root_length;
 
@@ -15001,19 +15040,34 @@ magnus_path_within_root(const char *root, const char *candidate)
             && candidate[root_length] != '\0'))
         return false;
 
-    if (realpath(root, resolved_root) == NULL) return false;
-    if (realpath(candidate, resolved_candidate) == NULL) return true;
+    /* Allocating canonicalize_file_name(): no fixed PATH_MAX buffer
+     * for a checker (or a long path) to overflow. */
+    resolved_root = canonicalize_file_name(root);
+    if (resolved_root == NULL) return false;
+    resolved_candidate = canonicalize_file_name(candidate);
+    if (resolved_candidate == NULL) { free(resolved_root); return true; }
     resolved_root_length = strlen(resolved_root);
     while (resolved_root_length > 1
            && resolved_root[resolved_root_length - 1] == '/')
         resolved_root_length--;
-    /* Same fail-closed rule after realpath(): a root that *resolves* to
+    /* Same fail-closed rule after canonicalization: a root that *resolves* to
      * "/" (a symlink to the filesystem root, say) is no more usable as
      * an anchor than a literal "/" is. */
-    if (resolved_root_length <= 1) return false;
-    return strncmp(resolved_candidate, resolved_root, resolved_root_length) == 0
-        && (resolved_candidate[resolved_root_length] == '/'
-            || resolved_candidate[resolved_root_length] == '\0');
+    if (resolved_root_length <= 1) {
+        free(resolved_root);
+        free(resolved_candidate);
+        return false;
+    }
+    {
+        bool contained =
+            strncmp(resolved_candidate, resolved_root,
+                    resolved_root_length) == 0
+            && (resolved_candidate[resolved_root_length] == '/'
+                || resolved_candidate[resolved_root_length] == '\0');
+        free(resolved_root);
+        free(resolved_candidate);
+        return contained;
+    }
 }
 
 /* Cycle0431 RT-135 (F7), the PATH_INFO half: splits `script_name` (the
@@ -15288,7 +15342,7 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
     MAGNUS_FASTCGI_ADD_NV("QUERY_STRING", query_string);
     MAGNUS_FASTCGI_ADD_NV("REQUEST_URI", forward_path);
     MAGNUS_FASTCGI_ADD_NV("SERVER_PROTOCOL", "HTTP/1.1");
-    MAGNUS_FASTCGI_ADD_NV("SERVER_SOFTWARE", "Magnus/" MAGNUS_VERSION);
+    MAGNUS_FASTCGI_ADD_NV("SERVER_SOFTWARE", "Magnus");
     MAGNUS_FASTCGI_ADD_NV("SERVER_NAME",
                           parsed->host[0] != '\0' ? parsed->host : "localhost");
     MAGNUS_FASTCGI_ADD_NV("SERVER_PORT", server_port);
@@ -16137,7 +16191,7 @@ magnus_scgi_build_request(magnus_connection_t *connection,
     MAGNUS_SCGI_ADD_NV("REQUEST_URI", forward_path);
     MAGNUS_SCGI_ADD_NV("DOCUMENT_ROOT", magnus_scgi_root);
     MAGNUS_SCGI_ADD_NV("SERVER_PROTOCOL", "HTTP/1.1");
-    MAGNUS_SCGI_ADD_NV("SERVER_SOFTWARE", "Magnus/" MAGNUS_VERSION);
+    MAGNUS_SCGI_ADD_NV("SERVER_SOFTWARE", "Magnus");
     MAGNUS_SCGI_ADD_NV("SERVER_NAME",
                        parsed->host[0] != '\0' ? parsed->host : "localhost");
     MAGNUS_SCGI_ADD_NV("SERVER_PORT", server_port);
@@ -16728,17 +16782,27 @@ magnus_gateway_submit_response(int epoll_fd, magnus_connection_t *connection,
      * only in the X-Magnus-Via value and in FastCGI's own
      * session-affinity cookie. */
     if (kind == MAGNUS_GATEWAY_UWSGI) {
-        headers_length = magnus_uwsgi_translate_headers(
+        /* Affinity Secure judgment: connection->tls != NULL is the
+         * client-facing TLS leg (same test as the HTTPS gateway
+         * variable). The uwsgi route issues no affinity cookie yet
+         * (NULL), so this wires the flag without inventing one. */
+        headers_length = magnus_uwsgi_translate_headers_ex(
             stdout_buffer, header_text_length, body_length,
-            client_wants_close, NULL,
+            client_wants_close, NULL, connection->tls != NULL,
             headers, MAGNUS_PROXY_SANITIZED_LIMIT, &status);
     } else {
-        headers_length = magnus_fastcgi_translate_headers(
+        /* Affinity Secure judgment: connection->tls != NULL (the
+         * client-facing TLS leg, same test as the HTTPS gateway
+         * variable); plain HTTP/h2c must not get Secure or browsers
+         * drop the cookie. SCGI shares this translator with a NULL
+         * affinity value, so it is unaffected either way. */
+        headers_length = magnus_fastcgi_translate_headers_ex(
             stdout_buffer, header_text_length, body_length,
             client_wants_close,
             (kind == MAGNUS_GATEWAY_FASTCGI
              && connection->fastcgi_issue_affinity_cookie)
                 ? connection->fastcgi_affinity_key : NULL,
+            connection->tls != NULL,
             kind == MAGNUS_GATEWAY_FASTCGI ? "magnus-fastcgi/0.1"
                                            : "magnus-scgi/0.1",
             headers, MAGNUS_PROXY_SANITIZED_LIMIT, &status);
@@ -16902,7 +16966,7 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
     MAGNUS_UWSGI_ADD_VAR("SCRIPT_NAME", "");
     MAGNUS_UWSGI_ADD_VAR("DOCUMENT_ROOT", magnus_uwsgi_root);
     MAGNUS_UWSGI_ADD_VAR("SERVER_PROTOCOL", "HTTP/1.1");
-    MAGNUS_UWSGI_ADD_VAR("SERVER_SOFTWARE", "Magnus/" MAGNUS_VERSION);
+    MAGNUS_UWSGI_ADD_VAR("SERVER_SOFTWARE", "Magnus");
     MAGNUS_UWSGI_ADD_VAR("SERVER_NAME",
                         parsed->host[0] != '\0' ? parsed->host : "localhost");
     MAGNUS_UWSGI_ADD_VAR("SERVER_PORT", server_port);
@@ -22711,47 +22775,30 @@ magnus_apply_config(const magnus_config_t *config)
             if (new_root_fd >= 0) close(new_root_fd);
             return -1;
         }
-        if (!config->upstream_tls_verify) {
-            SSL_CTX_set_verify(new_upstream_tls_context, SSL_VERIFY_NONE, NULL);
-        } else {
-            SSL_CTX_set_verify(new_upstream_tls_context, SSL_VERIFY_PEER, NULL);
-            if (config->has_upstream_tls_ca_file) {
-                /* Same memory-BIO load as tls_cert/tls_key above
-                 * (cycle2231 RT-117). SSL_CTX_load_verify_locations()
-                 * opened the CA bundle by name through the same
-                 * fopen(), and magnus_config_load() validating the path
-                 * at parse time does not help: the reload reads it
-                 * again, so the swap window was the same one. */
-                char ca_reason[128];
-                int ca_result;
+        {
+            /* Verification is ON by default; SSL_VERIFY_NONE is
+             * reachable only through the explicit
+             * `upstream_tls_verify = off` opt-out, inside
+             * magnus_tls_pem_configure_client_verify() -- the one
+             * shared place that decision is made, so this worker
+             * path and `magnusctl check` cannot drift apart. */
+            char ca_reason[128];
+            int ca_result;
 
-                ca_reason[0] = '\0';
-                ca_result = magnus_tls_pem_load_verify_file(
-                    new_upstream_tls_context, config->upstream_tls_ca_file,
-                    ca_reason, sizeof(ca_reason));
-                if (ca_result == MAGNUS_TLS_PEM_FILE) {
-                    magnus_diag("magnus: upstream_tls_ca_file must be a "
-                                "readable regular file (%s)\n", ca_reason);
-                }
-                /* cycle0031 RT-118: _PARSE now also covers the
-                 * anchorless (CRL-only) bundle, which used to load
-                 * "successfully" and then reject every upstream under
-                 * SSL_VERIFY_PEER. `reason` is the only place that
-                 * distinction is legible, so it is printed rather than
-                 * left to the error queue. */
-                if (ca_result == MAGNUS_TLS_PEM_PARSE
-                    || ca_result == MAGNUS_TLS_PEM_ENCRYPTED) {
-                    magnus_diag("magnus: upstream_tls_ca_file is unusable "
-                                "(%s)\n", ca_reason);
-                }
-                if (ca_result != MAGNUS_TLS_PEM_OK) {
-                    SSL_CTX_free(new_upstream_tls_context);
-                    if (new_tls_context != NULL) SSL_CTX_free(new_tls_context);
-                    if (new_root_fd >= 0) close(new_root_fd);
-                    return -1;
-                }
-            } else if (SSL_CTX_set_default_verify_paths(
-                           new_upstream_tls_context) != 1) {
+            ca_reason[0] = '\0';
+            ca_result = magnus_tls_pem_configure_client_verify(
+                new_upstream_tls_context, config, ca_reason,
+                sizeof(ca_reason));
+            if (ca_result == MAGNUS_TLS_PEM_FILE) {
+                magnus_diag("magnus: upstream_tls_ca_file must be a "
+                            "readable regular file (%s)\n", ca_reason);
+            }
+            if (ca_result == MAGNUS_TLS_PEM_PARSE
+                || ca_result == MAGNUS_TLS_PEM_ENCRYPTED) {
+                magnus_diag("magnus: upstream_tls_ca_file is unusable "
+                            "(%s)\n", ca_reason);
+            }
+            if (ca_result != MAGNUS_TLS_PEM_OK) {
                 SSL_CTX_free(new_upstream_tls_context);
                 if (new_tls_context != NULL) SSL_CTX_free(new_tls_context);
                 if (new_root_fd >= 0) close(new_root_fd);
@@ -22942,6 +22989,7 @@ magnus_apply_config(const magnus_config_t *config)
     if (magnus_upstream_tls_context != NULL)
         SSL_CTX_free(magnus_upstream_tls_context);
     magnus_upstream_tls_context = new_upstream_tls_context;
+    magnus_upstream_tls_verify = config->upstream_tls_verify;
     /* cycle1231 RT-123: recorded here, where the three conditions that
      * decide whether the bundle was really read have just been applied
      * above, rather than re-derived later from the config. Swapped in
@@ -23536,13 +23584,17 @@ magnus_parse_options(int argc, char **argv)
             magnus_fastcgi_upstream_enabled = true;
         } else if (strcmp(argv[index], "--fastcgi-root") == 0) {
             struct stat metadata = {0};
-            char resolved[PATH_MAX];
+            char *resolved = NULL;
+            bool resolved_ok = false;
             if (strlen(argv[index + 1]) >= sizeof(magnus_fastcgi_root)) break;
             if (!magnus_config_cgi_root_acceptable(argv[index + 1])) break;
             if (stat(argv[index + 1], &metadata) != 0
                 || !S_ISDIR(metadata.st_mode)) break;
-            if (realpath(argv[index + 1], resolved) == NULL
-                || !magnus_config_cgi_root_acceptable(resolved)) break;
+            resolved = canonicalize_file_name(argv[index + 1]);
+            resolved_ok = resolved != NULL
+                && magnus_config_cgi_root_acceptable(resolved);
+            free(resolved);
+            if (!resolved_ok) break;
             memcpy(magnus_fastcgi_root, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--scgi-upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
@@ -23555,13 +23607,17 @@ magnus_parse_options(int argc, char **argv)
             magnus_scgi_upstream_enabled = true;
         } else if (strcmp(argv[index], "--scgi-root") == 0) {
             struct stat metadata = {0};
-            char resolved[PATH_MAX];
+            char *resolved = NULL;
+            bool resolved_ok = false;
             if (strlen(argv[index + 1]) >= sizeof(magnus_scgi_root)) break;
             if (!magnus_config_cgi_root_acceptable(argv[index + 1])) break;
             if (stat(argv[index + 1], &metadata) != 0
                 || !S_ISDIR(metadata.st_mode)) break;
-            if (realpath(argv[index + 1], resolved) == NULL
-                || !magnus_config_cgi_root_acceptable(resolved)) break;
+            resolved = canonicalize_file_name(argv[index + 1]);
+            resolved_ok = resolved != NULL
+                && magnus_config_cgi_root_acceptable(resolved);
+            free(resolved);
+            if (!resolved_ok) break;
             memcpy(magnus_scgi_root, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--uwsgi-upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
@@ -23574,13 +23630,17 @@ magnus_parse_options(int argc, char **argv)
             magnus_uwsgi_upstream_enabled = true;
         } else if (strcmp(argv[index], "--uwsgi-root") == 0) {
             struct stat metadata = {0};
-            char resolved[PATH_MAX];
+            char *resolved = NULL;
+            bool resolved_ok = false;
             if (strlen(argv[index + 1]) >= sizeof(magnus_uwsgi_root)) break;
             if (!magnus_config_cgi_root_acceptable(argv[index + 1])) break;
             if (stat(argv[index + 1], &metadata) != 0
                 || !S_ISDIR(metadata.st_mode)) break;
-            if (realpath(argv[index + 1], resolved) == NULL
-                || !magnus_config_cgi_root_acceptable(resolved)) break;
+            resolved = canonicalize_file_name(argv[index + 1]);
+            resolved_ok = resolved != NULL
+                && magnus_config_cgi_root_acceptable(resolved);
+            free(resolved);
+            if (!resolved_ok) break;
             memcpy(magnus_uwsgi_root, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--stream-listen") == 0) {
             unsigned long stream_port;

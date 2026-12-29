@@ -30,7 +30,7 @@ docker exec "$name" wget -q -O - http://127.0.0.1:8080/healthz
 port=$(docker port "$name" 8080/tcp | sed -n 's/.*://p')
 headers=$(curl --silent --show-error --dump-header - --output /dev/null \
   "http://127.0.0.1:$port/")
-printf '%s' "$headers" | grep -qi '^Server: Magnus/'
+printf '%s' "$headers" | grep -qi '^Server: Magnus[[:space:]]*$'
 printf '%s' "$headers" | grep -qi '^X-Magnus-Engine: native-c17/0.1'
 printf '%s' "$headers" | grep -Eqi '^X-Magnus-Request-Id: [0-9a-f]{32}'
 first_id=$(printf '%s' "$headers" | sed -n 's/^X-Magnus-Request-Id: \([0-9A-F]*\).*/\1/ip')

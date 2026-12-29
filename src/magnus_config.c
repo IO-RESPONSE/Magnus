@@ -13,6 +13,43 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+
+/* Format-string guard: every caller passes a string literal (enforced
+ * by the printf format attribute), and this rejects the conversions
+ * that make a format string exploitable if one ever stopped being a
+ * literal -- %n (write), %* (caller-controlled width/precision) and
+ * positional %N$ forms. Unknown conversions are refused outright. */
+static bool
+magnus_config_format_is_safe(const char *format)
+{
+    if (format == NULL) return false;
+    for (const char *p = format; *p != '\0'; p++) {
+        if (*p != '%') continue;
+        p++;
+        if (*p == '%') continue;
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#'
+               || *p == '0' || *p == '\'')
+            p++;
+        if (*p == '*') return false;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == '$') return false;
+        if (*p == '.') {
+            p++;
+            if (*p == '*') return false;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        if (*p == '\0') return false;
+        if (p[0] == 'h' && p[1] == 'h') p += 2;
+        else if (p[0] == 'l' && p[1] == 'l') p += 2;
+        else if (*p == 'h' || *p == 'l' || *p == 'j' || *p == 'z'
+                 || *p == 't' || *p == 'L')
+            p++;
+        if (*p == '\0' || *p == 'n') return false;
+        if (strchr("diouxXeEfFgGaAcsp", *p) == NULL) return false;
+    }
+    return true;
+}
+
 static void
 magnus_config_set_error(char *error, size_t error_capacity, int line_number,
                         const char *format, ...)
@@ -20,6 +57,7 @@ magnus_config_set_error(char *error, size_t error_capacity, int line_number,
     char detail[192] = {0};
     va_list args = {0};
     if (error == NULL || error_capacity == 0) return;
+    if (!magnus_config_format_is_safe(format)) { error[0] = 0; return; }
     va_start(args, format);
     if (vsnprintf(detail, sizeof(detail), format, args) < 0) detail[0] = 0;
     va_end(args);
@@ -34,6 +72,7 @@ static char *
 magnus_config_trim(char *text)
 {
     char *end = NULL;
+    if (text == NULL) return NULL;
     while (*text == ' ' || *text == '\t') text++;
     end = text + strlen(text);
     while (end > text && (end[-1] == ' ' || end[-1] == '\t'
@@ -50,10 +89,12 @@ magnus_config_parse_uint(const char *text, unsigned long minimum,
 {
     char *end = NULL;
     unsigned long value = 0;
-    if (text == NULL || !isdigit((unsigned char) *text)) return false;
+    if (text == NULL || out == NULL || !isdigit((unsigned char) *text))
+        return false;
     errno = 0;
     value = strtoul(text, &end, 10);
-    if (errno != 0 || *end != '\0' || value < minimum || value > maximum)
+    if (errno != 0 || end == NULL || *end != '\0' || value < minimum
+        || value > maximum)
         return false;
     *out = value;
     return true;
@@ -67,7 +108,8 @@ magnus_config_parse_double(const char *text, double *out)
     bool seen_digit = false;
     bool seen_dot = false;
     bool seen_exp = false;
-    if (text == NULL || *text < '0' || *text > '9') return false;
+    if (text == NULL || out == NULL || *text < '0' || *text > '9')
+        return false;
     /* Strict decimal floating-point syntax: rejects hexadecimal floats
      * (0x1p4, 0x10), leading signs (+50, -50), leading non-space whitespace
      * (\v, \f), inf/nan spellings, and unit suffixes before strtod(). */
@@ -87,7 +129,8 @@ magnus_config_parse_double(const char *text, double *out)
     }
     errno = 0;
     value = strtod(text, &end);
-    if (errno != 0 || *end != '\0' || !isfinite(value) || !(value > 0.0))
+    if (errno != 0 || end == NULL || *end != '\0' || !isfinite(value)
+        || !(value > 0.0))
         return false;
     *out = value;
     return true;
@@ -97,6 +140,7 @@ static bool
 magnus_config_file_exists(const char *path)
 {
     struct stat metadata = {0};
+    if (path == NULL) return false;
     return stat(path, &metadata) == 0 && S_ISREG(metadata.st_mode);
 }
 
@@ -198,7 +242,8 @@ magnus_config_read_file_limited(const char *path, size_t limit,
     if (out_length != NULL) *out_length = 0;
     if (reason != NULL && reason_capacity > 0)
         if (snprintf(reason, reason_capacity, "%s", strerror(EINVAL)) < 0) reason[0] = 0;
-    if (path == NULL || *path == '\0') return NULL;
+    if (path == NULL || *path == '\0' || limit > SIZE_MAX - 2)
+        return NULL;
 
     fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
@@ -229,7 +274,10 @@ magnus_config_read_file_limited(const char *path, size_t limit,
      * the fstat and the last read (/proc entries report 0 and are read
      * anyway) -- so the loop grows on demand and stops at the ceiling
      * rather than trusting the size it was told. */
-    capacity = (size_t) metadata.st_size + 1;
+    if ((unsigned long long) metadata.st_size >= (unsigned long long) SIZE_MAX)
+        capacity = SIZE_MAX;
+    else
+        capacity = (size_t) metadata.st_size + 1;
     if (capacity < MAGNUS_CONFIG_READ_BUFFER) capacity = MAGNUS_CONFIG_READ_BUFFER;
     buffer = malloc(capacity);
     if (buffer == NULL) {
@@ -240,7 +288,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
     }
     for (;;) {
         ssize_t n = 0;
-        if (used + 1 >= capacity) {
+        if (used >= capacity - 1) {
             char *grown = NULL;
             size_t wanted = 0;
             /* The ceiling is on the BYTES READ, not on the allocation
@@ -260,21 +308,38 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                 if (reason != NULL && reason_capacity > 0)
                     if (snprintf(reason, reason_capacity, "larger than %lu bytes", (unsigned long) limit) < 0) (reason)[0] = 0;
                 free(buffer);
+                buffer = NULL;
                 close(fd);
                 return NULL;
             }
-            wanted = capacity * 2;
-            if (wanted > limit + 2) wanted = limit + 2;
+            if (__builtin_mul_overflow(capacity, (size_t) 2, &wanted)
+                || wanted > limit + 2)
+                wanted = limit + 2;
+            if (wanted <= capacity) {
+                if (reason != NULL && reason_capacity > 0)
+                    if (snprintf(reason, reason_capacity, "larger than %lu bytes", (unsigned long) limit) < 0) (reason)[0] = 0;
+                free(buffer);
+                buffer = NULL;
+                close(fd);
+                return NULL;
+            }
             grown = realloc(buffer, wanted);
             if (grown == NULL) {
                 if (reason != NULL && reason_capacity > 0)
                     if (snprintf(reason, reason_capacity, "out of memory") < 0) reason[0] = 0;
                 free(buffer);
+                buffer = NULL;
                 close(fd);
                 return NULL;
             }
             buffer = grown;
             capacity = wanted;
+        }
+        if (used >= capacity - 1) {
+            free(buffer);
+            buffer = NULL;
+            close(fd);
+            return NULL;
         }
         n = read(fd, buffer + used, capacity - 1 - used);
         if (n > 0) {
@@ -286,6 +351,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
         if (reason != NULL && reason_capacity > 0)
             if (snprintf(reason, reason_capacity, "%s", strerror(errno)) < 0) reason[0] = 0;
         free(buffer);
+        buffer = NULL;
         close(fd);
         return NULL;
     }
@@ -358,7 +424,7 @@ magnus_config_cgi_root_acceptable(const char *path)
             depth--;
             continue;
         }
-        depth++;
+        if (depth < SIZE_MAX) depth++;
     }
     return depth > 0;
 }
@@ -446,7 +512,7 @@ magnus_config_open_root_dir(const char *path)
         close(dir_fd);
         if (next_fd < 0) return -1;
         dir_fd = next_fd;
-        segments++;
+        if (segments < SIZE_MAX) segments++;
     }
     if (segments == 0) {
         close(dir_fd);
@@ -475,8 +541,10 @@ magnus_config_route_root_valid(const char *path)
 bool
 magnus_config_looks_like_hostname(const char *text)
 {
-    size_t length = strlen(text);
+    size_t length = 0;
     size_t label_length = 0;
+    if (text == NULL) return false;
+    length = strlen(text);
     if (length == 0 || length > 253) return false;
     if (text[0] == '.' || text[0] == '-'
         || text[length - 1] == '.' || text[length - 1] == '-')
@@ -489,7 +557,7 @@ magnus_config_looks_like_hostname(const char *text)
             continue;
         }
         if (!isalnum(c) && c != '-') return false;
-        label_length++;
+        if (label_length < SIZE_MAX) label_length++;
         if (label_length > 63) return false;
     }
     return true;
@@ -516,6 +584,7 @@ magnus_config_parse_upstream(const char *value, magnus_config_upstream_t *out,
     bool is_hostname = false;
     bool tls = false;
 
+    if (out == NULL || value == NULL) return false;
     memset(out, 0, sizeof(*out));
     if (strncmp(value, "https://", 8) == 0) {
         if (!allow_tls) return false;
@@ -585,6 +654,10 @@ magnus_config_read_line(FILE *file, char *line, size_t capacity,
     size_t length = 0;
     int ch = 0;
 
+    if (file == NULL || line == NULL || capacity < 2
+        || too_long == NULL || has_nul == NULL)
+        return false;
+    line[0] = '\0';
     *too_long = false;
     *has_nul = false;
     while ((ch = fgetc(file)) != EOF) {
@@ -614,6 +687,7 @@ magnus_config_read_line(FILE *file, char *line, size_t capacity,
 static void
 magnus_config_init_defaults(magnus_config_t *config)
 {
+    if (config == NULL) return;
     memset(config, 0, sizeof(*config));
     config->access_log_enabled = true;
     config->access_log_sample = 1;
@@ -660,6 +734,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
     bool line_too_long = false;
     bool line_has_nul = false;
 
+    if (file == NULL || config == NULL) return MAGNUS_CONFIG_ERROR;
     while (magnus_config_read_line(file, line, sizeof(line),
                                    &line_too_long, &line_has_nul)) {
         char *cursor = NULL;
@@ -667,7 +742,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         char *value = NULL;
         char *equals = NULL;
 
-        line_number++;
+        if (line_number < INT_MAX) line_number++;
         if (line_has_nul) {
             magnus_config_set_error(error, error_capacity, line_number,
                                     "invalid NUL byte");
@@ -828,7 +903,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             config->has_upstream_tls_ca_file = true;
         } else if (strcmp(key, "upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
-            if (config->upstream_count == MAGNUS_CONFIG_MAX_UPSTREAMS) {
+            if (config->upstream_count >= MAGNUS_CONFIG_MAX_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'upstream' entries "
                                         "(max %d)", MAGNUS_CONFIG_MAX_UPSTREAMS);
@@ -843,7 +918,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             config->upstreams[config->upstream_count++] = upstream;
         } else if (strcmp(key, "grpc_upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
-            if (config->grpc_upstream_count == MAGNUS_CONFIG_MAX_GRPC_UPSTREAMS) {
+            if (config->grpc_upstream_count >= MAGNUS_CONFIG_MAX_GRPC_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'grpc_upstream' entries "
                                         "(max %d)",
@@ -915,10 +990,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
             {
-                char *resolved = realpath(value, NULL);
+                char *resolved = canonicalize_file_name(value);
                 bool resolved_ok = resolved != NULL
                     && magnus_config_cgi_root_acceptable(resolved);
                 free(resolved);
+                resolved = NULL;
                 if (!resolved_ok) {
                     magnus_config_set_error(error, error_capacity, line_number,
                                             "'fastcgi_root' resolves to "
@@ -975,10 +1051,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
             {
-                char *resolved = realpath(value, NULL);
+                char *resolved = canonicalize_file_name(value);
                 bool resolved_ok = resolved != NULL
                     && magnus_config_cgi_root_acceptable(resolved);
                 free(resolved);
+                resolved = NULL;
                 if (!resolved_ok) {
                     magnus_config_set_error(error, error_capacity, line_number,
                                             "'scgi_root' resolves to "
@@ -1035,10 +1112,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
             {
-                char *resolved = realpath(value, NULL);
+                char *resolved = canonicalize_file_name(value);
                 bool resolved_ok = resolved != NULL
                     && magnus_config_cgi_root_acceptable(resolved);
                 free(resolved);
+                resolved = NULL;
                 if (!resolved_ok) {
                     magnus_config_set_error(error, error_capacity, line_number,
                                             "'uwsgi_root' resolves to "
@@ -1060,7 +1138,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             config->has_stream_listen = true;
         } else if (strcmp(key, "stream_upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
-            if (config->stream_upstream_count == MAGNUS_CONFIG_MAX_UPSTREAMS) {
+            if (config->stream_upstream_count >= MAGNUS_CONFIG_MAX_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'stream_upstream' entries "
                                         "(max %d)", MAGNUS_CONFIG_MAX_UPSTREAMS);
@@ -1138,7 +1216,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             }
             pattern_shape = (pattern[0] == '*' && pattern[1] == '.')
                 ? pattern + 2 : pattern;
-            if (strlen(pattern) >= sizeof(route->pattern)
+            if (strlen(pattern) >= sizeof(config->sni_routes[0].pattern)
                 || !magnus_config_looks_like_hostname(pattern_shape)) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'stream_sni_route': invalid "
@@ -1160,14 +1238,15 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         upstream.address);
                 return MAGNUS_CONFIG_ERROR;
             }
-            for (i = 0; i < config->sni_route_count; i++) {
+            for (i = 0; i < config->sni_route_count
+                 && i < MAGNUS_CONFIG_MAX_SNI_ROUTES; i++) {
                 if (strcmp(config->sni_routes[i].pattern, pattern) == 0) {
                     route = &config->sni_routes[i];
                     break;
                 }
             }
             if (route == NULL) {
-                if (config->sni_route_count == MAGNUS_CONFIG_MAX_SNI_ROUTES) {
+                if (config->sni_route_count >= MAGNUS_CONFIG_MAX_SNI_ROUTES) {
                     magnus_config_set_error(error, error_capacity, line_number,
                                             "too many distinct "
                                             "'stream_sni_route' patterns "
@@ -1178,7 +1257,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 route = &config->sni_routes[config->sni_route_count++];
                 memcpy(route->pattern, pattern, strlen(pattern) + 1);
             }
-            if (route->upstream_count == MAGNUS_CONFIG_MAX_UPSTREAMS) {
+            if (route->upstream_count >= MAGNUS_CONFIG_MAX_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'stream_sni_route' "
                                         "endpoints for pattern '%s' (max %d)",
@@ -1208,7 +1287,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             config->has_quic_listen = true;
         } else if (strcmp(key, "udp_upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
-            if (config->udp_upstream_count == MAGNUS_CONFIG_MAX_UPSTREAMS) {
+            if (config->udp_upstream_count >= MAGNUS_CONFIG_MAX_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'udp_upstream' entries "
                                         "(max %d)", MAGNUS_CONFIG_MAX_UPSTREAMS);
@@ -1501,7 +1580,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             config->has_admin_socket = true;
         } else if (strcmp(key, "route") == 0) {
             char route_error[128] = {0};
-            if (config->route_count == MAGNUS_CONFIG_MAX_ROUTES) {
+            if (config->route_count >= MAGNUS_CONFIG_MAX_ROUTES) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'route' entries (max %d)",
                                         MAGNUS_CONFIG_MAX_ROUTES);
@@ -1573,7 +1652,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 char *cidr_text = magnus_config_trim(token);
                 magnus_cidr_t entry = {0};
                 if (*cidr_text == '\0') continue;
-                if (config->trusted_proxy_count == MAGNUS_CONFIG_MAX_TRUSTED_PROXIES) {
+                if (config->trusted_proxy_count >= MAGNUS_CONFIG_MAX_TRUSTED_PROXIES) {
                     magnus_config_set_error(error, error_capacity, line_number,
                                             "too many 'trusted_proxies' entries "
                                             "(max %d)",
@@ -1625,7 +1704,8 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         config->rate_limit_burst = config->rate_limit_rps;
     }
     if (config->upstream_count == 0) {
-        for (size_t index = 0; index < config->route_count; index++) {
+        for (size_t index = 0; index < config->route_count
+             && index < MAGNUS_CONFIG_MAX_ROUTES; index++) {
             if (config->routes[index].action == MAGNUS_ROUTE_ACTION_PROXY) {
                 magnus_config_set_error(error, error_capacity, 0,
                                         "a 'route' with action=proxy needs "
@@ -1635,7 +1715,8 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         }
     }
     if (config->grpc_upstream_count == 0) {
-        for (size_t index = 0; index < config->route_count; index++) {
+        for (size_t index = 0; index < config->route_count
+             && index < MAGNUS_CONFIG_MAX_ROUTES; index++) {
             if (config->routes[index].action == MAGNUS_ROUTE_ACTION_GRPC) {
                 magnus_config_set_error(error, error_capacity, 0,
                                         "a 'route' with action=grpc needs "
@@ -1645,7 +1726,8 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         }
     }
     if (config->fastcgi_upstream_count == 0) {
-        for (size_t index = 0; index < config->route_count; index++) {
+        for (size_t index = 0; index < config->route_count
+             && index < MAGNUS_CONFIG_MAX_ROUTES; index++) {
             if (config->routes[index].action == MAGNUS_ROUTE_ACTION_FASTCGI) {
                 magnus_config_set_error(error, error_capacity, 0,
                                         "a 'route' with action=fastcgi needs "
@@ -1660,7 +1742,8 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         return MAGNUS_CONFIG_ERROR;
     }
     if (config->scgi_upstream_count == 0) {
-        for (size_t index = 0; index < config->route_count; index++) {
+        for (size_t index = 0; index < config->route_count
+             && index < MAGNUS_CONFIG_MAX_ROUTES; index++) {
             if (config->routes[index].action == MAGNUS_ROUTE_ACTION_SCGI) {
                 magnus_config_set_error(error, error_capacity, 0,
                                         "a 'route' with action=scgi needs "
@@ -1675,7 +1758,8 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         return MAGNUS_CONFIG_ERROR;
     }
     if (config->uwsgi_upstream_count == 0) {
-        for (size_t index = 0; index < config->route_count; index++) {
+        for (size_t index = 0; index < config->route_count
+             && index < MAGNUS_CONFIG_MAX_ROUTES; index++) {
             if (config->routes[index].action == MAGNUS_ROUTE_ACTION_UWSGI) {
                 magnus_config_set_error(error, error_capacity, 0,
                                         "a 'route' with action=uwsgi needs "
@@ -1754,6 +1838,13 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
     FILE *stream = NULL;
     magnus_config_result_t result = MAGNUS_CONFIG_ERROR;
 
+    if (config == NULL || path == NULL) {
+        magnus_config_set_error(error, error_capacity, 0,
+                                "cannot open '%s': %s",
+                                path == NULL ? "" : path,
+                                strerror(EINVAL));
+        return MAGNUS_CONFIG_ERROR;
+    }
     magnus_config_init_defaults(config);
     if (error != NULL && error_capacity > 0) error[0] = '\0';
 
@@ -1776,6 +1867,7 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
         magnus_config_set_error(error, error_capacity, 0,
                                 "cannot open '%s': %s", path, strerror(errno));
         free(snapshot);
+        snapshot = NULL;
         return MAGNUS_CONFIG_ERROR;
     }
     /* The stream and the snapshot are both this function's to release
@@ -1783,13 +1875,18 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
      * closes it, so fclose() here (before free(), since the stream
      * reads from the snapshot buffer) cannot double-close. */
     result = magnus_config_parse_stream(stream, config, error, error_capacity);
-    if (fclose(stream) != 0 && result == MAGNUS_CONFIG_OK) {
+    {
+        int close_result = fclose(stream);
+        stream = NULL;
+        if (close_result != 0 && result == MAGNUS_CONFIG_OK) {
         magnus_config_set_error(error, error_capacity, 0,
                                 "cannot close '%s': %s", path,
                                 strerror(errno));
-        result = MAGNUS_CONFIG_ERROR;
+            result = MAGNUS_CONFIG_ERROR;
+        }
     }
     free(snapshot);
+    snapshot = NULL;
     return result;
 }
 
@@ -1799,9 +1896,22 @@ magnus_config_hash(const magnus_config_t *config)
     uint64_t value = UINT64_C(1469598103934665603);
     const unsigned char *bytes = (const unsigned char *) config;
     size_t index = 0;
+    if (config == NULL) return value;
     for (index = 0; index < sizeof(*config); index++) {
+        uint64_t a_lo = 0, a_hi = 0, lo = 0, cross = 0, hi = 0;
+        uint64_t prime = UINT64_C(1099511628211);
         value ^= bytes[index];
-        value *= UINT64_C(1099511628211);
+        /* FNV-1a modulo 2^64 via 32-bit limbs: no intermediate
+         * overflow, identical wrapped result. */
+        a_lo = value & UINT64_C(0xffffffff);
+        a_hi = value >> 32;
+        lo = a_lo * (prime & UINT64_C(0xffffffff));
+        cross = ((a_lo * (prime >> 32)) & UINT64_C(0xffffffff))
+            + ((a_hi * (prime & UINT64_C(0xffffffff)))
+               & UINT64_C(0xffffffff));
+        hi = (lo >> 32) + (cross & UINT64_C(0xffffffff));
+        value = ((hi & UINT64_C(0xffffffff)) << 32)
+            | (lo & UINT64_C(0xffffffff));
     }
     return value;
 }

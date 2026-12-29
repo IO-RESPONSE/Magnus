@@ -449,6 +449,120 @@ diag_report_drops(void)
         diag_reported = diag_dropped;
 }
 
+
+/* One byte of a log field, classified for magnus_diag_sanitize_log()
+ * and the sink-side pass in magnus_diag_v(). `at`/`remaining` let the
+ * multi-byte sequences be recognised without reading past the field:
+ * a raw 0x80..0x9F byte is a UTF-8 continuation byte (Hangul targets
+ * are full of them) and must survive, while the UTF-8 ENCODING of a
+ * C1 control (0xC2 0x80..0x9F, e.g. U+0085 NEL) and U+2028/U+2029
+ * are line boundaries to some log consumers and must not. Returns
+ * how many bytes starting at `at` are replaced by '?' (0 = keep). */
+static size_t
+diag_log_forbidden_span(const unsigned char *at, size_t remaining)
+{
+    unsigned char byte = 0;
+
+    if (at == NULL || remaining == 0) return 0;
+    byte = at[0];
+    if (byte < 0x20u || byte == 0x7fu) return 1;
+    if (byte == 0xc2u && remaining >= 2
+        && at[1] >= 0x80u && at[1] <= 0x9fu)
+        return 2;
+    if (byte == 0xe2u && remaining >= 3 && at[1] == 0x80u
+        && (at[2] == 0xa8u || at[2] == 0xa9u))
+        return 3;
+    return 0;
+}
+
+size_t
+magnus_diag_sanitize_log(char *dst, size_t dst_capacity, const char *src)
+{
+    const char *text = src != NULL ? src : "(null)";
+    size_t length = 0;
+    size_t written = 0;
+    size_t index = 0;
+
+    if (dst == NULL || dst_capacity == 0) return 0;
+    dst[0] = '\0';
+    length = strlen(text);
+    while (index < length && written + 1 < dst_capacity) {
+        size_t span = diag_log_forbidden_span(
+            (const unsigned char *) text + index, length - index);
+        size_t step = span > 0 ? span : 1;
+        size_t offset = 0;
+        for (offset = 0; offset < step && written + 1 < dst_capacity;
+             offset++) {
+            dst[written] = span > 0 ? '?' : text[index + offset];
+            written++;
+        }
+        index += step;
+    }
+    dst[written] = '\0';
+    return written;
+}
+
+/* Sink-side pass over one formatted diagnostic: every forbidden byte
+ * becomes '?', except a single trailing LF, which is the record's
+ * own terminator. An embedded LF/CR/ESC/TAB -- the forged-record and
+ * terminal-escape shapes -- therefore cannot reach stderr from any
+ * magnus_diag() caller, whatever string it interpolated. */
+static void
+diag_sanitize_message(char *message, size_t length)
+{
+    size_t limit = length;
+    size_t index = 0;
+
+    if (message == NULL || length == 0) return;
+    if (message[length - 1] == '\n') limit = length - 1;
+    while (index < limit) {
+        size_t span = diag_log_forbidden_span(
+            (const unsigned char *) message + index, limit - index);
+        size_t step = span > 0 ? span : 1;
+        size_t offset = 0;
+        if (span > 0) {
+            for (offset = 0; offset < span; offset++)
+                message[index + offset] = '?';
+        }
+        index += step;
+    }
+}
+
+/* Format-string guard: every caller passes a string literal (enforced
+ * by the printf format attribute), and this rejects the conversions
+ * that make a format string exploitable if one ever stopped being a
+ * literal -- %n (write), %* (caller-controlled width/precision) and
+ * positional %N$ forms. Unknown conversions are refused outright. */
+static bool
+magnus_format_is_safe(const char *format)
+{
+    if (format == NULL) return false;
+    for (const char *p = format; *p != '\0'; p++) {
+        if (*p != '%') continue;
+        p++;
+        if (*p == '%') continue;
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#'
+               || *p == '0' || *p == '\'')
+            p++;
+        if (*p == '*') return false;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == '$') return false;
+        if (*p == '.') {
+            p++;
+            if (*p == '*') return false;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        if (p[0] == 'h' && p[1] == 'h') p += 2;
+        else if (p[0] == 'l' && p[1] == 'l') p += 2;
+        else if (*p == 'h' || *p == 'l' || *p == 'j' || *p == 'z'
+                 || *p == 't' || *p == 'L')
+            p++;
+        if (*p == '\0' || *p == 'n') return false;
+        if (strchr("diouxXeEfFgGaAcsp", *p) == NULL) return false;
+    }
+    return true;
+}
+
 void
 magnus_diag_v(const char *format, va_list args)
 {
@@ -457,21 +571,39 @@ magnus_diag_v(const char *format, va_list args)
     int formatted = 0;
     int saved = errno;
 
-    if (format == NULL) return;
+    if (!magnus_format_is_safe(format)) return;
     va_copy(copy, args);
     formatted = vsnprintf(message, sizeof(message), format, copy);
     va_end(copy);
     if (formatted < 0) { errno = saved; return; }
     if ((size_t) formatted >= sizeof(message)) {
-        /* Longer than any current caller produces. Rather than publish a
-         * silently cut line, fall back to stdio -- which keeps the
-         * pre-2.58 behaviour (blocking, complete) for a case that does
-         * not exist in this tree and would otherwise be a new, invisible
-         * truncation bug the day someone adds a longer message. */
-        if (vfprintf(stderr, format, args) < 0) { }
+        /* Longer than any current caller produces (the usage string is
+         * the widest at ~1 KiB against this PIPE_BUF buffer). Publish
+         * the truncated record with an explicit marker instead of
+         * re-formatting through stdio: a vfprintf(stderr, format, ...)
+         * fallback would bypass both the bounded no-stall contract
+         * and the log-injection sanitizer below, and would keep a
+         * non-literal format string on a stdio sink. The marker makes
+         * the cut visible rather than silent. */
+        size_t length = sizeof(message) - 1;
+        const char marker[] = "...\n";
+        size_t marker_length = sizeof(marker) - 1;
+        if (length > marker_length)
+            memcpy(message + length - marker_length, marker,
+                   marker_length);
+        message[length] = '\0';
+        diag_sanitize_message(message, length);
+        if (!diag_bounded) {
+            diag_write_blocking(message, length);
+            errno = saved;
+            return;
+        }
+        magnus_diag_pump();
+        diag_emit_bounded(message, length);
         errno = saved;
         return;
     }
+    diag_sanitize_message(message, (size_t) formatted);
     if (!diag_bounded) {
         diag_write_blocking(message, (size_t) formatted);
         errno = saved;
