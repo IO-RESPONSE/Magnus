@@ -298,10 +298,11 @@ build/magnusd: src/magnusd.c src/magnus_cell.c src/magnus_cell_proto.c src/magnu
 # checks this binary too.
 build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 		src/magnus_tls_pem.c src/magnus_tls_pem.h \
+		src/magnus_fdguard.c src/magnus_fdguard.h \
 		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusctl.c src/magnus_config.c \
-		src/magnus_tls_pem.c \
+		src/magnus_tls_pem.c src/magnus_fdguard.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -lssl -lcrypto \
 		-o $@
 
@@ -443,6 +444,7 @@ build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
 test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/magnus-profile-required build/magnus-profile-off \
 		build/test-epoll build/test-dispatch build/test-cell build/test-diag \
+		build/test-fdguard \
 		build/test-http \
 		build/test-phase build/test-auth-profile \
 		build/test-policy build/test-proxy build/test-config \
@@ -558,6 +560,26 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -c '|| (is_metrics_path' src/magnus_quic.c)" = 1
 	test "$$(grep -c '|| (strcmp(request.path, "/metrics") == 0' src/magnus.c)" = 1
 	test "$$(grep -cE '^ +&& !magnus_admin_enabled\)\)$$' src/magnus.c)" = 2
+# Cycle1231 RT-123: the served certificate's validity window is re-judged
+# from the 1 Hz sweep and NOWHERE ELSE. The cost contract of the whole
+# feature is that no request path reads a clock, calls OpenSSL or
+# consults any of it -- a /metrics scrape loads integers the sweep
+# already wrote -- so the scan has exactly one call site and it takes
+# the sweep's own monotonic `steady_now`. Pinned positively (the call
+# site, with its argument) and negatively (nothing anywhere else calls
+# it), because the regression this forbids is a plausible one: dropping
+# the same call into a TLS handshake or a dispatch branch would be a
+# wall-clock read and an ASN.1 walk per connection, and nothing about
+# the output would look different.
+	test "$$(grep -c 'magnus_tls_validity_scan(steady_now);' src/magnus.c)" = 1
+	test "$$(grep -cE '^[^*]*magnus_tls_validity_scan\(' src/magnus.c)" = 2
+	! grep -En 'magnus_tls_validity_scan' $(filter-out src/magnus.c,$(wildcard src/*.[ch]))
+# ...and the wall clock that a validity window inescapably needs stays
+# in the file that owns dates. src/magnus.c is pinned at zero time(NULL)
+# calls above; magnus_tls_pem_report_validity() reads it instead and
+# hands back the absolute notAfter already resolved, which is why the
+# gauge can publish a Unix timestamp from a file that may not read one.
+	grep -q 'long long not_after_epoch;' src/magnus_tls_pem.h
 	test "$$(grep -cE '^ +&& !magnus_admin_enabled\)\)$$' src/magnus_quic.c)" = 1
 # Cycle1231 held item (c): no upgrade-path header check in src/magnus.c
 # may be a substring search. `Connection: upgraded` / `not-upgrade` /
@@ -774,6 +796,16 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 #      itself -- round 49's 22-minute wait).
 	test "$$(grep -c 'magnus_close_inherited_fds(argc, argv);' src/magnus.c)" = 1
 	test "$$(grep -c 'magnusd_close_inherited_fds(argc, argv);' src/magnusd.c)" = 1
+#      ...and since cycle1231 RT-122, so does magnusctl -- the third
+#      binary in the package. It never forks, so nothing propagates
+#      through it, but magnusctl_command() blocks in recv(2) with no
+#      timeout, so a control socket that accepts and never answers pins
+#      the invoking deploy script's lock/log/socket for as long as the
+#      operator leaves the command running. Its sweep takes nothing from
+#      argv because nothing in this product hands magnusctl a descriptor
+#      by number, and it has to precede the first thing main() does.
+	test "$$(grep -c 'magnusctl_close_inherited_fds();' src/magnusctl.c)" = 1
+	test "$$(grep -n 'magnusctl_close_inherited_fds();\|if (argc < 2) magnusctl_usage' src/magnusctl.c | head -1 | grep -c 'magnusctl_close_inherited_fds')" = 1
 #   2. The keep set is derived from argv, not from the parsed globals.
 #      magnus_parse_options() loads a config file and starts the first
 #      hostname resolution before it ever writes `magnus_ready_fd`, so a
@@ -797,6 +829,22 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 #      the HTTP/3 listener as the single data-plane descriptor that would
 #      survive an exec() from a worker.
 	! grep -nE '^[^*]*socket[[:space:]]*\([^)]*SOCK_(STREAM|DGRAM|SEQPACKET)[^)]*\)' $(wildcard src/*.c) | grep -v SOCK_CLOEXEC
+#      cycle1231 RT-122: the regex above anchors on `socket` immediately
+#      followed by `(`, so it never looked at socketpair(2) -- the one
+#      other call in this tree that mints a descriptor with a per-call
+#      CLOEXEC flag, and the one that mints the single descriptor magnusd
+#      passes DOWN on purpose (a cell's heartbeat end). One that leaked
+#      CLOEXEC would reach the magnus child and all three cells
+#      unnoticed, since the cell dispatch re-marks only the end it was
+#      told about. Both current call sites are correct; this line is what
+#      stops the next one from not being. accept4() is deliberately NOT
+#      pinned here: three of its five call sites wrap their flags onto a
+#      following line, so any single-line grep over them is either a
+#      false positive or a lie. Its CLOEXEC posture is covered
+#      behaviourally instead -- tests/test-fd-inherit.sh section D walks
+#      /proc for every process in a live supervised tree, which is where
+#      an accepted peer that survived an exec() would show up.
+	! grep -nE '^[^*]*socketpair[[:space:]]*\(' $(wildcard src/*.c) | grep -v SOCK_CLOEXEC
 #   3. A parse failure names its cause on all three TLS call sites, and
 #      the mismatched cert/key pair is its own message rather than a
 #      shared one. _PARSE used to fall through to a silent return on the
@@ -833,12 +881,36 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 #      tests/test-tls-pem.c J5).
 	test "$$(grep -c 'gap <= window' src/magnus_tls_pem.c)" = 1
 	test "$$(grep -c 'span > window' src/magnus_tls_pem.c)" = 1
-#   4. The WORKER is not changed by any of this. magnus.c must not
-#      learn about the report: refusing an expired certificate there
-#      would kill the gateway at the instant of expiry and re-open the
-#      check/worker divergence RT-119 closed, so the report exists only
-#      on the `magnusctl check` side.
-	! grep -n 'magnus_tls_pem_validity' src/magnus.c
+#   4. The WORKER's BEHAVIOUR is not changed by any of this, which is
+#      not the same statement as "the worker does not read the report"
+#      -- and cycle1231 RT-123 is where the two came apart.
+#
+#      Up to 2.66.0 this was a flat `! grep magnus_tls_pem_validity
+#      src/magnus.c`: the worker was not allowed to know about the
+#      report at all. The property that gate was protecting is that
+#      refusing an expired certificate in the worker would kill the
+#      gateway at the instant of expiry and re-open the check/worker
+#      divergence RT-119 closed. The property it actually ENCODED was
+#      stronger -- that the worker never looks -- and that cost the one
+#      thing RT-120 could not provide: a certificate window is the only
+#      configuration property that goes bad with no configuration
+#      change, so a pre-deployment judge answers it exactly once and a
+#      worker that may not look crosses its own notAfter in silence,
+#      which the 2.66.0 baseline measured (tests/test-pentest.sh
+#      RT-123).
+#
+#      So the gate now pins the property instead of the proxy. The
+#      worker reads the report from EXACTLY ONE place, that place is
+#      the periodic scan, the scan returns void -- a function that
+#      cannot hand a verdict back to its caller cannot gate a
+#      connection, a dispatch decision or a reload on one -- and the
+#      scan itself has exactly one call site, in main()'s sweep (pinned
+#      with its argument in the cycle1231 RT-123 block above). The
+#      behavioural half is RT-123 A, which measures a real worker
+#      serving 200 on both sides of its own notAfter and never exiting.
+	test "$$(grep -c 'magnus_tls_pem_report_validity(' src/magnus.c)" = 1
+	test "$$(grep -c 'magnus_tls_pem_report_validity(magnus_tls_context, &report);' src/magnus.c)" = 1
+	test "$$(grep -A1 '^static void$$' src/magnus.c | grep -c '^magnus_tls_validity_scan(magnus_steady_t steady_now)$$')" = 1
 	test "$$(grep -c 'magnus_tls_pem_validity_report_t' src/magnusctl.c)" = 2
 # ...and magnusctl's three staged-reload opens stay finite the same way
 # (cycle2231 RT-117 part 2): the rollback snapshot of the live config,
@@ -868,11 +940,11 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -c 'magnus_phase_denial(&' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_phase_admit_once(MAGNUS_PHASE_RESPONSE' src/magnus.c)" = 2
 	test "$$(grep -c 'magnus_phase_admit_once(MAGNUS_PHASE_RESPONSE' src/magnus_quic.c)" = 1
-	test "$$(grep -c 'magnus_h1_response_admit(connection' src/magnus.c)" = 5
+	test "$$(grep -c 'magnus_h1_response_admit(connection' src/magnus.c)" = 6
 	test "$$(grep -c 'magnus_gateway_submit_response(epoll_fd, connection' src/magnus.c)" = 3
 	test "$$(grep -cE 'connection->(fastcgi|scgi|uwsgi)_response_headers[[:space:]]*=' src/magnus.c)" = 3
 	test "$$(grep -cE 'connection->(fastcgi|scgi|uwsgi)_response_headers[[:space:]]*=[[:space:]]*NULL;' src/magnus.c)" = 3
-	test "$$(grep -c 'magnus_responses_4xx++' src/magnus.c)" = 4
+	test "$$(grep -c 'magnus_responses_4xx++' src/magnus.c)" = 5
 	test "$$(grep -c 'magnus_responses_5xx++' src/magnus.c)" = 4
 	test "$$(grep -c 'nghttp2_submit_response2(connection->h2_session' src/magnus.c)" = 2
 	test "$$(grep -c 'nghttp3_conn_submit_response(connection->http3_conn' src/magnus_quic.c)" = 2
@@ -935,6 +1007,7 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	./build/test-dispatch
 	./build/test-cell
 	./build/test-diag
+	./build/test-fdguard
 	./build/test-http
 	./build/test-phase
 	./build/test-auth-profile
@@ -984,6 +1057,7 @@ endif
 	./tests/test-gateway-phase.sh
 	./tests/test-gateway-observability.sh
 	./tests/test-head-body.sh
+	python3 -I tests/test-rt130.py
 	./tests/test-early-reject.sh
 	./tests/test-metrics-exemption.sh
 	./tests/test-h2c-upgrade-tokens.sh
@@ -1029,6 +1103,16 @@ build/test-epoll build/test-dispatch: build/test-%: tests/test-%.c src/magnus_ep
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DMAGNUS_EP_TEST -Isrc $< src/magnus_epoll.c \
 		src/magnus_diag.c $(LDFLAGS) -o $@
+
+# cycle1231 RT-122: white-box coverage of the inherited-descriptor sweep's
+# two FALLBACK paths and of its keep-set normalization. Compiles the module
+# by #include from the test (both fallbacks and the normalizer are static,
+# and widening them to extern just for a test buys nothing), so there is no
+# src/magnus_fdguard.c on the command line here.
+build/test-fdguard: tests/test-fdguard.c src/magnus_fdguard.c \
+		src/magnus_fdguard.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-fdguard.c $(LDFLAGS) -o $@
 
 build/test-diag: tests/test-diag.c src/magnus_diag.c src/magnus_diag.h
 	mkdir -p build

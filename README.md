@@ -11,6 +11,48 @@ independently by IORESPONSE.
   server runtime
 - Strict HTTP/1.0/1.1 parser, keep-alive, 8KiB request cap
 - Safe document root, MIME/HEAD, zero-copy `sendfile` static delivery
+- Hidden files are not published. No path component under a document
+  root may begin with `.`, so `/.env`, `/.git/config`, `/.htpasswd` and
+  a dotfile in any subdirectory are refused -- identically on HTTP/1.1,
+  HTTP/2 and HTTP/3, and through a `action=static` route's own `root=`
+  override, since all of them resolve through one opener. The answer is
+  `404`, not `403`: a status only an existing file can produce is an
+  enumeration oracle, and `404` is byte-identical to the answer for a
+  path that was never there. `.well-known` (RFC 8615) is the one
+  carve-out and only as the first component -- that prefix exists to be
+  fetched by strangers (ACME `http-01` challenges, `security.txt`), so
+  blocking it would break certificate renewal, while
+  `/.well-known/.env` is still refused.
+- `Content-Type` by file extension, from a table covering the common web
+  payload types (markup, scripts, JSON/XML, images, fonts, media,
+  archives, `wasm`) rather than only seven of them; `charset=utf-8` on
+  the textual ones. The match is ASCII-case-folded, so `/LOGO.PNG` is
+  the PNG it plainly is, and it reads only the *path* -- a query string
+  is not part of a resource's name, so `/upload.txt?v=.html` is
+  `text/plain`, not `text/html`. An unrecognized extension, a name with
+  no extension, and a `.` that belongs to a directory name
+  (`/archive.tar/notes`) all answer `application/octet-stream`, which
+  RFC 9110 8.3 makes the correct answer for a type the sender does not
+  know.
+- Byte ranges (RFC 9110 14) on static files, one shared decision across
+  HTTP/1.1, HTTP/2 and HTTP/3. A satisfiable single range -- including
+  the suffix form `bytes=-N`, an open-ended `bytes=N-`, and a
+  `last-byte-pos` past the end, which clamps -- is answered `206` with a
+  `Content-Range`; a well-formed range wholly outside the representation
+  is `416` with the representation's length (an empty file included,
+  where even `bytes=0-` has no byte 0 to return). `Accept-Ranges: bytes`
+  is advertised on every static response shape, the compressed ones
+  included, because a `Range` for such a resource really is honored: a
+  `206` is always identity bytes, since a byte offset into a content
+  coding the client never asked for is not an offset into the resource.
+  What Magnus declines to honor falls back to the ordinary complete
+  `200` rather than to a guess -- a range unit other than `bytes` and
+  invalid range syntax (RFC 9110 14.2 requires ignoring both), a
+  multi-range set (no `multipart/byteranges`; 14.2 permits ignoring the
+  field), a duplicated `Range` field, a `HEAD` (14.2 defines range
+  handling for `GET` only), and any `If-Range` at all, since Magnus
+  publishes no validator for a static file and 13.1.5 honors a `Range`
+  only when the validator matches.
 - A response to `HEAD` never carries content, on any dispatch path and at
   any status (RFC 9110 9.3.2): static files, `/healthz`//`/metrics`, every
   synthesized 4xx/5xx, the reverse proxy and its cache, and the
@@ -43,6 +85,22 @@ independently by IORESPONSE.
   first match wins) ahead of the built-in dispatch, actioned as
   proxy/deny/static/grpc; a `action=proxy` route may also opt into the
   reverse-proxy cache via `cache=on`
+- One request-target admission gate shared by HTTP/1.1, HTTP/2 and
+  HTTP/3, ahead of routing and every dispatch branch: a target with no
+  single canonical meaning is answered `400` rather than guessed at.
+  That covers a malformed or truncated percent-escape, an escape that
+  decodes to NUL/a control byte/DEL, a `..` segment climbing above the
+  root -- and a raw `#`. A fragment is refused, not stripped: RFC 9112
+  3.2's origin-form is `absolute-path [ "?" query ]` and RFC 3986 3.5
+  separates the fragment off before any dereference, so a `#` on the
+  wire is malformed input, and stripping it would make the gateway
+  answer for a target the client never sent while obliging the cache
+  key, the upstream request line and the access log each to repeat the
+  same rewrite. A percent-encoded `%23` is ordinary path data and is
+  untouched. Every other spelling an upstream resolves back to a
+  protected path (`/%61dmin`, `/./admin`, `//admin`, `/x/../admin`,
+  `/admin%2fusers`) is canonicalized before route matching, so an
+  `action=deny` cannot be slipped past with one
 - Strict upstream endpoint syntax: every upstream directive
   (`upstream`, `grpc_upstream`, `fastcgi_upstream`, `scgi_upstream`,
   `uwsgi_upstream`, `stream_upstream`, `udp_upstream`, and
@@ -243,7 +301,31 @@ independently by IORESPONSE.
   (`action=proxy; cache=on` -- never a global default). Only a GET with an
   explicit freshness signal (`Cache-Control: max-age` or `Expires`) is
   ever stored; `no-store`/`private`, a response carrying `Set-Cookie`, or
-  a `Vary` other than (absent or) `Accept-Encoding` are excluded outright.
+  a response carrying **any** non-empty `Vary` are excluded outright. The
+  cache key is the primary key alone -- normalized host plus normalized
+  target -- so there is no secondary key to match a variation axis
+  against; RFC 9111 4.1 permits reusing a stored response only for a
+  request whose listed fields match the one it was stored for, and that
+  includes `Vary: Accept-Encoding` (admitted up to 2.68.0 on the argument
+  that Magnus's own upstream request never negotiates an encoding, which
+  is an invariant of the proxy, not of the cache)
+  The cache is also consulted only for a request target that is ALREADY
+  canonical (cycle0431 RT-134): the key is built from the normalized path
+  while the RAW request-target is what goes on the upstream request line,
+  so for any target where the two spellings differ the key would name a
+  URI this gateway never fetched -- `/evil/../x` was stored under the key
+  for `/x` and served to the next client who asked for `/x` as an
+  `X-Cache: HIT`. A target that normalization would change (a
+  percent-escape, a backslash, a duplicate `/`, a `.` or `..` segment) is
+  therefore a cache bypass: relayed to the origin verbatim, never served
+  from the cache and never stored in it, so the key always names the URI
+  that was fetched. Normalization itself, and so route matching's own
+  reading of a path, is unchanged -- this narrows which requests may use
+  the cache, not what the key is. The query string still rides into the
+  key verbatim and undecoded, which is what the invariant needs (it rides
+  onto the upstream request line verbatim too); two spellings of one
+  logical query therefore take two slots, a hit-rate cost rather than a
+  correctness one
   A fresh hit is served without touching the upstream at all
   (`X-Cache: HIT`); a stale entry with an `ETag`/`Last-Modified` is
   revalidated via a conditional GET instead of a full re-fetch, and a

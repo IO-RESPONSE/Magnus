@@ -1,5 +1,167 @@
 # Changelog
 
+## 2.73.0
+
+### Fixed
+
+- **Cache-key over-normalization poisoning closed (RT-134, black-box
+  F2).** The response cache keyed entries on the normalized path while
+  the origin fetched the raw request-target, so `/evil/../uniq` was
+  stored under `/uniq` and served to canonical requests as a HIT
+  (12/12 probes on H1/h2c/TLS-h2/H3). A target normalization would
+  have to change is now a cache bypass on all three protocols:
+  relayed verbatim, never served from or stored in the cache, so the
+  key always names the URI that was fetched.
+- **WebSocket upgrade and CGI-family header forwarding (RT-135,
+  black-box F3/F7).** The upgrade path no longer rewrites Host to
+  magnus-upstream or drops Origin/Cookie/Authorization/custom fields;
+  it applies the same forwarding policy as the plain proxy path.
+  FastCGI/SCGI/uWSGI now receive RFC 3875 HTTP_* metavariables
+  (Content-Type/Content-Length unprefixed), and FastCGI splits
+  PATH_INFO from SCRIPT_NAME. A request whose header assembly stopped
+  partway is refused 400 before any CGI dispatch.
+- **Expect: 100-continue is honored (RT-137, black-box F4).** Header-
+  stage refusals (deny, static 405, declared-oversize 413, framing
+  400) answer with the final status and no interim response; an
+  accepted upload gets exactly one 100 Continue before its body is
+  read, on H1 and H2. Expect is still not relayed upstream, since
+  the body is complete before relay. H3 answers immediately.
+
+## 2.72.0
+
+### Fixed
+
+- **Long valid method tokens answer 405, not 400 (RT-136, black-box
+  F1).** The whole H1 method token is validated first; a valid token
+  past the storage ceiling (PROPFIND, PROPPATCH, MKCALENDAR, ...)
+  ends at 405 before routing on H1/H2/H3 alike, never truncated into
+  a comparison. Invalid tokens stay 400, and the public allowlist
+  (GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS) is unchanged.
+- **The advertised HTTP/2 MAX_CONCURRENT_STREAMS=128 is enforced per
+  stream (RT-136, black-box F5).** The 129th concurrent stream gets
+  RST_STREAM REFUSED_STREAM and existing streams are untouched,
+  instead of a connection-ending GOAWAY. H3 keeps its own advertised
+  limit of 100, enforced by ngtcp2.
+- **An explicit /healthz route wins over the built-in probe (RT-136,
+  black-box F6).** Only a first-matching route that names
+  path_prefix=/healthz explicitly overrides the built-in response on
+  H1/H2/H3; catch-all and host-only routes still cannot shadow the
+  probe, and deny precedence is unchanged.
+
+## 2.71.0
+
+### Fixed
+
+- **Upstream requests are HTTP/1.1 and chunked/close-delimited
+  responses are decoded (RT-131, black-box #1).** A single chunked
+  transfer coding is de-framed on H1/H2/H3 (CL+TE, duplicate or
+  unsupported codings, and trailing garbage still fail closed);
+  H1.1 clients get re-chunked output, H1.0 decoded bytes, H2/H3 DATA.
+  Numeric grpc-status trailers are preserved; indeterminate-length
+  responses are never pooled or cached.
+- **Chunked request bodies are accepted (RT-132, black-box #1).**
+  Exactly one `Transfer-Encoding: chunked` spelling on an HTTP/1.1
+  request line is de-framed under the same body ceiling and relayed
+  upstream with a recomputed Content-Length; every smuggling
+  spelling the blanket 400 used to refuse stays refused.
+- **An upstream that closes with no response answers an immediate 502
+  (RT-133, black-box #2).** One shared retry rule: retry freely while
+  nothing reached an upstream, and after that only for the stale
+  pooled keep-alive race. The H2 10-second 504 hold and the H1/H3
+  silent request replay are both gone; one failed request charges
+  exactly one passive-health failure.
+
+## 2.70.0
+
+### Fixed
+
+- **Proxy routes forward request headers instead of an allowlist
+  (RT-128, black-box F1).** Accept*, Range, conditional fields,
+  User-Agent, Referer, Origin and application fields now reach the
+  upstream byte-exact on H1/H2/H3. Hop-by-hop fields, fields named by
+  the request's own Connection, gateway-owned fields
+  (Accept-Encoding/Content-Length/Expect/Host/X-Magnus-Request-Id) and
+  the client-forgeable chain (Forwarded/Via/X-Forwarded-*/X-Real-IP)
+  are still stripped. Range, If-Match, If-Unmodified-Since and
+  If-Range bypass the (host, target)-keyed cache; If-None-Match and
+  If-Modified-Since are answered from the stored entry instead.
+- **Static serving refuses dotfiles, honors Range, and types media
+  (RT-129, black-box F2-F4).** Hidden files answer 404 (the
+  `.well-known` prefix stays reachable for ACME), a single satisfiable
+  range answers 206 with Content-Range, an unsatisfiable one 416, and
+  Content-Type comes from a case-folded, query-blind extension table.
+  A 206 is always identity bytes.
+- **Conditional requests answer 304 (RT-130, black-box F5).** Static
+  files publish a weak ETag and Last-Modified; cache hits and static
+  files evaluate If-None-Match (weak comparison, `*`) before
+  If-Modified-Since on H1/H2/H3, ahead of the Range verdict.
+
+## 2.69.0
+
+### Fixed
+
+- **Deny routes can no longer be walked past by case or backslash
+  spelling (RT-124, black-box F1/F2).** A backslash in the request
+  path (raw or %5C) folds to '/' during target normalization, so every
+  protocol, matcher, and the cache key share one reading. ASCII case
+  folds in the matcher for `action=deny` only: a routing `path_prefix`
+  may still distinguish `/Assets` from `/assets`, while a deny guard
+  covers every case spelling of the path it protects.
+- **Raw fragments are refused and Vary responses are not stored
+  (RT-125, black-box F3/F4).** A '#' in the request target is a 400 on
+  H1/H2/H3 instead of being forwarded upstream and multiplying cache
+  slots; `%23` remains ordinary path data. The response cache stores
+  nothing that declares a Vary axis, since it keys on (host, target)
+  alone and has no secondary key to match one against.
+- **A lost reload/upgrade reply can now be reconciled (RT-127).**
+  `magnusctl status --config <file>` compares the daemon's running
+  `config_hash` with the on-disk file's hash (`config_match=yes/no`,
+  non-zero exit on mismatch), and timeout messages state that
+  server-side work is not cancelled and must be checked before
+  retrying.
+
+## 2.68.0
+
+### Fixed
+
+- **magnusctl no longer blocks forever on an unresponsive control
+  socket (RT-126).** Connect and send are non-blocking and the whole
+  reply line shares one monotonic deadline: 5 seconds for immediate
+  commands (status/drain/shutdown) and 90 seconds for reload/upgrade,
+  whose worker replacement and rollback can legitimately take tens of
+  seconds. Partial reads and EINTR do not extend the deadline;
+  truncated, NUL-bearing, or oversized replies fail instead of being
+  accepted. A timeout exits non-zero and reports the command, limit,
+  and bytes received with an explicit outcome-unknown warning; it does
+  not cancel server-side work, so state must be reconciled before
+  retrying.
+
+## 2.67.0
+
+### Fixed
+
+- **Inherited-fd sweep edges closed (RT-122).** The argv pre-scan
+  keep set no longer evicts the descriptor the parser actually
+  resolves to when more than eight decoy flags precede it, magnusctl
+  now sweeps inherited descriptors before it can block on an
+  unresponsive control socket holding the caller's lock, and the
+  close_range-unavailable fallbacks (previously never executed by
+  any test) are exercised under seccomp EPERM.
+- **A certificate expiring while the worker serves is now reported
+  (RT-123).** The running worker re-asks the same validity question
+  `magnusctl check` asks, on a 15-second cadence off the existing
+  sweep with zero request-path cost: diagnostic lines are
+  rate-capped (withheld bursts are counted) and twelve
+  always-emitted /metrics series carry examined/expired/
+  not-yet-valid/expiring counts, a signed countdown, the absolute
+  notAfter, and CA-anchor gauges. Service behaviour is unchanged;
+  the worker never refuses or exits on expiry.
+- **Packaging NX guard from independent build-root verification.**
+  SRPM/RPM builds in an independent root (mock itself is not
+  installed on the build host) produced matching file lists with
+  PIE/RELRO/NX on all nine ELFs; the spec now guards NX explicitly.
+  Mock-based dependency-isolated builds remain unverified.
+
 ## 2.66.0
 
 ### Fixed
