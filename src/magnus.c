@@ -281,6 +281,37 @@ static size_t magnus_max_body = MAGNUS_MAX_BODY_DEFAULT;
  * already uses for the identical "how slow is still legitimate"
  * judgment call. */
 #define MAGNUS_BODY_TIMEOUT_SECONDS 30
+/* ---- HTTP/1.1 chunked request bodies (cycle2231 RT-132) ------------
+ *
+ * Ceilings for the request-body de-framer (magnus_chunked_decode()).
+ * Every one of them exists because a chunked body declares its size
+ * nowhere: unlike a Content-Length body, whose single ceiling can be
+ * checked once before a byte is read (magnus_begin_body()'s 413), a
+ * chunked body's only bound is the one enforced while it is arriving.
+ *
+ * MAGNUS_CHUNK_LINE_MAX bounds a chunk-size line (hex size + optional
+ * chunk-ext) and a trailer field line. Both are framing, not content:
+ * they are consumed and discarded rather than retained, so without a
+ * ceiling a client could trickle an unbounded single "line" into
+ * connection->input forever and never grow the body magnus_max_body
+ * bounds. 256 bytes is far past the 1-17 bytes a real chunk-size line
+ * costs while leaving room for the chunk extensions that do occur.
+ *
+ * MAGNUS_CHUNK_SIZE_DIGITS_MAX bounds the hex run itself. 16 hex digits
+ * is 2^64 bytes -- past any size this or any other machine could hold --
+ * so a longer run is not a large body, it is padding, and the padding
+ * variant is what defeats a naive "parse the hex, then check the value"
+ * ceiling.
+ *
+ * MAGNUS_CHUNK_TRAILERS_MAX bounds the trailer section's field count.
+ * This gateway relays no trailer at all (see magnus_chunked_decode()'s
+ * own comment on why, and on which trailer names are refused outright),
+ * so the only thing an unbounded trailer section could do is cost CPU
+ * and input buffer for a request whose content has already been fully
+ * received. */
+#define MAGNUS_CHUNK_LINE_MAX 256
+#define MAGNUS_CHUNK_SIZE_DIGITS_MAX 16
+#define MAGNUS_CHUNK_TRAILERS_MAX 8
 #define MAGNUS_PROXY_BUFFER 16384
 #define MAGNUS_INITIAL_INPUT 2048
 #define MAGNUS_PROXY_CONNECT_TIMEOUT_SECONDS 5
@@ -426,7 +457,7 @@ static size_t magnus_max_body = MAGNUS_MAX_BODY_DEFAULT;
  * for a browser's fan-out of a single page's static assets, small enough
  * that a hostile client opening streams as fast as possible cannot grow
  * this connection's own bookkeeping (the h2_streams list) without bound
- * -- nghttp2 itself enforces the limit once advertised via SETTINGS. */
+ * -- magnus_h2_on_begin_headers enforces the advertised limit. */
 #define MAGNUS_H2_MAX_CONCURRENT_STREAMS 128
 /* Rapid-Reset-class abuse hardening (roadmap 1e-3, CVE-2023-44487's
  * attack shape: open a stream, immediately RST_STREAM it, repeat as
@@ -557,6 +588,16 @@ typedef struct {
      * framed -- isn't known until magnus_proxy_receive_headers() parses
      * it). */
     bool proxy_client_wants_close;
+    /* Cycle2231 RT-133: whether re-sending connection->proxy_request on a
+     * second attempt would be a byte-exact replay of what the first
+     * attempt put on the wire -- an idempotent method (RFC 9110 9.2.2)
+     * carrying no body, so nothing this connection has already released
+     * would be missing from it. Decided once per request, where the
+     * request block itself is built (magnus_proxy_build_request(), and
+     * false outright for the WebSocket upgrade branch beside it), and
+     * read only by magnus_proxy_connect_failed()'s own retry gate --
+     * see magnus_proxy_retry_permitted() in src/magnus_static.h. */
+    bool proxy_request_replayable;
     /* Cycle2231 R-5: this proxied request was a HEAD, so every upstream
      * body byte must be withheld from the client while the relayed
      * Content-Length stays byte-identical to the same resource's GET
@@ -575,10 +616,9 @@ typedef struct {
     bool proxy_client_http11;
     /* Response-body framing/pool-eligibility, filled in by
      * magnus_proxy_receive_headers() from magnus_proxy_response_info_t.
-     * has_response_length false means "relay until the upstream closes,
-     * exactly like before this connection pool existed" -- the safe
-     * fallback for any response this pool cannot reason precisely about
-     * (no Content-Length, or Transfer-Encoding present). */
+     * Without a length, proxy_eof denotes either socket EOF for
+     * close-delimited data or the validated end of chunk trailers.
+     * Neither framing mode returns the upstream socket to the pool. */
     bool proxy_upstream_poolable;
     bool proxy_has_response_length;
     unsigned long proxy_response_length;
@@ -625,6 +665,7 @@ typedef struct {
      * for anything else. */
     bool h2_active;
     nghttp2_session *h2_session;
+    bool h2_initial_settings_pending;
     struct magnus_h2_stream *h2_streams;
     char *h2_output;
     size_t h2_output_length;
@@ -709,6 +750,7 @@ typedef struct {
     size_t proxy_buffer_length;
     size_t proxy_buffer_sent;
     bool proxy_headers_received;
+    magnus_chunks_t chunks;
     size_t proxy_header_accum;
     char *proxy_header_out;
     size_t proxy_header_out_length;
@@ -766,6 +808,7 @@ typedef struct {
     bool cache_revalidating;
     char cache_host[256];
     char cache_target[256];
+    bool cache_client_match;
     char cache_validator_etag[128];
     char cache_validator_last_modified[64];
     bool cache_this_response_cacheable;
@@ -1235,6 +1278,9 @@ typedef struct {
     size_t body_length;
     size_t body_needed;
     bool reading_body;
+    /* RT-137: retain the admitted phase view only during an expected upload. */
+    magnus_request_t *admitted_upload;
+    bool writing_continue;
     /* Roadmap 6a-3: absolute deadline (from the moment body-reading
      * starts) for finishing the body, checked in magnus_expire_idle()
      * -- see MAGNUS_BODY_TIMEOUT_SECONDS's own doc comment for the
@@ -1244,6 +1290,28 @@ typedef struct {
      * reading_body is true, the same scoping pending_parsed below
      * already has. */
     magnus_steady_t body_deadline;
+    /* cycle2231 RT-132: this request's content is framed with HTTP/1.1
+     * chunked transfer coding rather than Content-Length, so it is
+     * accumulated by magnus_chunked_decode() out of connection->input
+     * instead of being read straight into `body` -- see
+     * magnus_begin_chunked_body(). Only meaningful while reading_body is
+     * true; cleared for every request by magnus_h1_request_begin().
+     *
+     * `chunk_state` is a magnus_chunk_state_t, `chunk_remaining` the
+     * number of chunk-data bytes still owed by the chunk currently being
+     * read, and `chunk_trailers` the number of trailer fields seen (and
+     * dropped) so far. `body_started` is when body reading began, which
+     * a chunked body needs and a Content-Length body does not: with no
+     * declared size there is nothing to derive a deadline from up front,
+     * so magnus_chunked_body_deadline() re-derives it from the bytes
+     * decoded SO FAR against the same floor throughput
+     * MAGNUS_BODY_MIN_THROUGHPUT_BYTES_PER_SEC holds a Content-Length
+     * body to. */
+    bool body_chunked;
+    int chunk_state;
+    size_t chunk_remaining;
+    size_t chunk_trailers;
+    magnus_steady_t body_started;
     /* The already-parsed request a body-bearing connection is waiting on
      * more bytes for; only meaningful while reading_body is true. */
     magnus_http_request_t *pending_parsed; /* lazy, body/h2c only */
@@ -1282,6 +1350,152 @@ static SSL_CTX *magnus_tls_context;
  * one presenting no certificate of its own here (no upstream mTLS in
  * this increment -- see docs/development-roadmap.md's own note). */
 static SSL_CTX *magnus_upstream_tls_context;
+/* True once magnus_apply_config() has actually loaded an
+ * upstream_tls_ca_file into magnus_upstream_tls_context -- the
+ * condition the anchor gauges below are gated on (cycle1231 RT-123).
+ *
+ * NOT the same question as "a bundle is configured", and not the same
+ * as "peer verification is on" either. An explicitly named bundle is
+ * loaded eagerly and whole, so counting that store is counting the
+ * whole trust store. A context left on
+ * SSL_CTX_set_default_verify_paths() -- the CLI --upstream https://
+ * path, and any config that names no bundle -- is not: OpenSSL
+ * installs a file lookup AND a hashed-directory lookup there, and only
+ * the file half is in the store up front, so the count would be a
+ * partial trust store published as a total. See
+ * magnus_tls_pem_count_anchors()'s own contract. */
+static bool magnus_upstream_ca_bundle_loaded;
+
+/* ---- served-certificate validity watch (cycle1231 RT-123) ----------
+ *
+ * WHAT WAS WRONG. cycle0431 RT-120 made `magnusctl check` warn about a
+ * certificate's validity window, and that answers the question ONCE --
+ * before deployment. A certificate window is the one property of a
+ * configuration that goes bad with no configuration change at all, so
+ * the judge that matters is the running worker, and the running worker
+ * said nothing. Measured on the 2.66.0 baseline (tests/test-pentest.sh
+ * RT-123 A): a worker started on a certificate with 25 seconds of life
+ * left served HTTPS 200 straight through its own notAfter -- the peer's
+ * verification of the same handshake went from 18 to 10 (certificate
+ * has expired) -- while stderr carried not one diagnostic line, the
+ * access log not one extra field, and /metrics not one changed series.
+ * The before/after metric name sets were identical.
+ *
+ * WHAT THIS IS NOT. It is not a behaviour change: nothing below
+ * refuses a connection, drops a request, fails a reload or alters a
+ * status code. RT-120's reasoning applies with more force to the
+ * worker than it did to `check` -- the entire purpose of re-judging
+ * DURING service is to report an expiry that happens while traffic is
+ * flowing, and a worker that answered its own finding by failing
+ * closed would convert the degraded state into the outage. The only
+ * outputs are diagnostic lines and /metrics series.
+ *
+ * WHAT IT COSTS A REQUEST: nothing, by construction. There is no clock
+ * read, no OpenSSL call and no branch anywhere on a request path. The
+ * scan is driven from main()'s existing 1 Hz sweep -- the same turn
+ * that already expires proxies, pools and idle connections -- and
+ * gated down from 1 Hz to MAGNUS_TLS_WATCH_SCAN_SECONDS on
+ * CLOCK_MONOTONIC, so a worker serving no requests at all still
+ * notices its own expiry on time and a worker serving a million does
+ * not pay a cent more for it. Nothing is cached between scans either,
+ * so there is no state for a request to consult: a scrape of /metrics
+ * reads integers this sweep already wrote.
+ *
+ * WHICH CLOCK, AND WHY THE SPLIT. The CADENCE is a duration and is
+ * measured on the steady clock like every other interval in this file;
+ * the WINDOW is a date and is read in src/magnus_tls_pem.c, which owns
+ * dates and already reads the wall clock. This file stays at zero
+ * time(NULL) calls, which `make test` pins -- see the clock comment at
+ * the top of this file for what a wall clock in here costs.
+ *
+ * WHY A WARNING CEILING. The condition this reports lasts until an
+ * operator replaces a file: hours or days, not seconds. Warning on
+ * every scan would put one line a minute into the diagnostic stream
+ * forever -- which is the same failure RT-120's span gate exists to
+ * avoid, one layer down, and worse, because a diagnostic stream this
+ * file shares with the access log is a stream a stalled consumer makes
+ * the worker drop messages from (src/magnus_diag.h). So a burst is
+ * emitted on a CHANGE of finding and otherwise at most once per
+ * MAGNUS_TLS_WATCH_WARN_SECONDS, and the lines not emitted are
+ * COUNTED, because a suppression nobody can see is the thing that
+ * makes a ceiling a bad trade (the same rule magnus_diag_dropped_total
+ * already follows). The change test keys on the per-state COUNTS and
+ * never on the magnitudes -- the magnitudes move every single scan, so
+ * keying on them would make "warn on a change" mean "warn always"
+ * again. */
+
+/* How often the live chain is re-judged.
+ *
+ * Fifteen seconds is chosen from the TWO bounds it sets, not from the
+ * cost, because there is no cost worth weighing: the whole scan is a
+ * handful of ASN.1 comparisons over leaf-plus-intermediates (four
+ * certificates on the deepest public PKI chain there is), on a sweep
+ * that already walks every connection, pool and session table in this
+ * process once a second. Tens of microseconds per quarter-minute is
+ * not a budget, it is rounding error.
+ *
+ * The first bound is the one that matters to an operator: the gap
+ * between the instant a certificate lapses and the first line about it
+ * anywhere. Before this round that gap was unbounded -- it ended when
+ * somebody next restarted the worker or happened to run `magnusctl
+ * check` -- and fifteen seconds is small enough that the diagnostic
+ * line and the incident are legibly the same event in a log.
+ *
+ * The second is testability, which is not a lesser reason here: a
+ * periodic task nothing can observe is a periodic task that silently
+ * stops working. At this cadence a test can watch a real worker cross
+ * a real notAfter, warn, and then suppress the repeat, inside a window
+ * of well under a minute -- so the behaviour is pinned by measurement
+ * on the shipped binary rather than by reading the source. */
+#define MAGNUS_TLS_WATCH_SCAN_SECONDS 15
+/* The warning-interval ceiling: while a finding persists unchanged, at
+ * most one burst per hour. An hour is the cadence an operator can
+ * actually act on for a condition whose remedy is "obtain and install
+ * a new certificate", and it is short enough that a line is still in
+ * the last hour of logs whenever anyone goes looking. A change of
+ * finding -- including the first one after startup, and including the
+ * chain coming back inside its window -- is reported immediately
+ * regardless, because the transition is the event. */
+#define MAGNUS_TLS_WATCH_WARN_SECONDS 3600
+
+/* The published state, rewritten whole by each scan. Every one of
+ * these is a plain integer by the time a /metrics scrape reads it --
+ * see this block's own "what it costs a request" note. */
+static size_t magnus_tls_watch_examined;
+static size_t magnus_tls_watch_expired;
+static size_t magnus_tls_watch_not_yet_valid;
+static size_t magnus_tls_watch_expiring;
+static size_t magnus_tls_watch_unknown;
+/* Seconds until the chain's earliest notAfter, NEGATIVE once past it;
+ * _known is false when no certificate was examined or none had a
+ * readable notAfter, in which case neither derived gauge is published
+ * at all rather than published as a misleading 0. */
+static bool magnus_tls_watch_remaining_known;
+static long long magnus_tls_watch_remaining_seconds;
+/* Unix time of that same notAfter, captured at scan time so a scraper
+ * needs no clock agreement with this process to alert on it. */
+static long long magnus_tls_watch_not_after_epoch;
+static unsigned long long magnus_tls_watch_checks_total;
+/* Every diagnostic BURST this subsystem has written, the recovery line
+ * included -- it is the count a reader compares against _suppressed
+ * below, so it has to count lines actually emitted rather than
+ * findings. One burst is one-or-more per-certificate lines plus its
+ * one tail line; the burst and not the line is the unit because the
+ * ceiling applies to bursts. */
+static unsigned long long magnus_tls_watch_warnings_total;
+static unsigned long long magnus_tls_watch_warnings_suppressed_total;
+static size_t magnus_tls_watch_anchors;
+static size_t magnus_tls_watch_anchors_expired;
+/* Cadence bookkeeping, all on the steady clock. */
+static magnus_steady_t magnus_tls_watch_last_scan = MAGNUS_STEADY_NEVER;
+static magnus_steady_t magnus_tls_watch_last_warn = MAGNUS_STEADY_NEVER;
+/* The finding last warned about, as the four per-state counts -- the
+ * change test's key. `_warned` distinguishes "never said anything"
+ * from "last said the chain was clean", which is what makes the
+ * recovery line fire once and only after an actual warning. */
+static bool magnus_tls_watch_warned;
+static size_t magnus_tls_watch_warned_counts[4];
+
 /* Not `static` -- see src/magnus_static.h's own comment on why
  * magnus_quic.c (HTTP/3 proxy dispatch, roadmap Phase 4d) needs both. */
 magnus_cluster_t magnus_cluster;
@@ -3119,6 +3333,7 @@ magnus_close_connection(int epoll_fd, magnus_connection_t *connection)
     free(connection->output);
     free(connection->cache_pending_headers);
     free(connection->proxy_compress_raw_headers);
+    free(connection->admitted_upload);
     free(connection->pending_parsed);
     free(connection->file_buffer);
     free(connection->compressed_body);
@@ -3655,7 +3870,7 @@ magnus_proxy_attach_upstream(int epoll_fd, magnus_connection_t *connection,
     struct epoll_event event;
 
     if (connection->proxy_buffer == NULL) {
-        connection->proxy_buffer = malloc(MAGNUS_PROXY_BUFFER);
+        connection->proxy_buffer = malloc(MAGNUS_PROXY_BUFFER + 64);
         if (connection->proxy_buffer == NULL) {
             if (tls != NULL) SSL_free(tls);
             close(fd);
@@ -3952,15 +4167,21 @@ magnus_serve_cached_response(magnus_connection_t *connection,
                              magnus_cache_entry_t *entry,
                              bool client_wants_close,
                              const char *x_cache_value,
-                             magnus_request_t *request)
+                             magnus_request_t *request,
+                             const magnus_http_request_t *parsed)
 {
     const char *headers, *body, *etag, *last_modified;
     size_t headers_length, body_length;
     char *header_block;
     int written;
     bool keep_alive = !client_wants_close;
-    (void) etag;
-    (void) last_modified;
+    magnus_cache_entry_data(entry, &headers, &headers_length, &body,
+                            &body_length, &etag, &last_modified);
+
+    bool conditional = magnus_cache_entry_status(entry) == 200 &&
+        (parsed ? magnus_not_modified(parsed, etag, last_modified)
+                : connection->cache_client_match);
+
 
     /* MAGNUS_PHASE_RESPONSE (cycle1631): first thing, before the
      * synthesized header block or the private body copy exist, so a
@@ -3973,7 +4194,7 @@ magnus_serve_cached_response(magnus_connection_t *connection,
      * "specifically a cached one"). Returning -1 here would be wrong:
      * that means "cache-serve failed, go fetch upstream instead", and a
      * blocked RESPONSE is emphatically not a reason to re-dispatch. */
-    request->status = (unsigned) magnus_cache_entry_status(entry);
+    request->status = conditional ? 304 : (unsigned) magnus_cache_entry_status(entry);
     if (!magnus_h1_response_admit(connection, request)) {
         /* Cycle0031 item 2/3: head_only, not a hardcoded false -- a
          * blocked RESPONSE on a HEAD must still answer without a body
@@ -3988,21 +4209,25 @@ magnus_serve_cached_response(magnus_connection_t *connection,
         return 0;
     }
 
-    magnus_cache_entry_data(entry, &headers, &headers_length, &body,
-                            &body_length, &etag, &last_modified);
-
     /* +192 is generous headroom for the trailer this call appends below
      * (Content-Length/Connection/X-Cache/X-Magnus-Via/blank line) --
      * comparable in spirit to MAGNUS_PROXY_SANITIZED_LIMIT's own margin
      * over MAGNUS_PROXY_HEADER_LIMIT for the same kind of appended
      * trailer. */
-    header_block = malloc(headers_length + 192);
+    header_block = malloc(headers_length + 96 + 192);
     if (header_block == NULL) return -1;
     memcpy(header_block, headers, headers_length);
+    if (conditional) {
+        headers_length = magnus_cached_304(header_block, headers_length);
+        body_length = 0;
+    } else {
+        headers_length += (size_t) snprintf(header_block + headers_length, 96,
+                                            "Content-Length: %zu\r\n", body_length);
+    }
     written = snprintf(header_block + headers_length, 192,
-        "Content-Length: %zu\r\nConnection: %s\r\nX-Cache: %s\r\n"
+        "Connection: %s\r\nX-Cache: %s\r\n"
         "X-Magnus-Via: magnus-proxy/0.1\r\n\r\n",
-        body_length, keep_alive ? "keep-alive" : "close", x_cache_value);
+        keep_alive ? "keep-alive" : "close", x_cache_value);
     if (written < 0 || (size_t) written >= 192) {
         free(header_block);
         return -1;
@@ -4039,7 +4264,6 @@ magnus_serve_cached_response(magnus_connection_t *connection,
     connection->cache_serve_body_sent = 0;
     connection->close_after_write = !keep_alive;
 
-    request->status = (unsigned) magnus_cache_entry_status(entry);
     magnus_requests_total++;
     return 0;
 }
@@ -4114,7 +4338,7 @@ magnus_proxy_build_request(magnus_connection_t *connection,
     const char *host = p->host[0] ? p->host : "magnus-upstream";
     int written = connection->body_length > 0
         ? snprintf(connection->proxy_request, sizeof(connection->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
+                   "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\nContent-Length: %zu\r\n"
                    "X-Magnus-Request-Id: %s\r\n\r\n",
                    request->method, forward_path, host, p->proxy_fields,
@@ -4122,7 +4346,7 @@ magnus_proxy_build_request(magnus_connection_t *connection,
                    p->has_cookie ? "\r\n" : "", connection_directive,
                    connection->body_length, request->request_id)
         : snprintf(connection->proxy_request, sizeof(connection->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
+                   "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\n%sX-Magnus-Request-Id: %s\r\n\r\n",
                    request->method, forward_path, host, p->proxy_fields,
                    p->has_cookie ? "Cookie: " : "", p->proxy_cookie,
@@ -4131,6 +4355,14 @@ magnus_proxy_build_request(magnus_connection_t *connection,
     if (written < 0 || (size_t) written >= sizeof(connection->proxy_request))
         return -1;
     connection->proxy_request_length = (size_t) written;
+    /* Cycle2231 RT-133: judged here, from the two facts only this
+     * function has in one place -- the method actually going out and
+     * whether a body goes with it. The retry rebuild below re-enters
+     * here with the same request and therefore reaches the same verdict;
+     * nothing else in the proxy path may overwrite it. */
+    connection->proxy_request_replayable
+        = connection->body_length == 0
+          && magnus_method_idempotent(request->method);
     return 0;
 }
 
@@ -4253,35 +4485,78 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
     connection->proxy_ws_requested = is_websocket;
 
     if (is_websocket) {
-        const char *protocol = magnus_http_header_find(parsed, "sec-websocket-protocol");
-        const char *extensions = magnus_http_header_find(parsed, "sec-websocket-extensions");
-        char protocol_line[256] = "";
-        char extensions_line[256] = "";
-        /* Forwarded transparently, not interpreted: this proxy relays the
-         * upgraded connection as a raw byte pipe (see
-         * magnus_ws_pump_direction()), so it has no need to understand
-         * -- or role in negotiating -- a subprotocol or an extension like
-         * permessage-deflate. Whatever the client offered, the upstream
-         * decides. */
-        if (protocol != NULL)
-            snprintf(protocol_line, sizeof(protocol_line),
-                    "Sec-WebSocket-Protocol: %s\r\n", protocol);
-        if (extensions != NULL)
-            snprintf(extensions_line, sizeof(extensions_line),
-                    "Sec-WebSocket-Extensions: %s\r\n", extensions);
+        /* Cycle0431 RT-135 (F3): the upgrade request is built with the
+         * SAME header-forwarding policy as every other proxied request,
+         * from the same assembled block.
+         *
+         * Through 2.72.0 this branch emitted a fixed seven-field request
+         * -- request line, `Host: magnus-upstream`, Connection/Upgrade,
+         * the key, version 13, optionally Sec-WebSocket-Protocol/
+         * -Extensions, and the gateway's correlation id -- and nothing
+         * else. It never read `parsed->proxy_fields`, so the
+         * forward-by-default policy RT-128 (cycle2031) established for
+         * the ordinary proxy path stopped at the upgrade: measured on
+         * the 2.72.0 baseline against a capturing WebSocket backend, a
+         * handshake carrying `Origin`, `Cookie`, `Authorization`,
+         * `User-Agent`, `Accept-Language` and a custom `X-Custom-Trace`
+         * reached the upstream with all six absent, while the identical
+         * field set on a plain `GET /proxy/...` through the same
+         * listener arrived intact. `Origin` is the one a WebSocket
+         * backend most needs -- it is the whole of RFC 6455 10.2's
+         * cross-origin defence, so dropping it left every upgraded
+         * connection looking same-origin -- and `Cookie`/`Authorization`
+         * are how such a backend identifies the session at all.
+         *
+         * `Host` likewise: the client's effective authority, exactly as
+         * magnus_proxy_build_request() sends it, with the same
+         * "magnus-upstream" fallback for an HTTP/1.0-shaped request that
+         * carried no Host at all (never "localhost", see
+         * tests/test-pentest.sh's own cache-poisoning group). A backend
+         * that virtual-hosts, or that validates `Origin` against `Host`,
+         * could do neither with every upgrade arriving as one synthetic
+         * authority.
+         *
+         * Sec-WebSocket-Protocol/-Extensions are no longer emitted from
+         * their own snprintf: they are ordinary request fields and ride
+         * along in proxy_fields, relayed verbatim -- still transparently,
+         * not interpreted (this proxy relays the upgraded connection as a
+         * raw byte pipe, see magnus_ws_pump_direction(), so it has no
+         * role in negotiating a subprotocol or permessage-deflate), but
+         * now with their full value rather than the 191-byte retained
+         * header slot magnus_http_header_find() hands back.
+         *
+         * The key and the version stay gateway-owned: this branch
+         * re-emits the single validated 24-char key and a canonical
+         * `Sec-WebSocket-Version: 13` (the only version this gateway
+         * admits), so the client's own copies are dropped from the
+         * relayed block first -- otherwise the upstream would receive
+         * each of them twice, once canonical and once verbatim. */
+        if (parsed->proxy_invalid) return -1;
+        magnus_http_proxy_drop_upgrade_fields((magnus_http_request_t *) parsed);
         written = snprintf(connection->proxy_request,
                            sizeof(connection->proxy_request),
-                           "%s %s HTTP/1.1\r\nHost: magnus-upstream\r\n"
+                           "%s %s HTTP/1.1\r\nHost: %s\r\n"
                            "Connection: Upgrade\r\nUpgrade: websocket\r\n"
                            "Sec-WebSocket-Key: %s\r\n"
                            "Sec-WebSocket-Version: 13\r\n"
-                           "%s%sX-Magnus-Request-Id: %s\r\n\r\n",
-                           request->method, forward_path, ws_key,
-                           protocol_line, extensions_line,
+                           "%s%s%s%sX-Magnus-Request-Id: %s\r\n\r\n",
+                           request->method, forward_path,
+                           parsed->host[0] ? parsed->host : "magnus-upstream",
+                           ws_key, parsed->proxy_fields,
+                           parsed->has_cookie ? "Cookie: " : "",
+                           parsed->proxy_cookie,
+                           parsed->has_cookie ? "\r\n" : "",
                            request->request_id);
         if (written < 0 || (size_t) written >= sizeof(connection->proxy_request))
             return -1;
         connection->proxy_request_length = (size_t) written;
+        /* Cycle2231 RT-133: a WebSocket upgrade is never replayed. The
+         * Sec-WebSocket-Key above is this one attempt's own nonce and the
+         * client is waiting on the matching Sec-WebSocket-Accept, so a
+         * second attempt is a different handshake, not a retry of this
+         * one. (magnus_proxy_build_request() is not used on this path, so
+         * this assignment is the only one that covers it.) */
+        connection->proxy_request_replayable = false;
         /* Preserve client_wants_close so a non-101 response (e.g. 200 OK)
          * still honors Connection: close; a confirmed 101 overrides
          * close_after_write to false in magnus_proxy_receive_headers(). */
@@ -4312,10 +4587,13 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
      * confirming 304 can refresh the entry without re-transferring its
      * body; anything else (no entry, or stale with no validator) is an
      * ordinary miss and falls straight through to the plain fetch this
-     * function has always done. */
-    if (parsed->has_auth || parsed->has_cookie || parsed->has_type
-        || parsed->proxy_invalid)
-        cache_route_enabled = false;
+     * function has always done.
+     *
+     * RT-128 moved the "which requests may not use this cache at all"
+     * gate into magnus_http_proxy_cache_bypass(), one definition the
+     * HTTP/2 and HTTP/3 paths share verbatim, and added Range and the
+     * conditional request fields to it now that those reach upstream. */
+    if (magnus_http_proxy_cache_bypass(parsed)) cache_route_enabled = false;
     connection->cache_enabled = false;
     connection->cache_revalidating = false;
     connection->cache_this_response_cacheable = false;
@@ -4334,7 +4612,15 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
         ? magnus_negotiate_encoding(
               magnus_http_header_find(parsed, "accept-encoding"))
         : MAGNUS_ENCODING_NONE;
+    /* RT-134 (cycle0431): the cache is consulted only for a forward target
+     * that is ALREADY canonical, so the key below names the very URI this
+     * fetch puts on the upstream request line -- see
+     * magnus_http_target_is_canonical() in src/magnus_http.h for the
+     * measured defect, the two rejected alternatives and why a bypass is
+     * the fail-closed answer. Deliberately on `forward_path` (the bytes
+     * that go on the wire) rather than on parsed->target. */
     if (cache_route_enabled && strcmp(request->method, "GET") == 0
+        && magnus_http_target_is_canonical(forward_path)
         && magnus_cache_normalize_key(parsed->host, forward_path,
                                       connection->cache_host,
                                       sizeof(connection->cache_host),
@@ -4352,7 +4638,7 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
         if (entry != NULL
             && magnus_cache_entry_is_fresh(entry, magnus_cache_now_ms())) {
             if (magnus_serve_cached_response(connection, entry, client_wants_close,
-                                             "HIT", request) == 0)
+                                             "HIT", request, parsed) == 0)
                 return 2;
             /* Allocation failure serving from cache: never a client-visible
              * error on its own (see magnus_serve_cached_response()'s own
@@ -4363,6 +4649,10 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
             size_t hl, bl;
             magnus_cache_entry_data(entry, &h, &hl, &b, &bl, &etag,
                                     &last_modified);
+            connection->cache_client_match =
+                magnus_not_modified(parsed, etag, last_modified);
+            magnus_http_proxy_drop_client_conditional(
+                (magnus_http_request_t *) parsed);
             connection->cache_revalidating = true;
             strncpy(connection->cache_validator_etag, etag,
                    sizeof(connection->cache_validator_etag) - 1);
@@ -4594,22 +4884,43 @@ magnus_proxy_abort(int epoll_fd, magnus_connection_t *connection)
     return -1;
 }
 
-/* Records a connect-stage failure for the endpoint currently in flight and
- * either retries against a different healthy endpoint -- bounded by
+/* Records a failure for the endpoint currently in flight and either
+ * retries against a different healthy endpoint -- bounded by
  * MAGNUS_PROXY_MAX_ATTEMPTS total attempts -- or gives up with a clean
  * status-coded error. Must only be called while
- * connection->proxy_response_started is still false: a connect-stage
- * failure by definition means no response bytes have reached the client
- * yet, so retrying (or eventually failing cleanly) is always safe here. */
+ * connection->proxy_response_started is still false: no response bytes
+ * have reached the client yet, so retrying (or eventually failing
+ * cleanly) is always *representable* here.
+ *
+ * Whether it is also *safe* is magnus_proxy_retry_permitted()'s question
+ * (src/magnus_static.h), asked once here on behalf of every call site
+ * rather than at each of them. Through 2.70.0 this function's own doc
+ * comment asserted the answer instead -- "a connect-stage failure by
+ * definition means no response bytes have reached the client yet, so
+ * retrying is always safe" -- which quietly conflated two different
+ * things: the client having seen nothing (true at every call site) and
+ * the *upstream* having seen nothing (false at most of them, since this
+ * is also where an upstream that accepted the connection, consumed the
+ * whole request and then closed with no response at all ends up --
+ * cycle2231 RT-133). Retrying that case replays a request the origin may
+ * already have acted on, and charges the cluster two passive-health
+ * failures for one client request. Exactly one failure is recorded per
+ * call, so an attempt that is not retried costs the endpoint one, not
+ * two. */
 static int
 magnus_proxy_connect_failed(int epoll_fd, magnus_connection_t *connection,
                             unsigned give_up_status,
                             const char *give_up_reason)
 {
+    bool retry_permitted = magnus_proxy_retry_permitted(
+        connection->proxy_request_sent != 0,
+        connection->proxy_upstream_requests_served > 0,
+        connection->proxy_request_replayable);
     magnus_cluster_result(&magnus_cluster, connection->proxy_endpoint_index,
                           false, magnus_now_ms());
     magnus_proxy_teardown_upstream(epoll_fd, connection);
-    if (connection->proxy_attempt < MAGNUS_PROXY_MAX_ATTEMPTS) {
+    if (retry_permitted
+        && connection->proxy_attempt < MAGNUS_PROXY_MAX_ATTEMPTS) {
         /* never sticky here: this is already a retry after a failure, so
          * insisting on the original (just-failed) preferred endpoint again
          * would only waste the remaining attempt budget on it. */
@@ -4757,6 +5068,7 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
             connection->proxy_header_out_length
                 - connection->proxy_header_out_sent);
         if (sent > 0) {
+            connection->proxy_response_started = true;
             connection->proxy_header_out_sent += (size_t) sent;
             connection->last_active = magnus_steady_seconds();
             connection->proxy_last_activity = connection->last_active;
@@ -5010,11 +5322,8 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
          * proxy_compressed_body for the recursive magnus_proxy_flush()
          * call below to actually send -- that call re-enters this same
          * function from the top, so its own two write loops run for
-         * real this time. proxy_eof without complete_by_length (a
-         * truncated upstream) still finalizes here, same as the
-         * pre-existing, non-compressing behavior just below this block
-         * already tolerates for that identical scenario: whatever was
-         * captured gets compressed and sent, not silently dropped. */
+         * real this time. A premature EOF with a declared length
+         * aborts at the read site before we can finalize partial data. */
         if (connection->proxy_compress_pending
             && (complete_by_length || connection->proxy_eof)) {
             /* One-shot gate: compressing a whole captured body is a
@@ -5057,6 +5366,8 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
          * magnus_proxy_teardown_upstream() does, and this must not race
          * that). */
         if (connection->cache_this_response_cacheable
+            && complete_by_length
+            && connection->cache_capture_length == connection->proxy_response_length
             && !connection->cache_capture_overflowed) {
             magnus_cache_store_normalized(connection->cache_host,
                 connection->cache_target, 200,
@@ -5116,6 +5427,32 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
         return magnus_update_interest(epoll_fd, connection,
                                       EPOLLIN | EPOLLRDHUP);
     }
+}
+
+/* RT-131. Regenerate framing once per filled buffer, before partial
+ * writes. Reserve 64 extra bytes for size, CRLF and numeric RPC trailer.
+ * No last-chunk on abort. HTTP/1.0 receives decoded bytes until close. */
+static void
+magnus_proxy_reframe(magnus_connection_t *connection)
+{
+    if (!connection->chunks.active || !connection->proxy_client_http11) return;
+    char *data = connection->proxy_buffer;
+    size_t n = connection->proxy_buffer_length;
+    if (n) {
+        char header[MAGNUS_CHUNK_HEADER_SIZE + 1];
+        magnus_chunk_header(n, header);
+        memmove(data + MAGNUS_CHUNK_HEADER_SIZE, data, n);
+        memcpy(data, header, MAGNUS_CHUNK_HEADER_SIZE);
+        n += MAGNUS_CHUNK_HEADER_SIZE;
+        memcpy(data + n, "\r\n", 2);
+        n += 2;
+    }
+    if (connection->proxy_eof) {
+        const char *status = connection->chunks.grpc_status;
+        n += (size_t) snprintf(data + n, 48, "0\r\n%s%s%s\r\n",
+            *status ? "grpc-status: " : "", status, *status ? "\r\n" : "");
+    }
+    connection->proxy_buffer_length = n;
 }
 
 /* Accumulates the upstream response's status line + header block (which
@@ -5209,24 +5546,9 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
                      * type -- see magnus_proxy_finish_compression()'s
                      * own second call for the compressed one */,
         NULL, &info, &cacheable_prefix_length);
-    /* Cycle2231 R-4: an upstream response declaring Transfer-Encoding at
-     * all fails closed here, the way HTTP/3's own proxy leg
-     * (magnus_quic_proxy_receive_headers(), cycle1031 M-1) and the
-     * SCGI/uwsgi translators (M-5) already did. Outbound requests go out
-     * as HTTP/1.0 + Connection: keep-alive precisely so a compliant
-     * upstream never chunks, and there is no chunked *de*-framer in this
-     * codebase -- so what HTTP/1.1 and HTTP/2 proxy dispatch did instead
-     * was strip the hop-by-hop Transfer-Encoding line, relay the raw
-     * chunk framing as if it were the body, and forward the upstream's
-     * own Content-Length header next to it (sanitize only drops that
-     * line when it is rewriting a compressed length). A rogue or merely
-     * buggy upstream answering `Transfer-Encoding: chunked` +
-     * `Content-Length: 48` therefore produced a client-facing response
-     * whose declared length covered a complete attacker-authored second
-     * HTTP response sitting in the chunk framing -- exactly the CL/TE
-     * desync RFC 9112 6.1 calls unrecoverable and requires a recipient
-     * to refuse. 502 on all three protocols now. */
-    if (sanitized_length < 0 || info.has_transfer_encoding
+    if (sanitized_length < 0 || !magnus_chunks_start(&connection->chunks,
+            &info, connection->proxy_head_only, body_start, &leftover,
+            &connection->proxy_eof)
         || (info.status < 200
             && !(connection->proxy_ws_requested && info.status == 101)))
         return magnus_proxy_connect_failed(epoll_fd, connection, 502,
@@ -5305,7 +5627,7 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
                                            connection->proxy_request_id);
                 if (magnus_serve_cached_response(connection, entry,
                         connection->proxy_client_wants_close, "REVALIDATED",
-                        &log_request) == 0) {
+                        &log_request, NULL) == 0) {
                     double latency_ms = (double) (magnus_now_ms()
                                                   - connection->request_started_ms);
                     magnus_phase_notify(MAGNUS_PHASE_LOG, &log_request);
@@ -5565,6 +5887,16 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
         connection->proxy_stream_compress_outbuf_length = 0;
         connection->proxy_stream_compress_outbuf_sent = 0;
     } else if (!try_compress) {
+        if (connection->chunks.active && connection->proxy_client_http11) {
+            static const char fields[] =
+                "Transfer-Encoding: chunked\r\nTrailer: grpc-status\r\n\r\n";
+            size_t offset = (size_t) sanitized_length - 2;
+            if (offset + sizeof(fields) > sizeof(sanitized))
+                return magnus_proxy_connect_failed(epoll_fd, connection, 502,
+                                                   "Bad Gateway");
+            memcpy(sanitized + offset, fields, sizeof(fields));
+            sanitized_length = (int) (offset + sizeof(fields) - 1);
+        }
         connection->proxy_header_out = malloc((size_t) sanitized_length);
         if (connection->proxy_header_out == NULL)
             return magnus_proxy_connect_failed(epoll_fd, connection, 502,
@@ -5607,7 +5939,7 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
      * -- see magnus_proxy_cache_capture()'s own comment on why its
      * failure can never affect the normal relay below. */
     connection->cache_this_response_cacheable = false;
-    if (connection->cache_enabled && info.status == 200
+    if (connection->cache_enabled && info.status == 200 && info.has_content_length
         && !info.cache_header_overflow) {
         magnus_cache_compute_freshness(
             info.cache_control[0] != '\0' ? info.cache_control : NULL,
@@ -5651,6 +5983,7 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
         memmove(connection->proxy_buffer, body_start, leftover);
         connection->proxy_buffer_length = leftover;
         connection->proxy_buffer_sent = 0;
+        magnus_proxy_reframe(connection);
     }
     connection->proxy_headers_received = true;
     /* Roadmap 2a-10/2a-14: info here is still the *first*, uncompressed-
@@ -5664,7 +5997,7 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
      * decided. */
     if (connection->proxy_stream_compress == NULL)
         connection->close_after_write = !info.keep_client_alive;
-    if (connection->proxy_head_only) {
+    if (connection->proxy_head_only || info.status == 204 || info.status == 304) {
         /* RFC 9110 6.3 rule 1: any response to HEAD is terminated by the
          * end of the header section regardless of its Content-Length.
          * Completing on headers prevents stalling on compliant keep-alive
@@ -5945,7 +6278,11 @@ magnus_handle_upstream(int epoll_fd, magnus_connection_t *connection,
             : 0;
         if (received > 0) {
             connection->proxy_buffer_length = (size_t) received;
-            connection->proxy_response_received += (size_t) received;
+            if (!magnus_chunks_read(&connection->chunks, connection->proxy_buffer,
+                    &connection->proxy_buffer_length, &connection->proxy_eof))
+                return magnus_proxy_abort(epoll_fd, connection);
+            connection->proxy_response_received += connection->proxy_buffer_length;
+            magnus_proxy_reframe(connection);
             connection->last_active = magnus_steady_seconds();
             connection->proxy_last_activity = connection->last_active;
             if (connection->cache_this_response_cacheable)
@@ -5974,6 +6311,10 @@ magnus_handle_upstream(int epoll_fd, magnus_connection_t *connection,
              * exactly the same misread magnus_proxy_receive_headers()
              * already avoids for the same reason. */
         } else if (received == 0) {
+            if (connection->proxy_compress_pending)
+                return magnus_proxy_fail(epoll_fd, connection, 502, "Bad Gateway");
+            if (connection->chunks.active || connection->proxy_has_response_length)
+                return magnus_proxy_abort(epoll_fd, connection);
             connection->proxy_eof = true;
         } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             return magnus_proxy_abort(epoll_fd, connection);
@@ -6203,20 +6544,153 @@ magnus_upstream_tls_new(size_t endpoint_index, const char *address, int fd)
     return tls;
 }
 
+/* Extension -> media type, cycle2031 RT-129. Seven extensions used to be
+ * recognized here and everything else -- .txt and .xml included -- left
+ * the gateway as application/octet-stream, which a browser will not
+ * render and a client cannot interpret. The table below covers the
+ * common web payload types; anything still unlisted keeps the same
+ * generic default, which is the correct answer for an unknown type
+ * (RFC 9110 8.3: a sender that does not know SHOULD say
+ * application/octet-stream) and is never a guess.
+ *
+ * `charset=utf-8` is attached to exactly the textual media types this server
+ * serves as web content. That is an assertion about the bytes on disk,
+ * not a conversion: a latin-1 .txt file served from this root really
+ * will be mislabeled. The alternative -- omitting the parameter -- hands
+ * the browser a sniffing decision instead, which for text/html is an
+ * XSS primitive (a UTF-7-ish document guessed into execution), so
+ * asserting the one encoding the modern web actually uses is the safer
+ * default and the one every mainstream server ships. */
+static const struct {
+    const char *extension;
+    const char *type;
+} magnus_mime_map[] = {
+    { ".html", "text/html; charset=utf-8" },
+    { ".htm",  "text/html; charset=utf-8" },
+    { ".xhtml", "application/xhtml+xml" },
+    { ".css",  "text/css; charset=utf-8" },
+    { ".js",   "text/javascript; charset=utf-8" },
+    { ".mjs",  "text/javascript; charset=utf-8" },
+    { ".json", "application/json" },
+    { ".map",  "application/json" },
+    { ".jsonld", "application/ld+json" },
+    { ".webmanifest", "application/manifest+json" },
+    { ".xml",  "application/xml" },
+    { ".atom", "application/atom+xml" },
+    { ".rss",  "application/rss+xml" },
+    { ".txt",  "text/plain; charset=utf-8" },
+    { ".md",   "text/markdown; charset=utf-8" },
+    { ".csv",  "text/csv; charset=utf-8" },
+    { ".ics",  "text/calendar; charset=utf-8" },
+    { ".svg",  "image/svg+xml" },
+    { ".png",  "image/png" },
+    { ".apng", "image/apng" },
+    { ".jpg",  "image/jpeg" },
+    { ".jpeg", "image/jpeg" },
+    { ".gif",  "image/gif" },
+    { ".webp", "image/webp" },
+    { ".avif", "image/avif" },
+    { ".bmp",  "image/bmp" },
+    { ".tif",  "image/tiff" },
+    { ".tiff", "image/tiff" },
+    { ".ico",  "image/vnd.microsoft.icon" },
+    { ".woff", "font/woff" },
+    { ".woff2", "font/woff2" },
+    { ".ttf",  "font/ttf" },
+    { ".otf",  "font/otf" },
+    { ".eot",  "application/vnd.ms-fontobject" },
+    { ".pdf",  "application/pdf" },
+    { ".wasm", "application/wasm" },
+    { ".zip",  "application/zip" },
+    { ".gz",   "application/gzip" },
+    { ".tar",  "application/x-tar" },
+    { ".mp4",  "video/mp4" },
+    { ".webm", "video/webm" },
+    { ".ogv",  "video/ogg" },
+    { ".mp3",  "audio/mpeg" },
+    { ".m4a",  "audio/mp4" },
+    { ".ogg",  "audio/ogg" },
+    { ".wav",  "audio/wav" },
+    { ".flac", "audio/flac" },
+};
+
 const char *
 magnus_content_type(const char *path)
 {
-    const char *extension = strrchr(path, '.');
+    /* Longest table entry (".webmanifest", 12) plus the NUL, rounded up.
+     * An extension longer than this cannot match any entry, so it does
+     * not even need lowercasing -- it is the generic default by
+     * construction. */
+    char lowered[16];
+    const char *cursor;
+    const char *extension = NULL;
+    size_t length;
+
+    if (path == NULL) return "application/octet-stream";
+    /* Only the PATH names the resource. strrchr() over the whole target
+     * read the QUERY STRING too, so `/upload.txt?v=.html` was served as
+     * text/html: a client-controlled query parameter picked the
+     * Content-Type of a file it had no say in, which for an
+     * attacker-uploadable .txt is a stored-XSS primitive. Resetting at
+     * every '/' closes the matching confusion on the other side --
+     * `/archive.tar/notes` has no extension at all, and the '.' in the
+     * directory name is not one. */
+    for (cursor = path; *cursor != '\0' && *cursor != '?' && *cursor != '#';
+         cursor++) {
+        if (*cursor == '/') extension = NULL;
+        else if (*cursor == '.') extension = cursor;
+    }
     if (extension == NULL) return "application/octet-stream";
-    if (strcmp(extension, ".html") == 0) return "text/html; charset=utf-8";
-    if (strcmp(extension, ".css") == 0) return "text/css; charset=utf-8";
-    if (strcmp(extension, ".js") == 0) return "text/javascript; charset=utf-8";
-    if (strcmp(extension, ".json") == 0) return "application/json";
-    if (strcmp(extension, ".svg") == 0) return "image/svg+xml";
-    if (strcmp(extension, ".png") == 0) return "image/png";
-    if (strcmp(extension, ".jpg") == 0 || strcmp(extension, ".jpeg") == 0)
-        return "image/jpeg";
+    length = (size_t) (cursor - extension);
+    if (length < 2 || length >= sizeof(lowered))
+        return "application/octet-stream";
+    /* ASCII-folded, so `/LOGO.PNG` is the PNG it plainly is. The fold is
+     * explicitly ASCII-only (not tolower(), which is locale-dependent
+     * and would make the media type of a file depend on the environment
+     * the gateway was started in). */
+    for (size_t i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char) extension[i];
+        lowered[i] = (byte >= 'A' && byte <= 'Z')
+            ? (char) (byte - 'A' + 'a') : (char) byte;
+    }
+    lowered[length] = '\0';
+    for (size_t i = 0; i < sizeof(magnus_mime_map) / sizeof(magnus_mime_map[0]);
+         i++) {
+        if (strcmp(lowered, magnus_mime_map[i].extension) == 0)
+            return magnus_mime_map[i].type;
+    }
     return "application/octet-stream";
+}
+
+/* cycle2031 RT-129 -- see magnus_static.h for the full rationale behind
+ * each of the three request-level decisions below. */
+magnus_range_result_t
+magnus_static_range(const magnus_http_request_t *parsed, bool head_only,
+                    long long size, long long *first, long long *last)
+{
+    const magnus_http_header_t *field;
+    size_t cursor = 0;
+
+    if (first != NULL) *first = 0;
+    if (last != NULL) *last = 0;
+    if (parsed == NULL) return MAGNUS_RANGE_NONE;
+    /* RFC 9110 14.2: GET only. */
+    if (head_only || strcmp(parsed->method, "GET") != 0)
+        return MAGNUS_RANGE_NONE;
+    field = magnus_http_header_next(parsed, "range", &cursor);
+    if (field == NULL) return MAGNUS_RANGE_NONE;
+    /* A second Range field: ambiguous, so ignored outright. */
+    if (magnus_http_header_next(parsed, "range", &cursor) != NULL)
+        return MAGNUS_RANGE_IGNORE;
+    /* A value that did not fit its slot is a value this server has not
+     * actually seen the end of; ranging on its prefix would answer for
+     * bytes the client never asked for. */
+    if (field->value_truncated) return MAGNUS_RANGE_IGNORE;
+    /* RFC 9110 13.1.5 with no validator published: no If-Range can
+     * match, and a non-matching If-Range means send the whole thing. */
+    if (magnus_http_header_find(parsed, "if-range") != NULL)
+        return MAGNUS_RANGE_NONE;
+    return magnus_http_parse_range(field->value, size, first, last);
 }
 
 /* The first compression increment buffers bounded static files completely so
@@ -6344,6 +6818,38 @@ magnus_open_static(const char *target, struct stat *metadata,
             close(directory);
             return -1;
         }
+        /* cycle2031 RT-129: no path component may begin with '.'. A
+         * document root is a checkout, a build output directory or a
+         * release tarball far more often than it is a hand-curated set
+         * of files, so the dotfiles that collect in one -- .env, .git/,
+         * .htpasswd, .ssh/, editor and CI leftovers -- are exactly the
+         * ones nobody listed and nobody meant to publish. On the 2.69.0
+         * baseline `GET /.env` and `GET /.secret` were served 200 with
+         * their full contents on all three protocols.
+         *
+         * 404, not 403. 403 is an answer only an existing file can
+         * produce, so it turns this guard into an oracle: an attacker
+         * who cannot read .env can still learn it is there, and can
+         * enumerate a root's hidden files one 403 at a time. 404 is
+         * byte-identical to the answer for a path that was never there,
+         * which is also what every other refusal in this function
+         * already produces (-1, which every caller answers with 404),
+         * so this costs no new response shape on any protocol.
+         *
+         * `.well-known` (RFC 8615) is the one carve-out, and only as the
+         * FIRST component: that prefix exists precisely to be fetched by
+         * strangers -- ACME http-01 challenge tokens, security.txt,
+         * change-password, matter/MTA-STS policies -- so blocking it
+         * would silently break certificate renewal for anyone serving
+         * challenges from this root. The carve-out is one segment deep
+         * by design: `/.well-known/.env` still has a dot component after
+         * it and is still refused, so a writable challenge directory
+         * does not become a general hidden-file window. */
+        if (part[0] == '.'
+            && !(part == path && strcmp(part, ".well-known") == 0)) {
+            close(directory);
+            return -1;
+        }
         fd = openat(directory, part, O_RDONLY | O_CLOEXEC | O_NOFOLLOW
                     | (next != NULL ? O_DIRECTORY : 0));
         close(directory);
@@ -6425,7 +6931,7 @@ static bool
 magnus_prepare_streaming_compressed_file_response(
     magnus_connection_t *connection, int file_fd, const struct stat *metadata,
     bool head_only, bool close_connection, magnus_request_t *request,
-    const magnus_http_request_t *parsed)
+    const magnus_http_request_t *parsed, const char *validators)
 {
     int written;
     const char *content_type = magnus_content_type(request->path);
@@ -6480,10 +6986,18 @@ magnus_prepare_streaming_compressed_file_response(
     magnus_requests_total++;
     written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
         "HTTP/1.1 200 OK\r\nServer: Magnus/%s\r\nContent-Type: %s\r\n"
-        "Content-Encoding: %s\r\nVary: Accept-Encoding\r\n"
+        "Content-Encoding: %s\r\n%s"
         "Transfer-Encoding: chunked\r\nConnection: %s\r\n"
+        /* cycle2031 RT-129: every static-file response on every protocol
+         * says the same thing about ranges, this compressed-streaming
+         * shape included. It is not a claim about the bytes being
+         * framed here -- it is a claim about the RESOURCE, and a Range
+         * request for it really is honoured: a satisfiable range turns
+         * compression off for that response and answers 206 from the
+         * identity bytes (see magnus_prepare_file_response()). */
+        "Accept-Ranges: bytes\r\n"
         "X-Magnus-Engine: native-c17/0.1\r\nX-Magnus-Request-Id: %s\r\n\r\n",
-        MAGNUS_VERSION, content_type, magnus_encoding_name(encoding),
+        MAGNUS_VERSION, content_type, magnus_encoding_name(encoding), validators,
         close_connection ? "close" : "keep-alive", request->request_id);
     if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
         magnus_stream_compress_end(connection->stream_compress);
@@ -6511,6 +7025,58 @@ magnus_prepare_streaming_compressed_file_response(
     return true;
 }
 
+/* 416 Range Not Satisfiable (RFC 9110 15.5.17), cycle2031 RT-129. Its
+ * own emitter rather than a magnus_prepare_response() call because the
+ * status is only meaningful alongside a Content-Range naming the
+ * representation's complete length -- that header is what tells the
+ * client the length its own request was wrong about, and
+ * magnus_prepare_response() has no slot for a per-response header.
+ * Mirrors that function's counters and RESPONSE-hook handling exactly so
+ * a 416 is indistinguishable from any other synchronous dispatch
+ * downstream (metrics, access log). */
+static void
+magnus_prepare_range_not_satisfiable(magnus_connection_t *connection,
+                                     long long size, bool head_only,
+                                     bool close_connection,
+                                     magnus_request_t *request)
+{
+    static const char body[] = "range not satisfiable\n";
+    int written;
+
+    request->status = 416;
+    if (!magnus_h1_response_admit(connection, request)) {
+        magnus_prepare_response(connection, 500, "Internal Server Error",
+                                "text/plain", "phase error\n", head_only,
+                                true, request);
+        return;
+    }
+    request->status = 416;
+    magnus_requests_total++;
+    magnus_responses_4xx++;
+    if (!magnus_connection_ensure_output(connection)) {
+        connection->output_length = 0;
+        connection->close_after_write = true;
+        return;
+    }
+    written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
+        "HTTP/1.1 416 Range Not Satisfiable\r\nServer: Magnus/%s\r\n"
+        "Content-Type: text/plain\r\nContent-Length: %zu\r\n"
+        "Content-Range: bytes */%lld\r\nAccept-Ranges: bytes\r\n"
+        "Connection: %s\r\nX-Magnus-Engine: native-c17/0.1\r\n"
+        "X-Magnus-Request-Id: %s\r\n\r\n%s",
+        MAGNUS_VERSION, sizeof(body) - 1, size,
+        close_connection ? "close" : "keep-alive", request->request_id,
+        head_only ? "" : body);
+    if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
+        connection->output_length = 0;
+        connection->close_after_write = true;
+        return;
+    }
+    connection->output_length = (size_t) written;
+    connection->output_sent = 0;
+    connection->close_after_write = close_connection;
+}
+
 static void
 magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
                              const struct stat *metadata, bool head_only,
@@ -6523,6 +7089,37 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
     size_t compressed_length = 0;
     magnus_encoding_t encoding;
     bool use_gzip;
+    /* cycle2031 RT-129. Evaluated before the RESPONSE hook below so an
+     * unsatisfiable range is answered by the 416 emitter above, which
+     * runs that hook itself -- the hook must see this request once, with
+     * the status it is actually getting. */
+    long long range_first = 0;
+    long long range_last = 0;
+    char content_range[96] = "";
+    bool partial;
+    magnus_range_result_t range = magnus_static_range(
+        parsed, head_only, (long long) metadata->st_size,
+        &range_first, &range_last);
+
+    /* cycle2031 RT-130 merge: conditional evaluation precedes the
+     * Range verdict (RFC 9110 13.2.2 order), as on H2/H3 -- a matching
+     * If-None-Match answers 304 even when the Range is unsatisfiable. */
+    magnus_file_validators_t v;
+    char validators[256];
+    magnus_file_validators(metadata, &v);
+    snprintf(validators, sizeof(validators),
+             "Date: %s\r\nETag: %s\r\nLast-Modified: %s\r\nVary: Accept-Encoding\r\n",
+             v.date, v.etag, v.modified);
+    bool not_modified = magnus_not_modified(parsed, v.etag, v.modified);
+    if (range == MAGNUS_RANGE_UNSATISFIABLE && !not_modified) {
+        close(file_fd);
+        magnus_prepare_range_not_satisfiable(connection,
+                                             (long long) metadata->st_size,
+                                             head_only, close_connection,
+                                             request);
+        return;
+    }
+    partial = !not_modified && range == MAGNUS_RANGE_SINGLE;
     /* MAGNUS_PHASE_RESPONSE (cycle1631), for *both* static shapes: run
      * ahead of the streaming-compression branch below (and so ahead of
      * any compressor/file state either shape sets up), because that
@@ -6532,7 +7129,7 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
      * request the same way every other blocked phase does: the open
      * file descriptor is released and the 500 "phase error" takes its
      * place. */
-    request->status = 200;
+    request->status = not_modified ? 304 : (partial ? 206 : 200);
     if (!magnus_h1_response_admit(connection, request)) {
         close(file_fd);
         magnus_prepare_response(connection, 500, "Internal Server Error",
@@ -6540,16 +7137,43 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
                                 true, request);
         return;
     }
-    if (magnus_prepare_streaming_compressed_file_response(connection, file_fd,
-            metadata, head_only, close_connection, request, parsed))
+    if (request->status == 304) {
+        close(file_fd);
+        magnus_requests_total++;
+        written = magnus_connection_ensure_output(connection)
+            ? snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
+                "HTTP/1.1 304 Not Modified\r\n%sConnection: %s\r\n"
+                "X-Magnus-Request-Id: %s\r\n\r\n", validators,
+                close_connection ? "close" : "keep-alive", request->request_id)
+            : -1;
+        connection->output_sent = 0;
+        connection->output_length = written > 0 && written < MAGNUS_OUTPUT_LIMIT
+            ? (size_t) written : 0;
+        connection->close_after_write = close_connection || !connection->output_length;
         return;
-    encoding = magnus_compress_static(file_fd, metadata, parsed, content_type,
-                                      &compressed, &compressed_length);
+    }
+    /* A 206 is always identity bytes (RT-129): both compression
+     * shapes are skipped for a partial response. */
+    if (!partial
+        && magnus_prepare_streaming_compressed_file_response(connection,
+               file_fd, metadata, head_only, close_connection, request,
+               parsed, validators))
+        return;
+    encoding = partial ? MAGNUS_ENCODING_NONE
+        : magnus_compress_static(file_fd, metadata, parsed, content_type,
+                                 &compressed, &compressed_length);
     use_gzip = encoding != MAGNUS_ENCODING_NONE;
     char content_encoding_header[32] = "";
     long long response_length = use_gzip
-        ? (long long) compressed_length : (long long) metadata->st_size;
-    request->status = 200;
+        ? (long long) compressed_length
+        : (partial ? range_last - range_first + 1
+                   : (long long) metadata->st_size);
+    if (partial) {
+        snprintf(content_range, sizeof(content_range),
+                 "Content-Range: bytes %lld-%lld/%lld\r\n", range_first,
+                 range_last, (long long) metadata->st_size);
+    }
+    request->status = partial ? 206 : 200;
     magnus_requests_total++;
     if (use_gzip) {
         snprintf(content_encoding_header, sizeof(content_encoding_header),
@@ -6563,12 +7187,15 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
         return;
     }
     written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
-        "HTTP/1.1 200 OK\r\nServer: Magnus/%s\r\nContent-Type: %s\r\n"
-        "Content-Length: %lld\r\n%s%sConnection: %s\r\nAccept-Ranges: bytes\r\n"
+        "HTTP/1.1 %s\r\nServer: Magnus/%s\r\nContent-Type: %s\r\n"
+        "Content-Length: %lld\r\n%s%s%sConnection: %s\r\n"
+        "Accept-Ranges: bytes\r\n"
         "X-Magnus-Engine: native-c17/0.1\r\nX-Magnus-Request-Id: %s\r\n\r\n",
+        partial ? "206 Partial Content" : "200 OK",
         MAGNUS_VERSION, content_type, response_length,
+        content_range,
         content_encoding_header,
-        use_gzip ? "Vary: Accept-Encoding\r\n" : "",
+        validators,
         close_connection ? "close" : "keep-alive",
         request->request_id);
     if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
@@ -6582,8 +7209,13 @@ magnus_prepare_file_response(magnus_connection_t *connection, int file_fd,
     connection->output_sent = 0;
     connection->close_after_write = close_connection;
     connection->file_fd = (head_only || use_gzip) ? -1 : file_fd;
-    connection->file_offset = 0;
-    connection->file_length = head_only ? 0 : metadata->st_size;
+    /* file_offset is the first byte to send and file_length the
+     * one-past-the-last (the sendfile/pread relay loops in
+     * magnus_handle_write() drain while offset < length), so a single
+     * range is exactly these two numbers -- no new state. */
+    connection->file_offset = partial ? (off_t) range_first : 0;
+    connection->file_length = head_only ? 0
+        : (partial ? (off_t) (range_last + 1) : metadata->st_size);
     if (use_gzip) {
         close(file_fd);
         if (head_only) {
@@ -6729,6 +7361,8 @@ struct magnus_h2_stream {
      * before it may safely act -- see magnus_h2_dispatch()'s own
      * comment). */
     bool request_end_stream_seen;
+    magnus_steady_t continue_started;
+    size_t declared_length;
     /* Immediate body rejection (H3 2.35 parity): tracks whether any
      * non-empty DATA byte arrived (`request_body_received`), whether a
      * strictly positive `content-length` header was declared
@@ -6890,11 +7524,16 @@ struct magnus_h2_stream {
     size_t stream_compress_inbuf_length;
     size_t stream_compress_inbuf_sent;
     bool stream_compress_input_eof;
-    /* Built once at proxy start: "METHOD target HTTP/1.0\r\nHost: ...
+    /* Built once at proxy start: "METHOD target HTTP/1.1\r\nHost: ...
      * \r\n...\r\n\r\n", sent to the upstream ahead of any request body. */
     char proxy_request[8192];
     size_t proxy_request_length;
     size_t proxy_request_sent;
+    /* Cycle2231 RT-133: the h2 analogue of magnus_connection_t's own
+     * proxy_request_replayable -- see that field's comment, and
+     * magnus_proxy_retry_permitted() in src/magnus_static.h, for what it
+     * means and who reads it. */
+    bool proxy_request_replayable;
     /* Client's request body, accumulated from DATA frames (see
      * magnus_h2_on_data_chunk_recv()) up to magnus_max_body, same cap
      * the HTTP/1.1 path enforces -- then relayed to the upstream once
@@ -6919,6 +7558,7 @@ struct magnus_h2_stream {
      * nghttp2 whenever it is ready to emit this stream's next DATA
      * frame. */
     char *io_buffer;
+    magnus_chunks_t chunks;
     size_t header_accum;
     size_t io_length;
     size_t io_sent;
@@ -7552,8 +8192,8 @@ magnus_h2_dispatch_static_streaming(magnus_connection_t *connection,
                                     const char *content_type)
 {
     magnus_encoding_t encoding;
-    nghttp2_nv headers[6];
-    size_t header_count = 5;
+    nghttp2_nv headers[10];
+    size_t header_count = 6;
     /* Same one-shot gate as the HTTP/1.1 sibling -- see
      * magnus_prepare_streaming_compressed_file_response()'s own comment.
      * No http_11 equivalent to check: HTTP/2 never needed a framing
@@ -7586,6 +8226,14 @@ magnus_h2_dispatch_static_streaming(magnus_connection_t *connection,
     headers[2] = magnus_h2_nv("content-type", content_type);
     headers[3] = magnus_h2_nv("content-encoding", magnus_encoding_name(encoding));
     headers[4] = magnus_h2_nv("vary", "Accept-Encoding");
+    /* cycle2031 RT-129: same statement about the resource HTTP/1.1 and
+     * HTTP/3 make, on the same compressed-streaming shape. */
+    headers[5] = magnus_h2_nv("accept-ranges", "bytes");
+    magnus_file_validators_t v;
+    magnus_file_validators(metadata, &v);
+    headers[header_count++] = magnus_h2_nv("date", v.date);
+    headers[header_count++] = magnus_h2_nv("etag", v.etag);
+    headers[header_count++] = magnus_h2_nv("last-modified", v.modified);
     if (stream->request_id[0] != '\0') {
         headers[header_count++] = magnus_h2_nv("x-magnus-request-id",
                                                stream->request_id);
@@ -7623,13 +8271,21 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
     struct stat metadata;
     int fd;
     char content_length[32];
-    nghttp2_nv headers[7];
-    size_t header_count = 4;
+    char content_range[96];
+    nghttp2_nv headers[12];
+    size_t header_count = 0;
     const char *content_type;
     unsigned char *compressed = NULL;
     size_t compressed_length = 0;
     magnus_encoding_t encoding;
     bool use_gzip;
+    /* cycle2031 RT-129: one shared decision with HTTP/1.1 and HTTP/3 --
+     * magnus_static_range() (src/magnus_static.h). */
+    long long range_first = 0;
+    long long range_last = 0;
+    magnus_range_result_t range;
+    bool partial;
+    unsigned status;
 
     fd = magnus_open_static(stream->parsed.target, &metadata, root_override);
     if (fd < 0) {
@@ -7637,27 +8293,75 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
         return;
     }
     stream->head_only = strcmp(stream->parsed.method, "HEAD") == 0;
-    content_type = magnus_content_type(stream->parsed.target);
-    if (magnus_h2_dispatch_static_streaming(connection, stream, fd, &metadata,
-            content_type))
+    magnus_file_validators_t v;
+    magnus_file_validators(&metadata, &v);
+    if (magnus_not_modified(&stream->parsed, v.etag, v.modified)) {
+        close(fd);
+        headers[0] = magnus_h2_nv(":status", "304");
+        headers[1] = magnus_h2_nv("vary", "Accept-Encoding");
+        headers[2] = magnus_h2_nv("date", v.date);
+        headers[3] = magnus_h2_nv("etag", v.etag);
+        headers[4] = magnus_h2_nv("last-modified", v.modified);
+        (void) magnus_h2_submit_response(connection, stream, 304, headers,
+                                          5, NULL, true);
         return;
-    encoding = magnus_compress_static(fd, &metadata, &stream->parsed,
-                                      content_type, &compressed,
-                                      &compressed_length);
-    use_gzip = encoding != MAGNUS_ENCODING_NONE;
-    stream->file_offset = 0;
-    stream->file_length = use_gzip ? (off_t) compressed_length : metadata.st_size;
-    snprintf(content_length, sizeof(content_length), "%lld",
-            (long long) stream->file_length);
-    headers[0] = magnus_h2_nv(":status", "200");
-    headers[1] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
-    headers[2] = magnus_h2_nv("content-type", content_type);
-    headers[3] = magnus_h2_nv("content-length", content_length);
-    if (use_gzip) {
-        headers[4] = magnus_h2_nv("content-encoding", magnus_encoding_name(encoding));
-        headers[5] = magnus_h2_nv("vary", "Accept-Encoding");
-        header_count = 6;
     }
+    content_type = magnus_content_type(stream->parsed.target);
+    range = magnus_static_range(&stream->parsed, stream->head_only,
+                                (long long) metadata.st_size, &range_first,
+                                &range_last);
+    if (range == MAGNUS_RANGE_UNSATISFIABLE) {
+        close(fd);
+        snprintf(content_range, sizeof(content_range), "bytes */%lld",
+                 (long long) metadata.st_size);
+        headers[0] = magnus_h2_nv(":status", "416");
+        headers[1] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+        headers[2] = magnus_h2_nv("content-range", content_range);
+        headers[3] = magnus_h2_nv("accept-ranges", "bytes");
+        header_count = 4;
+        if (stream->request_id[0] != '\0') {
+            headers[header_count++] = magnus_h2_nv("x-magnus-request-id",
+                                                   stream->request_id);
+        }
+        (void) magnus_h2_submit_response(connection, stream, 416, headers,
+                                         header_count, NULL, true);
+        return;
+    }
+    partial = range == MAGNUS_RANGE_SINGLE;
+    /* Identity bytes only for a 206 -- see magnus_prepare_file_response()
+     * for why a content coding and a byte range are not combined here. */
+    if (!partial
+        && magnus_h2_dispatch_static_streaming(connection, stream, fd,
+                                               &metadata, content_type))
+        return;
+    encoding = partial ? MAGNUS_ENCODING_NONE
+        : magnus_compress_static(fd, &metadata, &stream->parsed, content_type,
+                                 &compressed, &compressed_length);
+    use_gzip = encoding != MAGNUS_ENCODING_NONE;
+    stream->file_offset = partial ? (off_t) range_first : 0;
+    stream->file_length = use_gzip ? (off_t) compressed_length
+        : (partial ? (off_t) (range_last + 1) : metadata.st_size);
+    snprintf(content_length, sizeof(content_length), "%lld",
+            (long long) (stream->file_length - stream->file_offset));
+    status = partial ? 206u : 200u;
+    headers[header_count++] = magnus_h2_nv(":status", partial ? "206" : "200");
+    headers[header_count++] = magnus_h2_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[header_count++] = magnus_h2_nv("content-type", content_type);
+    headers[header_count++] = magnus_h2_nv("content-length", content_length);
+    headers[header_count++] = magnus_h2_nv("accept-ranges", "bytes");
+    if (partial) {
+        snprintf(content_range, sizeof(content_range), "bytes %lld-%lld/%lld",
+                 range_first, range_last, (long long) metadata.st_size);
+        headers[header_count++] = magnus_h2_nv("content-range", content_range);
+    }
+    if (use_gzip) {
+        headers[header_count++] = magnus_h2_nv("content-encoding",
+                                               magnus_encoding_name(encoding));
+    }
+    headers[header_count++] = magnus_h2_nv("vary", "Accept-Encoding");
+    headers[header_count++] = magnus_h2_nv("date", v.date);
+    headers[header_count++] = magnus_h2_nv("etag", v.etag);
+    headers[header_count++] = magnus_h2_nv("last-modified", v.modified);
     if (stream->request_id[0] != '\0') {
         headers[header_count++] = magnus_h2_nv("x-magnus-request-id",
                                                stream->request_id);
@@ -7665,7 +8369,7 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
     if (stream->head_only) {
         close(fd);
         free(compressed);
-        (void) magnus_h2_submit_response(connection, stream, 200, headers,
+        (void) magnus_h2_submit_response(connection, stream, status, headers,
                                          header_count, NULL, true);
         return;
     }
@@ -7693,7 +8397,7 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
             .read_callback = use_gzip ? magnus_h2_read_io_buffer
                                       : magnus_h2_read_file,
         };
-        (void) magnus_h2_submit_response(connection, stream, 200, headers,
+        (void) magnus_h2_submit_response(connection, stream, status, headers,
                                          header_count, &data_provider, true);
     }
 }
@@ -7767,6 +8471,16 @@ magnus_route_decide(const magnus_http_request_t *parsed,
                 out->static_route_root = magnus_routes[r].root;
             break;
         }
+        /* Only an explicit path_prefix=/healthz on the winning route
+         * claims the probe. Broad proxies must preserve existing probes.
+         * Admin and gate skip routing and always retain the built-in. */
+        for (size_t i = 0; i < magnus_routes[r].condition_count; i++) {
+            const magnus_route_condition_t *c = &magnus_routes[r].conditions[i];
+            if (!out->route_denied /* Deny already wins and retains probe exemption. */
+                && c->kind == MAGNUS_ROUTE_MATCH_PATH_PREFIX
+                && strcmp(c->value, "/healthz") == 0)
+                out->overrides_healthz = true;
+        }
         out->route_index = (int) r;
         /* NULL unless this route carries a `name=` -- the shared AUTH
          * view prefers the name and falls back to the index (see
@@ -7790,7 +8504,7 @@ magnus_route_decide(const magnus_http_request_t *parsed,
  * turns out denied, matching HTTP/1.1's own quirk here exactly rather
  * than "fixing" it into a divergence -- then route_denied, then the
  * method check, then /healthz, then /metrics, then proxy, then static;
- * a literal "/healthz" or "/metrics" path wins over a route that
+ * built-ins (except an explicit health route) win over a route that
  * happened to match action=proxy for that same literal path, exactly
  * like HTTP/1.1's own if/else-if chain), reusing the exact same
  * magnus_route_matches() call against stream->parsed rather than a
@@ -7865,6 +8579,19 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
     bool is_metrics_path;
     bool head_only;
 
+    bool expect = !stream->request_end_stream_seen
+        && magnus_http_expect_continue(&stream->parsed)
+        && (stream->content_length_declared
+            || !magnus_http_header_find(&stream->parsed, "content-length"));
+
+    /* RT-128: HTTP/2's own "the field section has ended" point, the
+     * analogue of magnus_http_parse()'s tail call on HTTP/1.1 -- strips
+     * the fields this request's `Connection` header declares
+     * connection-specific from the upstream-bound block (RFC 9110
+     * 7.6.1). Must precede both the proxy_invalid gate in
+     * magnus_h2_proxy_start() and every cache decision below it. */
+    magnus_http_proxy_finalize(&stream->parsed);
+
     /* Real IP (roadmap 2b): resolved once, here, into this stream's own
      * effective_client_address before admission rate-limiting and route
      * matching -- never connection->client_address, which a concurrently
@@ -7938,7 +8665,8 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
                 return;
             }
         }
-        is_healthz_path = strcmp(stream->parsed.target, "/healthz") == 0;
+        is_healthz_path = !decision.overrides_healthz
+            && strcmp(stream->parsed.target, "/healthz") == 0;
         is_metrics_path = strcmp(stream->parsed.target, "/metrics") == 0;
         {
             bool is_get_or_head = (strcmp(stream->parsed.method, "GET") == 0
@@ -7955,7 +8683,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
                     || stream->content_length_declared);
 
             stream->route_consumes_body = route_consumes_body;
-            if (stream->request_end_stream_seen || immediate_body_reject
+            if (stream->request_end_stream_seen || expect || immediate_body_reject
                 || (decision.is_grpc_route && route_consumes_body)) {
                 stream->pending_immediate_dispatch = true;
                 connection->h2_pending_immediate_dispatch = true;
@@ -8084,7 +8812,8 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
      * side-effect-free duplicate work -- rate limiting below is what
      * must not run twice, and it never does, since only the committing
      * call ever reaches it. */
-    is_healthz_path = strcmp(stream->parsed.target, "/healthz") == 0;
+    is_healthz_path = !decision.overrides_healthz
+        && strcmp(stream->parsed.target, "/healthz") == 0;
     is_metrics_path = strcmp(stream->parsed.target, "/metrics") == 0;
 
     {
@@ -8116,7 +8845,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
         stream->route_consumes_body = route_consumes_body;
         if (!(decision.is_grpc_route && route_consumes_body)
             && !stream->request_end_stream_seen
-            && !immediate_body_reject)
+            && !immediate_body_reject && !expect)
             return;
         /* Defer immediate body rejection commit until right after
          * nghttp2_session_mem_recv2() returns in magnus_h2_service(): if
@@ -8134,6 +8863,11 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
         }
     }
     stream->dispatched = true;
+
+    /* A buffered proxy resumes here at END_STREAM. Route paths point
+     * into the current decision or parsed target, so rebuild the decision
+     * above but never charge admission or run AUTH twice. */
+    if (stream->continue_started) goto proxy_body_ready;
 
     /* /healthz and /metrics stay exempt from rate limiting ONLY for clean
      * bodyless GET/HEAD probes: non-GET/HEAD methods and GET/HEAD requests
@@ -8369,6 +9103,27 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
                               head_only);
         return;
     }
+    if (expect && stream->route_consumes_body) {
+        if (stream->declared_length > magnus_max_body || stream->body_overflow) {
+            magnus_h2_submit_status(connection, stream, "413");
+            return;
+        }
+        if (decision.is_proxy_route && stream->parsed.proxy_invalid) {
+            magnus_h2_submit_status(connection, stream, "400");
+            return;
+        }
+        nghttp2_nv status = magnus_h2_nv(":status", "100");
+        if (nghttp2_submit_headers(connection->h2_session, NGHTTP2_FLAG_NONE,
+                                   stream->stream_id, NULL, &status, 1, NULL) < 0) {
+            magnus_h2_submit_status(connection, stream, "500");
+            return;
+        }
+        if (decision.is_proxy_route) {
+            stream->continue_started = magnus_steady_seconds();
+            stream->dispatched = false;
+            return;
+        }
+    }
     if (decision.is_grpc_route) {
         if (stream->body_overflow) {
             magnus_h2_submit_status(connection, stream, "413");
@@ -8377,6 +9132,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
         magnus_h2_grpc_start(connection, stream);
         return;
     }
+proxy_body_ready:
     if (decision.is_proxy_route) {
         if (stream->body_overflow) {
             magnus_h2_submit_status(connection, stream, "413");
@@ -8419,6 +9175,14 @@ magnus_h2_on_begin_headers(nghttp2_session *session, const nghttp2_frame *frame,
     if (connection->h2_streams_opened_this_second
         > MAGNUS_H2_MAX_NEW_STREAMS_PER_SECOND)
         return NGHTTP2_ERR_CALLBACK_FAILURE;
+    /* The live list includes h2c upgrade stream 1 and is unlinked on
+     * stream close. Refuse before allocating any request state. */
+    unsigned active = 0;
+    for (stream = connection->h2_streams; stream; stream = stream->next)
+        if (++active >= MAGNUS_H2_MAX_CONCURRENT_STREAMS)
+            return nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE,
+                       frame->hd.stream_id, NGHTTP2_REFUSED_STREAM) == 0
+                ? NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE : NGHTTP2_ERR_CALLBACK_FAILURE;
     stream = magnus_h2_stream_new(connection, frame->hd.stream_id);
     if (stream == NULL) return NGHTTP2_ERR_CALLBACK_FAILURE;
     if (nghttp2_session_set_stream_user_data(session, frame->hd.stream_id,
@@ -8499,14 +9263,21 @@ magnus_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
     if (namelen == 14 && memcmp(name, "content-length", 14) == 0) {
         bool all_digits = valuelen > 0;
         bool non_zero = false;
+        size_t length = 0;
         for (size_t i = 0; i < valuelen; i++) {
             if (value[i] < '0' || value[i] > '9') {
                 all_digits = false;
                 break;
             }
             if (value[i] != '0') non_zero = true;
+            size_t digit = (size_t) (value[i] - '0');
+            if (length > (SIZE_MAX - digit) / 10)
+                length = SIZE_MAX;
+            else
+                length = length * 10 + digit;
         }
         if (all_digits && non_zero) stream->content_length_declared = true;
+        if (all_digits) stream->declared_length = length;
     }
     /* Pre-RFC 9113 libraries deliver edge whitespace to this callback.
      * Never relay a padded credential, even if its interior is valid. */
@@ -8836,7 +9607,7 @@ magnus_h2_session_create(magnus_connection_t *connection)
     nghttp2_session_callbacks *callbacks;
     nghttp2_settings_entry settings[1] = {
         { NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS,
-          MAGNUS_H2_MAX_CONCURRENT_STREAMS },
+          UINT32_MAX },
     };
     int result;
 
@@ -8869,6 +9640,7 @@ magnus_h2_session_create(magnus_connection_t *connection)
         connection->h2_session = NULL;
         return -1;
     }
+    connection->h2_initial_settings_pending = true;
     connection->h2_active = true;
     /* Cycle 2040, vulnerability 1-5 (side finding, confirmed against the
      * 2.17.0 build before this change): an h2 session has no HTTP/1.1
@@ -8984,6 +9756,21 @@ magnus_h2_drain_send(magnus_connection_t *connection)
         connection->h2_output = malloc((size_t) length);
         if (connection->h2_output == NULL) return -1;
         memcpy(connection->h2_output, data, (size_t) length);
+        /* nghttp2 terminates the connection on an acknowledged local
+         * concurrency limit. Keep its internal ceiling open and advertise
+         * our stream-local admission limit in the initial SETTINGS only.
+         * Fail closed if the serializer or settings layout changes. */
+        if (connection->h2_initial_settings_pending) {
+            static const uint8_t initial[] = {
+                0, 0, 6, NGHTTP2_SETTINGS, 0, 0, 0, 0, 0,
+                0, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 255, 255, 255, 255
+            };
+            uint32_t limit = htonl(MAGNUS_H2_MAX_CONCURRENT_STREAMS);
+            if ((size_t) length != sizeof(initial)
+                || memcmp(data, initial, sizeof(initial)) != 0) return -1;
+            memcpy(connection->h2_output + 11, &limit, sizeof(limit));
+            connection->h2_initial_settings_pending = false;
+        }
         connection->h2_output_length = (size_t) length;
         connection->h2_output_sent = 0;
         if (magnus_h2_flush_output(connection) < 0) return -1;
@@ -9222,6 +10009,28 @@ magnus_h2_proxy_attach_upstream(magnus_connection_t *connection,
     stream->upstream_connected = connected;
     stream->upstream_requests_served = requests_served;
     stream->endpoint_index = endpoint_index;
+    /* Cycle2231 RT-133: every one of these is per-*attempt*, not
+     * per-stream, and through 2.70.0 this function reset none of them --
+     * magnus_proxy_attach_upstream() has always reset its own h1
+     * equivalents and magnus_quic_proxy_fail() resets most of its h3 ones
+     * right before the retry connect, but the h2 path simply carried the
+     * failed attempt's state onto the new socket. Two consequences, both
+     * measured on the 2.70.0 baseline: a retried attempt left
+     * upstream_headers_sent true, so it never sent the request at all and
+     * sat on a silent upstream until the read timeout fired ten seconds
+     * later (the RT-133 report's own symptom); and header_accum/
+     * upstream_eof survived, so had a response ever arrived it would have
+     * been parsed on top of the previous attempt's partial header bytes.
+     * A retry is only ever reached now when replaying the request is
+     * byte-exact and harmless (magnus_proxy_retry_permitted()), which is
+     * precisely what makes resetting the send side here correct rather
+     * than a second hazard. */
+    stream->upstream_headers_sent = false;
+    stream->proxy_request_sent = 0;
+    stream->body_sent = 0;
+    stream->headers_received = false;
+    stream->header_accum = 0;
+    stream->upstream_eof = false;
     /* Advanced load balancing (roadmap 2e-1) -- see
      * magnus_proxy_attach_upstream()'s own identical comment on why this
      * one function is the single right place for it. */
@@ -9300,21 +10109,27 @@ magnus_h2_proxy_connect_endpoint(magnus_connection_t *connection,
     }
 }
 
-/* The h2 analogue of magnus_proxy_connect_failed(): records a
- * connect-stage failure for the endpoint currently in flight and either
- * retries against a different healthy endpoint -- bounded by
- * MAGNUS_PROXY_MAX_ATTEMPTS total attempts -- or gives up with a clean
- * status-coded error. Must only be called while
- * stream->response_headers_submitted is still false. */
+/* The h2 analogue of magnus_proxy_connect_failed(): records a failure for
+ * the endpoint currently in flight and either retries against a different
+ * healthy endpoint -- bounded by MAGNUS_PROXY_MAX_ATTEMPTS total attempts
+ * -- or gives up with a clean status-coded error. Must only be called
+ * while stream->response_headers_submitted is still false. Carries the
+ * same cycle2231 RT-133 retry gate as its HTTP/1.1 sibling, for the same
+ * reasons and with the same one-failure-per-call accounting -- see that
+ * function's own comment and magnus_proxy_retry_permitted(). */
 static void
 magnus_h2_proxy_connect_failed(magnus_connection_t *connection,
                                struct magnus_h2_stream *stream,
                                const char *give_up_status)
 {
+    bool retry_permitted = magnus_proxy_retry_permitted(
+        stream->proxy_request_sent != 0,
+        stream->upstream_requests_served > 0,
+        stream->proxy_request_replayable);
     magnus_cluster_result(&magnus_cluster, stream->endpoint_index, false,
                           magnus_now_ms());
     magnus_h2_stream_teardown_upstream(stream);
-    if (stream->attempt < MAGNUS_PROXY_MAX_ATTEMPTS) {
+    if (retry_permitted && stream->attempt < MAGNUS_PROXY_MAX_ATTEMPTS) {
         int endpoint = magnus_cluster_select(&magnus_cluster, magnus_now_ms(),
                                              NULL, stream->effective_client_address);
         if (endpoint >= 0) {
@@ -9407,7 +10222,7 @@ magnus_h2_proxy_build_request(struct magnus_h2_stream *stream,
     const char *host = p->host[0] ? p->host : "magnus-upstream";
     int written = stream->body_length > 0
         ? snprintf(stream->proxy_request, sizeof(stream->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
+                   "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\nContent-Length: %zu\r\n"
                    "X-Magnus-Request-Id: %s\r\n\r\n",
                    stream->parsed.method, forward_path, host, p->proxy_fields,
@@ -9415,7 +10230,7 @@ magnus_h2_proxy_build_request(struct magnus_h2_stream *stream,
                    p->has_cookie ? "\r\n" : "", connection_directive,
                    stream->body_length, stream->request_id)
         : snprintf(stream->proxy_request, sizeof(stream->proxy_request),
-                   "%s %s HTTP/1.0\r\nHost: %s\r\n%s%s%s%s"
+                   "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s%s%s"
                    "Connection: %s\r\n%sX-Magnus-Request-Id: %s\r\n\r\n",
                    stream->parsed.method, forward_path, host, p->proxy_fields,
                    p->has_cookie ? "Cookie: " : "", p->proxy_cookie,
@@ -9424,6 +10239,11 @@ magnus_h2_proxy_build_request(struct magnus_h2_stream *stream,
     if (written < 0 || (size_t) written >= sizeof(stream->proxy_request))
         return -1;
     stream->proxy_request_length = (size_t) written;
+    /* Cycle2231 RT-133 -- same judgement, same place, as
+     * magnus_proxy_build_request()'s own. */
+    stream->proxy_request_replayable
+        = stream->body_length == 0
+          && magnus_method_idempotent(stream->parsed.method);
     return 0;
 }
 
@@ -9468,8 +10288,7 @@ magnus_h2_proxy_start(magnus_connection_t *connection,
      * own identical logic for the full rationale; a fresh HIT here submits
      * the response directly and returns, never touching the upstream at
      * all. */
-    if ((&stream->parsed)->has_auth || (&stream->parsed)->has_cookie || (&stream->parsed)->has_type
-        || (&stream->parsed)->proxy_invalid)
+    if (magnus_http_proxy_cache_bypass(&stream->parsed))
         cache_route_enabled = false;
     /* M-6(1): unify proxy_invalid across H1/H2/H3 as 400 Bad Request
      * (client header defect caught before any upstream connect, never a
@@ -9482,7 +10301,15 @@ magnus_h2_proxy_start(magnus_connection_t *connection,
     stream->cache_revalidating = false;
     stream->cache_this_response_cacheable = false;
     stream->cache_capture_overflowed = false;
+    /* RT-134 (cycle0431): the cache is consulted only for a forward target
+     * that is ALREADY canonical, so the key below names the very URI this
+     * fetch puts on the upstream request line -- see
+     * magnus_http_target_is_canonical() in src/magnus_http.h for the
+     * measured defect, the two rejected alternatives and why a bypass is
+     * the fail-closed answer. Deliberately on `forward_path` (the bytes
+     * that go on the wire) rather than on parsed->target. */
     if (cache_route_enabled && strcmp(stream->parsed.method, "GET") == 0
+        && magnus_http_target_is_canonical(forward_path)
         && magnus_cache_normalize_key(stream->parsed.host, forward_path,
                                       stream->cache_host,
                                       sizeof(stream->cache_host),
@@ -9518,6 +10345,7 @@ magnus_h2_proxy_start(magnus_connection_t *connection,
             size_t hl, bl;
             magnus_cache_entry_data(entry, &h, &hl, &b, &bl, &etag,
                                     &last_modified);
+            magnus_http_proxy_drop_client_conditional(&stream->parsed);
             stream->cache_revalidating = true;
             strncpy(stream->cache_validator_etag, etag,
                    sizeof(stream->cache_validator_etag) - 1);
@@ -9639,6 +10467,14 @@ magnus_h2_read_io_buffer(nghttp2_session *session, int32_t stream_id,
          * will wake the compressor again, so refill from here. */
         compress_yielded = magnus_h2_proxy_stream_compress_response(stream);
         available = stream->io_length - stream->io_sent;
+    }
+    if (stream->response_complete && !stream->phase_response_blocked
+        && available <= length && stream->chunks.phase == CH_DONE
+        && stream->chunks.grpc_status[0]) {
+        nghttp2_nv nv = magnus_h2_nv("grpc-status", stream->chunks.grpc_status);
+        if (nghttp2_submit_trailer(session, stream_id, &nv, 1) != 0)
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        *data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
     }
     if (available == 0) {
         if (stream->response_complete) {
@@ -9823,19 +10659,23 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
     magnus_cache_entry_data(entry, &entry_headers, &entry_headers_length,
                             &entry_body, &entry_body_length, &etag,
                             &last_modified);
-    (void) etag;
-    (void) last_modified;
+    unsigned status = (unsigned) magnus_cache_entry_status(entry);
+    bool conditional = status == 200 &&
+        magnus_not_modified(&stream->parsed, etag, last_modified);
+    if (conditional) status = 304;
 
-    copy = malloc(entry_headers_length + 1);
+    copy = malloc(entry_headers_length + 97);
     if (copy == NULL) {
         magnus_h2_submit_status(connection, stream, "500");
         return;
     }
     memcpy(copy, entry_headers, entry_headers_length);
+    if (conditional)
+        entry_headers_length = magnus_cached_304(copy, entry_headers_length);
     copy[entry_headers_length] = '\0';
 
     snprintf(status_text, sizeof(status_text), "%u",
-            magnus_cache_entry_status(entry));
+            status);
     headers[count] = magnus_h2_nv(":status", status_text);
     count++;
 
@@ -9869,7 +10709,7 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
      * every name/value pair into its own storage. Freed once that call
      * has returned, below. */
 
-    if (count < sizeof(headers) / sizeof(headers[0])) {
+    if (!conditional && count < sizeof(headers) / sizeof(headers[0])) {
         snprintf(content_length_text, sizeof(content_length_text), "%zu",
                 entry_body_length);
         headers[count] = magnus_h2_nv("content-length", content_length_text);
@@ -9893,7 +10733,7 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
      * resource's GET would -- only the DATA frames are withheld. Note
      * that free(copy) stays strictly *after* the single submit call on
      * every path: every headers[].value still points into `copy`. */
-    if (!stream->head_only && entry_body_length > 0) {
+    if (!conditional && !stream->head_only && entry_body_length > 0) {
         stream->io_buffer = malloc(entry_body_length);
         if (stream->io_buffer == NULL) {
             free(copy);
@@ -9914,9 +10754,9 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
             .read_callback = magnus_h2_read_io_buffer,
         };
         (void) magnus_h2_submit_response(connection, stream,
-                                         (unsigned) magnus_cache_entry_status(entry),
+                                         status,
                                          headers, count,
-                                         stream->head_only ? NULL
+                                         conditional || stream->head_only ? NULL
                                                            : &data_provider,
                                          true);
     }
@@ -10018,11 +10858,7 @@ magnus_h2_proxy_maybe_complete(struct magnus_h2_stream *stream)
      * ever buffered so far, exactly like the HTTP/1.1 path's own
      * proxy_compress_pending gate -- see that comment) -- finalizing
      * calls magnus_h2_proxy_submit_response() for the first time, right
-     * here, whether or not the body's own declared length was ever
-     * fully reached (a truncated upstream still finalizes with whatever
-     * was captured, same tolerance the pre-existing, non-compressing
-     * behavior just below this block already has for that identical
-     * scenario). */
+     * here, after the full declared length has arrived. */
     if (stream->compress_pending) {
         /* One-shot gate. Unlike HTTP/1.1's own (magnus_proxy_flush()),
          * deferring here needs an explicit wake-up: this stream has
@@ -10057,6 +10893,7 @@ magnus_h2_proxy_maybe_complete(struct magnus_h2_stream *stream)
      * cache, matching HTTP/1.1's pre-capture gate. */
     if (!stream->phase_response_blocked
         && stream->cache_this_response_cacheable
+        && stream->cache_capture_length == stream->response_length
         && !stream->cache_capture_overflowed) {
         magnus_cache_store_normalized(stream->cache_host, stream->cache_target,
             200, stream->cache_pending_headers,
@@ -10201,13 +11038,14 @@ magnus_h2_proxy_receive_headers(magnus_connection_t *connection,
                      * own second call for the compressed one (roadmap
                      * 2a-3) */, NULL, &info,
         &cacheable_prefix_length);
-    /* Cycle2231 R-4: fail closed on an upstream Transfer-Encoding, same
-     * as HTTP/1.1's magnus_proxy_receive_headers() and HTTP/3's
-     * magnus_quic_proxy_receive_headers() -- see the HTTP/1.1 site's own
-     * comment for the CL/TE desync this refuses to relay. */
-    if (sanitized_length < 0 || info.has_transfer_encoding
+    if (sanitized_length < 0 || !magnus_chunks_start(&stream->chunks,
+            &info, stream->head_only, body_start, &leftover, &stream->upstream_eof)
         || info.status < 200) {
-        magnus_h2_proxy_connect_failed(connection, stream, "502");
+        /* A malformed response is already an answer. Do not carry
+         * its partial header/decoder state into a connection retry. */
+        magnus_cluster_result(&magnus_cluster, stream->endpoint_index,
+                              false, magnus_now_ms());
+        magnus_h2_proxy_fail(connection, stream, "502");
         return true;
     }
 
@@ -10279,7 +11117,7 @@ magnus_h2_proxy_receive_headers(magnus_connection_t *connection,
      * Cache-Control/Expires/Vary/Set-Cookie/status) are known -- see
      * magnus_proxy_receive_headers()'s own identical comment. */
     stream->cache_this_response_cacheable = false;
-    if (stream->cache_enabled && info.status == 200
+    if (stream->cache_enabled && info.status == 200 && info.has_content_length
         && !info.cache_header_overflow) {
         magnus_cache_compute_freshness(
             info.cache_control[0] != '\0' ? info.cache_control : NULL,
@@ -10407,7 +11245,7 @@ magnus_h2_proxy_receive_headers(magnus_connection_t *connection,
     }
     stream->io_sent = 0;
     stream->headers_received = true;
-    if (stream->head_only) {
+    if (stream->head_only || info.status == 204 || info.status == 304) {
         /* RFC 9110 6.3 rule 1: complete HEAD on headers (never stall on
          * compliant keep-alive upstreams sending Content-Length > 0 with
          * zero body bytes) and never return the upstream socket to the pool
@@ -10493,6 +11331,17 @@ magnus_h2_proxy_stream_response(struct magnus_h2_stream *stream)
     }
     received = magnus_upstream_socket_read(stream->upstream_fd,
         stream->upstream_tls, stream->io_buffer, want);
+    if (received >= 0 && stream->chunks.active) {
+        size_t n = (size_t) received;
+        if (!received || !magnus_chunks_read(&stream->chunks, stream->io_buffer,
+                &n, &stream->upstream_eof)) {
+            magnus_h2_proxy_abort(stream);
+            return;
+        }
+        stream->last_activity = magnus_steady_seconds();
+        if (!n && !stream->upstream_eof) return;
+        received = (ssize_t) n;
+    }
     if (received > 0) {
         stream->io_length = (size_t) received;
         stream->io_sent = 0;
@@ -10529,6 +11378,13 @@ magnus_h2_proxy_stream_response(struct magnus_h2_stream *stream)
         return;
     }
     if (received == 0) {
+        if (stream->has_response_length) {
+            if (stream->compress_pending)
+                magnus_h2_proxy_fail(stream->connection, stream, "502");
+            else
+                magnus_h2_proxy_abort(stream);
+            return;
+        }
         stream->upstream_eof = true;
         magnus_h2_proxy_maybe_complete(stream);
         return;
@@ -10590,7 +11446,8 @@ magnus_h2_proxy_stream_compress_response(struct magnus_h2_stream *stream)
                         (const char *) stream->proxy_stream_compress_inbuf,
                         (size_t) received);
             } else if (received == 0) {
-                stream->upstream_eof = true;
+                magnus_h2_proxy_abort(stream);
+                return false;
             } else if (errno == EINTR) {
                 continue;
             } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -12145,6 +13002,8 @@ magnus_grpc_stream_attach(struct magnus_h2_stream *stream,
             || strcmp(name, "transfer-encoding") == 0
             || strcmp(name, "upgrade") == 0
             || (strcmp(name, "te") == 0 && strcmp(value, "trailers") != 0)
+            /* RT-137: even streaming gRPC terminates Expect locally. */
+            || strcmp(name, "expect") == 0
             || strcmp(name, "host") == 0)
             continue;
         headers[count++] = magnus_h2_nv(name, value);
@@ -12469,6 +13328,262 @@ magnus_prepare_response(magnus_connection_t *connection, unsigned status,
     connection->close_after_write = close_connection;
 }
 
+/* One diagnostic line per certificate the live chain presents that has
+ * something to say, in the wording `magnusctl check` uses for the same
+ * finding (cycle0431 RT-120) -- same positions, same absolute dates,
+ * same shared duration renderer -- differing only in the subject
+ * prefix, because this one is the SERVING worker and not a
+ * pre-deployment check. An operator comparing the two must not have to
+ * work out whether they are looking at the same problem.
+ *
+ * Returns true if anything in the report is a certificate being served
+ * that NO verifying client will accept (expired or not yet valid, as
+ * opposed to merely close to notAfter), which the caller turns into
+ * one further sentence (cycle1231 RT-123). */
+static bool
+magnus_tls_watch_report(const magnus_tls_pem_validity_report_t *report)
+{
+    bool rejected_now = false;
+    size_t index;
+
+    /* Every %s below carries an explicit PRECISION matching the buffer
+     * it prints: magnus_diag() formats into a fixed PIPE_BUF buffer and
+     * falls back to a BLOCKING write on overflow (src/magnus_diag.h),
+     * and tests/check-diag-format.sh proves statically that no
+     * diagnostic can overflow it -- which it can only do from the
+     * format string, since the caller's buffer sizes are invisible to
+     * it. Five unqualified %s would exceed its budget on arithmetic
+     * alone even though the widest argument here is a char[192]. */
+    for (index = 0; index < report->stored; index++) {
+        const magnus_tls_pem_validity_t *cert = &report->certs[index];
+        char position[64];
+        char duration[64];
+
+        if (cert->depth == 0)
+            snprintf(position, sizeof(position), "leaf certificate");
+        else
+            snprintf(position, sizeof(position),
+                     "intermediate certificate %zu", cert->depth);
+        magnus_tls_pem_render_duration(cert->seconds, duration,
+                                       sizeof(duration));
+        switch (cert->state) {
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRED:
+            rejected_now = true;
+            magnus_diag("magnus: tls_cert: %.64s %.192s EXPIRED %.64s ago "
+                        "(notBefore %.32s, notAfter %.32s)\n", position,
+                        cert->subject, duration, cert->not_before,
+                        cert->not_after);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID:
+            rejected_now = true;
+            magnus_diag("magnus: tls_cert: %.64s %.192s is NOT YET VALID "
+                        "for another %.64s (notBefore %.32s, notAfter "
+                        "%.32s)\n", position, cert->subject, duration,
+                        cert->not_before, cert->not_after);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
+            magnus_diag("magnus: tls_cert: %.64s %.192s expires in %.64s "
+                        "(notBefore %.32s, notAfter %.32s), inside the %d-day "
+                        "notice window\n", position, cert->subject, duration,
+                        cert->not_before, cert->not_after,
+                        MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
+            magnus_diag("magnus: tls_cert: %.64s %.192s has validity dates "
+                        "this build cannot read (notBefore %.32s, notAfter "
+                        "%.32s), so whether it is in force was not "
+                        "determined\n", position, cert->subject,
+                        cert->not_before, cert->not_after);
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_OK:
+            break;
+        }
+    }
+    /* A chain deeper than the report can hold is accounted for rather
+     * than silently truncated -- unreachable on anything real (see
+     * MAGNUS_TLS_PEM_VALIDITY_MAX) and printed anyway, exactly as
+     * `magnusctl check` prints it. */
+    if (report->flagged > report->stored)
+        magnus_diag("magnus: tls_cert: %zu further certificate(s) in this "
+                    "chain also need attention and were not listed\n",
+                    report->flagged - report->stored);
+    return rejected_now;
+}
+
+/* Re-judges the validity windows of the chain this worker is PRESENTING
+ * and republishes the /metrics series derived from them; warns on
+ * stderr when the finding changes, and at most once per
+ * MAGNUS_TLS_WATCH_WARN_SECONDS while it does not. cycle1231 RT-123 --
+ * see that block's own comment above magnus_tls_watch_examined for the
+ * measured 2.66.0 baseline, for why none of this refuses anything, and
+ * for why the cadence is on the steady clock while the window is a date
+ * read in src/magnus_tls_pem.c.
+ *
+ * Called from exactly one place: main()'s 1 Hz sweep. Never from a
+ * request path -- that is the whole cost contract, and `make test`
+ * pins the single call site. */
+static void
+magnus_tls_validity_scan(magnus_steady_t steady_now)
+{
+    magnus_tls_pem_validity_report_t report;
+    size_t counts[4];
+    bool rejected_now;
+    bool changed;
+
+    if (!magnus_steady_elapsed(steady_now, magnus_tls_watch_last_scan,
+                               MAGNUS_TLS_WATCH_SCAN_SECONDS))
+        return;
+    magnus_tls_watch_last_scan = steady_now;
+    /* Counted even when there turns out to be nothing to look at, so
+     * that a zero on every finding gauge is a MEASURED zero. A
+     * checks_total of 0 then means one specific thing -- this sweep is
+     * not running at all -- rather than being indistinguishable from a
+     * healthy worker. */
+    magnus_tls_watch_checks_total++;
+
+    /* No chain is PRESENTED: a plain-HTTP worker, or a reload that
+     * dropped tls_cert. Published as zeros rather than skipped,
+     * because leaving the previous scan's numbers up would go on
+     * reporting an expired certificate this worker does not serve any
+     * more -- a stale gauge is worse than an absent one, and
+     * magnus_tls_cert_examined 0 is already the published way to say
+     * "nothing was looked at". Still no wall-clock read and no OpenSSL
+     * call on this path, which are the two costs this design refuses;
+     * it is stores only. */
+    if (magnus_tls_context == NULL) {
+        magnus_tls_watch_examined = 0;
+        magnus_tls_watch_expired = 0;
+        magnus_tls_watch_not_yet_valid = 0;
+        magnus_tls_watch_expiring = 0;
+        magnus_tls_watch_unknown = 0;
+        magnus_tls_watch_remaining_known = false;
+        magnus_tls_watch_remaining_seconds = 0;
+        magnus_tls_watch_not_after_epoch = 0;
+        /* A finding that went away because the certificate itself went
+         * away is still a finding that went away, and the operator who
+         * read the warning is owed the end of the story -- but it is
+         * not the rotation the recovery line below describes, so it
+         * gets its own sentence. Bounded the same way: only after an
+         * actual warning, once. */
+        if (magnus_tls_watch_warned) {
+            magnus_diag("magnus: tls_cert: no certificate is presented any "
+                        "more, so the validity finding reported above no "
+                        "longer applies to anything this worker serves\n");
+            magnus_tls_watch_warnings_total++;
+            magnus_tls_watch_warned = false;
+            memset(magnus_tls_watch_warned_counts, 0,
+                   sizeof(magnus_tls_watch_warned_counts));
+        }
+        return;
+    }
+
+    magnus_tls_pem_report_validity(magnus_tls_context, &report);
+
+    counts[0] = 0;
+    counts[1] = 0;
+    counts[2] = 0;
+    counts[3] = 0;
+    /* Over the STORED records, which is every flagged certificate on
+     * any chain that can exist: `flagged > stored` needs a presented
+     * chain deeper than MAGNUS_TLS_PEM_VALIDITY_MAX (16) with findings
+     * past the sixteenth, which no public PKI issues and which the
+     * loader's own size ceiling bounds long before. The diagnostic
+     * path still accounts for the overflow in words
+     * (magnus_tls_watch_report()'s own tail line), so the unreachable
+     * case is visible rather than silently dropped. */
+    for (size_t index = 0; index < report.stored; index++) {
+        switch (report.certs[index].state) {
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRED:        counts[0]++; break;
+        case MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID:  counts[1]++; break;
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:       counts[2]++; break;
+        case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:        counts[3]++; break;
+        case MAGNUS_TLS_PEM_VALIDITY_OK:             break;
+        }
+    }
+    magnus_tls_watch_examined = report.examined;
+    magnus_tls_watch_expired = counts[0];
+    magnus_tls_watch_not_yet_valid = counts[1];
+    magnus_tls_watch_expiring = counts[2];
+    magnus_tls_watch_unknown = counts[3];
+    magnus_tls_watch_remaining_known = report.remaining_known;
+    magnus_tls_watch_remaining_seconds = report.remaining_seconds;
+    /* The absolute notAfter arrives ALREADY RESOLVED in the report,
+     * derived there from the one wall-clock reading the judgement was
+     * taken at -- this file reads no wall clock of its own and must
+     * not start now (see the clock note at the top of this file, and
+     * `make test`'s zero-time(NULL) check). */
+    magnus_tls_watch_not_after_epoch = report.not_after_epoch;
+
+    /* Anchors: a count, never a warning line -- see
+     * magnus_tls_pem_count_anchors()'s own contract. Only meaningful
+     * for a context an actual bundle went into. */
+    if (magnus_upstream_ca_bundle_loaded) {
+        magnus_tls_pem_count_anchors(magnus_upstream_tls_context,
+                                     &magnus_tls_watch_anchors,
+                                     &magnus_tls_watch_anchors_expired);
+    } else {
+        /* Same anti-stale rule as the no-certificate path above. These
+         * two gauges are gated on the flag at render time, so nothing
+         * stale is ever published -- they are cleared anyway so that
+         * the state and what it describes cannot drift apart if that
+         * gate is ever restructured. */
+        magnus_tls_watch_anchors = 0;
+        magnus_tls_watch_anchors_expired = 0;
+    }
+
+    /* The change test keys on the four counts and never on the
+     * magnitudes, which move on every scan -- keying on those would
+     * turn "warn on a change" back into "warn on every scan". */
+    changed = !magnus_tls_watch_warned
+        || memcmp(counts, magnus_tls_watch_warned_counts,
+                  sizeof(counts)) != 0;
+
+    if (report.flagged == 0) {
+        /* Clean. One line, and only if something was warned about
+         * before: the transition back is the event, and a worker that
+         * has never had a finding must stay silent forever. */
+        if (magnus_tls_watch_warned) {
+            char duration[64];
+            magnus_tls_pem_render_duration(report.remaining_seconds, duration,
+                                           sizeof(duration));
+            magnus_diag("magnus: tls_cert: the presented chain is back "
+                        "inside its validity window (%.64s left)\n",
+                        report.remaining_known ? duration : "unknown time");
+            magnus_tls_watch_warnings_total++;
+            magnus_tls_watch_warned = false;
+            memcpy(magnus_tls_watch_warned_counts, counts, sizeof(counts));
+        }
+        return;
+    }
+
+    if (!changed
+        && !magnus_steady_elapsed(steady_now, magnus_tls_watch_last_warn,
+                                  MAGNUS_TLS_WATCH_WARN_SECONDS)) {
+        /* Withheld by the ceiling. Counted, because a suppression
+         * nobody can see is what makes a ceiling a bad trade -- the
+         * same rule magnus_diag_dropped_total already follows. */
+        magnus_tls_watch_warnings_suppressed_total++;
+        return;
+    }
+
+    rejected_now = magnus_tls_watch_report(&report);
+    if (rejected_now)
+        magnus_diag("magnus: tls_cert: this worker is SERVING that chain and "
+                    "every verifying client rejects the handshake; magnus "
+                    "does not stop on its own, deliberately -- replace the "
+                    "certificate and reload. This report repeats at most "
+                    "once every %ds while the finding is unchanged\n",
+                    MAGNUS_TLS_WATCH_WARN_SECONDS);
+    else
+        magnus_diag("magnus: tls_cert: this report repeats at most once "
+                    "every %ds while the finding is unchanged\n",
+                    MAGNUS_TLS_WATCH_WARN_SECONDS);
+    magnus_tls_watch_warnings_total++;
+    magnus_tls_watch_last_warn = steady_now;
+    magnus_tls_watch_warned = true;
+    memcpy(magnus_tls_watch_warned_counts, counts, sizeof(counts));
+}
+
 /* Renders the Prometheus text-exposition-format /metrics body into
  * `out` (an at-least-MAGNUS_METRICS_BUFFER-byte buffer), NUL-terminated.
  * Shared by the HTTP/1.1 dispatch path below, the HTTP/2 one (roadmap
@@ -12789,6 +13904,108 @@ magnus_format_metrics(char *out, size_t out_capacity)
         if (line > 0 && (size_t) line < out_capacity - written)
             written += (size_t) line;
     }
+
+    /* Served-certificate validity (cycle1231 RT-123) -- the half of
+     * this round that a monitoring system, rather than a person
+     * reading stderr, consumes. Written by main()'s periodic scan;
+     * reading them here is an integer load, which is why a scrape
+     * costs nothing and a request costs nothing at all (see
+     * magnus_tls_validity_scan()).
+     *
+     * ALWAYS EMITTED, not gated on TLS being configured, and
+     * magnus_tls_cert_examined is why that is safe: a flat
+     * magnus_tls_cert_expired 0 means "no expired certificate" only
+     * next to a non-zero examined count, and means "nothing was
+     * looked at" beside a zero one -- which is also what a worker
+     * whose reload dropped tls_cert publishes, rather than going on
+     * reporting a certificate it no longer serves. A series that silently disappears
+     * on a plain-HTTP worker would make the alert rule built on it
+     * silently stop evaluating, which is the failure mode this whole
+     * round is about. magnus_tls_cert_checks_total is the same
+     * assurance one level up: it proves the scan is actually running,
+     * so a zero finding is a measured zero and not a scanner that
+     * never started.
+     *
+     * HOW TO ALERT. magnus_tls_cert_expired > 0 is already-broken --
+     * every verifying client is being turned away right now, and magnus
+     * is deliberately still serving (nothing here changes that; see
+     * MAGNUS_TLS_WATCH_SCAN_SECONDS' own block). For advance warning
+     * use magnus_tls_cert_not_after_seconds (absolute Unix time, so the
+     * rule needs no clock agreement with this process):
+     * `magnus_tls_cert_not_after_seconds - time() < 7*86400`. Prefer it
+     * over magnus_tls_cert_expiring, which carries RT-120's deliberate
+     * span gate and is therefore silent for every certificate whose
+     * whole lifetime is under 30 days.
+     * magnus_tls_cert_seconds_remaining is the same instant as a signed
+     * countdown, for a human reading `curl /metrics` in a terminal; it
+     * goes negative once the chain is past notAfter, except for the
+     * first second after it, where whole-second granularity reads 0
+     * (so magnus_tls_cert_expired, not the sign of this, is the
+     * unambiguous "already past" signal -- see the report field's own
+     * comment in src/magnus_tls_pem.h). Both time gauges are omitted
+     * entirely -- rather than published as a misleading 0 -- when no
+     * notAfter could be read. */
+    if (written < out_capacity) {
+        int line = snprintf(out + written, out_capacity - written,
+            "# TYPE magnus_tls_cert_examined gauge\n"
+            "magnus_tls_cert_examined %zu\n"
+            "# TYPE magnus_tls_cert_expired gauge\n"
+            "magnus_tls_cert_expired %zu\n"
+            "# TYPE magnus_tls_cert_not_yet_valid gauge\n"
+            "magnus_tls_cert_not_yet_valid %zu\n"
+            "# TYPE magnus_tls_cert_expiring gauge\n"
+            "magnus_tls_cert_expiring %zu\n"
+            "# TYPE magnus_tls_cert_window_unknown gauge\n"
+            "magnus_tls_cert_window_unknown %zu\n"
+            "# TYPE magnus_tls_cert_checks_total counter\n"
+            "magnus_tls_cert_checks_total %llu\n"
+            "# TYPE magnus_tls_cert_warnings_total counter\n"
+            "magnus_tls_cert_warnings_total %llu\n"
+            "# TYPE magnus_tls_cert_warnings_suppressed_total counter\n"
+            "magnus_tls_cert_warnings_suppressed_total %llu\n",
+            magnus_tls_watch_examined, magnus_tls_watch_expired,
+            magnus_tls_watch_not_yet_valid, magnus_tls_watch_expiring,
+            magnus_tls_watch_unknown,
+            (unsigned long long) magnus_tls_watch_checks_total,
+            (unsigned long long) magnus_tls_watch_warnings_total,
+            (unsigned long long) magnus_tls_watch_warnings_suppressed_total);
+        if (line > 0 && (size_t) line < out_capacity - written)
+            written += (size_t) line;
+    }
+    if (magnus_tls_watch_remaining_known && written < out_capacity) {
+        int line = snprintf(out + written, out_capacity - written,
+            "# TYPE magnus_tls_cert_not_after_seconds gauge\n"
+            "magnus_tls_cert_not_after_seconds %lld\n"
+            "# TYPE magnus_tls_cert_seconds_remaining gauge\n"
+            "magnus_tls_cert_seconds_remaining %lld\n",
+            magnus_tls_watch_not_after_epoch,
+            magnus_tls_watch_remaining_seconds);
+        if (line > 0 && (size_t) line < out_capacity - written)
+            written += (size_t) line;
+    }
+    /* The trust store, as two numbers and never as a warning line --
+     * the second gap cycle0431 RT-120 recorded and left open. Gated on
+     * an explicit bundle having been loaded, because only that store is
+     * counted in full; see magnus_upstream_ca_bundle_loaded's own
+     * comment.
+     *
+     * READ THEM AS A RATIO, NOT AS A THRESHOLD: expired > 0 is NORMAL.
+     * A bundle may deliberately carry expired anchors beside live ones,
+     * because that is how cross-signing retires a root -- this host's
+     * own 146-anchor public store has such entries. The condition worth
+     * alerting on is magnus_tls_ca_anchors_expired ==
+     * magnus_tls_ca_anchors (with the total non-zero): nothing left in
+     * this bundle can anchor a chain at all. */
+    if (magnus_upstream_ca_bundle_loaded && written < out_capacity) {
+        int line = snprintf(out + written, out_capacity - written,
+            "# TYPE magnus_tls_ca_anchors gauge\n"
+            "magnus_tls_ca_anchors %zu\n"
+            "# TYPE magnus_tls_ca_anchors_expired gauge\n"
+            "magnus_tls_ca_anchors_expired %zu\n",
+            magnus_tls_watch_anchors, magnus_tls_watch_anchors_expired);
+        if (line > 0 && (size_t) line < out_capacity - written)
+            written += (size_t) line;
+    }
 }
 
 void
@@ -12955,6 +14172,133 @@ magnus_path_within_root(const char *root, const char *candidate)
             || resolved_candidate[resolved_root_length] == '\0');
 }
 
+/* Cycle0431 RT-135 (F7), the PATH_INFO half: splits `script_name` (the
+ * request target with its query string already removed, and already
+ * proven traversal-free by magnus_http_path_traversal_safe()) into the
+ * leading part that names the script and the trailing part that is
+ * PATH_INFO (RFC 3875 4.1.5).
+ *
+ * Through 2.72.0 there was no split at all: SCRIPT_NAME was the whole
+ * path and SCRIPT_FILENAME was `fastcgi_root` + the whole path, so a
+ * request for `/app/index.php/extra/path` reached PHP-FPM as
+ * SCRIPT_FILENAME=<root>/app/index.php/extra/path -- a file that does
+ * not exist -- with PATH_INFO absent entirely. A responder with the
+ * hardening-recommended `cgi.fix_pathinfo=0` answers that "Access
+ * denied"/"File not found"; one with the default `cgi.fix_pathinfo=1`
+ * guesses the split itself, which is the long-standing arbitrary-code-
+ * execution footgun that setting exists to turn off. Deciding the split
+ * on the gateway is what every production web server does and is this
+ * function's whole purpose.
+ *
+ * THE RULE: the longest leading prefix of `script_name` that ends on a
+ * segment boundary and names an existing REGULAR FILE under `root` is
+ * the script; whatever follows is PATH_INFO. Probed longest-first, so
+ * the overwhelmingly common case (the whole path names the script) costs
+ * exactly one stat(2) and stops. Apache's own AcceptPathInfo resolution
+ * works this way; nginx instead asks for an explicit
+ * `fastcgi_split_path_info` regex, which is configuration this codebase
+ * deliberately does not have.
+ *
+ * WHEN NOTHING MATCHES -- no prefix names a regular file -- the split is
+ * declined and the caller keeps the pre-RT-135 shape: SCRIPT_NAME is the
+ * whole path, PATH_INFO is empty. That is the case for a FastCGI
+ * responder whose filesystem the gateway cannot see (a remote php-fpm,
+ * a container with a different mount), and the fallback is deliberately
+ * the old behaviour rather than a guess, so such a deployment is left
+ * exactly as it was instead of being newly broken by a probe that could
+ * never have succeeded. It is also the case for a directory or a missing
+ * file, where handing the responder a shortened SCRIPT_FILENAME would
+ * invent a script the request never named.
+ *
+ * Returns the byte length of the script prefix (always <= the length of
+ * `script_name`, and 0 is never returned -- a request whose very first
+ * segment is the script still has a prefix of at least 2 bytes).
+ * `PATH_TRANSLATED` (RFC 3875 4.1.16) is deliberately NOT derived from
+ * the remainder: nginx does not set it either, and a second
+ * root-relative filesystem path in the block is a second thing a
+ * responder may resolve and open -- PHP's own SAPI has historically
+ * fallen back to it in place of SCRIPT_FILENAME. One synthesized path
+ * per request, containment-checked once, is the smaller surface. */
+static size_t
+magnus_fastcgi_script_prefix_length(const char *root, const char *script_name,
+                                    size_t script_name_length)
+{
+    char candidate[MAGNUS_CONFIG_PATH_MAX + 256];
+    size_t cut = script_name_length;
+    for (;;) {
+        struct stat metadata;
+        int written = snprintf(candidate, sizeof(candidate), "%s%.*s", root,
+                               (int) cut, script_name);
+        if (written > 0 && (size_t) written < sizeof(candidate)
+            && stat(candidate, &metadata) == 0 && S_ISREG(metadata.st_mode))
+            return cut;
+        /* Step back to the previous segment boundary. `script_name`
+         * starts with '/' and carries no empty segment (both guaranteed
+         * by magnus_http_path_traversal_safe()), so this terminates at
+         * cut == 1 -- the leading '/' alone, which names the root
+         * directory and can never be a regular file. */
+        while (cut > 1 && script_name[cut - 1] != '/') cut--;
+        if (cut <= 1) return script_name_length;
+        cut--; /* drop the boundary '/' itself */
+    }
+}
+
+/* Cycle0431 RT-135 (F7): the per-protocol sinks magnus_http_cgi_http_meta()
+ * emits each translated HTTP_* metavariable through. One per wire format,
+ * because each one's name-value encoder is its own -- everything about
+ * *which* fields are translated and *how* their values are combined lives
+ * once, in src/magnus_http.c. Returning false (the encoder reporting it
+ * would not fit) aborts the whole translation, and the caller then fails
+ * the request closed rather than sending a block missing fields the
+ * application was supposed to see. */
+typedef struct {
+    unsigned char *buffer;
+    size_t *length;
+    size_t capacity;
+} magnus_cgi_binary_sink_t;
+
+typedef struct {
+    char *buffer;
+    size_t *length;
+    size_t capacity;
+} magnus_cgi_text_sink_t;
+
+static bool
+magnus_fastcgi_meta_emit(void *context, const char *name, const char *value)
+{
+    magnus_cgi_binary_sink_t *sink = context;
+    size_t written = magnus_fastcgi_encode_nv(name, value,
+                                              sink->buffer + *sink->length,
+                                              sink->capacity - *sink->length);
+    if (written == 0) return false;
+    *sink->length += written;
+    return true;
+}
+
+static bool
+magnus_scgi_meta_emit(void *context, const char *name, const char *value)
+{
+    magnus_cgi_text_sink_t *sink = context;
+    size_t written = magnus_scgi_encode_nv(name, value,
+                                           sink->buffer + *sink->length,
+                                           sink->capacity - *sink->length);
+    if (written == 0) return false;
+    *sink->length += written;
+    return true;
+}
+
+static bool
+magnus_uwsgi_meta_emit(void *context, const char *name, const char *value)
+{
+    magnus_cgi_binary_sink_t *sink = context;
+    size_t written = magnus_uwsgi_encode_var(name, value,
+                                             sink->buffer + *sink->length,
+                                             sink->capacity - *sink->length);
+    if (written == 0) return false;
+    *sink->length += written;
+    return true;
+}
+
 /* Roadmap 5a-1/5a-2: builds the whole outbound FastCGI byte stream --
  * BEGIN_REQUEST, one PARAMS record (this codebase's own CGI
  * metavariable set never comes close to needing more than one, see
@@ -12989,10 +14333,22 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
                              const magnus_http_request_t *parsed,
                              const char *forward_path)
 {
-    unsigned char params[4096];
+    /* RT-135 (F7): 4 KiB before the HTTP_* set existed. The block now
+     * also carries up to sizeof(magnus_http_request_t::proxy_fields)
+     * (4 KiB) of translated request fields plus up to
+     * sizeof(::proxy_cookie) (2 KiB) of HTTP_COOKIE, each pair costing a
+     * few bytes more here than in proxy_fields (the "HTTP_" prefix and
+     * FastCGI's own length prefixes, against ": \r\n"), on top of the
+     * ~1 KiB the CGI metavariable set below already needed. 12 KiB
+     * covers that worst case -- MAGNUS_HTTP_MAX_HEADERS (48) fields at
+     * the 4 KiB block ceiling -- with headroom, and a block that still
+     * would not fit fails the request closed (false -> the caller's 502)
+     * rather than reaching the responder with fields missing. */
+    unsigned char params[12288];
     size_t params_length = 0;
     char script_filename[MAGNUS_CONFIG_PATH_MAX + 256];
     char script_name[256];
+    char path_info[256];
     char query_string[256];
     char server_port[8];
     /* INET6_ADDRSTRLEN (cycle2231): REMOTE_ADDR carries the IPv6
@@ -13005,11 +14361,22 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
     const char *query_mark = strchr(forward_path, '?');
     size_t script_name_length = query_mark != NULL
         ? (size_t) (query_mark - forward_path) : strlen(forward_path);
+    size_t path_length = script_name_length;
     size_t written;
     unsigned char *out;
     size_t offset = 0;
     size_t total;
     size_t stdin_record_count;
+
+    /* RT-135 (F7): the HTTP_* set is translated from the very block
+     * magnus_proxy_field() assembled, so a request whose assembly stopped
+     * partway (proxy_invalid) has only a prefix of its own fields there
+     * and must not be relayed at all. magnus_dispatch_request() already
+     * answers such a request 400 before reaching this function -- that is
+     * the right status, a client header defect rather than an upstream
+     * failure -- and this is the backstop, which the caller answers 502
+     * for like every other pre-connect failure here. */
+    if (parsed->proxy_invalid) return false;
 
     if (script_name_length >= sizeof(script_name)) return false;
     memcpy(script_name, forward_path, script_name_length);
@@ -13032,6 +14399,18 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
      * (see its doc comment); a request shaped like this never reaches
      * here through a normal dispatch path, which answers 400 first. */
     if (!magnus_http_path_traversal_safe(forward_path)) return false;
+
+    /* RT-135 (F7): PATH_INFO is split off here, before SCRIPT_FILENAME is
+     * synthesized, so containment below is checked against the path the
+     * responder will actually open -- which the split only ever makes
+     * SHORTER, never reaches outside what the unsplit path already
+     * resolved to. See magnus_fastcgi_script_prefix_length(). */
+    script_name_length = magnus_fastcgi_script_prefix_length(
+        magnus_fastcgi_root, script_name, script_name_length);
+    memcpy(path_info, script_name + script_name_length,
+           path_length - script_name_length);
+    path_info[path_length - script_name_length] = '\0';
+    script_name[script_name_length] = '\0';
 
     written = (size_t) snprintf(script_filename, sizeof(script_filename),
                                 "%s%s", magnus_fastcgi_root, script_name);
@@ -13058,6 +14437,12 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
     MAGNUS_FASTCGI_ADD_NV("REQUEST_METHOD", parsed->method);
     MAGNUS_FASTCGI_ADD_NV("SCRIPT_FILENAME", script_filename);
     MAGNUS_FASTCGI_ADD_NV("SCRIPT_NAME", script_name);
+    /* RT-135 (F7): always present, empty when the whole target named the
+     * script -- RFC 3875 4.1.5 allows a NULL value, and a responder that
+     * tests for the variable's presence rather than its emptiness reads an
+     * absent PATH_INFO as "the server does not provide one", which is a
+     * different and worse answer than "there is none for this request". */
+    MAGNUS_FASTCGI_ADD_NV("PATH_INFO", path_info);
     MAGNUS_FASTCGI_ADD_NV("QUERY_STRING", query_string);
     MAGNUS_FASTCGI_ADD_NV("REQUEST_URI", forward_path);
     MAGNUS_FASTCGI_ADD_NV("SERVER_PROTOCOL", "HTTP/1.1");
@@ -13081,6 +14466,19 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
     if (connection->tls != NULL) MAGNUS_FASTCGI_ADD_NV("HTTPS", "on");
 
 #undef MAGNUS_FASTCGI_ADD_NV
+
+    /* RT-135 (F7): and now every request header field, as RFC 3875 4.1.18
+     * HTTP_* metavariables -- one shared translation of one shared
+     * forwarding policy, see magnus_http_cgi_http_meta(). Emitted after
+     * the fixed set above so CONTENT_TYPE/CONTENT_LENGTH are already in
+     * the block under their prefix-free RFC 3875 4.1.2/4.1.3 names (the
+     * translation itself skips those two for exactly that reason). */
+    {
+        magnus_cgi_binary_sink_t sink = { params, &params_length,
+                                          sizeof(params) };
+        if (!magnus_http_cgi_http_meta(parsed, magnus_fastcgi_meta_emit, &sink))
+            return false;
+    }
 
     if (params_length > MAGNUS_FASTCGI_MAX_CONTENT_LENGTH) return false;
 
@@ -13833,7 +15231,9 @@ magnus_scgi_build_request(magnus_connection_t *connection,
                           const magnus_http_request_t *parsed,
                           const char *forward_path)
 {
-    char headers[4096];
+    /* RT-135 (F7): widened for the HTTP_* set, same worst case and same
+     * reasoning as magnus_fastcgi_build_request()'s own params buffer. */
+    char headers[12288];
     size_t headers_length = 0;
     char script_name[256];
     char query_string[256];
@@ -13853,6 +15253,9 @@ magnus_scgi_build_request(magnus_connection_t *connection,
     unsigned char *out;
     size_t total;
 
+    /* RT-135 (F7): same fail-closed backstop, same reasoning, as
+     * magnus_fastcgi_build_request()'s own. */
+    if (parsed->proxy_invalid) return false;
     if (script_name_length >= sizeof(script_name)) return false;
     /* cycle1906 finding 1-1, SCGI's share of it: SCRIPT_NAME travels
      * next to DOCUMENT_ROOT below and the application server is the one
@@ -13902,6 +15305,19 @@ magnus_scgi_build_request(magnus_connection_t *connection,
     if (connection->tls != NULL) MAGNUS_SCGI_ADD_NV("HTTPS", "on");
 
 #undef MAGNUS_SCGI_ADD_NV
+
+    /* RT-135 (F7): SCGI had the identical defect -- its header block is
+     * the same CGI metavariable set, assembled by the same code shape,
+     * and carried not one request header field either. The SCGI spec
+     * ("Other CGI 1.1 headers ... the standard CGI environment
+     * variables") makes the HTTP_* set part of what an SCGI server
+     * expects, so the same translation applies verbatim. */
+    {
+        magnus_cgi_text_sink_t sink = { headers, &headers_length,
+                                        sizeof(headers) };
+        if (!magnus_http_cgi_http_meta(parsed, magnus_scgi_meta_emit, &sink))
+            return false;
+    }
 
     prefix_length = magnus_scgi_write_netstring_prefix(headers_length, prefix,
                                                         sizeof(prefix));
@@ -14586,7 +16002,9 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
                            const magnus_http_request_t *parsed,
                            const char *forward_path)
 {
-    unsigned char vars[4096];
+    /* RT-135 (F7): widened for the HTTP_* set, same worst case and same
+     * reasoning as magnus_fastcgi_build_request()'s own params buffer. */
+    unsigned char vars[12288];
     size_t vars_length = 0;
     char path_info[256];
     char query_string[256];
@@ -14604,6 +16022,9 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
     unsigned char *out;
     size_t total;
 
+    /* RT-135 (F7): same fail-closed backstop, same reasoning, as
+     * magnus_fastcgi_build_request()'s own. */
+    if (parsed->proxy_invalid) return false;
     if (path_info_length >= sizeof(path_info)) return false;
     /* cycle1906 finding 1-1, uwsgi's share of it: PATH_INFO plus
      * DOCUMENT_ROOT below is the same filesystem-path pairing SCGI
@@ -14648,6 +16069,18 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
     if (connection->tls != NULL) MAGNUS_UWSGI_ADD_VAR("HTTPS", "on");
 
 #undef MAGNUS_UWSGI_ADD_VAR
+
+    /* RT-135 (F7): uwsgi had the identical defect. PEP 3333 4 ("the
+     * environ dictionary ... HTTP_ variables corresponding to the
+     * client-supplied HTTP request headers") makes this set part of what
+     * a WSGI application is entitled to see, and without it no WSGI app
+     * behind this gateway could read a cookie, a credential or a custom
+     * header at all. Same shared translation. */
+    {
+        magnus_cgi_binary_sink_t sink = { vars, &vars_length, sizeof(vars) };
+        if (!magnus_http_cgi_http_meta(parsed, magnus_uwsgi_meta_emit, &sink))
+            return false;
+    }
 
     if (vars_length > 0xffff) return false;
 
@@ -14937,17 +16370,34 @@ magnus_uwsgi_expire(int epoll_fd, magnus_steady_t now)
  * no-body case) -- see magnus_begin_body()/magnus_continue_body() and
  * magnus_process_request() below, which is what parses the request and
  * decides whether a body needs buffering before dispatch can even run.
+ * In Expect preflight, returns 2 to suspend after successful admission,
+ * -1 on allocation failure, or 0 with a final response and forced close.
  * Returns 1 if a reverse-proxy attempt is now in flight (body ownership,
  * if any, has moved to it -- see magnus_free_body_if_unowned()), 0
  * otherwise (fully handled synchronously, body if any no longer needed). */
 static int
 magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
-                        const magnus_http_request_t *parsed)
+                        const magnus_http_request_t *parsed, bool preflight)
 {
     magnus_request_t request = {0};
-    bool close_connection = parsed->close_connection;
+    bool close_connection = preflight || parsed->close_connection;
     bool head_only = parsed->head_only;
     magnus_route_decision_t decision;
+
+    /* Reconstruct borrowed forward paths from the stable body-reader
+     * copy of parsed. Retaining pointers into the header peek would dangle. */
+    if (connection->admitted_upload != NULL) {
+        request = *connection->admitted_upload;
+        free(connection->admitted_upload);
+        connection->admitted_upload = NULL;
+        if (!magnus_route_decide(parsed, connection->client_address,
+                                 false, &decision)) {
+            magnus_prepare_response(connection, 400, "Bad Request", "text/plain",
+                                    "bad request target\n", head_only, true, &request);
+            goto log_and_return;
+        }
+        goto upload_ready;
+    }
 
     /* Common admission/phase entry point, shared verbatim with HTTP/2
      * (magnus_h2_dispatch()) and HTTP/3 (magnus_quic_http_dispatch(),
@@ -15025,6 +16475,15 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
         goto log_and_return;
     }
 
+    /* Decide this literal early so an application route cannot inherit
+     * the built-in rate exemption. Other paths retain admission order. */
+    bool health_path = strcmp(request.path, "/healthz") == 0;
+    if (health_path)
+        (void) magnus_route_decide(parsed, connection->client_address,
+                                   connection->admin_only || connection->gate_only,
+                                   &decision);
+    bool builtin_health = health_path && !decision.overrides_healthz;
+
     /* /healthz and /metrics stay exempt: they are exactly what an operator
      * or monitoring system needs to reach to see *why* real traffic is
      * being throttled, so gating them behind the same limiter would be
@@ -15047,7 +16506,7 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      * both configurations. H2 (magnus_h2_dispatch) and H3
      * (magnus_quic_http_dispatch) spell the identical condition. */
     if (!connection->admin_only && !connection->gate_only
-        && !((strcmp(request.path, "/healthz") == 0
+        && !((builtin_health
               || (strcmp(request.path, "/metrics") == 0
                   && !magnus_admin_enabled))
              && (strcmp(request.method, "GET") == 0 || head_only)
@@ -15086,7 +16545,7 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      * MAGNUS_PHASE_ROUTE and MAGNUS_PHASE_AUTH below. A literal /proxy
      * mount escape (cycle2124 F-1) is refused here with the same F-6
      * observability tail as the admission gate. */
-    if (!magnus_route_decide(parsed, connection->client_address,
+    if (!health_path && !magnus_route_decide(parsed, connection->client_address,
                              connection->admin_only || connection->gate_only,
                              &decision)) {
         magnus_prepare_response(connection, 400, "Bad Request",
@@ -15247,7 +16706,7 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
                                 "text/plain", "method not allowed\n", false,
                                 close_connection, &request);
     } else if (strcmp(request.method, "GET") != 0 && !head_only
-               && (strcmp(request.path, "/healthz") == 0
+               && (builtin_health
                    || ((connection->admin_only || !magnus_admin_enabled)
                        && strcmp(request.path, "/metrics") == 0)
                    || (!decision.is_proxy_route && !decision.is_grpc_route
@@ -15263,7 +16722,7 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
         magnus_prepare_response(connection, 405, "Method Not Allowed",
                                 "text/plain", "method not allowed\n", false,
                                 close_connection, &request);
-    } else if (strcmp(request.path, "/healthz") == 0) {
+    } else if (builtin_health) {
         /* Roadmap 5d-1: while draining, /healthz reports unhealthy --
          * not because anything is actually wrong with this process
          * (it is still correctly finishing every in-flight request),
@@ -15301,10 +16760,7 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
          * mis-serving a request that reached an incompatible dispatch
          * path, rather than letting it fall through to ordinary static
          * dispatch as if action=grpc were not there at all. Checked after
-         * the /healthz//metrics literal-path exemptions above, same
-         * precedent as is_proxy_route below: a literal /healthz or
-         * /metrics request still gets its ordinary built-in answer even
-         * if it happens to also match an action=grpc route's conditions.
+         * built-in dispatch, except when an explicit health route wins.
          * See magnus_h2_dispatch()'s own action=grpc branch for the real,
          * HTTP/2-only path this exists for. */
         magnus_prepare_response(connection, 505, "HTTP Version Not Supported",
@@ -15332,7 +16788,49 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
         magnus_prepare_response(connection, 400, "Bad Request", "text/plain",
                                 "bad request target\n", head_only,
                                 close_connection, &request);
-    } else if (decision.is_fastcgi_route) {
+    } else if ((decision.is_fastcgi_route || decision.is_scgi_route
+                || decision.is_uwsgi_route)
+               && parsed->proxy_invalid) {
+        /* Cycle0431 RT-135 (F7): these three dispatch paths now translate
+         * the RT-128 forwarding block into RFC 3875 HTTP_* metavariables
+         * (magnus_http_cgi_http_meta()), so for the first time they relay
+         * client-authored header bytes -- and so, for the first time, the
+         * `proxy_invalid` latch means something to them. It marks a
+         * request whose field assembly stopped partway (a duplicate
+         * `Content-Type` or `Authorization`, a non-token field name, a
+         * control byte in a value, a block past 4 KiB), which leaves
+         * proxy_fields holding a prefix of the request's fields rather
+         * than the request's fields. Relaying that prefix would hand the
+         * application a silently incomplete view of its own request.
+         *
+         * 400, matching the reverse-proxy branch below verbatim (M-6(1)'s
+         * own unification of this latch across H1/H2/H3): a client header
+         * defect caught before any upstream connect is a bad request, not
+         * a bad gateway. Placed beside the shared traversal gate above,
+         * and for the same stated reason -- one place all three paths
+         * reach it, so it cannot be added to two of them and forgotten in
+         * the third. The three build functions each carry the same check
+         * as a backstop (502 there, since every other pre-connect failure
+         * in them is one), but this is the branch that actually answers.
+         *
+         * HTTP/2 and HTTP/3 need no equivalent: a matched action=fastcgi/
+         * scgi/uwsgi route is answered 505 on both (see
+         * magnus_h2_dispatch() and magnus_quic_http_dispatch()). */
+        magnus_prepare_response(connection, 400, "Bad Request", "text/plain",
+                                "bad request\n", head_only,
+                                close_connection, &request);
+    } else if (preflight && !(decision.is_proxy_route && parsed->proxy_invalid)) {
+        connection->admitted_upload = malloc(sizeof(request));
+        if (connection->admitted_upload == NULL) return -1;
+        *connection->admitted_upload = request;
+        return 2;
+    } else {
+        goto upload_ready;
+    }
+    goto log_and_return;
+
+upload_ready:
+    if (decision.is_fastcgi_route) {
         /* Any method, with or without a body (roadmap 5a-2) -- see
          * magnus_fastcgi_build_request()'s own doc comment for how a
          * buffered request body is relayed as STDIN. */
@@ -15517,6 +17015,13 @@ magnus_h2c_upgrade_eligible(magnus_connection_t *connection,
     if (connection->tls != NULL || connection->admin_only
         || connection->gate_only || !parsed->http_11) return false;
     if (parsed->has_content_length && parsed->content_length > 0) return false;
+    /* cycle2231 RT-132: content framed by chunked transfer coding is
+     * content all the same, and a 101 cannot be sent over a request whose
+     * body is still arriving. Unreachable today -- magnus_process_input()
+     * sends a chunked request to the body reader and never to
+     * magnus_process_request() -- and kept as a stated precondition of
+     * this predicate rather than an assumption about its one caller. */
+    if (parsed->has_chunked_body) return false;
 
     /* RFC 9110 7.8 makes Upgrade a comma-separated list of protocol
      * names *in descending preference order*, so the only correct test
@@ -15959,6 +17464,15 @@ magnus_h1_reject_early(magnus_connection_t *connection, unsigned status,
 {
     magnus_request_t request = {0};
 
+    if (connection->admitted_upload != NULL) {
+        /* Chunk decoding failed after 100. Keep the same id and rate debit. */
+        request = *connection->admitted_upload;
+        free(connection->admitted_upload);
+        connection->admitted_upload = NULL;
+        magnus_prepare_response(connection, status, reason, "text/plain", body,
+                                false, true, &request);
+        goto log_rejection;
+    }
     connection->client_address = connection->base_client_address;
     connection->forwarded_unresolved = false;
     if (parsed != NULL) {
@@ -16006,6 +17520,7 @@ magnus_h1_reject_early(magnus_connection_t *connection, unsigned status,
                                 head_only, true, &request);
     }
 
+log_rejection:
     magnus_phase_notify(MAGNUS_PHASE_LOG, &request);
     {
         double latency_ms = (double) (magnus_now_ms()
@@ -16033,10 +17548,14 @@ magnus_process_request(int epoll_fd, magnus_connection_t *connection,
     if (parse_result != MAGNUS_HTTP_OK) {
         /* Cycle1031 H-2 adds 431 here; M-6(2) routes all parse-stage
          * rejections through the common rate-limit + access-log tail. */
-        unsigned status = parse_result == MAGNUS_HTTP_URI_TOO_LONG ? 414
+        /* Preserve the private readiness gate's early 400 (RT-96). */
+        unsigned status = parse_result == MAGNUS_HTTP_UNSUPPORTED_METHOD
+            ? (connection->gate_only ? 400 : 405)
+            : parse_result == MAGNUS_HTTP_URI_TOO_LONG ? 414
             : parse_result == MAGNUS_HTTP_VERSION_UNSUPPORTED ? 505
             : parse_result == MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE ? 431 : 400;
-        const char *reason = status == 414 ? "URI Too Long"
+        const char *reason = status == 405 ? "Method Not Allowed"
+            : status == 414 ? "URI Too Long"
             : status == 505 ? "HTTP Version Not Supported"
             : status == 431 ? "Request Header Fields Too Large"
             : "Bad Request";
@@ -16054,7 +17573,7 @@ magnus_process_request(int epoll_fd, magnus_connection_t *connection,
             return 0;
         }
     }
-    return magnus_dispatch_request(epoll_fd, connection, &parsed);
+    return magnus_dispatch_request(epoll_fd, connection, &parsed, false);
 }
 
 /* Frees connection->body unless magnus_dispatch_request() just handed it
@@ -16071,6 +17590,411 @@ magnus_free_body_if_unowned(magnus_connection_t *connection, int dispatch_result
     connection->body_capacity = 0;
     connection->body_length = 0;
     connection->body_needed = 0;
+}
+
+/* ---- HTTP/1.1 chunked request bodies (cycle2231 RT-132) ------------
+ *
+ * WHAT WAS WRONG. magnus_http_parse() answered 400 Bad Request to ANY
+ * `Transfer-Encoding` field, so a perfectly valid HTTP/1.1 chunked
+ * request body -- the framing every HTTP/1.1 client reaches for when it
+ * cannot know its content's length in advance, and the one libcurl
+ * selects on its own for a streamed upload -- never reached an upstream
+ * at all. Measured on the 2.70.0 baseline against an echoing upstream:
+ *
+ *   POST /api/echo  Transfer-Encoding: chunked  "5\r\nhello\r\n0\r\n\r\n"
+ *     -> HTTP/1.1 400 Bad Request, upstream never contacted
+ *   POST /api/echo  (the same content over HTTP/2 DATA frames)
+ *     -> HTTP/1.1 200 OK, upstream saw Content-Length: 11
+ *
+ * -- the same logical request, accepted on one protocol and refused on
+ * another, which is the inconsistency this codebase's standing "one
+ * reading, every protocol" rule exists to prevent. HTTP/2 and HTTP/3
+ * have no transfer coding (RFC 9113 8.2.2 / RFC 9114 4.2 make
+ * `transfer-encoding` a malformed field on both): a client with content
+ * of unknown length simply sends DATA frames, magnus buffers them
+ * (magnus_h2_on_data_chunk_recv()) and re-frames the whole thing with a
+ * Content-Length on the upstream leg. Chunked is HTTP/1.1's spelling of
+ * exactly that, and this de-framer is what gives it the same reading.
+ *
+ * WHAT IS RELAYED UPSTREAM, AND WHY CONTENT-LENGTH. The decoded content
+ * goes out with a `Content-Length` recomputed from the bytes actually
+ * decoded, never as chunked. Four reasons, in the order they bind:
+ *
+ *   1. The upstream request line this proxy writes is HTTP/1.0
+ *      (magnus_proxy_build_request()), and chunked transfer coding does
+ *      not exist in HTTP/1.0 -- there is no legal way to send it.
+ *   2. The gateway already buffers an entire request body before
+ *      dispatching it on every protocol it supports, so the exact length
+ *      is always known by the time any upstream byte is written. A
+ *      Content-Length is simply the truthful framing at that point.
+ *   3. It makes the upstream request byte-identical across H1/H2/H3 for
+ *      the same logical request, which is what magnus_proxy_field()'s own
+ *      "one place, every protocol" rule already requires of every other
+ *      field that reaches a backend.
+ *   4. It is what keeps the upstream connection pool safe. The upstream
+ *      leg is not started until the body is COMPLETE (see
+ *      magnus_chunked_body_advance()), so a client that disconnects or
+ *      stalls mid-body never borrowed a pooled connection in the first
+ *      place -- there is no half-written request body to leave a pooled
+ *      socket desynchronized for the next, unrelated client. Relaying
+ *      chunked while still receiving it would reintroduce precisely the
+ *      pool-poisoning shape cycle2231 R-3 (HEAD-with-content) closed.
+ *
+ *      `Transfer-Encoding` is hop-by-hop and already on
+ *      magnus_proxy_field_blocked()'s list, and `Content-Length` is
+ *      already gateway-owned there, so the client's own framing headers
+ *      never reach a backend either way: this function changes what
+ *      magnus understands, not what it forwards.
+ *
+ *   NOTE FOR THE RT-131 MERGE. Reason 1 is the only one that depends on
+ *   the upstream request line staying HTTP/1.0, and cycle2231 RT-131 is
+ *   raising it to HTTP/1.1 in that same function. Reasons 2-4 are
+ *   independent of the version and keep Content-Length correct (and
+ *   preferable) afterwards; nothing here needs to change when RT-131
+ *   lands, and nothing here touches magnus_proxy_build_request().
+ *
+ * WHAT IS NOT RELAYED: TRAILERS. The trailer section is parsed, bounded,
+ * syntax-checked and DROPPED. A trailer cannot be forwarded on a
+ * Content-Length-framed upstream request -- there is nowhere to put it
+ * -- and promoting one into a header field would let content-time bytes
+ * rewrite a request whose routing, ACL and AUTH decisions were all made
+ * from its header block. Trailer names that would change this request's
+ * framing or identity if they were ever honoured are refused outright
+ * (400) rather than silently dropped, so a client trying to smuggle a
+ * `Transfer-Encoding`, `Content-Length`, `Host`, `Authorization` or
+ * forwarding-chain field in past the header section gets an error rather
+ * than a success whose extra field vanished -- see
+ * magnus_chunk_trailer_refused().
+ *
+ * RT-137: terminate Expect locally. Both body readers buffer the whole
+ * request before ordinary proxy relay, so forwarding Expect would create
+ * a redundant second handshake after the client has finished sending.
+ *
+ * CACHE. A chunked request can never be served from, or stored in, the
+ * reverse-proxy cache, by two independent gates that RT-132 does not
+ * touch: magnus_proxy_pick_and_start() only ever sets cache_enabled for
+ * method GET, and GET/HEAD with chunked content is a 400 in
+ * magnus_http_parse() before dispatch is reached at all.
+ *
+ * TIMEOUTS. See magnus_chunked_body_deadline(). */
+typedef enum {
+    /* Reading a chunk-size line: hex size, optional ";" chunk-ext, CRLF. */
+    MAGNUS_CHUNK_STATE_SIZE = 0,
+    /* Reading chunk_remaining more bytes of chunk-data. */
+    MAGNUS_CHUNK_STATE_DATA,
+    /* Reading the CRLF that terminates a chunk's data. */
+    MAGNUS_CHUNK_STATE_DATA_CRLF,
+    /* Reading the trailer section: field lines, then the final CRLF. */
+    MAGNUS_CHUNK_STATE_TRAILER
+} magnus_chunk_state_t;
+
+/* magnus_chunked_decode()'s verdicts. NEED_MORE and COMPLETE are the two
+ * success shapes; MALFORMED becomes a 400 and TOO_LARGE a 413, each on a
+ * connection that is then closed, because a body whose framing was
+ * refused mid-stream leaves no trustworthy boundary for a pipelined next
+ * request to start at. */
+#define MAGNUS_CHUNK_NEED_MORE 0
+#define MAGNUS_CHUNK_COMPLETE 1
+#define MAGNUS_CHUNK_MALFORMED (-1)
+#define MAGNUS_CHUNK_TOO_LARGE (-2)
+
+/* Hex digit value, or -1. Deliberately ASCII-only and locale-free (the
+ * same reason magnus_http_token_char() spells its own ranges out). */
+static int
+magnus_hex_digit_value(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return (int) (c - '0');
+    if (c >= 'a' && c <= 'f') return (int) (c - 'a') + 10;
+    if (c >= 'A' && c <= 'F') return (int) (c - 'A') + 10;
+    return -1;
+}
+
+/* Trailer field names this gateway refuses outright rather than drops.
+ *
+ * Every trailer is dropped (see the de-framer's own comment), so none of
+ * these could take effect even if it were admitted -- the refusal is
+ * fail-closed signalling, not enforcement. A client that puts a framing
+ * header (`Transfer-Encoding`, `Content-Length`, `Trailer`, `TE`,
+ * `Connection`), the request's identity (`Host`, `Authorization`,
+ * `Cookie`, `Expect`), or a forwarding-chain field after the content is
+ * attempting to have a field honoured that this request's routing, ACL
+ * and AUTH decisions were already made without. Answering 400 says so;
+ * answering 200 with the field silently discarded invites the client to
+ * believe it worked. The list is deliberately the union of
+ * magnus_proxy_field_blocked()'s own groups with the two fields that
+ * have their own relay branches, so "a trailer may not carry a field
+ * name this gateway treats specially in a header" is one rule rather
+ * than two lists that can drift. */
+static bool
+magnus_chunk_trailer_refused(const char *name, size_t name_length)
+{
+    static const char *const refused[] = {
+        "authorization", "connection", "content-length", "cookie", "expect",
+        "forwarded", "host", "keep-alive", "proxy-authenticate",
+        "proxy-authorization", "proxy-connection", "te", "trailer",
+        "transfer-encoding", "upgrade", "via", "x-forwarded-for",
+        "x-forwarded-host", "x-forwarded-port", "x-forwarded-proto",
+        "x-magnus-request-id", "x-real-ip",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+        if (name_length == strlen(refused[i])
+            && strncasecmp(name, refused[i], name_length) == 0)
+            return true;
+    return false;
+}
+
+/* Appends `len` decoded content bytes to connection->body, growing it by
+ * doubling exactly as the HTTP/2 request-body accumulator does
+ * (magnus_h2_on_data_chunk_recv()) and refusing past the same
+ * magnus_max_body ceiling. Returns 0, or -1 for "this body cannot be
+ * held", which every caller turns into the same 413 an oversized
+ * Content-Length body gets. */
+static int
+magnus_chunked_body_append(magnus_connection_t *connection, const char *data,
+                           size_t len)
+{
+    if (len == 0) return 0;
+    if (len > magnus_max_body
+        || connection->body_length + len > magnus_max_body) return -1;
+    if (connection->body_length + len > connection->body_capacity) {
+        size_t capacity = connection->body_capacity == 0
+            ? MAGNUS_PROXY_BUFFER : connection->body_capacity;
+        char *grown;
+        while (capacity < connection->body_length + len) capacity *= 2;
+        /* Never over-allocate past the ceiling the check above already
+         * proved this body fits inside. */
+        if (capacity > magnus_max_body) capacity = magnus_max_body;
+        grown = realloc(connection->body, capacity);
+        /* An allocation failure this far under magnus_max_body means
+         * genuine system-wide memory pressure; folded into the same
+         * "cannot be proxied with a body attached" answer as an
+         * oversized body rather than a code path of its own, exactly as
+         * the HTTP/2 accumulator does. */
+        if (grown == NULL) return -1;
+        connection->body = grown;
+        connection->body_capacity = capacity;
+    }
+    memcpy(connection->body + connection->body_length, data, len);
+    connection->body_length += len;
+    return 0;
+}
+
+/* Decodes as much of connection->input as the chunked framing allows
+ * into connection->body, consuming exactly the bytes it understood and
+ * leaving the rest in place -- which is what makes `input` the right
+ * staging buffer rather than a second one: whatever follows the
+ * terminating chunk and its trailer section is, by definition, the first
+ * byte of a pipelined next request, and it ends up exactly where
+ * magnus_process_input() already expects to find it.
+ *
+ * STRICTNESS. Every line must end with a real CRLF. A bare CR, a bare LF
+ * and an over-long line are each MALFORMED rather than tolerated: a
+ * recipient that accepts a bare LF as a chunk terminator frames a
+ * different message than one that does not, and that difference IS
+ * request smuggling. Nothing legitimate is lost -- RFC 9112 7.1 spells
+ * every one of these terminators CRLF. */
+static int
+magnus_chunked_decode(magnus_connection_t *connection)
+{
+    const char *in = connection->input;
+    size_t avail = connection->input_length;
+    size_t at = 0;
+    int result = MAGNUS_CHUNK_NEED_MORE;
+
+    for (;;) {
+        const char *line;
+        const char *crlf;
+        size_t room = avail - at;
+        size_t line_length;
+
+        if (connection->chunk_state == MAGNUS_CHUNK_STATE_DATA) {
+            size_t take = room < connection->chunk_remaining
+                ? room : connection->chunk_remaining;
+            if (take > 0) {
+                if (magnus_chunked_body_append(connection, in + at, take) != 0) {
+                    result = MAGNUS_CHUNK_TOO_LARGE;
+                    break;
+                }
+                at += take;
+                connection->chunk_remaining -= take;
+            }
+            if (connection->chunk_remaining > 0) break; /* NEED_MORE */
+            connection->chunk_state = MAGNUS_CHUNK_STATE_DATA_CRLF;
+            continue;
+        }
+
+        if (connection->chunk_state == MAGNUS_CHUNK_STATE_DATA_CRLF) {
+            /* Checked against the next two bytes directly rather than by
+             * searching for a CRLF: a chunk whose data is followed by
+             * anything other than CRLF has declared a size that does not
+             * match what it sent, and searching ahead would find the
+             * NEXT chunk's terminator and silently accept it. */
+            if (room < 2) break; /* NEED_MORE */
+            if (in[at] != '\r' || in[at + 1] != '\n') {
+                result = MAGNUS_CHUNK_MALFORMED;
+                break;
+            }
+            at += 2;
+            connection->chunk_state = MAGNUS_CHUNK_STATE_SIZE;
+            continue;
+        }
+
+        /* The two line-oriented states (chunk-size line, trailer line). */
+        line = in + at;
+        crlf = memmem(line, room, "\r\n", 2);
+        if (crlf == NULL) {
+            /* No CRLF yet -- but some of what is already here can prove
+             * this line will never become a legal one, and waiting for a
+             * terminator that cannot help is how a refusal turns into a
+             * 30-second stall (the body deadline) instead of an answer.
+             *
+             * Since memmem() found no CRLF in this window: any LF present
+             * is one no CR precedes, and any CR present other than the
+             * very last byte is one no LF follows. Both are already
+             * refused once the line does terminate, so they are refused
+             * now. A CR *as* the last byte is the one genuinely
+             * undecidable case and is waited on. */
+            const char *cr = memchr(line, '\r', room);
+            if (memchr(line, '\n', room) != NULL
+                || (cr != NULL && cr != line + room - 1)) {
+                result = MAGNUS_CHUNK_MALFORMED;
+                break;
+            }
+            /* A line already longer than the ceiling can never become a
+             * legal one either. Without this, a client could hold a
+             * connection open by trickling an endless chunk-size line
+             * that grows no body at all -- and growing no body is
+             * exactly what magnus_chunked_body_deadline() refuses to
+             * reward. */
+            if (room > MAGNUS_CHUNK_LINE_MAX) result = MAGNUS_CHUNK_MALFORMED;
+            break;
+        }
+        line_length = (size_t) (crlf - line);
+        if (line_length > MAGNUS_CHUNK_LINE_MAX) {
+            result = MAGNUS_CHUNK_MALFORMED;
+            break;
+        }
+        /* memmem() found the FIRST CRLF, so a CR inside the line is one
+         * that is not followed by LF, and an LF inside it is one that is
+         * not preceded by CR. Both are refused -- see this function's
+         * own STRICTNESS note. */
+        if (memchr(line, '\r', line_length) != NULL
+            || memchr(line, '\n', line_length) != NULL) {
+            result = MAGNUS_CHUNK_MALFORMED;
+            break;
+        }
+
+        if (connection->chunk_state == MAGNUS_CHUNK_STATE_SIZE) {
+            size_t size = 0;
+            size_t digits = 0;
+            size_t i = 0;
+            bool saturated = false;
+            while (i < line_length && line[i] != ';') {
+                int digit = magnus_hex_digit_value((unsigned char) line[i]);
+                /* Hex digits only: no sign, no "0x", no leading or
+                 * trailing OWS. Each of those is a spelling some
+                 * recipient accepts and others do not, which is the
+                 * whole substance of a chunk-size smuggling probe. */
+                if (digit < 0 || digits == MAGNUS_CHUNK_SIZE_DIGITS_MAX) {
+                    result = MAGNUS_CHUNK_MALFORMED;
+                    break;
+                }
+                digits++;
+                if (size > (SIZE_MAX - (size_t) digit) / 16) saturated = true;
+                if (!saturated) size = size * 16 + (size_t) digit;
+                i++;
+            }
+            if (result != MAGNUS_CHUNK_NEED_MORE) break;
+            if (digits == 0) {
+                result = MAGNUS_CHUNK_MALFORMED;
+                break;
+            }
+            /* chunk-ext (RFC 9112 7.1.1): accepted and discarded. Only
+             * its byte range is checked -- no CTL other than HTAB, no
+             * DEL -- which is exactly what a header field value is held
+             * to at the top of magnus_http_parse()'s own field loop.
+             * Nothing downstream ever sees it, so its internal grammar
+             * is not this gateway's to adjudicate. */
+            for (size_t j = i; j < line_length; j++) {
+                unsigned char c = (unsigned char) line[j];
+                if ((c < 0x20 && c != '\t') || c == 0x7f) {
+                    result = MAGNUS_CHUNK_MALFORMED;
+                    break;
+                }
+            }
+            if (result != MAGNUS_CHUNK_NEED_MORE) break;
+            at += line_length + 2;
+            /* Checked before a single data byte is taken, and against
+             * the running total rather than this chunk alone, so a body
+             * split into many small chunks is held to exactly the
+             * ceiling one big chunk is. `saturated` covers the hex run
+             * that fits in the digit budget but not in a size_t. */
+            if (saturated || size > magnus_max_body
+                || connection->body_length + size > magnus_max_body) {
+                result = MAGNUS_CHUNK_TOO_LARGE;
+                break;
+            }
+            if (size == 0) {
+                /* RFC 9112 7.1: a zero-size chunk IS the last chunk, so
+                 * there is no "empty chunk in the middle" to loop on. */
+                connection->chunk_state = MAGNUS_CHUNK_STATE_TRAILER;
+                continue;
+            }
+            connection->chunk_remaining = size;
+            connection->chunk_state = MAGNUS_CHUNK_STATE_DATA;
+            continue;
+        }
+
+        /* MAGNUS_CHUNK_STATE_TRAILER */
+        if (line_length == 0) {
+            at += 2;
+            result = MAGNUS_CHUNK_COMPLETE;
+            break;
+        }
+        {
+            const char *colon = memchr(line, ':', line_length);
+            size_t name_length;
+            if (++connection->chunk_trailers > MAGNUS_CHUNK_TRAILERS_MAX
+                || colon == NULL || colon == line) {
+                result = MAGNUS_CHUNK_MALFORMED;
+                break;
+            }
+            name_length = (size_t) (colon - line);
+            for (size_t i = 0; i < name_length; i++) {
+                if (!magnus_http_token_char((unsigned char) line[i])) {
+                    result = MAGNUS_CHUNK_MALFORMED;
+                    break;
+                }
+            }
+            if (result != MAGNUS_CHUNK_NEED_MORE) break;
+            for (const char *scan = colon + 1; scan < crlf; scan++) {
+                if (((unsigned char) *scan < 0x20 && *scan != '\t')
+                    || *scan == 0x7f) {
+                    result = MAGNUS_CHUNK_MALFORMED;
+                    break;
+                }
+            }
+            if (result != MAGNUS_CHUNK_NEED_MORE) break;
+            if (magnus_chunk_trailer_refused(line, name_length)) {
+                result = MAGNUS_CHUNK_MALFORMED;
+                break;
+            }
+            at += line_length + 2;
+            continue;
+        }
+    }
+
+    /* Consume exactly what was decoded. On COMPLETE what is left is a
+     * pipelined next request; on NEED_MORE it is the partial tail of a
+     * line or chunk the next read will finish. On a refusal the caller
+     * closes the connection, so the state of `input` no longer matters
+     * -- it is kept consistent anyway rather than left half-consumed. */
+    if (at > 0) {
+        memmove(connection->input, connection->input + at,
+                connection->input_length - at);
+        connection->input_length -= at;
+    }
+    return result;
 }
 
 /* Called once magnus_process_input() has determined the just-parsed
@@ -16145,7 +18069,7 @@ magnus_begin_body(int epoll_fd, magnus_connection_t *connection,
 
     {
         int process_result = magnus_dispatch_request(epoll_fd, connection,
-                                                      connection->pending_parsed);
+                                                      connection->pending_parsed, false);
         magnus_free_body_if_unowned(connection, process_result);
         free(connection->pending_parsed);
         connection->pending_parsed = NULL;
@@ -16181,12 +18105,207 @@ magnus_continue_body(int epoll_fd, magnus_connection_t *connection)
     connection->reading_body = false;
     {
         int process_result = magnus_dispatch_request(epoll_fd, connection,
-                                                      connection->pending_parsed);
+                                                      connection->pending_parsed, false);
         magnus_free_body_if_unowned(connection, process_result);
         free(connection->pending_parsed);
         connection->pending_parsed = NULL;
         if (process_result == 1) return 0;
         return magnus_update_interest(epoll_fd, connection, EPOLLOUT);
+    }
+}
+
+/* cycle2231 RT-132: the absolute deadline a chunked request body is held
+ * to right now, re-derived every time more of it is decoded.
+ *
+ * A Content-Length body gets its deadline once, from its own declared
+ * size (magnus_begin_body()); a chunked body declares no size, so there
+ * is nothing to derive one from up front. Deriving it from
+ * magnus_max_body instead would hand every chunked request the budget of
+ * the largest body the config permits -- at a 1 GiB max_body, over four
+ * hours for a client that may only ever send 10 bytes, which is exactly
+ * the RUDY window MAGNUS_BODY_TIMEOUT_SECONDS exists to close.
+ *
+ * So the rule is the same floor throughput, applied to the bytes
+ * actually decoded SO FAR: at any instant the client must have delivered
+ * at least (elapsed - MAGNUS_BODY_TIMEOUT_SECONDS) *
+ * MAGNUS_BODY_MIN_THROUGHPUT_BYTES_PER_SEC bytes of content. A client
+ * trickling one byte at a time is cut at the flat 30s floor exactly as a
+ * slow Content-Length POST is; a genuine large upload earns its extra
+ * time by actually delivering content; and the total is still bounded by
+ * the same worst case a maximal Content-Length body has, because
+ * body_length can never exceed magnus_max_body. Chunk framing bytes
+ * earn nothing -- only decoded content moves this deadline, which is
+ * what stops an endless stream of chunk extensions from buying time. */
+static magnus_steady_t
+magnus_chunked_body_deadline(const magnus_connection_t *connection)
+{
+    magnus_steady_t min_seconds = (magnus_steady_t)
+        (connection->body_length / MAGNUS_BODY_MIN_THROUGHPUT_BYTES_PER_SEC);
+    return connection->body_started
+        + (min_seconds > MAGNUS_BODY_TIMEOUT_SECONDS
+           ? min_seconds : MAGNUS_BODY_TIMEOUT_SECONDS);
+}
+
+/* cycle2231 RT-132: runs the de-framer over whatever is in
+ * connection->input and acts on its verdict -- keep waiting, dispatch,
+ * or refuse. The single place the chunked body path decides anything, so
+ * magnus_begin_chunked_body() and magnus_continue_chunked_body() differ
+ * only in how the bytes got there.
+ *
+ * Returns the reactor's own convention (0 ok, -1 close the connection).
+ * Whether more body is still owed is read from connection->reading_body,
+ * which this function clears on every terminal outcome. */
+static int
+magnus_chunked_body_advance(int epoll_fd, magnus_connection_t *connection)
+{
+    int decoded = magnus_chunked_decode(connection);
+
+    if (decoded == MAGNUS_CHUNK_NEED_MORE) {
+        connection->body_deadline = magnus_chunked_body_deadline(connection);
+        return 0;
+    }
+
+    if (decoded != MAGNUS_CHUNK_COMPLETE) {
+        /* 413 for a body past magnus_max_body, 400 for framing this
+         * gateway refuses to read -- the same two statuses, for the same
+         * two reasons, a Content-Length body gets. The connection is
+         * closed either way (magnus_h1_reject_early() always forces it):
+         * the framing boundary this request ended at is no longer
+         * trustworthy, so neither is any byte after it, and serving a
+         * pipelined next request out of them is how a refusal becomes a
+         * smuggling vector. No upstream connection has been borrowed at
+         * this point -- the body is never complete here -- so the pool
+         * cannot have been touched. */
+        unsigned status = decoded == MAGNUS_CHUNK_TOO_LARGE ? 413 : 400;
+        const char *reason = status == 413 ? "Payload Too Large"
+            : "Bad Request";
+        const char *text = status == 413 ? "payload too large\n"
+            : "bad request\n";
+        connection->reading_body = false;
+        connection->body_chunked = false;
+        magnus_h1_reject_early(connection, status, reason, text,
+                               connection->pending_parsed);
+        free(connection->pending_parsed);
+        connection->pending_parsed = NULL;
+        free(connection->body);
+        connection->body = NULL;
+        connection->body_capacity = 0;
+        connection->body_length = 0;
+        connection->body_needed = 0;
+        connection->input_length = 0;
+        return magnus_update_interest(epoll_fd, connection, EPOLLOUT);
+    }
+
+    /* COMPLETE: the content is whole and its exact length is known, which
+     * is the precondition every downstream consumer of connection->body
+     * already assumes -- and the reason the upstream leg could not have
+     * started any earlier. From here the request is indistinguishable
+     * from a Content-Length one. */
+    connection->reading_body = false;
+    connection->body_chunked = false;
+    {
+        int process_result = magnus_dispatch_request(epoll_fd, connection,
+                                                     connection->pending_parsed, false);
+        magnus_free_body_if_unowned(connection, process_result);
+        free(connection->pending_parsed);
+        connection->pending_parsed = NULL;
+        if (process_result == 1) return 0;
+        return magnus_update_interest(epoll_fd, connection, EPOLLOUT);
+    }
+}
+
+/* cycle2231 RT-132: the chunked counterpart of magnus_begin_body(),
+ * called once magnus_process_input() has parsed a request whose content
+ * is framed by chunked transfer coding.
+ *
+ * The one structural difference from the Content-Length path: there is
+ * no size to allocate for and no 413 to answer up front, so `body` starts
+ * empty and grows as chunks decode. The header block is dropped from
+ * `input` and everything after it is handed straight to the de-framer,
+ * which consumes only the bytes it understood -- so a request whose whole
+ * body (and even a pipelined successor) arrived in the same read is
+ * finished without ever returning to the reactor. */
+static int
+magnus_begin_chunked_body(int epoll_fd, magnus_connection_t *connection,
+                          size_t request_length,
+                          const magnus_http_request_t *parsed)
+{
+    if (connection->pending_parsed == NULL)
+        connection->pending_parsed = malloc(sizeof(*connection->pending_parsed));
+    if (connection->pending_parsed == NULL) return -1;
+    *connection->pending_parsed = *parsed;
+
+    connection->body = NULL;
+    connection->body_capacity = 0;
+    connection->body_length = 0;
+    connection->body_needed = 0;
+    connection->body_chunked = true;
+    connection->chunk_state = MAGNUS_CHUNK_STATE_SIZE;
+    connection->chunk_remaining = 0;
+    connection->chunk_trailers = 0;
+    connection->reading_body = true;
+    connection->body_started = magnus_steady_seconds();
+    connection->body_deadline = magnus_chunked_body_deadline(connection);
+
+    memmove(connection->input, connection->input + request_length,
+            connection->input_length - request_length);
+    connection->input_length -= request_length;
+
+    return magnus_chunked_body_advance(epoll_fd, connection);
+}
+
+/* cycle2231 RT-132: the chunked counterpart of magnus_continue_body().
+ * Reads into connection->input rather than straight into connection->body
+ * -- chunk framing and content are interleaved on the wire, so the raw
+ * bytes have to land somewhere the de-framer can separate them, and
+ * `input` is also where whatever follows the body has to end up anyway.
+ *
+ * The buffer cannot fill up under legitimate framing: content is drained
+ * into `body` on every pass and framing lines are bounded by
+ * MAGNUS_CHUNK_LINE_MAX, so a full MAGNUS_INPUT_LIMIT buffer means the
+ * client is sending something that will never parse -- refused as
+ * malformed rather than waited on. */
+static int
+magnus_continue_chunked_body(int epoll_fd, magnus_connection_t *connection)
+{
+    for (;;) {
+        ssize_t received;
+        int advanced;
+
+        if (connection->input_length == connection->input_capacity) {
+            size_t capacity = connection->input_capacity * 2;
+            char *grown;
+            if (connection->input_capacity >= MAGNUS_INPUT_LIMIT) return -1;
+            if (capacity > MAGNUS_INPUT_LIMIT) capacity = MAGNUS_INPUT_LIMIT;
+            grown = realloc(connection->input, capacity);
+            if (grown == NULL) return -1;
+            connection->input = grown;
+            connection->input_capacity = capacity;
+        }
+        received = magnus_socket_read(connection,
+                        connection->input + connection->input_length,
+                        connection->input_capacity - connection->input_length);
+        if (received > 0) {
+            connection->input_length += (size_t) received;
+            connection->last_active = magnus_steady_seconds();
+            advanced = magnus_chunked_body_advance(epoll_fd, connection);
+            /* Terminal either way once reading_body is clear: the request
+             * was dispatched, or it was refused. Both have already set
+             * this connection's next interest. */
+            if (advanced != 0 || !connection->reading_body) return advanced;
+            continue;
+        }
+        /* A client that closes mid-body has not sent a complete request,
+         * and a chunked one cannot be completed by EOF the way a
+         * close-delimited RESPONSE body can -- RFC 9112 6.3 gives a
+         * request no EOF-delimited framing at all. The connection is
+         * dropped with nothing dispatched and no upstream connection ever
+         * borrowed, which is what keeps a truncated upload from reaching
+         * a backend as a short request body. */
+        if (received == 0) return -1;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (errno == EINTR) continue;
+        return -1;
     }
 }
 
@@ -16222,6 +18341,14 @@ magnus_h1_request_begin(magnus_connection_t *connection)
     connection->phase_response_done = false;
     connection->phase_response_blocked = false;
     connection->forwarded_unresolved = false;
+    /* cycle2231 RT-132: the chunked de-framer's own per-request state,
+     * cleared here for exactly the reason the MAGNUS_PHASE_RESPONSE latch
+     * above is -- a keep-alive connection serves many requests, and
+     * request N's half-decoded framing must never be request N+1's. */
+    connection->body_chunked = false;
+    connection->chunk_state = MAGNUS_CHUNK_STATE_SIZE;
+    connection->chunk_remaining = 0;
+    connection->chunk_trailers = 0;
 }
 
 static int
@@ -16262,10 +18389,45 @@ magnus_process_input(int epoll_fd, magnus_connection_t *connection)
          * a pre-parsed request through both. */
         magnus_http_request_t peek;
         if (magnus_http_parse(connection->input, request_length, &peek)
-                == MAGNUS_HTTP_OK
-            && peek.has_content_length && peek.content_length > 0) {
-            return magnus_begin_body(epoll_fd, connection, request_length,
-                                     &peek);
+                == MAGNUS_HTTP_OK) {
+            /* cycle2231 RT-132: two framings, two readers, one decision
+             * point. Chunked content is checked first only because a
+             * request can never carry both (magnus_http_parse() answers
+             * 400 to CL+TE before it ever gets here). */
+            if (peek.http_11
+                && (peek.has_chunked_body || (peek.has_content_length
+                    && peek.content_length > 0 && peek.content_length <= magnus_max_body))
+                && magnus_http_expect_continue(&peek)) {
+                int admitted = magnus_dispatch_request(epoll_fd, connection,
+                                                        &peek, true);
+                if (admitted < 0) return -1;
+                if (admitted == 0) {
+                    connection->input_length = 0;
+                    return magnus_update_interest(epoll_fd, connection, EPOLLOUT);
+                }
+                /* RFC 9110 permits skipping 100 when content has already
+                 * arrived. Still enforce all header refusals above. */
+                bool waiting = connection->input_length == request_length;
+                /* Arm the ordinary body deadline BEFORE waiting for write
+                 * readiness. */
+                int rc = peek.has_chunked_body
+                    ? magnus_begin_chunked_body(epoll_fd, connection, request_length, &peek)
+                    : magnus_begin_body(epoll_fd, connection, request_length, &peek);
+                if (rc < 0 || !waiting) return rc;
+                if (!magnus_connection_ensure_output(connection)) return -1;
+                static const char interim[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                memcpy(connection->output, interim, sizeof(interim) - 1);
+                connection->output_length = sizeof(interim) - 1;
+                connection->output_sent = 0;
+                connection->writing_continue = true;
+                return magnus_update_interest(epoll_fd, connection, EPOLLOUT);
+            }
+            if (peek.has_chunked_body)
+                return magnus_begin_chunked_body(epoll_fd, connection,
+                                                 request_length, &peek);
+            if (peek.has_content_length && peek.content_length > 0)
+                return magnus_begin_body(epoll_fd, connection, request_length,
+                                         &peek);
         }
     }
 
@@ -16282,7 +18444,10 @@ static int
 magnus_handle_read(int epoll_fd, magnus_connection_t *connection)
 {
     ssize_t received;
-    if (connection->reading_body) return magnus_continue_body(epoll_fd, connection);
+    if (connection->reading_body)
+        return connection->body_chunked
+            ? magnus_continue_chunked_body(epoll_fd, connection)
+            : magnus_continue_body(epoll_fd, connection);
     if (connection->input_length == connection->input_capacity
         && connection->input_capacity < MAGNUS_INPUT_LIMIT) {
         size_t capacity = connection->input_capacity * 2;
@@ -16374,6 +18539,11 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
             return 0;
         }
         return -1;
+    }
+    if (connection->writing_continue) {
+        connection->writing_continue = false;
+        connection->output_sent = connection->output_length = 0;
+        return magnus_update_interest(epoll_fd, connection, EPOLLIN);
     }
     while (connection->compressed_body_sent
            < connection->compressed_body_length) {
@@ -17275,6 +19445,22 @@ magnus_expire_proxies(int epoll_fd, magnus_steady_t now)
         if (connection == NULL || !connection->h2_active) continue;
         for (stream = connection->h2_streams; stream != NULL;
              stream = stream->next) {
+            /* RT-137: sibling traffic must not extend the upload budget.
+             * Like H1 chunking, unknown lengths earn time only for DATA. */
+            if (stream->continue_started && !stream->dispatched) {
+                size_t bytes = stream->content_length_declared
+                    ? stream->declared_length : stream->body_length;
+                magnus_steady_t budget = (magnus_steady_t)
+                    (bytes / MAGNUS_BODY_MIN_THROUGHPUT_BYTES_PER_SEC);
+                if (budget < MAGNUS_BODY_TIMEOUT_SECONDS)
+                    budget = MAGNUS_BODY_TIMEOUT_SECONDS;
+                if (now > stream->continue_started + budget) {
+                    stream->dispatched = true;
+                    magnus_h2_submit_status(connection, stream, "408");
+                    push_needed = true;
+                }
+                continue;
+            }
             if (stream->is_grpc && stream->grpc_conn != NULL
                 && stream->grpc_deadline_ms != 0) {
                 if (now_ms == 0) now_ms = magnus_now_ms();
@@ -19538,6 +21724,25 @@ magnus_apply_config(const magnus_config_t *config)
     if (magnus_upstream_tls_context != NULL)
         SSL_CTX_free(magnus_upstream_tls_context);
     magnus_upstream_tls_context = new_upstream_tls_context;
+    /* cycle1231 RT-123: recorded here, where the three conditions that
+     * decide whether the bundle was really read have just been applied
+     * above, rather than re-derived later from the config. Swapped in
+     * the same statement group as the context it describes, so a reload
+     * that drops upstream TLS cannot leave the flag asserting a bundle
+     * that is no longer loaded. */
+    magnus_upstream_ca_bundle_loaded =
+        new_upstream_tls_context != NULL
+        && magnus_tls_pem_config_loads_ca_bundle(config);
+    /* ...and the chain this worker presents has just been replaced, so
+     * every published gauge now describes bytes that are no longer
+     * being served. Re-judge on the very next sweep instead of up to
+     * MAGNUS_TLS_WATCH_SCAN_SECONDS later: a reload is usually the
+     * operator FIXING the expiry this round reported, and the
+     * confirmation that it worked should follow the reload rather than
+     * trail it. The warn bookkeeping is deliberately left alone --
+     * the recovery line is driven by the finding changing, which is
+     * exactly what a successful rotation does. */
+    magnus_tls_watch_last_scan = MAGNUS_STEADY_NEVER;
     if (config->has_tls) {
         strcpy(magnus_tls_cert_path, config->tls_cert);
         strcpy(magnus_tls_key_path, config->tls_key);
@@ -20823,7 +23028,25 @@ magnus_ensure_standard_fds(void)
  * with FD_CLOEXEC cleared (magnusd_spawn_child_from()); --ready-fd is an
  * external supervisor's pipe write end. --inherit-fd is NOT here on
  * purpose: it names a Unix socket PATH this process connects to itself,
- * so its listener fd is created after this sweep, not inherited. */
+ * so its listener fd is created after this sweep, not inherited.
+ *
+ * cycle1231 RT-122 closed the hole in "errs on the side of keeping":
+ * the scan used to append until `keep` was full and then drop every
+ * further match, which turns an over-match into exactly the under-match
+ * the paragraph above rules out. A command line naming a descriptor
+ * flag more than MAGNUS_FDGUARD_MAX_KEEP times -- repeats of the same
+ * one included, and a path argument that happens to read "--ready-fd"
+ * counts as a match here -- filled the set with the EARLIER values and
+ * swept the last one, which is the only one the real parse below keeps
+ * (every option loop in this file resolves a repeated flag to its last
+ * occurrence). Measured on the 2.66.0 tree: with eight decoy
+ * `--ready-fd` occurrences ahead of the real one, magnus bound its port
+ * and served normally while the supervisor's readiness pipe was closed
+ * under it -- the supervisor saw EOF instead of the byte and had to
+ * conclude startup failed -- and all eight decoy descriptors stayed
+ * open for the whole life of the process. Duplicates are therefore
+ * folded, and a full set evicts its OLDEST entry so that what survives
+ * is what the parse will use. */
 static void
 magnus_close_inherited_fds(int argc, char **argv)
 {
@@ -20833,13 +23056,21 @@ magnus_close_inherited_fds(int argc, char **argv)
         const char *flag = argv[index];
         char *end;
         long value;
+        bool seen = false;
         if (strcmp(flag, "--gate-fd") != 0 && strcmp(flag, "--ready-fd") != 0)
             continue;
         value = strtol(argv[index + 1], &end, 10);
         if (*argv[index + 1] == '\0' || *end != '\0') continue;
         if (value <= STDERR_FILENO || value > INT_MAX) continue;
-        if (keep_count < MAGNUS_FDGUARD_MAX_KEEP)
-            keep[keep_count++] = (int) value;
+        for (size_t slot = 0; slot < keep_count; slot++)
+            if (keep[slot] == (int) value) seen = true;
+        if (seen) continue;
+        if (keep_count == MAGNUS_FDGUARD_MAX_KEEP) {
+            memmove(keep, keep + 1,
+                    (MAGNUS_FDGUARD_MAX_KEEP - 1) * sizeof(keep[0]));
+            keep_count--;
+        }
+        keep[keep_count++] = (int) value;
     }
     magnus_fdguard_close_inherited(keep, keep_count);
 }
@@ -21811,6 +24042,14 @@ main(int argc, char **argv)
                 magnus_dns_tick(steady_now);
                 magnus_health_tick(epoll_fd, steady_now);
             }
+            /* cycle1231 RT-123: the served certificate's own validity
+             * window, re-judged here and nowhere else. Gated down from
+             * this 1 Hz sweep to its own much longer cadence inside the
+             * function, on the same `steady_now` every expiry above it
+             * uses -- the cost contract is that no request path ever
+             * touches this, and a sweep is the only place in this
+             * process where that is true by construction. */
+            magnus_tls_validity_scan(steady_now);
             magnus_access_log_flush();
             /* cycle1431 RT-111: finish any diagnostic line a stalled
              * stderr cut in half, so the park slot is free again and
