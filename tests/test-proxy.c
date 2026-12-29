@@ -79,6 +79,16 @@ main(void)
     assert(strstr(out, "Set-Cookie: MAGNUS_AFFINITY=sess-token-abc; "
                        "Path=/; HttpOnly; SameSite=Lax\r\n") != NULL);
 
+    /* TLS transport form: the affinity cookie carries Secure, so it
+     * is never sent back over a plaintext connection. */
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+    written = magnus_proxy_sanitize_response_headers_ex(raw, strlen(raw), out,
+        sizeof(out), "sess-token-abc", false, (size_t) -1, NULL, &info, NULL,
+        true);
+    assert(written > 0);
+    assert(strstr(out, "Set-Cookie: MAGNUS_AFFINITY=sess-token-abc; "
+                       "Path=/; HttpOnly; SameSite=Lax; Secure\r\n") != NULL);
+
     /* HTTP/1.0 with explicit Connection: keep-alive IS poolable (RFC 9112
      * 9.3 rule 3), unless Connection: close is also present (rule 1), and
      * token matching is exact (never substring). */

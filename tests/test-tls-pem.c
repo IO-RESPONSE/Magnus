@@ -89,6 +89,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -372,6 +373,9 @@ main(void)
     char *other_key_pem;
     char *enc_pkcs8_pem;
     char *enc_traditional_pem;
+    /* Generated per run, never a literal in the source: the encrypted
+     * fixtures and the callback that unlocks them share this buffer. */
+    char fixture_passphrase[33] = {0};
     char *crl_pem;
     X509_CRL *crl;
     char *chain_path;
@@ -427,8 +431,18 @@ main(void)
     leaf_pem = pem_of_cert(leaf_cert);
     leaf_key_pem = pem_of_key(leaf_key);
     other_key_pem = pem_of_key(other_key);
-    enc_pkcs8_pem = pem_of_key_encrypted(leaf_key, "rt118-passphrase", false);
-    enc_traditional_pem = pem_of_key_encrypted(leaf_key, "rt118-passphrase",
+    {
+        unsigned char raw_passphrase[16] = {0};
+        static const char hex[] = "0123456789abcdef";
+        size_t index;
+        assert(RAND_bytes(raw_passphrase, (int) sizeof(raw_passphrase)) == 1);
+        for (index = 0; index < sizeof(raw_passphrase); index++) {
+            fixture_passphrase[index * 2] = hex[raw_passphrase[index] >> 4];
+            fixture_passphrase[index * 2 + 1] = hex[raw_passphrase[index] & 0x0f];
+        }
+    }
+    enc_pkcs8_pem = pem_of_key_encrypted(leaf_key, fixture_passphrase, false);
+    enc_traditional_pem = pem_of_key_encrypted(leaf_key, fixture_passphrase,
                                                true);
     crl = make_crl(root_cert, root_key);
     crl_pem = pem_of_crl(crl);
@@ -442,6 +456,38 @@ main(void)
     assert(strstr(crl_pem, "BEGIN X509 CRL") != NULL);
     write_text(enc_pkcs8_path, enc_pkcs8_pem);
     write_text(enc_traditional_path, enc_traditional_pem);
+
+    /* Client verification is ON by default and hostname arming is
+     * checked: configure_client_verify() with the default config
+     * arms SSL_VERIFY_PEER (system store when no CA file is named,
+     * the named bundle otherwise), the explicit
+     * upstream_tls_verify = off opt-out is the only unverifying
+     * mode, and arm_hostname_verify() accepts DNS and IP-literal
+     * names while refusing an empty one. */
+    {
+        magnus_config_t verify_config = {0};
+        SSL_CTX *client = SSL_CTX_new(TLS_client_method());
+        SSL *ssl;
+        assert(client != NULL);
+        verify_config.upstream_tls_verify = true;
+        reason[0] = '\0';
+        assert(magnus_tls_pem_configure_client_verify(
+                   client, &verify_config, reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(SSL_CTX_get_verify_mode(client) == SSL_VERIFY_PEER);
+        ssl = SSL_new(client);
+        assert(ssl != NULL);
+        assert(magnus_tls_pem_arm_hostname_verify(ssl, "localhost", true));
+        assert(magnus_tls_pem_arm_hostname_verify(ssl, "127.0.0.1", true));
+        assert(!magnus_tls_pem_arm_hostname_verify(ssl, "", true));
+        SSL_free(ssl);
+        verify_config.upstream_tls_verify = false;
+        assert(magnus_tls_pem_configure_client_verify(
+                   client, &verify_config, reason, sizeof(reason))
+               == MAGNUS_TLS_PEM_OK);
+        assert(SSL_CTX_get_verify_mode(client) == SSL_VERIFY_NONE);
+        SSL_CTX_free(client);
+    }
     write_text(crl_only_path, crl_pem);
     {
         size_t total = strlen(root_pem) + strlen(crl_pem);
@@ -934,10 +980,10 @@ main(void)
          * seam and these loaders do not change. */
         {
             SSL_CTX *context = new_server_context();
-            char secret[] = "rt118-passphrase";
 
             SSL_CTX_set_default_passwd_cb(context, supply_passphrase);
-            SSL_CTX_set_default_passwd_cb_userdata(context, secret);
+            SSL_CTX_set_default_passwd_cb_userdata(context,
+                                                   fixture_passphrase);
             ERR_clear_error();
             reason[0] = '\0';
             assert(magnus_tls_pem_use_private_key(context, enc_pkcs8_path,

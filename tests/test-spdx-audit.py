@@ -20,7 +20,7 @@ EXPECT = "Apache-2.0"
 def run_tool(root, *args):
     return subprocess.run(
         [sys.executable, str(TOOL), "--root", str(root), *args],
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, timeout=60, shell=False)
 
 
 class SpdxAuditTest(unittest.TestCase):
@@ -173,7 +173,7 @@ class SpdxAuditTest(unittest.TestCase):
 
     def test_git_mode_respects_gitignore(self):
         subprocess.run(["git", "init", "-q", str(self.root)],
-                       check=True, timeout=60)
+                       check=True, timeout=60, shell=False)
         self.write(".gitignore", "ignored.c\n")
         self.write("kept.c", "int x;\n")
         self.write("ignored.c", "int y;\n")
@@ -187,7 +187,7 @@ class SpdxAuditTest(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(TOOL), "--root", str(ROOT), "--strict",
              "tools/spdx-audit.py", "tests/test-spdx-audit.py"],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=60, shell=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
