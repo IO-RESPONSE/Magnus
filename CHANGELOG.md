@@ -1,5 +1,75 @@
 # Changelog
 
+## 2.76.0
+
+### Fixed
+
+- **Error responses no longer leak internal diagnostics, and oversized
+  request headers get a real 431 (RT-142, black-box BB-06/F2).**
+  Client error responses drop the internal engine/phase diagnostic
+  headers that successful responses keep as the product identity
+  contract. A request head over the size limit is answered with
+  `431 Request Header Fields Too Large` and a bounded drain instead
+  of a TCP reset, consistently across HTTP/1.1, HTTP/2 and HTTP/3.
+- **Conditional requests are evaluated in RFC 9110 order (RT-143,
+  black-box N-07/F1).** `If-Match`, `If-Unmodified-Since`,
+  `If-None-Match`, `If-Modified-Since` and `If-Range` are now all
+  honoured for static, cached and proxied responses: a matching
+  `If-Range` yields the 206 range, a failed `If-Match` or
+  `If-Unmodified-Since` yields 412 instead of 200, and the existing
+  304 behaviour is unchanged.
+- **HTTP/2 control-frame floods are cut off (RT-144, black-box
+  F3).** SETTINGS/PING/RST_STREAM rates above the documented
+  per-connection budget now draw `GOAWAY` with
+  `ENHANCE_YOUR_CALM` and connection close, so a client cannot burn
+  gateway CPU indefinitely with control frames. Normal client
+  SETTINGS/PING patterns stay well under the budget.
+- **Stale pooled upstream connections no longer cascade into 502s
+  (RT-145).** Non-persistent HTTP/1.0 upstream connections are no
+  longer pooled (RFC 9112 section 9.3), and a pooled connection
+  that closes before any response byte on an idempotent,
+  bodyless request is retried on a fresh connection without
+  marking the endpoint unhealthy. This was the root cause of the
+  intermittent health-cell 502 cascade.
+
+## 2.75.0
+
+### Fixed
+
+- **Session affinity cookies are authenticated (RT-138, black-box
+  BB-01).** The `MAGNUS_AFFINITY` cookie now carries an HMAC-SHA256
+  MAC over the endpoint index and a nonce, keyed by a server secret.
+  A forged or tampered cookie no longer pins a backend: it is
+  ignored, the request falls back to the configured load-balancing
+  policy, and the response carries a fresh valid cookie. The new
+  `affinity_secret_file` setting shares one secret across workers,
+  restarts and rolling replacement; without it the secret is random
+  per process.
+- **Slow-read clients hit a write-progress deadline (RT-141,
+  black-box BB-05).** A client that stops reading no longer holds an
+  upstream connection and buffers indefinitely. Write progress is
+  budgeted per H1 connection, per H2 connection and per H2 stream,
+  with a minimum-throughput floor that keeps slow mobile clients
+  connected. `write_timeout_seconds` (default 15, SIGHUP-reloadable)
+  and `--write-timeout` expose the budget, and proxy backpressure
+  now pauses upstream reads instead of spinning in epoll.
+
+## 2.74.0
+
+### Fixed
+
+- **Accept-Encoding q-values are honored (RT-139, black-box BB-02).**
+  A coding refused with q=0 (for example `gzip;q=0`) is no longer
+  sent anyway. Per-coding weights, the `*` wildcard, `identity;q=0`
+  and malformed-weight fallback follow RFC 9110 across H1/H2/H3,
+  static, streaming, proxy and cache paths, and the cache keeps
+  storing the identity body.
+- **QUIC/H3 listener follows listen_address (RT-140, black-box
+  BB-04).** With `--listen-address 127.0.0.1` the UDP listener no
+  longer binds 0.0.0.0 while TCP stays on loopback. CLI and config
+  forms share the same bind scope for IPv4 and IPv6, and a bind
+  conflict fails startup instead of falling back to a wildcard.
+
 ## 2.73.0
 
 ### Fixed

@@ -449,7 +449,7 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/test-phase build/test-auth-profile \
 		build/test-policy build/test-proxy build/test-config \
 		build/test-tls-pem \
-		build/test-route build/test-dns build/test-ws build/test-h2 \
+		build/test-route build/test-dns build/test-ws build/test-h2 build/test-rt144 \
 		build/test-base64 build/test-compression build/test-realip \
 		build/test-ipv6-identity build/test-ipv6-cidr \
 		build/test-ipv6-listener \
@@ -470,6 +470,25 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		echo "make test runs against a bootable profile; PROFILE=$(PROFILE) is covered by tests/test-auth-profile.sh instead" >&2; \
 		exit 1;; esac
 	! grep -En 'epoll_ctl[[:space:]]*[(]|data[.](fd|ptr)' $(filter-out src/magnus_epoll.c,$(wildcard src/*.[ch]))
+# cycle1831 RT-142: the two internal diagnostic headers are SUCCESS-PATH
+# ONLY. Three code occurrences of the Engine header (the two static-file
+# response builders, which are 200/206 by construction, plus
+# magnus_response_diagnostic_headers(), which gates on status) and exactly
+# one of the Phases header (that same gated helper) -- a fourth Engine
+# literal or a second Phases literal is a new response builder that has
+# not been through the gate, which is how the 400/404/405/414/416/431/
+# 502/505 leak this cycle removed got there in the first place. The
+# opening quote restricts the match to format strings, so the prose that
+# names both headers in magnus_response_diagnostic_headers()' own comment
+# does not count. Enforced as a source check because a leak reappearing
+# on some less-travelled status would not necessarily be covered by the
+# statuses tests/test-pentest.sh RT-142 can reach on its fixture.
+	test "$$(grep -c '"X-Magnus-Engine' src/magnus.c)" = 3
+	test "$$(grep -c '"X-Magnus-Phases' src/magnus.c)" = 1
+# ...and neither header exists on the HTTP/2 or HTTP/3 side at all, which
+# is what makes withholding them on H1 errors a convergence of the three
+# protocols rather than a new divergence (RT-142).
+	! grep -Ein 'x-magnus-(engine|phases)' src/magnus_h2.c src/magnus_quic.c
 # Cycle0631 item 1: the cell transport reads exactly one clock. A
 # time(NULL)/gettimeofday()/CLOCK_REALTIME anywhere in magnus_cell.c is
 # a cell-IPC interval measured on a clock an NTP step moves -- the bug
@@ -1058,6 +1077,7 @@ endif
 	./tests/test-gateway-observability.sh
 	./tests/test-head-body.sh
 	python3 -I tests/test-rt130.py
+	./tests/test-rt145.sh
 	./tests/test-early-reject.sh
 	./tests/test-metrics-exemption.sh
 	./tests/test-h2c-upgrade-tokens.sh
@@ -1367,3 +1387,6 @@ build/quic-handshake-check: tests/quic-handshake-check.c
 
 clean:
 	rm -rf build
+
+build/test-rt144: tests/test-rt144.c src/magnus.c $(filter-out build/magnus.o,$(OBJECTS))
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
