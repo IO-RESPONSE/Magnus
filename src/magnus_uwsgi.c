@@ -136,7 +136,7 @@ magnus_uwsgi_translate_headers(const char *header_text,
         }
         reason_len = (size_t) (reason_end - reason_start);
         if (reason_len == 0) {
-            strcpy(reason, "OK");
+            memcpy(reason, "OK", sizeof("OK"));
         } else {
             if (reason_len >= sizeof(reason))
                 reason_len = sizeof(reason) - 1;

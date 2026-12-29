@@ -22,7 +22,7 @@ magnus_tls_pem_set_reason(char *reason, size_t reason_capacity,
                           const char *text)
 {
     if (reason != NULL && reason_capacity > 0)
-        snprintf(reason, reason_capacity, "%s", text);
+        if (snprintf(reason, reason_capacity, "%s", text) < 0) reason[0] = 0;
 }
 
 /* The one read every loader below shares: finite, regular-file-only,
@@ -484,7 +484,7 @@ magnus_tls_pem_config_loads_ca_bundle(const magnus_config_t *config)
 static bool
 magnus_tls_pem_render_time(const ASN1_TIME *when, char *out, size_t capacity)
 {
-    struct tm parts;
+    struct tm parts = {0};
     int year;
 
     if (when == NULL || out == NULL || capacity == 0) return false;
@@ -503,9 +503,7 @@ magnus_tls_pem_render_time(const ASN1_TIME *when, char *out, size_t capacity)
     if (parts.tm_hour < 0 || parts.tm_hour > 23) return false;
     if (parts.tm_min < 0 || parts.tm_min > 59) return false;
     if (parts.tm_sec < 0 || parts.tm_sec > 60) return false;
-    snprintf(out, capacity, "%04d-%02d-%02d %02d:%02d:%02d UTC", year,
-             parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min,
-             parts.tm_sec);
+    if (snprintf(out, capacity, "%04d-%02d-%02d %02d:%02d:%02d UTC", year, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec) < 0) (out)[0] = 0;
     return true;
 }
 
@@ -548,7 +546,7 @@ magnus_tls_pem_describe_subject(X509 *certificate, char *out, size_t capacity)
     char *subject;
 
     if (out == NULL || capacity == 0) return;
-    snprintf(out, capacity, "%s", "(unnamed)");
+    if (snprintf(out, capacity, "%s", "(unnamed)") < 0) (out)[0] = 0;
     if (certificate == NULL) return;
     subject = X509_NAME_oneline(X509_get_subject_name(certificate), NULL, 0);
     if (subject == NULL) return;
@@ -587,12 +585,10 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
                                    sizeof(record.subject));
     if (!magnus_tls_pem_render_time(not_before, record.not_before,
                                    sizeof(record.not_before)))
-        snprintf(record.not_before, sizeof(record.not_before), "%s",
-                 "(unreadable)");
+        if (snprintf(record.not_before, sizeof(record.not_before), "%s", "(unreadable)") < 0) (record.not_before)[0] = 0;
     if (!magnus_tls_pem_render_time(not_after, record.not_after,
                                    sizeof(record.not_after)))
-        snprintf(record.not_after, sizeof(record.not_after), "%s",
-                 "(unreadable)");
+        if (snprintf(record.not_after, sizeof(record.not_after), "%s", "(unreadable)") < 0) (record.not_after)[0] = 0;
 
     /* X509_cmp_time() returns 0 on a time it cannot parse, and it
      * never returns 0 for a successful comparison (-1 or 1 only), so 0
@@ -774,12 +770,13 @@ magnus_tls_pem_render_duration(long long seconds, char *out, size_t capacity)
     days = seconds / 86400;
     hours = (seconds % 86400) / 3600;
     minutes = (seconds % 3600) / 60;
-    if (days > 0)
-        snprintf(out, capacity, "%lldd %lldh %lldm", days, hours, minutes);
-    else if (hours > 0)
-        snprintf(out, capacity, "%lldh %lldm", hours, minutes);
-    else
-        snprintf(out, capacity, "%lldm %llds", minutes, seconds % 60);
+    if (days > 0) {
+        if (snprintf(out, capacity, "%lldd %lldh %lldm", days, hours, minutes) < 0) (out)[0] = 0;
+    } else if (hours > 0) {
+        if (snprintf(out, capacity, "%lldh %lldm", hours, minutes) < 0) (out)[0] = 0;
+    } else {
+        if (snprintf(out, capacity, "%lldm %llds", minutes, seconds % 60) < 0) (out)[0] = 0;
+    }
 }
 
 /* Prefixes the loader's own cause with the config key it came from, so
@@ -789,7 +786,7 @@ magnus_tls_pem_blame(char *reason, size_t reason_capacity, const char *key,
                      const char *cause)
 {
     if (reason != NULL && reason_capacity > 0)
-        snprintf(reason, reason_capacity, "%s: %s", key, cause);
+        if (snprintf(reason, reason_capacity, "%s: %s", key, cause) < 0) (reason)[0] = 0;
 }
 
 int

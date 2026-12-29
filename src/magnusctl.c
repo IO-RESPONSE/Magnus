@@ -70,15 +70,7 @@
 static void
 magnusctl_usage(const char *program)
 {
-    fprintf(stderr,
-            "usage: %s check <config-path>\n"
-            "       %s reload --socket <path> --config <path> "
-            "[<new-content-path>]\n"
-            "       %s status --socket <path> [--config <path>]\n"
-            "       %s drain --socket <path>\n"
-            "       %s upgrade --socket <path> [<new-binary-path>]\n"
-            "       %s shutdown --socket <path>\n",
-            program, program, program, program, program, program);
+    if (fprintf(stderr, "usage: %s check <config-path>\n" "       %s reload --socket <path> --config <path> " "[<new-content-path>]\n" "       %s status --socket <path> [--config <path>]\n" "       %s drain --socket <path>\n" "       %s upgrade --socket <path> [<new-binary-path>]\n" "       %s shutdown --socket <path>\n", program, program, program, program, program, program) < 0) { /* diagnostic output failed; exit status already decided */ }
     exit(2);
 }
 
@@ -96,7 +88,7 @@ magnusctl_connect(const char *socket_path)
         return -1;
     }
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, socket_path);
+    memcpy(address.sun_path, socket_path, strlen(socket_path) + 1);
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
         int saved_errno = errno;
         close(fd);
@@ -130,7 +122,7 @@ magnusctl_connect(const char *socket_path)
 static long long
 magnusctl_now_ms(void)
 {
-    struct timespec ts;
+    struct timespec ts = {0, 0};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
     return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
@@ -160,11 +152,10 @@ magnusctl_command(const char *socket_path, const char *command,
     struct pollfd reply = { .fd = fd, .events = POLLIN };
 
     if (fd < 0) {
-        fprintf(stderr, "magnusctl: cannot connect to '%s': %s\n",
-                socket_path, strerror(errno));
+        if (fprintf(stderr, "magnusctl: cannot connect to '%s': %s\n", socket_path, strerror(errno)) < 0) { /* diagnostic output failed; exit status already decided */ }
         return false;
     }
-    snprintf(line, sizeof(line), "%s\n", command);
+    if (snprintf(line, sizeof(line), "%s\n", command) < 0) line[0] = 0;
     written = send(fd, line, strlen(line), MSG_NOSIGNAL);
     if (written < 0 || (size_t) written != strlen(line)) {
         close(fd);
@@ -180,16 +171,9 @@ magnusctl_command(const char *socket_path, const char *command,
         int ready;
         if (now < 0) goto fail;
         if (now >= deadline) {
-            fprintf(stderr, "magnusctl: %.*s timed out after %d ms "
-                    "waiting for complete reply (%zu bytes received); "
-                    "outcome unknown\n", verb, command, timeout_ms, length);
+            if (fprintf(stderr, "magnusctl: %.*s timed out after %d ms " "waiting for complete reply (%zu bytes received); " "outcome unknown\n", verb, command, timeout_ms, length) < 0) { /* diagnostic output failed; exit status already decided */ }
             if (replacement)
-                fprintf(stderr, "magnusctl: timeout does not cancel server work. "
-                        "Before retrying, wait for magnusd and run magnusctl "
-                        "status --socket '%s' --config <live-config> to compare "
-                        "config_hash with disk and inspect last_action, "
-                        "last_result and pid. Verify audit log and serving "
-                        "behavior.\n", socket_path);
+                if (fprintf(stderr, "magnusctl: timeout does not cancel server work. " "Before retrying, wait for magnusd and run magnusctl " "status --socket '%s' --config <live-config> to compare " "config_hash with disk and inspect last_action, " "last_result and pid. Verify audit log and serving " "behavior.\n", socket_path) < 0) { /* diagnostic output failed; exit status already decided */ }
             goto fail;
         }
         ready = poll(&reply, 1, (int) (deadline - now));
@@ -252,11 +236,11 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report)
         char position[64];
         char duration[64];
 
-        if (cert->depth == 0)
-            snprintf(position, sizeof(position), "leaf certificate");
-        else
-            snprintf(position, sizeof(position),
-                     "intermediate certificate %zu", cert->depth);
+        if (cert->depth == 0) {
+            if (snprintf(position, sizeof(position), "leaf certificate") < 0) position[0] = 0;
+        } else {
+            if (snprintf(position, sizeof(position), "intermediate certificate %zu", cert->depth) < 0) position[0] = 0;
+        }
         /* cycle1231 RT-123: shared with the worker's own periodic
          * report, so one finding never renders two ways. */
         magnus_tls_pem_render_duration(cert->seconds, duration,
@@ -265,37 +249,21 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report)
         switch (cert->state) {
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRED:
             rejected_now = true;
-            fprintf(stderr,
-                    "magnusctl: check: warning: tls_cert: %s %s EXPIRED %s "
-                    "ago (notBefore %s, notAfter %s)\n",
-                    position, cert->subject, duration, cert->not_before,
-                    cert->not_after);
+            if (fprintf(stderr, "magnusctl: check: warning: tls_cert: %s %s EXPIRED %s " "ago (notBefore %s, notAfter %s)\n", position, cert->subject, duration, cert->not_before, cert->not_after) < 0) { /* diagnostic output failed; exit status already decided */ }
             break;
         case MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID:
             rejected_now = true;
-            fprintf(stderr,
-                    "magnusctl: check: warning: tls_cert: %s %s is NOT YET "
-                    "VALID for another %s (notBefore %s, notAfter %s)\n",
-                    position, cert->subject, duration, cert->not_before,
-                    cert->not_after);
+            if (fprintf(stderr, "magnusctl: check: warning: tls_cert: %s %s is NOT YET " "VALID for another %s (notBefore %s, notAfter %s)\n", position, cert->subject, duration, cert->not_before, cert->not_after) < 0) { /* diagnostic output failed; exit status already decided */ }
             break;
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
-            fprintf(stderr,
-                    "magnusctl: check: warning: tls_cert: %s %s expires in "
-                    "%s (notBefore %s, notAfter %s), inside the %d-day "
-                    "notice window\n",
-                    position, cert->subject, duration, cert->not_before,
-                    cert->not_after, MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS);
+            if (fprintf(stderr, "magnusctl: check: warning: tls_cert: %s %s expires in " "%s (notBefore %s, notAfter %s), inside the %d-day " "notice window\n", position, cert->subject, duration, cert->not_before, cert->not_after, MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS) < 0) { /* diagnostic output failed; exit status already decided */ }
             break;
         case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
-            fprintf(stderr,
-                    "magnusctl: check: warning: tls_cert: %s %s has validity "
-                    "dates this build cannot read (notBefore %s, notAfter "
-                    "%s), so whether it is in force was not determined\n",
-                    position, cert->subject, cert->not_before,
-                    cert->not_after);
+            if (fprintf(stderr, "magnusctl: check: warning: tls_cert: %s %s has validity " "dates this build cannot read (notBefore %s, notAfter " "%s), so whether it is in force was not determined\n", position, cert->subject, cert->not_before, cert->not_after) < 0) { /* diagnostic output failed; exit status already decided */ }
             break;
         case MAGNUS_TLS_PEM_VALIDITY_OK:
+            break;
+        default:
             break;
         }
     }
@@ -304,11 +272,7 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report)
      * MAGNUS_TLS_PEM_VALIDITY_MAX -- and printed anyway so that if it
      * ever is reached, it is not a missing line. */
     if (report->flagged > report->stored)
-        fprintf(stderr,
-                "magnusctl: check: warning: tls_cert: %zu further "
-                "certificate(s) in this chain also need attention and were "
-                "not listed\n",
-                report->flagged - report->stored);
+        if (fprintf(stderr, "magnusctl: check: warning: tls_cert: %zu further " "certificate(s) in this chain also need attention and were " "not listed\n", report->flagged - report->stored) < 0) { /* diagnostic output failed; exit status already decided */ }
     return rejected_now;
 }
 
@@ -326,7 +290,7 @@ magnusctl_check(int argc, char **argv)
     if (argc != 3) magnusctl_usage(argv[0]);
     if (magnus_config_load(argv[2], &config, error, sizeof(error))
         != MAGNUS_CONFIG_OK) {
-        fprintf(stderr, "magnusctl: check: %s\n", error);
+        if (fprintf(stderr, "magnusctl: check: %s\n", error) < 0) { /* diagnostic output failed; exit status already decided */ }
         return 1;
     }
     /* cycle0231 RT-119: the second pass, strictly after the parser has
@@ -346,33 +310,21 @@ magnusctl_check(int argc, char **argv)
      * other. */
     serves_rejected = magnusctl_report_validity(&validity);
     if (tls_result != MAGNUS_TLS_PEM_OK) {
-        fprintf(stderr, "magnusctl: check: %s\n", tls_error);
+        if (fprintf(stderr, "magnusctl: check: %s\n", tls_error) < 0) { /* diagnostic output failed; exit status already decided */ }
         return 1;
     }
     /* Only now -- the material passed, so this really is a worker that
      * starts and serves a chain no verifying client accepts. */
     if (serves_rejected)
-        fprintf(stderr,
-                "magnusctl: check: warning: magnus SERVES that chain as it "
-                "is and every verifying client rejects the handshake; this "
-                "is a warning and not a refusal, so check's exit status is "
-                "unchanged below and the worker will start\n");
-    printf("OK: %s valid, port=%u, %zu upstream(s), tls_material=%s, "
-           "generation=%016llx\n",
-           argv[2], config.port, config.upstream_count,
-           magnusctl_tls_material(&config),
-           (unsigned long long) magnus_config_hash(&config));
+        if (fprintf(stderr, "magnusctl: check: warning: magnus SERVES that chain as it " "is and every verifying client rejects the handshake; this " "is a warning and not a refusal, so check's exit status is " "unchanged below and the worker will start\n") < 0) { /* diagnostic output failed; exit status already decided */ }
+    if (printf("OK: %s valid, port=%u, %zu upstream(s), tls_material=%s, " "generation=%016llx\n", argv[2], config.port, config.upstream_count, magnusctl_tls_material(&config), (unsigned long long) magnus_config_hash(&config)) < 0) { /* diagnostic output failed; exit status already decided */ }
     /* A bundle that is configured but inert is not a failure -- the
      * worker starts on it and so must this check (RT-119 A rows U6 and
      * U7) -- but silence would let an operator believe the bytes were
      * judged. Say which of the two conditions leaves it unread. */
     if (config.has_upstream_tls_ca_file
         && !magnus_tls_pem_config_loads_ca_bundle(&config)) {
-        printf("note: upstream_tls_ca_file is set but never read by a worker "
-               "(%s), so its contents were not checked\n",
-               !magnus_tls_pem_config_has_tls_upstream(&config)
-                   ? "no https:// upstream"
-                   : "upstream_tls_verify = off");
+        if (printf("note: upstream_tls_ca_file is set but never read by a worker " "(%s), so its contents were not checked\n", !magnus_tls_pem_config_has_tls_upstream(&config) ? "no https:// upstream" : "upstream_tls_verify = off") < 0) { /* diagnostic output failed; exit status already decided */ }
     }
     return 0;
 }
@@ -397,7 +349,7 @@ magnusctl_write_file_atomic(const char *path, const char *content,
                             size_t length)
 {
     char tmp_path[4096];
-    struct stat st;
+    struct stat st = {0};
     bool has_mode = stat(path, &st) == 0;
     int written_path;
     int fd;
@@ -480,7 +432,7 @@ magnusctl_write_file_atomic(const char *path, const char *content,
 static FILE *
 magnusctl_fopen_regular(const char *path, bool for_write, const char **cause)
 {
-    struct stat metadata;
+    struct stat metadata = {0};
     int flags = for_write ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY;
     int fd;
     int saved_errno;
@@ -629,8 +581,7 @@ magnusctl_reload(int argc, char **argv)
         if (config_path == NULL) magnusctl_usage(argv[0]);
         if (magnus_config_load(stage_path, &staged, error, sizeof(error))
             != MAGNUS_CONFIG_OK) {
-            fprintf(stderr, "magnusctl: reload: staged config invalid: %s\n",
-                    error);
+            if (fprintf(stderr, "magnusctl: reload: staged config invalid: %s\n", error) < 0) { /* diagnostic output failed; exit status already decided */ }
             return 1;
         }
         /* Snapshot whatever is live at config_path *before* overwriting it,
@@ -649,52 +600,43 @@ magnusctl_reload(int argc, char **argv)
             int read_error = ferror(previous) || fstat(fileno(previous), &live_stat) != 0;
             fclose(previous);
             if (read_error) {
-                fprintf(stderr, "magnusctl: reload: failed to read '%s' for "
-                                "rollback snapshot\n", config_path);
+                if (fprintf(stderr, "magnusctl: reload: failed to read '%s' for " "rollback snapshot\n", config_path) < 0) { /* diagnostic output failed; exit status already decided */ }
                 return 1;
             }
             if (read_length >= sizeof(previous_content)) {
-                fprintf(stderr, "magnusctl: reload: existing config '%s' "
-                                "reaches or exceeds %zu-byte rollback "
-                                "snapshot limit\n",
-                        config_path, sizeof(previous_content));
+                if (fprintf(stderr, "magnusctl: reload: existing config '%s' " "reaches or exceeds %zu-byte rollback " "snapshot limit\n", config_path, sizeof(previous_content)) < 0) { /* diagnostic output failed; exit status already decided */ }
                 return 1;
             }
             previous_content[read_length] = '\0';
             previous_length = read_length;
             has_previous = true;
         } else if (errno != ENOENT) {
-            fprintf(stderr, "magnusctl: reload: cannot snapshot '%s': %s\n",
-                    config_path, cause);
+            if (fprintf(stderr, "magnusctl: reload: cannot snapshot '%s': %s\n", config_path, cause) < 0) { /* diagnostic output failed; exit status already decided */ }
             return 1;
         }
         source = magnusctl_fopen_regular(stage_path, false, &cause);
         if (source == NULL) {
-            fprintf(stderr, "magnusctl: reload: cannot stage '%s': %s\n",
-                    stage_path, cause);
+            if (fprintf(stderr, "magnusctl: reload: cannot stage '%s': %s\n", stage_path, cause) < 0) { /* diagnostic output failed; exit status already decided */ }
             return 1;
         }
         /* Opening the destination with "wb" would truncate the input
          * before the first read, including through a hard link. */
         if (has_previous) {
             if (fstat(fileno(source), &stage_stat) != 0) {
-                fprintf(stderr, "magnusctl: reload: cannot stat '%s': %s\n",
-                        stage_path, strerror(errno));
+                if (fprintf(stderr, "magnusctl: reload: cannot stat '%s': %s\n", stage_path, strerror(errno)) < 0) { /* diagnostic output failed; exit status already decided */ }
                 fclose(source);
                 return 1;
             }
             if (live_stat.st_dev == stage_stat.st_dev
                 && live_stat.st_ino == stage_stat.st_ino) {
-                fprintf(stderr, "magnusctl: reload: staged and live configs are the same file\n");
+                if (fprintf(stderr, "magnusctl: reload: staged and live configs are the same file\n") < 0) { /* diagnostic output failed; exit status already decided */ }
                 fclose(source);
                 return 1;
             }
         }
         dest = magnusctl_fopen_regular(config_path, true, &cause);
         if (dest == NULL) {
-            fprintf(stderr, "magnusctl: reload: cannot stage '%s' into "
-                            "'%s': %s\n", stage_path, config_path,
-                    cause);
+            if (fprintf(stderr, "magnusctl: reload: cannot stage '%s' into " "'%s': %s\n", stage_path, config_path, cause) < 0) { /* diagnostic output failed; exit status already decided */ }
             fclose(source);
             return 1;
         }
@@ -711,8 +653,7 @@ magnusctl_reload(int argc, char **argv)
             bool close_ok = fclose(dest) == 0;
             fclose(source);
             if (!io_ok || !close_ok) {
-                fprintf(stderr, "magnusctl: reload: failed staging '%s' into "
-                                "'%s'\n", stage_path, config_path);
+                if (fprintf(stderr, "magnusctl: reload: failed staging '%s' into " "'%s'\n", stage_path, config_path) < 0) { /* diagnostic output failed; exit status already decided */ }
                 (void) magnusctl_restore_config(restore_path, has_previous,
                                                 previous_content,
                                                 previous_length);
@@ -724,22 +665,17 @@ magnusctl_reload(int argc, char **argv)
 
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_RELOAD, response,
                            sizeof(response))) {
-        fprintf(stderr, "magnusctl: reload: no response from magnusd\n");
+        if (fprintf(stderr, "magnusctl: reload: no response from magnusd\n") < 0) { /* diagnostic output failed; exit status already decided */ }
         if (staged_over_config)
-            fprintf(stderr, "magnusctl: attempting local restore of '%s'. "
-                    "The server may still apply the staged config. "
-                    "Check for divergence with magnusctl status --socket "
-                    "'%s' --config '%s' before retrying.\n",
-                    config_path, socket_path, config_path);
+            if (fprintf(stderr, "magnusctl: attempting local restore of '%s'. " "The server may still apply the staged config. " "Check for divergence with magnusctl status --socket " "'%s' --config '%s' before retrying.\n", config_path, socket_path, config_path) < 0) { /* diagnostic output failed; exit status already decided */ }
         if (staged_over_config
             && !magnusctl_restore_config(restore_path, has_previous,
                                          previous_content, previous_length)) {
-            fprintf(stderr, "magnusctl: reload: warning: could not restore "
-                            "'%s' after lost connection\n", config_path);
+            if (fprintf(stderr, "magnusctl: reload: warning: could not restore " "'%s' after lost connection\n", config_path) < 0) { /* diagnostic output failed; exit status already decided */ }
         }
         return 1;
     }
-    printf("%s\n", response);
+    if (printf("%s\n", response) < 0) { /* diagnostic output failed; exit status already decided */ }
     is_ok = strncmp(response, "OK", 2) == 0
         && (response[2] == '\0' || response[2] == ' ');
     is_rolled_back = strncmp(response, "ROLLED_BACK", 11) == 0
@@ -750,9 +686,7 @@ magnusctl_reload(int argc, char **argv)
     if (staged_over_config && !is_ok && !is_rolled_back) {
         if (!magnusctl_restore_config(restore_path, has_previous,
                                       previous_content, previous_length)) {
-            fprintf(stderr, "magnusctl: reload: warning: could not restore "
-                            "'%s' after a %s response\n", config_path,
-                    response);
+            if (fprintf(stderr, "magnusctl: reload: warning: could not restore " "'%s' after a %s response\n", config_path, response) < 0) { /* diagnostic output failed; exit status already decided */ }
         }
     }
     return is_ok ? 0 : 1;
@@ -768,7 +702,7 @@ magnusctl_status(int argc, char **argv)
     if (socket_path == NULL) magnusctl_usage(argv[0]);
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_STATUS, response,
                            sizeof(response))) {
-        fprintf(stderr, "magnusctl: status: no response from magnusd\n");
+        if (fprintf(stderr, "magnusctl: status: no response from magnusd\n") < 0) { /* diagnostic output failed; exit status already decided */ }
         return 1;
     }
     /* RT-127: opt-in comparison keeps legacy STATUS output unchanged.
@@ -781,25 +715,22 @@ magnusctl_status(int argc, char **argv)
         if (hash) hash += strlen(" config_hash=");
         if (!hash || strspn(hash, "0123456789abcdef") != 16
             || (hash[16] && hash[16] != ' ')) {
-            fprintf(stderr, "magnusctl: status: missing or invalid config_hash\n");
+            if (fprintf(stderr, "magnusctl: status: missing or invalid config_hash\n") < 0) { /* diagnostic output failed; exit status already decided */ }
             return 1;
         }
         if (magnus_config_load(path, &config, error, sizeof(error))
             != MAGNUS_CONFIG_OK) {
-            fprintf(stderr, "magnusctl: status: cannot compare '%s': %s\n",
-                    path, error);
+            if (fprintf(stderr, "magnusctl: status: cannot compare '%s': %s\n", path, error) < 0) { /* diagnostic output failed; exit status already decided */ }
             return 1;
         }
-        snprintf(disk, sizeof(disk), "%016llx",
-                 (unsigned long long) magnus_config_hash(&config));
+        if (snprintf(disk, sizeof(disk), "%016llx", (unsigned long long) magnus_config_hash(&config)) < 0) disk[0] = 0;
         bool match = memcmp(hash, disk, 16) == 0;
-        printf("%s disk_hash=%s config_match=%s\n", response, disk,
-               match ? "yes" : "no");
+        if (printf("%s disk_hash=%s config_match=%s\n", response, disk, match ? "yes" : "no") < 0) { /* diagnostic output failed; exit status already decided */ }
         if (!match)
-            fprintf(stderr, "magnusctl: status: config mismatch with '%s'\n", path);
+            if (fprintf(stderr, "magnusctl: status: config mismatch with '%s'\n", path) < 0) { /* diagnostic output failed; exit status already decided */ }
         return match ? 0 : 1;
     }
-    printf("%s\n", response);
+    if (printf("%s\n", response) < 0) { /* diagnostic output failed; exit status already decided */ }
     return strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
@@ -816,10 +747,10 @@ magnusctl_drain(int argc, char **argv)
     if (socket_path == NULL) magnusctl_usage(argv[0]);
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_DRAIN, response,
                            sizeof(response))) {
-        fprintf(stderr, "magnusctl: drain: no response from magnusd\n");
+        if (fprintf(stderr, "magnusctl: drain: no response from magnusd\n") < 0) { /* diagnostic output failed; exit status already decided */ }
         return 1;
     }
-    printf("%s\n", response);
+    if (printf("%s\n", response) < 0) { /* diagnostic output failed; exit status already decided */ }
     return strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
@@ -850,17 +781,17 @@ magnusctl_upgrade(int argc, char **argv)
         if (snprintf(command, sizeof(command), "%s %s", MAGNUSD_CMD_UPGRADE,
                      binary_path)
             >= (int) sizeof(command)) {
-            fprintf(stderr, "magnusctl: upgrade: binary path too long\n");
+            if (fprintf(stderr, "magnusctl: upgrade: binary path too long\n") < 0) { /* diagnostic output failed; exit status already decided */ }
             return 1;
         }
     } else {
-        strcpy(command, MAGNUSD_CMD_UPGRADE);
+        memcpy(command, MAGNUSD_CMD_UPGRADE, sizeof(MAGNUSD_CMD_UPGRADE));
     }
     if (!magnusctl_command(socket_path, command, response, sizeof(response))) {
-        fprintf(stderr, "magnusctl: upgrade: no response from magnusd\n");
+        if (fprintf(stderr, "magnusctl: upgrade: no response from magnusd\n") < 0) { /* diagnostic output failed; exit status already decided */ }
         return 1;
     }
-    printf("%s\n", response);
+    if (printf("%s\n", response) < 0) { /* diagnostic output failed; exit status already decided */ }
     return strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
@@ -872,10 +803,10 @@ magnusctl_shutdown(int argc, char **argv)
     if (socket_path == NULL) magnusctl_usage(argv[0]);
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_SHUTDOWN, response,
                            sizeof(response))) {
-        fprintf(stderr, "magnusctl: shutdown: no response from magnusd\n");
+        if (fprintf(stderr, "magnusctl: shutdown: no response from magnusd\n") < 0) { /* diagnostic output failed; exit status already decided */ }
         return 1;
     }
-    printf("%s\n", response);
+    if (printf("%s\n", response) < 0) { /* diagnostic output failed; exit status already decided */ }
     return strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 

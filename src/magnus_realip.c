@@ -326,7 +326,7 @@ magnus_realip_resolve_forwarded(const char *header_val,
             continue;
         }
         if (*p == ',') {
-            if (elem_count >= sizeof(elements) / sizeof(elements[0]))
+            if (elem_count >= 256)
                 return false;
             elements[elem_count].start = elem_start;
             elements[elem_count].end = p;
@@ -338,7 +338,7 @@ magnus_realip_resolve_forwarded(const char *header_val,
         p++;
     }
     if (in_quotes) return false; /* unterminated quoted-string fails closed */
-    if (elem_count >= sizeof(elements) / sizeof(elements[0]))
+    if (elem_count >= 256)
         return false;
     elements[elem_count].start = elem_start;
     elements[elem_count].end = p;

@@ -129,6 +129,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
+#include "magnus_ipaddr.h"
 
 bool magnus_quic_work_pending(void);
 void magnus_quic_run_ready(bool single);
@@ -145,7 +146,7 @@ void magnus_turn_compress_charge(size_t bytes);
  * shared string constant and this was the simplest way to give magnus.c
  * and magnus_quic.c one shared definition instead of two that could
  * drift. */
-#define MAGNUS_VERSION "2.73.0"
+#define MAGNUS_VERSION "2.76.0"
 
 /* Whether this build links the real QUIC/HTTP3 transport
  * (src/magnus_quic.c) or the fail-closed stub (src/magnus_quic_stub.c,
@@ -209,10 +210,15 @@ int magnus_quic_init(const char *tls_cert, const char *tls_key);
  * magnus_cache_configure() documents. */
 void magnus_quic_configure(size_t max_connections);
 
-/* Creates, binds (0.0.0.0:`port`), and returns a non-blocking UDP
+/* RT-140: QUIC shares TCP's parsed listen_address and listen_v6only.
+ * Only NULL selects the legacy IPv4 wildcard. The sockaddr determines
+ * the socket family. Unsupported families, IPV6_V6ONLY errors and bind
+ * mismatches abort startup with a stage-specific errno diagnostic.
+ * Never retry with another family or a wildcard.
+ * Creates, binds and returns a non-blocking UDP
  * listener fd for the caller to register with epoll (EPOLLIN). Returns
  * -1 on failure (message already on stderr). */
-int magnus_quic_create_listener(unsigned port);
+int magnus_quic_create_listener(unsigned port, const magnus_bind_addr_t *addr);
 
 /* Services one epoll-readable event on the fd magnus_quic_create_listener()
  * returned: drains pending datagrams (bounded per call, so one very
