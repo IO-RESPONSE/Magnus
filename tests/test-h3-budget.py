@@ -13,12 +13,22 @@ client, udp, tcp, root = sys.argv[1:]
 path = pathlib.Path(root) / "budget.html"
 body = os.urandom(5 * 1024 * 1024)
 path.write_bytes(body)
+# Certificate verification is ON by default: MAGNUS_TEST_CA_FILE
+# trusts the fixture certificate, and only the explicit
+# MAGNUS_TEST_INSECURE=1 opt-out skips verification.
+if os.environ.get("MAGNUS_TEST_INSECURE") == "1":
+    tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls_context.check_hostname = False
+    tls_context.verify_mode = ssl.CERT_NONE
+else:
+    tls_context = ssl.create_default_context(
+        cafile=os.environ.get("MAGNUS_TEST_CA_FILE") or None)
 probe = http.client.HTTPSConnection("127.0.0.1", int(tcp), timeout=1,
-                                    context=ssl._create_unverified_context())
+                                    context=tls_context)
 samples = []
 try:
     with tempfile.TemporaryFile() as output:
-        with subprocess.Popen([client, "127.0.0.1", udp, "/proxy/budget.html", "gzip"],
+        with subprocess.Popen([client, "127.0.0.1", udp, "/proxy/budget.html", "gzip"], shell=False,
                               stdout=output, env=dict(os.environ, QUIC_DEADLINE_SECONDS="20",
                                                       QUIC_REPORT_FIRST_DATA="1")) as child:
             start = time.monotonic()

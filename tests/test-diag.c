@@ -31,6 +31,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdarg.h>
+#include <stdbool.h>
 #include <pty.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,15 +51,29 @@ restore(void)
     if (saved_stderr >= 0 && dup2(saved_stderr, STDERR_FILENO) < 0) abort();
 }
 
-/* Only ever called with the real stderr back in place. */
+/* Only ever called with the real stderr back in place. The format is
+ * always a literal at the call site (printf attribute); %n, %* and
+ * positional forms are rejected before formatting. */
+static void
+check_fail(const char *file, int line, const char *format, ...)
+    __attribute__((format(printf, 3, 4)));
+static void
+check_fail(const char *file, int line, const char *format, ...)
+{
+    va_list args = {0};
+    if (format == NULL || strstr(format, "%n") != NULL
+        || strstr(format, "%*") != NULL)
+        abort();
+    if (printf("FAIL %s:%d: ", file, line) < 0) abort();
+    va_start(args, format);
+    if (vprintf(format, args) < 0) abort();
+    va_end(args);
+    if (printf("\n") < 0) abort();
+    failures++;
+}
 #define CHECK(cond, ...)                                                   \
     do {                                                                   \
-        if (!(cond)) {                                                     \
-            if (printf("FAIL %s:%d: ", __FILE__, __LINE__) < 0) abort();                    \
-            if (printf(__VA_ARGS__) < 0) abort();                                           \
-            if (printf("\n") < 0) abort();                                                  \
-            failures++;                                                    \
-        }                                                                  \
+        if (!(cond)) check_fail(__FILE__, __LINE__, __VA_ARGS__);           \
     } while (0)
 
 static void

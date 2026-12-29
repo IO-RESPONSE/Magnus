@@ -6,7 +6,7 @@
  *
  * Plus (cycle0231) the five cell wire surfaces in magnus_cell_proto.c:
  * the exact packets every sender in this tree emits must still parse,
- * and the hostile variants the pre-cycle0231 inline sscanf() accepted
+ * and the hostile variants the pre-cycle0231 inline scanf-family parsing accepted
  * must not. tests/fuzz-cell-proto.c drives the same parsers with
  * mutated input; these cases pin the specific behaviours. */
 #include "magnus_cell.h"
@@ -84,7 +84,7 @@ test_cell_proto(void)
         assert(PROTO_OK(proto_dns_request,
                         "18446744073709551615 65535 a-b_c.example.com"));
         assert(PROTO_OK(proto_dns_request, "0 0 a"));
-        /* Negative wrap: sscanf("%llu"/"%zu") turned these into
+        /* Negative wrap: scanf-family parsing ("%llu"/"%zu") turned these into
          * ULLONG_MAX/SIZE_MAX and resolved the hostname anyway. */
         assert(!PROTO_OK(proto_dns_request, "-1 -1 example.com"));
         assert(!PROTO_OK(proto_dns_request, "1 -1 example.com"));
