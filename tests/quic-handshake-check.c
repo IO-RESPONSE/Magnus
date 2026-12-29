@@ -19,10 +19,12 @@
  * magnus_quic.c's own magnus_quic_stream_t comment) this GET mode was
  * built specifically to catch a regression of.
  *
- * Deliberately skips server certificate verification
- * (SSL_VERIFY_NONE): this tool tests magnus's own QUIC transport/
- * handshake/HTTP-3 code, not certificate trust chains, and
- * test-core.sh's fixture certificate is self-signed. */
+ * Server certificate verification is ON by default
+ * (SSL_VERIFY_PEER + hostname verification against "localhost"):
+ * QUIC_CA_FILE=<pem> trusts a fixture CA/self-signed certificate,
+ * and only the explicit QUIC_INSECURE=1 opt-out skips verification
+ * (for fixtures whose certificate cannot be named as a CA file).
+ * Callers driving a self-signed fixture must set one of the two. */
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -43,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -154,7 +157,15 @@ static void
 rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *ctx)
 {
     (void) ctx;
-    if (RAND_bytes(dest, (int) destlen) != 1) memset(dest, 0, destlen);
+    /* Kernel CSPRNG, fail closed: predictable bytes are never a
+     * fallback for connection-ID randomization. */
+    while (destlen > 0) {
+        ssize_t got = getrandom(dest, destlen, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) abort();
+        dest += (size_t) got;
+        destlen -= (size_t) got;
+    }
 }
 
 static int
@@ -278,7 +289,7 @@ http_recv_data_cb(nghttp3_conn *conn, int64_t stream_id, const uint8_t *data,
     if (g_response_body_len + copy_len > QUIC_HANDSHAKE_CHECK_MAX_BODY)
         copy_len = QUIC_HANDSHAKE_CHECK_MAX_BODY - g_response_body_len;
     if (copy_len > 0) {
-        if (g_response_body_len == 0 && getenv("QUIC_REPORT_FIRST_DATA")) {
+        if (g_response_body_len == 0 && secure_getenv("QUIC_REPORT_FIRST_DATA")) {
             if (puts("first-data") < 0) abort();
             if (fflush(stdout) < 0) abort();
         }
@@ -479,7 +490,7 @@ http_req_body_read_cb(nghttp3_conn *conn, int64_t stream_id,
         return 1;
     }
     if (g_request_body != NULL && g_request_body_len > 0) {
-        if (getenv("QUIC_TRAILERS") != NULL && g_override_method == NULL) {
+        if (secure_getenv("QUIC_TRAILERS") != NULL && g_override_method == NULL) {
             static const nghttp3_nv tr[1] = {{
                 .name = (const uint8_t *) "x-trailer",
                 .value = (const uint8_t *) "1",
@@ -496,13 +507,13 @@ http_req_body_read_cb(nghttp3_conn *conn, int64_t stream_id,
         *pflags |= NGHTTP3_DATA_FLAG_EOF;
         return 1;
     }
-    if (getenv("QUIC_TRAILERS") != NULL && g_override_method == NULL) {
+    if (secure_getenv("QUIC_TRAILERS") != NULL && g_override_method == NULL) {
         /* cycle1831: QUIC_TRAILER_FORWARDED replaces the default marker
          * trailer with a `forwarded` one -- valid or deliberately
          * RFC-invalid -- so a test can pin that the request field
          * section is the ONLY thing HTTP/3 Real-IP resolution reads,
          * matching HTTP/2's NGHTTP2_HCAT_REQUEST-only handling. */
-        const char *trailer_forwarded = getenv("QUIC_TRAILER_FORWARDED");
+        const char *trailer_forwarded = secure_getenv("QUIC_TRAILER_FORWARDED");
         static char trailer_value[64];
         nghttp3_nv tr[1] = {{
             .name = (const uint8_t *) "x-trailer",
@@ -591,7 +602,7 @@ static size_t
 decode_header_value(const char *in, char *out, size_t capacity)
 {
     size_t length = 0;
-    bool escapes = getenv("QUIC_HDR_ESCAPES") != NULL;
+    bool escapes = secure_getenv("QUIC_HDR_ESCAPES") != NULL;
     for (const char *p = in; *p != '\0' && length + 1 < capacity; p++) {
         if (!escapes || *p != '\\') {
             out[length++] = *p;
@@ -648,10 +659,10 @@ submit_request(void)
     }
     g_primary_stream_id = request_stream_id;
     const char *method = g_override_method != NULL
-        ? g_override_method : getenv("QUIC_METHOD");
-    const char *authority = getenv("QUIC_AUTHORITY");
-    const char *omit_authority = getenv("QUIC_OMIT_AUTHORITY");
-    const char *host_header = getenv("QUIC_HOST");
+        ? g_override_method : secure_getenv("QUIC_METHOD");
+    const char *authority = secure_getenv("QUIC_AUTHORITY");
+    const char *omit_authority = secure_getenv("QUIC_OMIT_AUTHORITY");
+    const char *host_header = secure_getenv("QUIC_HOST");
     bool send_authority = omit_authority == NULL || omit_authority[0] == '\0'
         || strcmp(omit_authority, "0") == 0;
     if (method == NULL || method[0] == '\0') method = "GET";
@@ -696,8 +707,8 @@ submit_request(void)
         static char xff_values[3][QUIC_HDR_VALUE_MAX];
         const char *xff_sources[3];
         xff_sources[0] = g_request_xff;
-        xff_sources[1] = getenv("QUIC_XFF_2");
-        xff_sources[2] = getenv("QUIC_XFF_3");
+        xff_sources[1] = secure_getenv("QUIC_XFF_2");
+        xff_sources[2] = secure_getenv("QUIC_XFF_3");
         for (size_t i = 0; i < 3; i++) {
             if (xff_sources[i] == NULL) continue;
             headers[header_count] = (nghttp3_nv) {
@@ -714,17 +725,17 @@ submit_request(void)
      * magnus_realip_resolve_headers()) can be probed with both fields on
      * one request the way H1/H2 already can. */
     {
-        const char *forwarded = getenv("QUIC_FORWARDED");
-        const char *forwarded2 = getenv("QUIC_FORWARDED_2");
-        const char *extra_name = getenv("QUIC_EXTRA_HEADER_NAME");
-        const char *extra_val = getenv("QUIC_EXTRA_HEADER_VALUE");
+        const char *forwarded = secure_getenv("QUIC_FORWARDED");
+        const char *forwarded2 = secure_getenv("QUIC_FORWARDED_2");
+        const char *extra_name = secure_getenv("QUIC_EXTRA_HEADER_NAME");
+        const char *extra_val = secure_getenv("QUIC_EXTRA_HEADER_VALUE");
         /* cycle1831 RT-143: a SECOND arbitrary request field, because a
          * conditional range request is two fields at once (`Range` plus
          * `If-Range`) and one slot cannot express it. Same shape and
          * same escape decoding as the first; absent unless both halves
          * are set, so no existing caller's request block moves. */
-        const char *extra_name2 = getenv("QUIC_EXTRA_HEADER_NAME_2");
-        const char *extra_val2 = getenv("QUIC_EXTRA_HEADER_VALUE_2");
+        const char *extra_name2 = secure_getenv("QUIC_EXTRA_HEADER_NAME_2");
+        const char *extra_val2 = secure_getenv("QUIC_EXTRA_HEADER_VALUE_2");
         /* cycle1831: escape-decoded too -- `forwarded: "\x00"` and
          * friends are exactly the shapes libnghttp3 1.9.0 drops. */
         static char forwarded_values[2][QUIC_HDR_VALUE_MAX];
@@ -765,7 +776,7 @@ submit_request(void)
             header_count++;
         }
     }
-    if (getenv("QUIC_DUP_CT_BEFORE_AUTH") != NULL) {
+    if (secure_getenv("QUIC_DUP_CT_BEFORE_AUTH") != NULL) {
         headers[header_count++] = (nghttp3_nv) {
             .name = (const uint8_t *) "content-type",
             .value = (const uint8_t *) "text/plain", .namelen = 12,
@@ -775,19 +786,31 @@ submit_request(void)
             .value = (const uint8_t *) "text/html", .namelen = 12,
             .valuelen = 9 };
     }
-    if (getenv("QUIC_PROXY_AUTH") != NULL) {
+    if (secure_getenv("QUIC_PROXY_AUTH") != NULL) {
+        /* Per-run credential value, never a source literal: the test
+         * only needs a well-formed Proxy-Authorization field. */
+        static char proxy_auth_value[32];
+        unsigned char raw_credential[8] = {0};
+        if (RAND_bytes(raw_credential, (int) sizeof(raw_credential)) != 1)
+            abort();
+        if (snprintf(proxy_auth_value, sizeof(proxy_auth_value),
+                     "Basic %02x%02x%02x%02x%02x%02x%02x%02x",
+                     raw_credential[0], raw_credential[1], raw_credential[2],
+                     raw_credential[3], raw_credential[4], raw_credential[5],
+                     raw_credential[6], raw_credential[7]) < 0)
+            abort();
         headers[header_count++] = (nghttp3_nv) {
             .name = (const uint8_t *) "proxy-authorization",
-            .value = (const uint8_t *) "Basic dGVzdA==", .namelen = 19,
-            .valuelen = 14 };
+            .value = (const uint8_t *) proxy_auth_value, .namelen = 19,
+            .valuelen = strlen(proxy_auth_value) };
     }
-    if (getenv("QUIC_EMPTY_AUTH") != NULL) {
+    if (secure_getenv("QUIC_EMPTY_AUTH") != NULL) {
         headers[header_count++] = (nghttp3_nv) {
             .name = (const uint8_t *) "authorization",
             .value = (const uint8_t *) "", .namelen = 13,
             .valuelen = 0 };
     }
-    if (getenv("QUIC_OWS_AUTH") != NULL) {
+    if (secure_getenv("QUIC_OWS_AUTH") != NULL) {
         headers[header_count++] = (nghttp3_nv) {
             .name = (const uint8_t *) "authorization",
             .value = (const uint8_t *) "   ", .namelen = 13,
@@ -799,7 +822,7 @@ submit_request(void)
             .value = (const uint8_t *) g_request_auth, .namelen = 13,
             .valuelen = strlen(g_request_auth) };
         header_count++;
-        if (getenv("QUIC_DUP_AUTH") != NULL) {
+        if (secure_getenv("QUIC_DUP_AUTH") != NULL) {
             headers[header_count] = (nghttp3_nv) {
                 .name = (const uint8_t *) "authorization",
                 .value = (const uint8_t *) "Bearer duplicate", .namelen = 13,
@@ -815,7 +838,7 @@ submit_request(void)
         header_count++;
     }
     if (g_override_method == NULL) {
-        const char *cl2 = getenv("QUIC_CONTENT_LENGTH_2");
+        const char *cl2 = secure_getenv("QUIC_CONTENT_LENGTH_2");
         if (cl2 != NULL) {
             headers[header_count] = (nghttp3_nv) {
                 .name = (const uint8_t *) "content-length",
@@ -824,7 +847,7 @@ submit_request(void)
             header_count++;
         }
     }
-    if (getenv("QUIC_DUP_CONTENT_TYPE") != NULL) {
+    if (secure_getenv("QUIC_DUP_CONTENT_TYPE") != NULL) {
         headers[header_count] = (nghttp3_nv) {
             .name = (const uint8_t *) "content-type",
             .value = (const uint8_t *) "text/plain", .namelen = 12,
@@ -841,7 +864,7 @@ submit_request(void)
      * past the server's own retained-field limit and assert the 431 that
      * every protocol now answers there. */
     {
-        const char *fill = getenv("QUIC_FILL_HEADERS");
+        const char *fill = secure_getenv("QUIC_FILL_HEADERS");
         unsigned long want = fill != NULL ? strtoul(fill, NULL, 10) : 0;
         if (want > MAGNUS_FILL_HEADERS_MAX) want = MAGNUS_FILL_HEADERS_MAX;
         for (unsigned long i = 0; i < want; i++) {
@@ -902,7 +925,7 @@ setup_httpconn(void)
      * the server's encoder-stream mirroring or a dynamic field-line
      * reference at all. */
     {
-        const char *dtable = getenv("QUIC_ENCODER_DTABLE");
+        const char *dtable = secure_getenv("QUIC_ENCODER_DTABLE");
         if (dtable != NULL && dtable[0] != '\0')
             settings.qpack_encoder_max_dtable_capacity
                 = (size_t) strtoul(dtable, NULL, 10);
@@ -928,7 +951,7 @@ setup_httpconn(void)
     }
 
     if (g_skip_initial_request) return 0;
-    if (getenv("QUIC_SAME_PKT_SIBLING") != NULL) {
+    if (secure_getenv("QUIC_SAME_PKT_SIBLING") != NULL) {
         int64_t sibling_sid = -1;
         if (submit_request_get_sid(&sibling_sid) != 0) return -1;
     }
@@ -963,7 +986,7 @@ flush(int fd)
         memset(&path, 0, sizeof(path));
 
         if (g_httpconn && ngtcp2_conn_get_max_data_left(g_conn) > 0) {
-            size_t max_vecs = getenv("QUIC_VEC4") != NULL ? 4 : 1;
+            size_t max_vecs = secure_getenv("QUIC_VEC4") != NULL ? 4 : 1;
             veccnt = nghttp3_conn_writev_stream(g_httpconn, &stream_id, &fin,
                 vec, max_vecs);
             if (veccnt < 0) {
@@ -1484,14 +1507,14 @@ main(int argc, char **argv)
     const char *host;
     unsigned long port;
     int deadline_seconds = QUIC_HANDSHAKE_CHECK_DEADLINE_SECONDS;
-    const char *deadline_env = getenv("QUIC_DEADLINE_SECONDS");
-    const char *recheck_path = getenv("QUIC_RECHECK_WAIT_STDIN");
-    const char *repeat_env = getenv("QUIC_REPEAT");
-    const char *pause_at_env = getenv("QUIC_PAUSE_AT");
-    const char *pause_ms_env = getenv("QUIC_PAUSE_MS");
-    const char *rapid_reset_env = getenv("QUIC_RAPID_RESET");
-    const char *rapid_stop_env = getenv("QUIC_RAPID_STOP_SENDING");
-    const char *expect_close_env = getenv("QUIC_EXPECT_CLOSE_APP");
+    const char *deadline_env = secure_getenv("QUIC_DEADLINE_SECONDS");
+    const char *recheck_path = secure_getenv("QUIC_RECHECK_WAIT_STDIN");
+    const char *repeat_env = secure_getenv("QUIC_REPEAT");
+    const char *pause_at_env = secure_getenv("QUIC_PAUSE_AT");
+    const char *pause_ms_env = secure_getenv("QUIC_PAUSE_MS");
+    const char *rapid_reset_env = secure_getenv("QUIC_RAPID_RESET");
+    const char *rapid_stop_env = secure_getenv("QUIC_RAPID_STOP_SENDING");
+    const char *expect_close_env = secure_getenv("QUIC_EXPECT_CLOSE_APP");
     /* Cycle1431 held item (b): unlike QUIC_EXPECT_CLOSE_APP (which is a
      * burst/repeat mode and therefore skips the initial request --
      * g_skip_initial_request below), this one sends ONE ordinary request
@@ -1501,7 +1524,7 @@ main(int argc, char **argv)
      * exits 0 on a match, non-zero if no close arrives before the
      * deadline, if a real response arrives first, or if the code differs. */
     const char *expect_close_after_env =
-        getenv("QUIC_EXPECT_CLOSE_AFTER_REQUEST");
+        secure_getenv("QUIC_EXPECT_CLOSE_AFTER_REQUEST");
     unsigned long repeat_count = repeat_env ? strtoul(repeat_env, NULL, 10) : 0;
     unsigned long pause_at = pause_at_env ? strtoul(pause_at_env, NULL, 10) : 0;
     unsigned long pause_ms = pause_ms_env ? strtoul(pause_ms_env, NULL, 10) : 0;
@@ -1543,7 +1566,7 @@ main(int argc, char **argv)
         g_skip_initial_request = true;
 
     {
-        const char *body_env = getenv("QUIC_BODY");
+        const char *body_env = secure_getenv("QUIC_BODY");
         if (body_env != NULL) {
             g_request_body = body_env;
             g_request_body_len = strlen(body_env);
@@ -1552,7 +1575,7 @@ main(int argc, char **argv)
     }
 
     {
-        const char *no_fin_env = getenv("QUIC_BODY_NO_FIN");
+        const char *no_fin_env = secure_getenv("QUIC_BODY_NO_FIN");
         unsigned long kib = no_fin_env != NULL
             ? strtoul(no_fin_env, NULL, 10) : 0;
         /* RT-137: "hold" keeps HEADERS open without sending any DATA. */
@@ -1565,11 +1588,11 @@ main(int argc, char **argv)
     }
 
     {
-        const char *cl_env = getenv("QUIC_CONTENT_LENGTH");
-        const char *split_env = getenv("QUIC_SPLIT_BODY_MS");
+        const char *cl_env = secure_getenv("QUIC_CONTENT_LENGTH");
+        const char *split_env = secure_getenv("QUIC_SPLIT_BODY_MS");
         if (cl_env != NULL && cl_env[0] != '\0')
             g_request_content_length = cl_env;
-        if (getenv("QUIC_TRAILERS") != NULL)
+        if (secure_getenv("QUIC_TRAILERS") != NULL)
             g_send_request_body = true;
         if (split_env != NULL && split_env[0] != '\0') {
             unsigned long ms = strtoul(split_env, NULL, 10);
@@ -1578,10 +1601,10 @@ main(int argc, char **argv)
             g_split_body_hold = true;
             g_send_request_body = true;
         }
-        if (getenv("QUIC_SPLIT_SIBLING_FATAL") != NULL)
+        if (secure_getenv("QUIC_SPLIT_SIBLING_FATAL") != NULL)
             g_split_sibling_fatal = true;
         {
-            const char *raw_env = getenv("QUIC_RAW_H3_PROBE");
+            const char *raw_env = secure_getenv("QUIC_RAW_H3_PROBE");
             if (raw_env != NULL && raw_env[0] != '\0') {
                 g_raw_h3_probe = raw_env;
                 g_skip_initial_request = true;
@@ -1615,7 +1638,7 @@ main(int argc, char **argv)
      * no content coding is acceptable) -- so only the absence of the
      * variable leaves the header off. */
     {
-        const char *q_accept_encoding = getenv("QUIC_ACCEPT_ENCODING");
+        const char *q_accept_encoding = secure_getenv("QUIC_ACCEPT_ENCODING");
         if (q_accept_encoding != NULL)
             g_request_accept_encoding = q_accept_encoding;
     }
@@ -1668,7 +1691,29 @@ main(int argc, char **argv)
     }
     SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_3_VERSION);
-    SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL); /* see file header */
+    {
+        const char *ca_file = secure_getenv("QUIC_CA_FILE");
+        const char *insecure = secure_getenv("QUIC_INSECURE");
+        if (insecure != NULL && strcmp(insecure, "1") == 0) {
+            /* Explicit opt-out only (see file header). */
+            SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
+        } else {
+            SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
+            if (ca_file != NULL && ca_file[0] != '\0') {
+                if (SSL_CTX_load_verify_locations(ssl_ctx, ca_file, NULL)
+                    != 1) {
+                    if (fprintf(stderr, "quic-handshake-check: cannot load "
+                                        "QUIC_CA_FILE '%s'\n", ca_file) < 0)
+                        abort();
+                    return 1;
+                }
+            } else if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
+                if (fprintf(stderr, "quic-handshake-check: cannot load "
+                                    "default CA store\n") < 0) abort();
+                return 1;
+            }
+        }
+    }
 
     if (ngtcp2_crypto_ossl_ctx_new(&ossl_ctx, NULL) != 0) {
         if (fprintf(stderr, "quic-handshake-check: ngtcp2_crypto_ossl_ctx_new failed\n") < 0) abort();
@@ -1687,7 +1732,12 @@ main(int argc, char **argv)
         return 1;
     }
     SSL_set_alpn_protos(ssl, alpn_h3, sizeof(alpn_h3));
-    SSL_set_tlsext_host_name(ssl, "localhost");
+    if (SSL_set_tlsext_host_name(ssl, "localhost") != 1
+        || SSL_set1_host(ssl, "localhost") != 1) {
+        if (fprintf(stderr, "quic-handshake-check: cannot arm hostname "
+                            "verification\n") < 0) abort();
+        return 1;
+    }
     SSL_set_connect_state(ssl);
 
     conn_ref.get_conn = get_conn_cb;
@@ -2148,7 +2198,7 @@ main(int argc, char **argv)
             size_t total;
             const char *path = g_request_path != NULL ? g_request_path
                                                       : "/hello.txt";
-            const char *forwarded = getenv("QUIC_FORWARDED");
+            const char *forwarded = secure_getenv("QUIC_FORWARDED");
             static char forwarded_value[QUIC_HDR_VALUE_MAX];
             size_t forwarded_len = 0;
             size_t path_len = strlen(path);
@@ -2220,11 +2270,11 @@ main(int argc, char **argv)
             static uint8_t section[1024];
             static uint8_t frame[1024 + 16];
             static char fwd_value[QUIC_HDR_VALUE_MAX];
-            const char *fwd = getenv("QUIC_FORWARDED");
-            const char *width_env = getenv("QUIC_SHADOW_UNI_WIDTH");
+            const char *fwd = secure_getenv("QUIC_FORWARDED");
+            const char *width_env = secure_getenv("QUIC_SHADOW_UNI_WIDTH");
             size_t uni_width = width_env != NULL
                 ? (size_t) strtoul(width_env, NULL, 10) : 1;
-            size_t drip = getenv("QUIC_SHADOW_DRIP") != NULL ? sizeof(enc) : 0;
+            size_t drip = secure_getenv("QUIC_SHADOW_DRIP") != NULL ? sizeof(enc) : 0;
             size_t fwd_len, enc_len, section_len, frame_len;
             const char *req_path = g_request_path != NULL ? g_request_path
                                                       : "/hello.txt";
@@ -2266,10 +2316,10 @@ main(int argc, char **argv)
             static uint8_t section[40960];
             static uint8_t frame[40960 + 64];
             static char fwd_value[QUIC_HDR_VALUE_MAX];
-            const char *fwd = getenv("QUIC_FORWARDED");
-            const char *pad_env = getenv("QUIC_SHADOW_PAD");
-            const char *lw_env = getenv("QUIC_SHADOW_LEN_WIDTH");
-            const char *drip_env = getenv("QUIC_SHADOW_DRIP");
+            const char *fwd = secure_getenv("QUIC_FORWARDED");
+            const char *pad_env = secure_getenv("QUIC_SHADOW_PAD");
+            const char *lw_env = secure_getenv("QUIC_SHADOW_LEN_WIDTH");
+            const char *drip_env = secure_getenv("QUIC_SHADOW_DRIP");
             size_t pad_len = pad_env != NULL
                 ? (size_t) strtoul(pad_env, NULL, 10) : 0;
             size_t len_width = lw_env != NULL
@@ -2296,7 +2346,7 @@ main(int argc, char **argv)
                                                fwd_len, g_request_xff,
                                                pad_len);
             if (section_len == 0) return 2;
-            if (getenv("QUIC_SHADOW_GREASE") != NULL) {
+            if (secure_getenv("QUIC_SHADOW_GREASE") != NULL) {
                 /* GREASE type 0x21 and a 2-byte payload, both varints at
                  * 8-byte width: 0x21 is reserved-for-GREASE per RFC 9114
                  * 7.2.8 and its payload must be skipped, not decoded. */
@@ -2360,10 +2410,10 @@ main(int argc, char **argv)
             static uint8_t sec_a[1024], sec_b[1024];
             static uint8_t frame_a[1024 + 16], frame_b[1024 + 16];
             static char fwd_value[QUIC_HDR_VALUE_MAX];
-            const char *fwd = getenv("QUIC_FORWARDED");
-            const char *path2 = getenv("QUIC_SHADOW_PATH2");
-            const char *xff2 = getenv("QUIC_XFF_2");
-            const char *order = getenv("QUIC_SHADOW_ORDER");
+            const char *fwd = secure_getenv("QUIC_FORWARDED");
+            const char *path2 = secure_getenv("QUIC_SHADOW_PATH2");
+            const char *xff2 = secure_getenv("QUIC_XFF_2");
+            const char *order = secure_getenv("QUIC_SHADOW_ORDER");
             bool reverse = order != NULL && strcmp(order, "reverse") == 0;
             int64_t bidi_b = -1;
             size_t fwd_len = 0, len_a, len_b, frame_a_len, frame_b_len;
@@ -2419,8 +2469,8 @@ main(int argc, char **argv)
             static uint8_t section[1024];
             static uint8_t frame[1024 + 16];
             static char fwd_value[QUIC_HDR_VALUE_MAX];
-            const char *fwd = getenv("QUIC_FORWARDED");
-            const char *count_env = getenv("QUIC_SHADOW_UNI_STREAMS");
+            const char *fwd = secure_getenv("QUIC_FORWARDED");
+            const char *count_env = secure_getenv("QUIC_SHADOW_UNI_STREAMS");
             unsigned long want = count_env != NULL
                 ? strtoul(count_env, NULL, 10) : 0;
             size_t fwd_len = 0, section_len, frame_len;
@@ -2593,7 +2643,7 @@ main(int argc, char **argv)
 
     if (repeat_count > 1) {
         unsigned long done = g_skip_initial_request ? 0 : 1;
-        bool print_each = getenv("QUIC_PRINT_EACH_STATUS") != NULL;
+        bool print_each = secure_getenv("QUIC_PRINT_EACH_STATUS") != NULL;
         if (expect_close) align_monotonic_second_for_burst();
         if (!g_skip_initial_request && !g_response_done) {
             if (fprintf(stderr, "quic-handshake-check: request #1 to '%s' did "
@@ -2847,7 +2897,7 @@ main(int argc, char **argv)
     }
 
     {
-        const char *after_path = getenv("QUIC_AFTER_GET_PATH");
+        const char *after_path = secure_getenv("QUIC_AFTER_GET_PATH");
         char after_status[8] = "";
         if (after_path != NULL && after_path[0] != '\0') {
             char first_status[8];
@@ -2907,12 +2957,12 @@ main(int argc, char **argv)
     if (g_response_x_cache[0] != '\0')
         if (printf("x-cache: %s\n", g_response_x_cache) < 0) abort();
     /* cycle1431: opt-in so existing callers' stdout line counts stay intact. */
-    if (getenv("QUIC_PRINT_REQUEST_ID") != NULL
+    if (secure_getenv("QUIC_PRINT_REQUEST_ID") != NULL
         && g_response_request_id[0] != '\0')
         if (printf("x-magnus-request-id: %s\n", g_response_request_id) < 0) abort();
     /* cycle2031 RT-129 -- same convention, one line per header actually
      * present, so a caller can tell "absent" from "empty". */
-    if (getenv("QUIC_PRINT_RANGE_HEADERS") != NULL) {
+    if (secure_getenv("QUIC_PRINT_RANGE_HEADERS") != NULL) {
         if (g_response_content_type[0] != '\0')
             if (printf("content-type: %s\n", g_response_content_type) < 0) abort();
         if (g_response_accept_ranges[0] != '\0')

@@ -128,9 +128,9 @@ magnus_fuzz_field(char *field, size_t field_capacity, const char *const *seeds,
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     magnus_route_t routes[7];
     magnus_client_ip_t client_ip = {0};
 
