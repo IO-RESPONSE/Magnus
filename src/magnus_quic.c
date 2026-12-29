@@ -45,6 +45,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/queue.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1625,15 +1626,19 @@ static void
 magnus_quic_rand(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *rand_ctx)
 {
     (void) rand_ctx;
-    /* Best-effort: RAND_bytes failing here (OpenSSL's own DRBG
-     * exhausted/misconfigured) is not a case ngtcp2's rand callback
-     * signature gives us any way to report -- it returns void. Falling
-     * back to zeroed bytes on that (practically never hit) failure is
-     * safer than leaving `dest` uninitialized; it is not a security
-     * property (rand feeds jitter/randomization, not the handshake's
-     * own key material -- that path is entirely inside crypto_ossl/
-     * OpenSSL and unaffected by this callback). */
-    if (RAND_bytes(dest, (int) destlen) != 1) memset(dest, 0, destlen);
+    /* ngtcp2's rand callback returns void, so there is no error path
+     * to report through -- and predictable bytes are never an
+     * acceptable fallback for connection-ID/path randomization.
+     * Draw from the kernel CSPRNG (getrandom(2), looping over short
+     * reads and EINTR); if even that fails, abort rather than hand
+     * ngtcp2 zeros or a weak PRNG stream. */
+    while (destlen > 0) {
+        ssize_t got = getrandom(dest, destlen, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) abort();
+        dest += (size_t) got;
+        destlen -= (size_t) got;
+    }
 }
 
 static int
@@ -2325,7 +2330,7 @@ magnus_quic_submit_response(magnus_quic_connection_t *connection,
         if (stream->request_id[0] == '\0')
             magnus_generate_request_id(stream->request_id);
         blocked[0] = magnus_quic_nv(":status", "500");
-        blocked[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+        blocked[1] = magnus_quic_nv("server", "Magnus");
         blocked[2] = magnus_quic_nv("content-type", "text/plain");
         blocked[3] = magnus_quic_nv("content-length", "12");
         blocked[4] = magnus_quic_nv("x-magnus-request-id", stream->request_id);
@@ -2359,7 +2364,7 @@ magnus_quic_http_submit_status(magnus_quic_connection_t *connection,
     if (stream != NULL && stream->request_id[0] == '\0')
         magnus_generate_request_id(stream->request_id);
     headers[0] = magnus_quic_nv(":status", status);
-    headers[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[1] = magnus_quic_nv("server", "Magnus");
     if (stream != NULL && stream->request_id[0] != '\0') {
         headers[count++] = magnus_quic_nv("x-magnus-request-id",
                                           stream->request_id);
@@ -2473,7 +2478,7 @@ magnus_quic_http_submit_text(magnus_quic_connection_t *connection,
 
     if (snprintf(content_length, sizeof(content_length), "%zu", length) < 0) (content_length)[0] = 0;
     headers[0] = magnus_quic_nv(":status", status);
-    headers[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[1] = magnus_quic_nv("server", "Magnus");
     headers[2] = magnus_quic_nv("content-type", content_type);
     headers[3] = magnus_quic_nv("content-length", content_length);
     if (stream != NULL && stream->request_id[0] != '\0') {
@@ -2991,14 +2996,14 @@ magnus_quic_proxy_finish_compression(magnus_quic_connection_t *connection,
 
     memcpy(sanitize_scratch, stream->compress_raw_headers,
           stream->compress_raw_headers_length + 1);
-    sanitized_length = magnus_proxy_sanitize_response_headers(sanitize_scratch,
+    sanitized_length = magnus_proxy_sanitize_response_headers_ex(sanitize_scratch,
         stream->compress_raw_headers_length, sanitized, sizeof(sanitized),
         stream->issue_affinity_cookie ? stream->affinity_key : NULL,
         true /* client_wants_close: N/A for h3, same reasoning as the
               * first sanitize call already had */,
         compressed_ok ? compressed_length : (size_t) -1,
         compressed_ok ? magnus_encoding_name(stream->compress_encoding) : NULL,
-        &info, NULL);
+        &info, NULL, true /* H3 is TLS: Secure cookie */);
     if (sanitized_length < 0) {
         free(compressed);
         return -1;
@@ -3177,7 +3182,7 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
     memcpy(sanitize_scratch, header_copy, header_length + 1);
     {
         size_t cacheable_prefix_length;
-        sanitized_length = magnus_proxy_sanitize_response_headers(sanitize_scratch,
+        sanitized_length = magnus_proxy_sanitize_response_headers_ex(sanitize_scratch,
             header_length, sanitized, sizeof(sanitized),
             stream->issue_affinity_cookie ? stream->affinity_key : NULL
             /* roadmap 4h: emits the MAGNUS_AFFINITY Set-Cookie line
@@ -3200,7 +3205,8 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
                                        * this parameter's own doc
                                        * comment in magnus_proxy.h for
                                        * exactly what it excludes and
-                                       * why. */);
+                                       * why. */,
+            true /* H3 is TLS: Secure affinity cookie */);
         if (sanitized_length < 0 || !magnus_chunks_start(&stream->chunks,
             &info, stream->head_only, body_start, &leftover, &stream->upstream_eof)
             || info.status < 200) {
@@ -3415,12 +3421,12 @@ magnus_quic_proxy_receive_headers(magnus_quic_connection_t *connection,
              * the identical partition. */
             char stream_sanitized[MAGNUS_QUIC_PROXY_SANITIZED_LIMIT];
             magnus_proxy_response_info_t stream_info;
-            int stream_sanitized_length = magnus_proxy_sanitize_response_headers(
+            int stream_sanitized_length = magnus_proxy_sanitize_response_headers_ex(
                 header_copy, header_length, stream_sanitized,
                 sizeof(stream_sanitized),
                 stream->issue_affinity_cookie ? stream->affinity_key : NULL,
                 true, (size_t) -2, magnus_encoding_name(encoding),
-                &stream_info, NULL);
+                &stream_info, NULL, true /* H3 is TLS: Secure cookie */);
             if (stream_sanitized_length < 0) {
                 magnus_stream_compress_end(stream->proxy_stream_compress);
                 stream->proxy_stream_compress = NULL;
@@ -3974,7 +3980,7 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
     if (snprintf(status_text, sizeof(status_text), "%u", status) < 0) (status_text)[0] = 0;
     headers[count] = magnus_quic_nv(":status", status_text);
     count++;
-    headers[count] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[count] = magnus_quic_nv("server", "Magnus");
     count++;
 
     strtok_r(copy, "\r\n", &saveptr); /* status line, already captured above */
@@ -4387,7 +4393,7 @@ magnus_quic_http_dispatch_static_streaming(magnus_quic_connection_t *connection,
     stream->stream_compress_inbuf_sent = 0;
     stream->stream_compress_input_eof = false;
     headers[0] = magnus_quic_nv(":status", "200");
-    headers[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[1] = magnus_quic_nv("server", "Magnus");
     headers[2] = magnus_quic_nv("content-type", content_type);
     headers[3] = magnus_quic_nv("content-encoding", magnus_encoding_name(encoding));
     headers[4] = magnus_quic_nv("vary", "Accept-Encoding");
@@ -4491,7 +4497,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
         close(fd);
         if (snprintf(content_range, sizeof(content_range), "bytes */%lld", (long long) metadata.st_size) < 0) (content_range)[0] = 0;
         headers[0] = magnus_quic_nv(":status", "416");
-        headers[1] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+        headers[1] = magnus_quic_nv("server", "Magnus");
         headers[2] = magnus_quic_nv("content-range", content_range);
         headers[3] = magnus_quic_nv("accept-ranges", "bytes");
         (void) magnus_quic_submit_response(connection, stream, 416, headers, 4,
@@ -4530,7 +4536,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
     if (snprintf(content_length, sizeof(content_length), "%lld", use_gzip ? (long long) compressed_length : (partial ? range_last - range_first + 1 : (long long) metadata.st_size)) < 0) (content_length)[0] = 0;
     status = partial ? 206u : 200u;
     headers[header_count++] = magnus_quic_nv(":status", partial ? "206" : "200");
-    headers[header_count++] = magnus_quic_nv("server", "Magnus/" MAGNUS_VERSION);
+    headers[header_count++] = magnus_quic_nv("server", "Magnus");
     headers[header_count++] = magnus_quic_nv("content-type", content_type);
     headers[header_count++] = magnus_quic_nv("content-length", content_length);
     headers[header_count++] = magnus_quic_nv("accept-ranges", "bytes");

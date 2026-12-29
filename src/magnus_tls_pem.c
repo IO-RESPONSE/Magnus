@@ -1,7 +1,9 @@
 /* See src/magnus_tls_pem.h for why this module exists at all. */
 #include "magnus_tls_pem.h"
 
+#include <arpa/inet.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -433,6 +435,59 @@ done:
     return result;
 }
 
+int
+magnus_tls_pem_configure_client_verify(SSL_CTX *context,
+                                       const magnus_config_t *config,
+                                       char *reason, size_t reason_capacity)
+{
+    if (context == NULL || config == NULL) {
+        magnus_tls_pem_set_reason(reason, reason_capacity,
+                                  "no TLS context or config");
+        return MAGNUS_TLS_PEM_PARSE;
+    }
+    if (!config->upstream_tls_verify) {
+        /* The explicit operator opt-out (`upstream_tls_verify = off`)
+         * is the only path to an unverifying client context. */
+        SSL_CTX_set_verify(context, SSL_VERIFY_NONE, NULL);
+        return MAGNUS_TLS_PEM_OK;
+    }
+    SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
+    if (config->has_upstream_tls_ca_file)
+        return magnus_tls_pem_load_verify_file(
+            context, config->upstream_tls_ca_file, reason, reason_capacity);
+    if (SSL_CTX_set_default_verify_paths(context) != 1) {
+        magnus_tls_pem_set_reason(reason, reason_capacity,
+                                  "system default CA store could not be "
+                                  "loaded for upstream verification");
+        return MAGNUS_TLS_PEM_PARSE;
+    }
+    return MAGNUS_TLS_PEM_OK;
+}
+
+bool
+magnus_tls_pem_arm_hostname_verify(SSL *ssl, const char *hostname,
+                                   bool verify)
+{
+    unsigned char address[sizeof(struct in6_addr)];
+
+    if (ssl == NULL || hostname == NULL || hostname[0] == '\0')
+        return false;
+    if (inet_pton(AF_INET, hostname, address) == 1
+        || inet_pton(AF_INET6, hostname, address) == 1) {
+        /* IP literal: no SNI (RFC 6066 server_name is a DNS name);
+         * verification is against the IP SAN instead. */
+        if (!verify) return true;
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        if (param == NULL
+            || X509_VERIFY_PARAM_set1_ip_asc(param, hostname) != 1)
+            return false;
+        return true;
+    }
+    if (SSL_set_tlsext_host_name(ssl, hostname) != 1) return false;
+    if (!verify) return true;
+    return SSL_set1_host(ssl, hostname) == 1;
+}
+
 /* ---- the config-time verdict (cycle0231 RT-119) --------------------
  *
  * See src/magnus_tls_pem.h for the fifteen measured `magnusctl check`
@@ -816,6 +871,8 @@ magnus_tls_pem_check_config(const magnus_config_t *config, char *reason,
          * satisfy with this material is itself a reason a worker would
          * refuse it. Thrown away afterwards: nothing here serves. */
         context = SSL_CTX_new(TLS_server_method());
+        if (context != NULL)
+            SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
         if (context == NULL
             || SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
             if (context != NULL) SSL_CTX_free(context);
@@ -869,6 +926,8 @@ magnus_tls_pem_check_config(const magnus_config_t *config, char *reason,
 
     if (magnus_tls_pem_config_loads_ca_bundle(config)) {
         context = SSL_CTX_new(TLS_client_method());
+        if (context != NULL)
+            SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
         if (context == NULL
             || SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
             if (context != NULL) SSL_CTX_free(context);

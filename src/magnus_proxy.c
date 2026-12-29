@@ -164,14 +164,15 @@ magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
 }
 
 int
-magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
+magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
                                        char *out, size_t out_capacity,
                                        const char *affinity_cookie_value,
                                        bool client_wants_close,
                                        size_t compressed_content_length,
                                        const char *compressed_content_encoding,
                                        magnus_proxy_response_info_t *info,
-                                       size_t *out_cacheable_prefix_length)
+                                       size_t *out_cacheable_prefix_length,
+                                       bool affinity_cookie_secure)
 {
     magnus_http_header_lines_t lines;
     char *line;
@@ -417,8 +418,9 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     if (affinity_cookie_value != NULL) {
         written = snprintf(out + total, out_capacity - total,
                            "Set-Cookie: " MAGNUS_AFFINITY_COOKIE_NAME
-                           "=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
-                           affinity_cookie_value);
+                           "=%s; Path=/; HttpOnly; SameSite=Lax%s\r\n",
+                           affinity_cookie_value,
+                           affinity_cookie_secure ? "; Secure" : "");
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
@@ -469,6 +471,26 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     total += (size_t) written;
 
     return (int) total;
+}
+
+int
+magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
+                                       char *out, size_t out_capacity,
+                                       const char *affinity_cookie_value,
+                                       bool client_wants_close,
+                                       size_t compressed_content_length,
+                                       const char *compressed_content_encoding,
+                                       magnus_proxy_response_info_t *info,
+                                       size_t *out_cacheable_prefix_length)
+{
+    /* Plaintext-transport form: no Secure attribute (see the _ex
+     * declaration in magnus_proxy.h for why that is a transport
+     * decision, not a default to inherit on a TLS leg). */
+    return magnus_proxy_sanitize_response_headers_ex(
+        raw, header_length, out, out_capacity, affinity_cookie_value,
+        client_wants_close, compressed_content_length,
+        compressed_content_encoding, info, out_cacheable_prefix_length,
+        false);
 }
 
 /* Extensions are consumed locally. Validate token and quoted-string

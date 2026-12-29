@@ -190,6 +190,29 @@ int magnus_tls_pem_use_private_key(SSL_CTX *context, const char *path,
 int magnus_tls_pem_load_verify_file(SSL_CTX *context, const char *path,
                                     char *reason, size_t reason_capacity);
 
+/* Configure a CLIENT context's server-certificate verification from
+ * `config`: verification is ON unless the operator explicitly set
+ * `upstream_tls_verify = off`. When on, SSL_VERIFY_PEER is armed and
+ * the trust store is `upstream_tls_ca_file` when named, the system
+ * default verify paths otherwise -- never an empty store silently
+ * paired with a verifying mode. When off (the explicit operator
+ * opt-out, and the only way to reach it), SSL_VERIFY_NONE is set.
+ * Returns MAGNUS_TLS_PEM_OK, or the loader's grade with `reason` set. */
+int magnus_tls_pem_configure_client_verify(SSL_CTX *context,
+                                           const magnus_config_t *config,
+                                           char *reason,
+                                           size_t reason_capacity);
+
+/* Arm per-connection hostname verification (and SNI) on a client SSL
+ * before SSL_connect(): SSL_set1_host() for a DNS name,
+ * X509_VERIFY_PARAM_set1_ip_asc() for an IP literal, both checked --
+ * an unchecked failure here would silently connect unverified even
+ * with SSL_VERIFY_PEER on the context. With `verify` false (the
+ * explicit `upstream_tls_verify = off` opt-out) only SNI is set.
+ * False means the caller must not connect. */
+bool magnus_tls_pem_arm_hostname_verify(SSL *ssl, const char *hostname,
+                                        bool verify);
+
 /* ---- the config-time verdict (cycle0231 RT-119) --------------------
  *
  * WHAT WAS WRONG. `magnusctl check` is the pre-deployment verdict --

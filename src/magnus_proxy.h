@@ -157,6 +157,24 @@ typedef struct {
  * terminator) on success, or -1 if the status line is malformed, a
  * Content-Length was malformed or duplicated, or `out` is too small to
  * hold the sanitized block. */
+/* Same as magnus_proxy_sanitize_response_headers(), plus
+ * `affinity_cookie_secure`: when true the affinity Set-Cookie carries
+ * the Secure attribute, so the cookie is never sent back over a
+ * plaintext connection. TLS transports (HTTP/3 today; HTTPS/H2
+ * callers as they adopt this entry point) must pass true; the plain
+ * entry point below is the explicit plaintext-transport form and
+ * passes false, because a Secure cookie set over plain HTTP is
+ * dropped by browsers and would silently disable affinity there. */
+int magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
+                                           char *out, size_t out_capacity,
+                                           const char *affinity_cookie_value,
+                                           bool client_wants_close,
+                                           size_t compressed_content_length,
+                                           const char *compressed_content_encoding,
+                                           magnus_proxy_response_info_t *info,
+                                           size_t *out_cacheable_prefix_length,
+                                           bool affinity_cookie_secure);
+
 int magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
                                            char *out, size_t out_capacity,
                                            const char *affinity_cookie_value,
