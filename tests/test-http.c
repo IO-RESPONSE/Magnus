@@ -10,6 +10,42 @@ parse(const char *text, magnus_http_request_t *request)
     return magnus_http_parse(text, strlen(text), request);
 }
 
+/* RT-135 (cycle0431): the sink magnus_http_cgi_http_meta() emits through in
+ * this test -- records "NAME=value" per call, and can be told to start
+ * refusing after N of them so the abort-on-refusal contract is covered. */
+static char seen[64][512];
+static size_t seen_count;
+static int refuse_after = -1;
+
+static bool
+collect(void *context, const char *name, const char *value)
+{
+    (void) context;
+    if (refuse_after >= 0 && seen_count >= (size_t) refuse_after) return false;
+    assert(seen_count < sizeof(seen) / sizeof(seen[0]));
+    snprintf(seen[seen_count], sizeof(seen[0]), "%s=%s", name, value);
+    seen_count++;
+    return true;
+}
+
+static size_t
+count_prefix(const char *prefix)
+{
+    size_t hits = 0;
+    for (size_t i = 0; i < seen_count; i++)
+        if (strncmp(seen[i], prefix, strlen(prefix)) == 0) hits++;
+    return hits;
+}
+
+static bool
+has(const char *entry)
+{
+    for (size_t i = 0; i < seen_count; i++)
+        if (strcmp(seen[i], entry) == 0) return true;
+    return false;
+}
+
+
 int
 main(void)
 {
@@ -69,6 +105,15 @@ main(void)
     assert(!magnus_http_path_traversal_safe("/a/.."));
     assert(!magnus_http_path_traversal_safe("/%2e%2e/x"));
     assert(!magnus_http_path_traversal_safe("/a%20b"));
+    /* cycle1831 RT-124 (F2): a backslash is a segment separator to
+     * magnus_http_normalize_target() but not to the '/'-splitting this
+     * function's callers do, so a path carrying one has two readings and
+     * is refused -- the same rule '%' has always had here. The query
+     * string stays exempt, as it does for every other rule. */
+    assert(!magnus_http_path_traversal_safe("/a\\b"));
+    assert(!magnus_http_path_traversal_safe("/\\a"));
+    assert(!magnus_http_path_traversal_safe("/a/b\\c.php"));
+    assert(magnus_http_path_traversal_safe("/a.php?p=a\\b"));
     assert(!magnus_http_path_traversal_safe("relative"));
     assert(!magnus_http_path_traversal_safe(NULL));
 
@@ -103,6 +148,30 @@ main(void)
          * reading nginx and mainstream frameworks apply. */
         NORMALIZES_TO("/admin%2fusers", "/admin/users");
         NORMALIZES_TO("/admin%2Fusers", "/admin/users");
+        /* cycle1831 RT-124 (F2): a backslash folds to '/' in the path,
+         * in both spellings, so every form an origin that reads '\\' as
+         * a separator resolves back to /admin has one canonical form
+         * here too. The query string is NOT folded (a backslash in a
+         * query value is application data, not syntax). */
+        NORMALIZES_TO("/\\admin", "/admin");
+        NORMALIZES_TO("/%5cadmin", "/admin");
+        NORMALIZES_TO("/%5Cadmin", "/admin");
+        NORMALIZES_TO("/admin\\users", "/admin/users");
+        NORMALIZES_TO("/admin%5cusers", "/admin/users");
+        NORMALIZES_TO("/x/..\\admin", "/admin");
+        NORMALIZES_TO("/x/%2e%2e%5cadmin", "/admin");
+        NORMALIZES_TO("/.\\admin", "/admin");
+        NORMALIZES_TO("/a\\\\b", "/a/b");           /* merged like "//" */
+        NORMALIZES_TO("/admin\\", "/admin/");         /* trailing fold */
+        NORMALIZES_TO("/api?x=a\\b", "/api?x=a\\b");  /* query untouched */
+        NORMALIZES_TO("/api?x=a%5cb", "/api?x=a%5cb");
+        /* ...and a double-encoded backslash still decodes strictly
+         * once, so it stays literal data rather than folding. */
+        NORMALIZES_TO("/a/%255cadmin", "/a/%5cadmin");
+        /* A fold that climbs above the root has no canonical meaning,
+         * exactly like the slash spelling. */
+        REJECTS("/..\\etc/passwd");
+        REJECTS("/%2e%2e%5cetc/passwd");
         /* Ordinary requests pass through untouched, trailing '/' and
          * query string included (the query is never decoded). */
         NORMALIZES_TO("/", "/");
@@ -138,6 +207,30 @@ main(void)
         REJECTS("relative");                  /* not origin-form */
         REJECTS(NULL);
 
+        /* cycle1831 RT-125 (F3): a raw '#' is a fragment, which RFC 9112
+         * 3.2's origin-form has no room for and RFC 3986 3.5 strips off
+         * before any dereference -- refused, never stripped, so the
+         * fragment can reach neither the upstream request line nor the
+         * cache key nor the access log. Measured on 2.68.0 all of these
+         * were 200 with the '#' forwarded verbatim. */
+        REJECTS("/api/frag#secret");          /* fragment on the path */
+        REJECTS("/api/frag#");                /* empty fragment */
+        REJECTS("/#");
+        REJECTS("/api/frag?q=1#secret");      /* ...after a query */
+        REJECTS("/api/frag?q=1#");
+        REJECTS("/#/../admin");               /* fragment before a pop */
+        REJECTS("/a#b?c=1");                  /* '#' ahead of the '?' */
+
+        /* ...but `%23` is ordinary percent-encoded path data (RFC 3986
+         * 2.1), not a fragment: it still decodes to a literal '#' and
+         * the request is as valid as it ever was. This is the whole
+         * reason the check runs on the RAW target, before pass 1's
+         * decode, rather than on the decoded result. */
+        NORMALIZES_TO("/api/pct%23enc", "/api/pct#enc");
+        NORMALIZES_TO("/a%23b?q=1", "/a#b?q=1");
+        NORMALIZES_TO("/a/%2523b", "/a/%23b");
+        NORMALIZES_TO("/api/foo?x=%23frag", "/api/foo?x=%23frag");
+
         /* A result that does not fit is refused rather than truncated:
          * truncation is what would silently turn a long protected path
          * into a different, shorter one. */
@@ -161,7 +254,19 @@ main(void)
         FORWARDS_TO("/proxy/foo", "/foo");
         FORWARDS_TO("/proxy/x/../admin", "/admin");
         FORWARDS_TO("/proxy/x/../a%20b%3F?q=%2f", "/a%20b%3F?q=%2f");
-        FORWARDS_TO("/proxy/a%5cb", "/a%5Cb");
+        /* cycle1831 RT-124 (F2): '\\' now folds to '/' in pass 1 of
+         * normalization, so the literal mount forwards the canonical
+         * separator rather than re-escaping a byte the route decision
+         * read as ordinary path data. This is the one forwarding path
+         * where gateway and origin are made to agree outright, because
+         * it is the one path that forwards a RE-SERIALIZED target. */
+        FORWARDS_TO("/proxy/a%5cb", "/a/b");
+        FORWARDS_TO("/proxy/a\\b", "/a/b");
+        FORWARDS_TO("/proxy\\foo", "/foo");
+        /* ...and a pop across the mount written with backslashes is
+         * refused just like the slash spelling. */
+        assert(!magnus_http_literal_proxy_target("/proxy/..\\admin",
+                                                 out, sizeof(out)));
         /* A pop across the mount point is refused outright, even when
          * later segments rebuild the prefix. */
         assert(!magnus_http_literal_proxy_target("/proxy/../admin",
@@ -170,6 +275,15 @@ main(void)
                                                  out, sizeof(out)));
         assert(!magnus_http_literal_proxy_target("/proxy/../proxy/foo",
                                                  out, sizeof(out)));
+        /* cycle1831 RT-125 (F3): the literal mount's own forwarder is
+         * gated by the same normalizer, so a fragment cannot reach an
+         * upstream request line through this path either -- while the
+         * percent-encoded spelling still round-trips re-encoded. */
+        assert(!magnus_http_literal_proxy_target("/proxy/a#b",
+                                                 out, sizeof(out)));
+        assert(!magnus_http_literal_proxy_target("/proxy/a?q=1#b",
+                                                 out, sizeof(out)));
+        FORWARDS_TO("/proxy/a%23b", "/a%23b");
 #undef FORWARDS_TO
     }
 
@@ -782,6 +896,71 @@ main(void)
         assert(parse("HEAD / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
                      &request) == MAGNUS_HTTP_BAD_REQUEST);
 
+        /* cycle2231 RT-132: the one Transfer-Encoding spelling this parser
+         * accepts, and every one it still refuses. Until RT-132 the first
+         * assertion below was MAGNUS_HTTP_BAD_REQUEST along with all the
+         * others -- any Transfer-Encoding at all was refused, valid chunked
+         * request bodies included, which is the defect RT-132 fixes. The
+         * refusals are kept here rather than only in the black-box suite
+         * because each one is a request-smuggling guarantee, and this is the
+         * single function that makes all of them. */
+        assert(parse("POST / HTTP/1.1\r\nHost: a\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(request.has_chunked_body);
+        assert(!request.has_content_length);
+        /* Case-insensitive field name and value, like every other field. */
+        assert(parse("POST / HTTP/1.1\r\nHost: a\r\n"
+                     "transfer-encoding: CHUNKED\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(request.has_chunked_body);
+        /* An ordinary request declares no transfer coding at all. */
+        assert(parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(!request.has_chunked_body && request.has_content_length);
+        {
+            /* Each of these is 400 for its own stated reason -- see
+             * magnus_http_parse()'s own transfer-encoding branch and the
+             * post-loop framing decision. */
+            static const char *const refused[] = {
+                /* CL+TE, both orders: the canonical smuggling pair. */
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
+                "Content-Length: 5\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n"
+                "Transfer-Encoding: chunked\r\n\r\n",
+                /* Two framing declarations, identical or not. */
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
+                "Transfer-Encoding: chunked\r\n\r\n",
+                /* Any coding that is not a lone `chunked`. */
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\n"
+                "Transfer-Encoding: gzip, chunked\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\n"
+                "Transfer-Encoding: chunked, chunked\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\n"
+                "Transfer-Encoding: chunked;q=1\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n",
+                /* Trailing OWS, refused for the same reason
+                 * `Content-Length: 5 ` is. */
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked \r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\n"
+                "Transfer-Encoding: chunked\t\r\n\r\n",
+                /* Obfuscated field names (caught by the token check). */
+                "POST / HTTP/1.1\r\nHost: a\r\n"
+                "Transfer-Encoding : chunked\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: a\r\n"
+                "Transfer-Encoding\x0b: chunked\r\n\r\n",
+                /* Chunked has no definition on an HTTP/1.0 request line. */
+                "POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+                /* Content with no defined semantics, and no "frames no
+                 * content" spelling to carve out (RFC 9110 9.3.1/9.3.2). */
+                "GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+            };
+            for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+                assert(parse(refused[i], &request) == MAGNUS_HTTP_BAD_REQUEST);
+        }
+
         /* Embedded NUL anywhere inside magnus_http_header_lines_next() marks
          * the header block malformed instead of truncating at NUL. */
         {
@@ -980,6 +1159,281 @@ main(void)
                 assert(!magnus_http_has_credential(&request));
             }
         }
+    }
+
+    /* ---- cycle2031 RT-129: Range parsing (RFC 9110 14) ------------- */
+    {
+        long long first = -1;
+        long long last = -1;
+
+#define RANGE(value, size) \
+        magnus_http_parse_range((value), (size), &first, &last)
+
+        /* No field at all. */
+        assert(RANGE(NULL, 100) == MAGNUS_RANGE_NONE);
+
+        /* Ordinary int-range: inclusive, both ends honored. */
+        assert(RANGE("bytes=0-4", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 4);
+        assert(RANGE("bytes=10-19", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 10 && last == 19);
+        /* One byte, at the very last offset. */
+        assert(RANGE("bytes=99-99", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 99 && last == 99);
+        /* Open-ended: to the end of the representation. */
+        assert(RANGE("bytes=50-", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 50 && last == 99);
+        assert(RANGE("bytes=0-", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 99);
+        /* last-byte-pos past the end CLAMPS (RFC 9110 14.1.2), it does
+         * not make the range unsatisfiable. */
+        assert(RANGE("bytes=0-100000", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 99);
+        assert(RANGE("bytes=99-100000", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 99 && last == 99);
+
+        /* Suffix range: the LAST n bytes. */
+        assert(RANGE("bytes=-5", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 95 && last == 99);
+        assert(RANGE("bytes=-1", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 99 && last == 99);
+        /* A suffix larger than the representation is the whole thing. */
+        assert(RANGE("bytes=-100", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 99);
+        assert(RANGE("bytes=-100000", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 99);
+        /* ...but the last ZERO bytes is well-formed and unsatisfiable. */
+        assert(RANGE("bytes=-0", 100) == MAGNUS_RANGE_UNSATISFIABLE);
+
+        /* 416 territory: first-byte-pos at or past the end. */
+        assert(RANGE("bytes=100-200", 100) == MAGNUS_RANGE_UNSATISFIABLE);
+        assert(RANGE("bytes=100-", 100) == MAGNUS_RANGE_UNSATISFIABLE);
+        assert(RANGE("bytes=100-100", 100) == MAGNUS_RANGE_UNSATISFIABLE);
+        /* A zero-length representation has no byte 0 to return. */
+        assert(RANGE("bytes=0-", 0) == MAGNUS_RANGE_UNSATISFIABLE);
+        assert(RANGE("bytes=0-0", 0) == MAGNUS_RANGE_UNSATISFIABLE);
+        assert(RANGE("bytes=-1", 0) == MAGNUS_RANGE_UNSATISFIABLE);
+        /* Unsatisfiable never leaves a stale offset behind. */
+        assert(first == 0 && last == 0);
+
+        /* Invalid byte-range-spec (last < first, RFC 9110 14.1.1)
+         * invalidates the field -- ignored, NOT 416. */
+        assert(RANGE("bytes=5-2", 100) == MAGNUS_RANGE_IGNORE);
+        /* Syntax this grammar does not have at all. */
+        assert(RANGE("bytes=abc", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytes=", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytes=-", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytes=0", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytes 0-4", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytes = 0-4", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytes=0-4x", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytes=0--4", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("", 100) == MAGNUS_RANGE_IGNORE);
+        /* A range unit this server does not understand (RFC 9110 14.2
+         * says MUST ignore). */
+        assert(RANGE("items=0-4", 100) == MAGNUS_RANGE_IGNORE);
+        assert(RANGE("bytess=0-4", 100) == MAGNUS_RANGE_IGNORE);
+
+        /* Multi-range: its own verdict, deliberately refused rather
+         * than answered with multipart/byteranges. */
+        assert(RANGE("bytes=0-1,5-6", 100) == MAGNUS_RANGE_MULTI);
+        assert(RANGE("bytes=0-1, 5-6", 100) == MAGNUS_RANGE_MULTI);
+        assert(RANGE("bytes=0-1,", 100) == MAGNUS_RANGE_MULTI);
+        assert(RANGE("bytes=-5,-6", 100) == MAGNUS_RANGE_MULTI);
+        /* ...including when a later element is itself nonsense: the
+         * answer does not depend on parsing it. */
+        assert(RANGE("bytes=0-1,garbage", 100) == MAGNUS_RANGE_MULTI);
+
+        /* Case-insensitive unit, and leading field-value OWS tolerated. */
+        assert(RANGE("BYTES=0-4", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 4);
+        assert(RANGE("  bytes=0-4", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 4);
+        assert(RANGE("bytes=0-4 ", 100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 4);
+
+        /* Digit runs far past any representation saturate rather than
+         * wrapping into a small (and wrong) offset: an astronomical
+         * first-byte-pos is past the end, an astronomical last-byte-pos
+         * clamps. 10^30 overflows every integer width this code uses. */
+        assert(RANGE("bytes=1000000000000000000000000000000-", 100)
+               == MAGNUS_RANGE_UNSATISFIABLE);
+        assert(RANGE("bytes=0-1000000000000000000000000000000", 100)
+               == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 99);
+        assert(RANGE("bytes=-1000000000000000000000000000000", 100)
+               == MAGNUS_RANGE_SINGLE);
+        assert(first == 0 && last == 99);
+        /* Leading zeros are still just digits. */
+        assert(RANGE("bytes=00000000000000000000005-00000000000000000009",
+                     100) == MAGNUS_RANGE_SINGLE);
+        assert(first == 5 && last == 9);
+
+        /* A size this function cannot reason about is never ranged. */
+        assert(RANGE("bytes=0-4", -1) == MAGNUS_RANGE_IGNORE);
+
+        /* NULL out-parameters are allowed (a caller that only wants the
+         * verdict). */
+        assert(magnus_http_parse_range("bytes=0-4", 100, NULL, NULL)
+               == MAGNUS_RANGE_SINGLE);
+#undef RANGE
+    }
+
+    /* ---- RT-135 (cycle0431): RFC 3875 HTTP_* metavariable translation ----
+     *
+     * The unit half of the fix the FastCGI/SCGI/uwsgi dispatch paths
+     * share; tests/test-pentest.sh RT-135 carries the live, per-protocol
+     * half (what actually reaches a capturing responder). */
+    {
+        char name[96];
+
+        /* 4.1.18's own mapping: upper-cased, `-` to `_`, HTTP_-prefixed. */
+        assert(magnus_http_cgi_meta_name("x-custom-trace", 14, name,
+                                         sizeof(name)) == 19);
+        assert(strcmp(name, "HTTP_X_CUSTOM_TRACE") == 0);
+        assert(magnus_http_cgi_meta_name("Origin", 6, name, sizeof(name)) == 11);
+        assert(strcmp(name, "HTTP_ORIGIN") == 0);
+        assert(magnus_http_cgi_meta_name("a", 1, name, sizeof(name)) == 6);
+        assert(strcmp(name, "HTTP_A") == 0);
+
+        /* 4.1.2/4.1.3: the two prefix-free names are never also emitted
+         * HTTP_-prefixed -- each caller writes them from the value it
+         * already decided (the recomputed body length, the single
+         * validated Content-Type), so a second copy here would contradict
+         * it. Case-insensitively, since a client picks the spelling. */
+        assert(magnus_http_cgi_meta_name("content-type", 12, name,
+                                         sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("Content-Length", 14, name,
+                                         sizeof(name)) == 0);
+
+        /* A field name carrying any tchar outside [A-Za-z0-9-] is dropped
+         * from this set: `_` is where CGI's own dash-folding becomes an
+         * injection (`X_Custom_Trace` folds onto the identical
+         * HTTP_X_CUSTOM_TRACE as the legitimate `X-Custom-Trace`), and
+         * the rest cannot name an environment variable at all. */
+        assert(magnus_http_cgi_meta_name("x_custom_trace", 14, name,
+                                         sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("x.dotted", 8, name, sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("x$dollar", 8, name, sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("x~tilde", 7, name, sizeof(name)) == 0);
+        /* ...as is an empty name, a NULL name, and one that does not fit. */
+        assert(magnus_http_cgi_meta_name("", 0, name, sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name(NULL, 4, name, sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("abcdef", 6, name, 11) == 0);
+        assert(magnus_http_cgi_meta_name("abcde", 5, name, 11) == 10);
+    }
+    {
+        /* The whole translation, over a real parsed request. */
+        struct sink { int unused; } ctx = { 0 };
+
+        seen_count = 0;
+        assert(parse("GET /app HTTP/1.1\r\nHost: example\r\n"
+                     "Origin: https://o.example\r\n"
+                     "Authorization: Bearer tok\r\n"
+                     "Content-Type: text/plain\r\n"
+                     "Content-Length: 0\r\n"
+                     "Accept-Encoding: gzip\r\n"
+                     "X-Forwarded-For: 203.0.113.9\r\n"
+                     "X-Dup: one\r\n"
+                     "X-Other: mid\r\n"
+                     "X-Dup: two\r\n"
+                     "X_Under: forged\r\n"
+                     "Cookie: a=1\r\nCookie: b=2\r\n"
+                     "\r\n", &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_cgi_http_meta(&request, collect, &ctx));
+
+        /* Forwarded, with RT-128's policy inherited verbatim. */
+        assert(has("HTTP_ORIGIN=https://o.example"));
+        assert(has("HTTP_AUTHORIZATION=Bearer tok"));
+        assert(has("HTTP_X_OTHER=mid"));
+        /* RFC 3875 4.1.18: one metavariable per name, several occurrences
+         * combined in wire order with RFC 9110 5.3's ", " -- never one of
+         * them silently winning, and never two HTTP_X_DUP entries. */
+        assert(has("HTTP_X_DUP=one, two"));
+        assert(count_prefix("HTTP_X_DUP=") == 1);
+        /* Cookie keeps RFC 6265 5.4's "; ", from its own full-fidelity
+         * buffer rather than from the field block. */
+        assert(has("HTTP_COOKIE=a=1; b=2"));
+        /* Not forwarded: the two prefix-free names, the gateway-owned
+         * fields, and the client-forgeable forwarding chain. */
+        assert(!count_prefix("HTTP_CONTENT_TYPE="));
+        assert(!count_prefix("HTTP_CONTENT_LENGTH="));
+        assert(!count_prefix("HTTP_HOST="));
+        assert(!count_prefix("HTTP_ACCEPT_ENCODING="));
+        assert(!count_prefix("HTTP_X_FORWARDED_FOR="));
+        /* The underscore-spelled twin is dropped rather than folded. */
+        assert(!count_prefix("HTTP_X_UNDER="));
+
+        /* A field named in `Connection` is connection-specific (RFC 9110
+         * 7.6.1) and magnus_http_proxy_finalize() already removed it from
+         * the block this reads, so it cannot appear here either. */
+        seen_count = 0;
+        assert(parse("GET /app HTTP/1.1\r\nHost: example\r\n"
+                     "Connection: keep-alive, x-thing\r\n"
+                     "X-Thing: stripped\r\nX-Keep: kept\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_cgi_http_meta(&request, collect, &ctx));
+        assert(has("HTTP_X_KEEP=kept"));
+        assert(!count_prefix("HTTP_X_THING="));
+
+        /* An empty (or OWS-only, which magnus_proxy_field() trims to empty)
+         * value is a field the client sent and the application must see --
+         * emitted with an empty value, not skipped. */
+        seen_count = 0;
+        assert(parse("GET /app HTTP/1.1\r\nHost: example\r\n"
+                     "X-Empty:\r\nX-Ows:   \r\n\r\n", &request)
+               == MAGNUS_HTTP_OK);
+        assert(magnus_http_cgi_http_meta(&request, collect, &ctx));
+        assert(has("HTTP_X_EMPTY="));
+        assert(has("HTTP_X_OWS="));
+
+        /* No fields at all is a valid, empty translation -- not a failure. */
+        seen_count = 0;
+        assert(parse("GET /app HTTP/1.1\r\nHost: example\r\n\r\n", &request)
+               == MAGNUS_HTTP_OK);
+        assert(magnus_http_cgi_http_meta(&request, collect, &ctx));
+        assert(seen_count == 0);
+
+        /* Fails closed on a request whose field assembly stopped partway:
+         * proxy_fields then holds a PREFIX of the request's fields, and
+         * handing an application that prefix is worse than refusing. */
+        seen_count = 0;
+        assert(parse("GET /app HTTP/1.1\r\nHost: example\r\n"
+                     "Content-Type: a/b\r\nContent-Type: c/d\r\n"
+                     "X-Late: never-seen\r\n\r\n", &request) == MAGNUS_HTTP_OK);
+        assert(request.proxy_invalid);
+        assert(!magnus_http_cgi_http_meta(&request, collect, &ctx));
+
+        /* ...and when the sink itself refuses (its own buffer full), the
+         * whole translation aborts rather than emitting a partial set. */
+        seen_count = 0;
+        assert(parse("GET /app HTTP/1.1\r\nHost: example\r\n"
+                     "X-One: 1\r\nX-Two: 2\r\nX-Three: 3\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        refuse_after = 2;
+        assert(!magnus_http_cgi_http_meta(&request, collect, &ctx));
+        assert(seen_count == 2);
+        refuse_after = -1;
+    }
+    {
+        /* RT-135 (F3): the two fields the WebSocket upgrade builder
+         * re-emits itself are removed from the relayed block, and nothing
+         * else is. */
+        assert(parse("GET /x HTTP/1.1\r\nHost: example\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                     "Sec-WebSocket-Version: 13\r\n"
+                     "Sec-WebSocket-Protocol: chat\r\n"
+                     "Origin: https://o.example\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(strstr(request.proxy_fields, "sec-websocket-key") != NULL);
+        magnus_http_proxy_drop_upgrade_fields(&request);
+        assert(strstr(request.proxy_fields, "sec-websocket-key") == NULL);
+        assert(strstr(request.proxy_fields, "sec-websocket-version") == NULL);
+        assert(strstr(request.proxy_fields, "sec-websocket-protocol") != NULL);
+        assert(strstr(request.proxy_fields, "origin") != NULL);
+        /* Idempotent, like every other drop helper here. */
+        magnus_http_proxy_drop_upgrade_fields(&request);
+        assert(strstr(request.proxy_fields, "sec-websocket-protocol") != NULL);
     }
     return 0;
 }

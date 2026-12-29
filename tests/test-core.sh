@@ -992,11 +992,46 @@ test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   --request POST --data-binary "@$web_root/huge_body.txt" \
   "http://127.0.0.1:$port_body/proxy/huge")" = 413
 
-# Transfer-Encoding (chunked or otherwise) is rejected outright -- not yet
-# supported, and silently mishandling it would be a framing hazard.
+# cycle2231 RT-132: a chunked request body is de-framed and relayed with a
+# Content-Length recomputed from the decoded bytes. This assertion read
+# `= 400` until RT-132 -- every Transfer-Encoding was refused outright, this
+# one included, which is the defect RT-132 fixes. curl frames the body as
+# chunked on its own here (that is what the header makes it do), so the
+# echoed `len=`/`body=` is the proof the de-framer handed the upstream the
+# exact content with the right length.
+test "$(curl --fail --silent --request POST \
+  --header 'Transfer-Encoding: chunked' --data hello \
+  "http://127.0.0.1:$port_body/proxy/chunked")" \
+  = 'method=POST path=/chunked len=5 body=hello'
+
+# ...and a chunked body split well past one TCP segment arrives intact too,
+# since the de-framer has to reassemble content across reads rather than
+# across one buffer (the Content-Length path above never had to).
+chunked_sha=$(curl --fail --silent --request POST \
+  --header 'Transfer-Encoding: chunked' \
+  --data-binary "@$web_root/large_body.txt" \
+  "http://127.0.0.1:$port_body/proxy/big" \
+  | tail -c "+$((prefix_len + 1))" | sha256sum | cut -d' ' -f1)
+test "$chunked_sha" = "$large_sha"
+
+# The coding is the only one accepted, and the framing headers may not be
+# combined: every other spelling stays the 400 the blanket refusal gave.
+for te_case in 'identity' 'gzip' 'gzip, chunked' 'chunked, chunked' 'chunked '; do
+  test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    --request POST --header "Transfer-Encoding: $te_case" --data hello \
+    "http://127.0.0.1:$port_body/proxy/chunked")" = 400
+done
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  --request POST --header 'Transfer-Encoding: chunked' --data hello \
+  --request POST --header 'Transfer-Encoding: chunked' \
+  --header 'Content-Length: 5' --data hello \
   "http://127.0.0.1:$port_body/proxy/chunked")" = 400
+
+# A chunked body over the 1MiB cap is 413, exactly as a declared one is --
+# the ceiling a chunked body has no header to announce.
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --request POST --header 'Transfer-Encoding: chunked' \
+  --data-binary "@$web_root/huge_body.txt" \
+  "http://127.0.0.1:$port_body/proxy/huge")" = 413
 
 # Everything that is not /proxy/* is still GET/HEAD-only.
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
@@ -4156,6 +4191,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'ok')
         elif self.path in (
+            # cycle0431 RT-134: the non-canonical spellings below used to
+            # be answered from the canonical entry's cache slot and so
+            # never reached an origin at all. They are cache BYPASSES now
+            # -- relayed verbatim -- so the origin has to have an answer
+            # for each, and the body is the raw target it received, which
+            # is what makes 'the key named the URI that was fetched'
+            # measurable from the client side.
+            # NOTE: a LEADING '//' cannot appear in this list, because
+            # http.server resolves self.path with urlsplit(), which reads
+            # `//a/./x` as an authority and reports it as `/a/./x`. That is
+            # this fixture's URL parser, not magnus's relay -- the wire-
+            # verbatim claim for that spelling is carried by
+            # tests/test-pentest.sh RT-134, whose origin is a raw socket.
+            # `/a/./x?k=1` below is what this origin reports for the
+            # `//a/./x?k=1` probe.
+            '/a/../a/x?k=1', '/%61/x?k=1', '/a//x?k=1', '/a%2fx?k=1',
+            '/a/./x?k=1',
+            '/dir/.', '/dir/sub/..',
+            '/a/%2e%2e/x', '/a/./%252e%252e/x', '/%2561//x',
+        ):
+            payload = b'raw:' + self.path.encode()
+            self.send_response(200)
+            self.send_header('Cache-Control', 'max-age=60')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        elif self.path in (
             '/a/x?k=1', '/a/x?k=2', '/dir/', '/dir',
             '/a%3Fb', '/a?b', '/x', '/a/%252e%252e/x', '/%2561/x',
         ):
@@ -4238,11 +4300,27 @@ grep -qi '^x-cache: HIT' "$h2_hdrs"
 diff "$cache_body1" "$h2_body"
 test "$(wc -c < "$hits_file")" = "$hits_after_first"
 
-# Cache key normalization (H1 + H2): equivalent path spellings, trailing
-# dot-segments, and case-differing Host headers share a single cache hit,
-# while query strings, path-encoded '?' (%3F), and double-encoded paths
-# (%252e%252e, %2561) stay strictly separated. Existing 400 gate policy
-# remains intact for non-normalizable targets.
+# Cache key normalization and the RT-134 key-vs-fetched-URI gate (H1 + H2).
+#
+# The key still folds exactly the two things it can fold without ever
+# disagreeing with the URI the gateway actually fetched: the Host's ASCII
+# case (RFC 9110 4.2.3 makes it insensitive, and route matching already
+# folds it) and nothing else about the query string, which rides into the
+# key byte for byte because it rides onto the upstream request line byte
+# for byte.
+#
+# Every *path* spelling that normalization would have to CHANGE is now a
+# cache bypass instead of a shared slot. cycle0431 RT-134 measured the
+# 2.72.0 baseline computing the key from the normalized path while handing
+# the origin the raw request-target: `/evil/../x` was fetched from the
+# origin as `/evil/../x` and stored under the key for `/x`, then served to
+# the next client who asked for `/x` as an `X-Cache: HIT` -- 12 of 12
+# probes poisoned on H1, cleartext h2, TLS h2 and H3. A non-canonical
+# target is therefore relayed verbatim, is never answered from the cache,
+# and is never stored in it, so the key can only ever name the URI that
+# was fetched. Normalization itself is untouched (the key FORM, including
+# the single-pass decode and the %3F unit separator, is pinned by
+# tests/test-cache.c); what changed is which requests may use the cache.
 norm_hdrs="$web_root/cache-norm-hdrs"
 norm_body="$web_root/cache-norm-body"
 curl --path-as-is --silent -H "Host: Example.Test:8080" \
@@ -4252,22 +4330,71 @@ curl --path-as-is --silent -H "Host: Example.Test:8080" \
 test "$(cat "$norm_body")" = "ax-k1"
 norm_hits=$(wc -c < "$hits_file")
 
-for variant in '/a/../a/x?k=1' '/%61/x?k=1' '//a/./x?k=1' '/a%2fx?k=1'; do
-  curl --path-as-is --silent -H "Host: example.test:8080" \
-    --dump-header "$norm_hdrs" --output "$norm_body" \
-    "http://127.0.0.1:$port_cache$variant"
-  grep -qi '^X-Cache: HIT' "$norm_hdrs"
-  test "$(cat "$norm_body")" = "ax-k1"
-  test "$(wc -c < "$hits_file")" = "$norm_hits"
+# Host case folding survives, on H1 and H2, for the canonical spelling --
+# which is also what keeps 'the variants below do not hit' a measurement
+# rather than a dead route.
+curl --path-as-is --silent -H "Host: example.test:8080" \
+  --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/x?k=1"
+grep -qi '^X-Cache: HIT' "$norm_hdrs"
+test "$(cat "$norm_body")" = "ax-k1"
+test "$(wc -c < "$hits_file")" = "$norm_hits"
+curl --http2-prior-knowledge --path-as-is --silent \
+  -H "Host: EXAMPLE.TEST:8080" \
+  --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/x?k=1"
+grep -qi '^x-cache: HIT' "$norm_hdrs"
+test "$(cat "$norm_body")" = "ax-k1"
+test "$(wc -c < "$hits_file")" = "$norm_hits"
 
-  curl --http2-prior-knowledge --path-as-is --silent \
-    -H "Host: EXAMPLE.TEST:8080" \
-    --dump-header "$norm_hdrs" --output "$norm_body" \
-    "http://127.0.0.1:$port_cache$variant"
-  grep -qi '^x-cache: HIT' "$norm_hdrs"
-  test "$(cat "$norm_body")" = "ax-k1"
-  test "$(wc -c < "$hits_file")" = "$norm_hits"
+# RT-134: each non-canonical spelling of that very resource reaches the
+# origin as itself (the body echoes the raw target), carries no X-Cache at
+# all, and is not stored either -- a second identical request is a second
+# origin fetch, not a hit on the first.
+variant_hits=$norm_hits
+for variant in '/a/../a/x?k=1' '/%61/x?k=1' '/a//x?k=1' '/a%2fx?k=1'; do
+  for proto in h1 h2; do
+    if [ "$proto" = h1 ]; then
+      curl --path-as-is --silent -H "Host: example.test:8080" \
+        --dump-header "$norm_hdrs" --output "$norm_body" \
+        "http://127.0.0.1:$port_cache$variant"
+    else
+      curl --http2-prior-knowledge --path-as-is --silent \
+        -H "Host: EXAMPLE.TEST:8080" \
+        --dump-header "$norm_hdrs" --output "$norm_body" \
+        "http://127.0.0.1:$port_cache$variant"
+    fi
+    ! grep -qi '^X-Cache:' "$norm_hdrs"
+    test "$(cat "$norm_body")" = "raw:$variant"
+    variant_hits=$((variant_hits + 1))
+    test "$(wc -c < "$hits_file")" = "$variant_hits"
+  done
 done
+
+# A LEADING duplicate slash is the same rule, kept as its own probe
+# because this fixture's origin cannot echo it: http.server's urlsplit()
+# reads `//a/./x` as an authority and reports `/a/./x`, so the body names
+# the folded spelling. What is still decisive here is the pair that does
+# not depend on the origin's URL parser -- no X-Cache at all, and one more
+# origin fetch -- i.e. it was relayed rather than answered from the
+# canonical entry. tests/test-pentest.sh RT-134 carries the byte-verbatim
+# half of this family against a raw-socket origin.
+curl --path-as-is --silent -H "Host: example.test:8080" \
+  --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache//a/./x?k=1"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "raw:/a/./x?k=1"
+variant_hits=$((variant_hits + 1))
+test "$(wc -c < "$hits_file")" = "$variant_hits"
+
+# ...and the canonical entry those probes normalize onto is undisturbed.
+curl --path-as-is --silent -H "Host: example.test:8080" \
+  --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/a/x?k=1"
+grep -qi '^X-Cache: HIT' "$norm_hdrs"
+test "$(cat "$norm_body")" = "ax-k1"
+test "$(wc -c < "$hits_file")" = "$variant_hits"
+norm_hits=$variant_hits
 
 # Query string is preserved in key (distinct query -> miss, distinct body).
 curl --path-as-is --silent -H "Host: example.test:8080" \
@@ -4277,7 +4404,11 @@ curl --path-as-is --silent -H "Host: example.test:8080" \
 test "$(cat "$norm_body")" = "ax-k2"
 test "$(wc -c < "$hits_file")" = "$((norm_hits + 1))"
 
-# Trailing dot-segments normalize to trailing '/', distinct from /dir.
+# Trailing dot-segments still NORMALIZE to a trailing '/' (so the key for
+# `/dir/.` is the key for `/dir/`, which is what test-cache.c pins), but
+# RT-134 makes them bypasses rather than shared slots: the origin sees the
+# dot-segment spelling it was actually asked for. `/dir/` and `/dir` remain
+# two distinct cacheable resources.
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/dir/"
 ! grep -qi '^X-Cache:' "$norm_hdrs"
@@ -4286,16 +4417,26 @@ dir_hits=$(wc -c < "$hits_file")
 for variant in '/dir/.' '/dir/sub/..'; do
   curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
     "http://127.0.0.1:$port_cache$variant"
-  grep -qi '^X-Cache: HIT' "$norm_hdrs"
-  test "$(cat "$norm_body")" = "dir-slash"
+  ! grep -qi '^X-Cache:' "$norm_hdrs"
+  test "$(cat "$norm_body")" = "raw:$variant"
+  dir_hits=$((dir_hits + 1))
   test "$(wc -c < "$hits_file")" = "$dir_hits"
 done
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/dir/"
+grep -qi '^X-Cache: HIT' "$norm_hdrs"
+test "$(cat "$norm_body")" = "dir-slash"
+test "$(wc -c < "$hits_file")" = "$dir_hits"
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/dir"
 ! grep -qi '^X-Cache:' "$norm_hdrs"
 test "$(cat "$norm_body")" = "dir-plain"
 
-# Encoded '?' (%3F) in path must not collide with query delimiter '?'.
+# Encoded '?' (%3F) in path must not collide with query delimiter '?' --
+# the key's own 0x1F unit separator (src/magnus_cache.h) is what keeps the
+# two apart, and since RT-134 the `%3F` spelling is additionally a bypass
+# (a percent-escape is never canonical), so BOTH sides are a miss here and
+# the two bodies prove they were never the same resource.
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/a%3Fb"
 ! grep -qi '^X-Cache:' "$norm_hdrs"
@@ -4305,9 +4446,16 @@ curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
 ! grep -qi '^X-Cache:' "$norm_hdrs"
 test "$(cat "$norm_body")" = "real-query"
 
-# Double-encoding policy: single decode only -- /a/%252e%252e/x must NOT
-# collapse to /x (separate cache entry), while /a/%2e%2e/x DOES hit /x,
-# and /a/./%252e%252e/x hits the double-encoded entry without a second decode.
+# Double-encoding policy: percent-decoding is still strictly single-pass,
+# so `/a/%252e%252e/x` normalizes to the literal `/a/%2e%2e/x` and never
+# collapses into `/x` -- that key form is pinned byte-exactly by
+# tests/test-cache.c. From the wire, RT-134 makes the whole family a
+# bypass: a path carrying ANY percent-escape is non-canonical by
+# definition, so each spelling reaches the origin as itself and nothing in
+# this family is served from or stored in the cache. That is the same
+# conclusion the single-decode rule reached (no collapse into `/x`),
+# reached one layer earlier and without a cache slot in between -- and it
+# is what makes `/x` below provably untouched by any of them.
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/x"
 ! grep -qi '^X-Cache:' "$norm_hdrs"
@@ -4316,8 +4464,9 @@ dbl_hits=$(wc -c < "$hits_file")
 
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/a/%2e%2e/x"
-grep -qi '^X-Cache: HIT' "$norm_hdrs"
-test "$(cat "$norm_body")" = "root-x"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "raw:/a/%2e%2e/x"
+dbl_hits=$((dbl_hits + 1))
 test "$(wc -c < "$hits_file")" = "$dbl_hits"
 
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
@@ -4330,8 +4479,9 @@ test "$dbl_hits2" = "$((dbl_hits + 1))"
 curl --http2-prior-knowledge --path-as-is --silent \
   --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/a/./%252e%252e/x"
-grep -qi '^x-cache: HIT' "$norm_hdrs"
-test "$(cat "$norm_body")" = "double-enc-dotdot"
+! grep -qi '^x-cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "raw:/a/./%252e%252e/x"
+dbl_hits2=$((dbl_hits2 + 1))
 test "$(wc -c < "$hits_file")" = "$dbl_hits2"
 
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
@@ -4340,9 +4490,19 @@ curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
 test "$(cat "$norm_body")" = "double-enc-a"
 dbl_hits3=$(wc -c < "$hits_file")
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
-  "http://127.0.0.1:$port_cache//%2561/./x"
+  "http://127.0.0.1:$port_cache/%2561//x"
+! grep -qi '^X-Cache:' "$norm_hdrs"
+test "$(cat "$norm_body")" = "raw:/%2561//x"
+dbl_hits3=$((dbl_hits3 + 1))
+test "$(wc -c < "$hits_file")" = "$dbl_hits3"
+
+# `/x` itself -- the canonical spelling the whole family normalizes onto --
+# is still exactly where it was, served from the slot it was stored in and
+# never touched by any of the probes above.
+curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
+  "http://127.0.0.1:$port_cache/x"
 grep -qi '^X-Cache: HIT' "$norm_hdrs"
-test "$(cat "$norm_body")" = "double-enc-a"
+test "$(cat "$norm_body")" = "root-x"
 test "$(wc -c < "$hits_file")" = "$dbl_hits3"
 
 # Gate 400 policy for non-normalizable targets remains intact on H1 and H2.
@@ -5507,12 +5667,15 @@ done
 quic_small_out=$("$project_dir/build/quic-handshake-check" 127.0.0.1 \
   "$port_quic_udp" /quic-hello.txt)
 printf '%s\n' "$quic_small_out" | grep -qE '^status: 200$'
-printf '%s\n' "$quic_small_out" | tail -n +3 \
+# RT-130: identity responses also declare Vary. The fixture prints it
+# after status and body length, before the byte-exact payload.
+printf "%s\n" "$quic_small_out" | sed -n "3p" | grep -qiE "^vary: Accept-Encoding$"
+printf '%s\n' "$quic_small_out" | tail -n +4 \
   | diff - "$web_root/quic-hello.txt"
 # The large-file, byte-exact regression check for the bug described
 # above.
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_udp" \
-  /quic-large.txt | tail -n +3 | diff - "$web_root/quic-large.txt"
+  /quic-large.txt | tail -n +4 | diff - "$web_root/quic-large.txt"
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_udp" \
   /quic-does-not-exist.txt | grep -qE '^status: 404$'
 # Phase 4c: /healthz and /metrics, sharing magnus_build_metrics() with
@@ -5552,7 +5715,7 @@ tail -n +5 "$web_root/quic-compress-gzip-out" | gunzip \
   /quic-compress.html > "$web_root/quic-compress-plain-out"
 grep -qE '^status: 200$' "$web_root/quic-compress-plain-out"
 ! grep -q '^content-encoding:' "$web_root/quic-compress-plain-out"
-tail -n +3 "$web_root/quic-compress-plain-out" \
+tail -n +4 "$web_root/quic-compress-plain-out" \
   | diff - "$web_root/quic-compress.html"
 # A binary MIME type stays uncompressed even when the client offers
 # gzip -- the content-type gate, not just the Accept-Encoding one.
@@ -5624,7 +5787,7 @@ tail -n +5 "$web_root/quic-stream-brotli-out" | brotli -dc \
 grep -qE '^status: 200$' "$web_root/quic-stream-plain-out"
 ! grep -q '^content-encoding:' "$web_root/quic-stream-plain-out"
 grep -qE "^content-length: $quic_stream_size\$" "$web_root/quic-stream-plain-out"
-tail -n +3 "$web_root/quic-stream-plain-out" | cmp "$web_root/quic-stream.html" -
+tail -n +4 "$web_root/quic-stream-plain-out" | cmp "$web_root/quic-stream.html" -
 
 # A second, independent request against the same server right after a
 # streamed one still gets served normally -- unlike the HTTP/1.1 case
@@ -6063,6 +6226,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'ok')
         elif self.path in (
+            # cycle0431 RT-134, HTTP/3's half: a non-canonical spelling is
+            # a cache bypass, so the origin is asked for it verbatim and
+            # answers with the raw target it received.
+            # A LEADING '//' is absent on purpose: http.server's urlsplit()
+            # reports `//quic-cacheable` as `/quic-cacheable`, so this
+            # origin cannot echo that spelling. The probe below therefore
+            # asserts the two things that do not depend on the fixture's
+            # URL parser (no X-Cache, one more origin fetch).
+            '/%71uic-cacheable', '/x/../quic-cacheable',
+            '/x/../quic-cacheable?k=1', '/a/./%252e%252e/quic-cacheable',
+        ):
+            payload = b'raw:' + self.path.encode()
+            self.send_response(200)
+            self.send_header('Cache-Control', 'max-age=60')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        elif self.path in (
             '/quic-cacheable?k=1', '/quic-cacheable?k=2',
             '/a/%252e%252e/quic-cacheable',
         ):
@@ -6140,16 +6321,34 @@ curl -k --http1.1 --fail --silent -H "Host: localhost" \
 grep -qi '^X-Cache: HIT' "$web_root/quic-cache-h1-hdrs"
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 
-# H3 cache key normalization: equivalent path spellings and case-folded
-# :authority share the cached entry across H3/H1/H2; query strings and
-# double-encoded paths stay distinct; non-normalizable target still 400s.
-for h3_variant in '/%71uic-cacheable' '/x/../quic-cacheable' '//quic-cacheable'; do
+# H3 cache key: a case-folded :authority still shares the cached entry
+# across H3/H1/H2 (Host is case-insensitive, RFC 9110 4.2.3), query strings
+# and double-encoded paths stay distinct, a non-normalizable target still
+# 400s -- and cycle0431 RT-134's gate holds on this protocol too: a path
+# spelling normalization would have to change is relayed to the origin
+# verbatim rather than answered from the canonical entry's slot, because
+# the key would otherwise have named a URI this gateway never fetched.
+quic_norm_hits=$quic_cache_hits_after_first
+for h3_variant in '/%71uic-cacheable' '/x/../quic-cacheable'; do
   "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
     "$h3_variant" > "$web_root/quic-cache-norm-out"
-  grep -qE '^x-cache: HIT$' "$web_root/quic-cache-norm-out"
-  test "$(tail -1 "$web_root/quic-cache-norm-out")" = "hello-v1"
-  test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+  grep -qE '^status: 200$' "$web_root/quic-cache-norm-out"
+  ! grep -q '^x-cache:' "$web_root/quic-cache-norm-out"
+  test "$(tail -1 "$web_root/quic-cache-norm-out")" = "raw:$h3_variant"
+  quic_norm_hits=$((quic_norm_hits + 1))
+  test "$(wc -c < "$quic_cache_hits_file")" = "$quic_norm_hits"
 done
+# The leading-'//' spelling, without the body assertion the fixture origin
+# cannot support (see its handler's own note): what still settles it is
+# that no X-Cache came back and the origin was fetched one more time, so
+# the request was relayed rather than answered from the canonical entry.
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '//quic-cacheable' > "$web_root/quic-cache-norm-dbl"
+grep -qE '^status: 200$' "$web_root/quic-cache-norm-dbl"
+! grep -q '^x-cache:' "$web_root/quic-cache-norm-dbl"
+quic_norm_hits=$((quic_norm_hits + 1))
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_norm_hits"
+quic_cache_hits_after_first=$quic_norm_hits
 
 QUIC_AUTHORITY=LOCALHOST "$project_dir/build/quic-handshake-check" 127.0.0.1 \
   "$port_quic_cache_udp" /quic-cacheable > "$web_root/quic-cache-norm-host"
@@ -6157,16 +6356,39 @@ grep -qE '^x-cache: HIT$' "$web_root/quic-cache-norm-host"
 test "$(tail -1 "$web_root/quic-cache-norm-host")" = "hello-v1"
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 
+# The cross-protocol half of the same control: the entry HTTP/3 stored is
+# still reachable from HTTP/1.1 and HTTP/2 under a case-folded Host, on
+# the CANONICAL spelling -- which is what keeps the three bypass results
+# above a measurement of RT-134 and not of a cache that simply stopped
+# working.
 curl -k --http1.1 --path-as-is --fail --silent -H "Host: LOCALHOST" \
   --dump-header "$web_root/quic-cache-h1-norm" --output /dev/null \
-  "https://127.0.0.1:$port_quic_cache/x/../quic-cacheable"
+  "https://127.0.0.1:$port_quic_cache/quic-cacheable"
 grep -qi '^X-Cache: HIT' "$web_root/quic-cache-h1-norm"
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 
 curl -k --http2 --path-as-is --fail --silent -H "Host: LOCALHOST" \
   --dump-header "$web_root/quic-cache-h2-norm" --output /dev/null \
-  "https://127.0.0.1:$port_quic_cache/%71uic-cacheable"
+  "https://127.0.0.1:$port_quic_cache/quic-cacheable"
 grep -qi '^x-cache: HIT' "$web_root/quic-cache-h2-norm"
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+
+# ...and the same two non-canonical spellings bypass on H1 and H2 as well,
+# so the gate is one rule on three protocols rather than three.
+curl -k --http1.1 --path-as-is --fail --silent -H "Host: LOCALHOST" \
+  --dump-header "$web_root/quic-cache-h1-bypass" --output "$web_root/quic-cache-h1-bb" \
+  "https://127.0.0.1:$port_quic_cache/x/../quic-cacheable"
+! grep -qi '^X-Cache:' "$web_root/quic-cache-h1-bypass"
+test "$(cat "$web_root/quic-cache-h1-bb")" = "raw:/x/../quic-cacheable"
+quic_cache_hits_after_first=$((quic_cache_hits_after_first + 1))
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
+
+curl -k --http2 --path-as-is --fail --silent -H "Host: LOCALHOST" \
+  --dump-header "$web_root/quic-cache-h2-bypass" --output "$web_root/quic-cache-h2-bb" \
+  "https://127.0.0.1:$port_quic_cache/%71uic-cacheable"
+! grep -qi '^x-cache:' "$web_root/quic-cache-h2-bypass"
+test "$(cat "$web_root/quic-cache-h2-bb")" = "raw:/%71uic-cacheable"
+quic_cache_hits_after_first=$((quic_cache_hits_after_first + 1))
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
@@ -6175,10 +6397,19 @@ test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 test "$(tail -1 "$web_root/quic-cache-q1")" = "quic-q1"
 quic_q1_hits=$(wc -c < "$quic_cache_hits_file")
 
+# RT-134: a dot-segment spelling of that same query-bearing resource is a
+# bypass, and leaves the entry `?k=1` stored under untouched.
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
   '/x/../quic-cacheable?k=1' > "$web_root/quic-cache-q1-hit"
-grep -qE '^x-cache: HIT$' "$web_root/quic-cache-q1-hit"
-test "$(tail -1 "$web_root/quic-cache-q1-hit")" = "quic-q1"
+! grep -q '^x-cache:' "$web_root/quic-cache-q1-hit"
+test "$(tail -1 "$web_root/quic-cache-q1-hit")" = "raw:/x/../quic-cacheable?k=1"
+quic_q1_hits=$((quic_q1_hits + 1))
+test "$(wc -c < "$quic_cache_hits_file")" = "$quic_q1_hits"
+
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  '/quic-cacheable?k=1' > "$web_root/quic-cache-q1-again"
+grep -qE '^x-cache: HIT$' "$web_root/quic-cache-q1-again"
+test "$(tail -1 "$web_root/quic-cache-q1-again")" = "quic-q1"
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_q1_hits"
 
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
@@ -6194,9 +6425,9 @@ quic_dbl_hits=$(wc -c < "$quic_cache_hits_file")
 
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
   '/a/./%252e%252e/quic-cacheable' > "$web_root/quic-cache-dbl2"
-grep -qE '^x-cache: HIT$' "$web_root/quic-cache-dbl2"
-test "$(tail -1 "$web_root/quic-cache-dbl2")" = "quic-double-enc"
-test "$(wc -c < "$quic_cache_hits_file")" = "$quic_dbl_hits"
+! grep -q '^x-cache:' "$web_root/quic-cache-dbl2"
+test "$(tail -1 "$web_root/quic-cache-dbl2")" = "raw:/a/./%252e%252e/quic-cacheable"
+test "$(wc -c < "$quic_cache_hits_file")" = "$((quic_dbl_hits + 1))"
 
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
   '/../quic-cacheable' > "$web_root/quic-cache-bad"
@@ -9445,13 +9676,15 @@ echo "authority-parity (H-2+M-4, cycle1031 H-2+H-3): 256B authority/Host 400, :a
 
 # ---------------------------------------------------------------------------
 # cycle1031 M-1 + M-2 + M-4 + M-5:
-#   - M-1: H3 proxy speaks HTTP/1.0 to upstream (matching H1/H2) and fails
-#          closed with 502 if a non-compliant upstream still replies with
-#          Transfer-Encoding: chunked.
+#   - RT-131: all proxy legs speak HTTP/1.1 and decode chunked bodies.
 #   - M-2: H3 and H2 both forward Host: magnus-upstream (never Host: localhost)
 #          when both :authority and host are absent.
 #   - M-4: Multiple Cache-Control / Vary headers are merged (never overwritten)
-#          and capture-buffer overflow fails closed (uncacheable).
+#          and capture-buffer overflow fails closed (uncacheable). Since
+#          cycle1831 RT-125 the merged-Vary row is asserted as UNCACHEABLE
+#          rather than cacheable -- any non-empty Vary now excludes a
+#          response, Accept-Encoding included -- and the merged-Cache-Control
+#          positive control moved to /c1031-cache/multi-ok-novary.
 #   - M-5: SCGI / uWSGI response translators fail closed (502) on
 #          Transfer-Encoding and strip other hop-by-hop headers.
 # ---------------------------------------------------------------------------
@@ -9502,14 +9735,26 @@ def handle_http(conn):
                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
             ).encode("ascii") + body
             conn.sendall(resp)
+        elif path == "/c1031-api/trailers":
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc\r\n"
+                         b"Transfer-Encoding: chunked\r\n\r\n"
+                         b"5\r\nhello\r\n0\r\ngrpc-status: 7\r\nKeep-Alive: secret\r\n\r\n")
+        elif path == "/c1031-api/eof":
+            conn.sendall(b"HTTP/1.0 200 OK\r\n\r\nhello")
         elif path == "/c1031-api/chunked":
-            # Rogue upstream ignoring HTTP/1.0 and replying chunked anyway.
             resp = (
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
                 b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                 b"5\r\nhello\r\n0\r\n\r\n"
             )
             conn.sendall(resp)
+        elif path in ("/c1031-cache/eof", "/c1031-cache/chunks"):
+            body = str(bump(path)).encode("ascii")
+            headers = b"HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\n"
+            if path.endswith("/chunks"):
+                headers += b"Transfer-Encoding: chunked\r\n"
+                body = b"1\r\n" + body + b"\r\n0\r\n\r\n"
+            conn.sendall(headers + b"Connection: close\r\n\r\n" + body)
         elif path == "/c1031-cache/multi-nostore":
             n = bump(path)
             body = f"nostore-{n}".encode("ascii")
@@ -9560,6 +9805,20 @@ def handle_http(conn):
                 f"Cache-Control: max-age=60\r\n"
                 f"Vary: Accept-Encoding\r\n"
                 f"Vary: accept-encoding\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + body
+            conn.sendall(resp)
+        elif path == "/c1031-cache/multi-ok-novary":
+            # cycle1831 RT-125: the Cache-Control half of M-4's merge, with
+            # no Vary at all -- this is now the positive control for "a
+            # valid merged Cache-Control still caches", since any non-empty
+            # Vary (Accept-Encoding included) makes a response uncacheable.
+            n = bump(path)
+            body = f"novary-{n}".encode("ascii")
+            resp = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                f"Cache-Control: public\r\n"
+                f"Cache-Control: max-age=60\r\n"
                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
             ).encode("ascii") + body
             conn.sendall(resp)
@@ -9699,7 +9958,7 @@ for attempt in 1 2 3 4 5; do
 done
 test "$c1031_ready" = 1 || { cat "$c1031_log" >&2; exit 1; }
 
-python3 - "$port_c1031" "$port_c1031_udp" "$project_dir/build/quic-handshake-check" <<'PY'
+PYTHONPATH="$web_root" python3 - "$port_c1031" "$port_c1031_udp" "$project_dir/build/quic-handshake-check" <<'PY'
 import os, socket, ssl, struct, subprocess, sys
 
 tls_port = int(sys.argv[1])
@@ -9830,6 +10089,8 @@ def send_h3(path, authority=None, omit_authority=False, host=None):
         env["QUIC_HOST"] = host
     res = subprocess.run([h3_client, "127.0.0.1", str(udp_port), path],
                          env=env, capture_output=True, text=True, timeout=10, check=True)
+    if path == "/c1031-api/trailers":
+        assert "trailer: grpc-status: 7" in res.stderr and "secret" not in res.stderr, res
     status = None
     lines = []
     for ln in res.stdout.splitlines():
@@ -9864,18 +10125,46 @@ def send_h1(path, raw_request=None):
     finally:
         sock.close()
 
-# M-1 + M-2: H1, H2, and H3 all speak HTTP/1.0 to the upstream (never HTTP/1.1
-# on H3), and absent Host uses "magnus-upstream" (never "localhost").
+# RT-131: HTTP/1.1 upstream, including when Host needs a fallback.
+from h2_raw import HpackDecoder, build_headers_block, frame, open_h2_tls, read_frame
+with open_h2_tls(tls_port, timeout=5) as tls, HpackDecoder() as decoder:
+    request = build_headers_block([(":method", "GET"), (":scheme", "https"),
+                                   (":authority", "localhost"),
+                                   (":path", "/c1031-api/trailers")])
+    tls.sendall(frame(1, 5, 1, request))
+    blocks, data = [], bytearray()
+    while True:
+        kind, flags, sid, payload = read_frame(tls)
+        assert kind not in (3, 7), (kind, payload)
+        if sid != 1:
+            continue
+        if kind == 1:
+            blocks.append(decoder.decode(payload))
+        elif kind == 0:
+            data.extend(payload)
+        if flags & 1:
+            break
+    initial, trailers = blocks
+    assert (b":status", b"200") in initial and data == b"hello", (initial, data)
+    assert trailers == [(b"grpc-status", b"7")], trailers
+if http3:
+    assert send_h3("/c1031-api/trailers") == (200, "hello")
+for framing in ("chunked", "eof"):
+    assert send_h2([(":method", "GET"), (":scheme", "https"),
+                    (":authority", "h2.example"),
+                    (":path", "/c1031-api/" + framing)]) == (200, "hello")
+    if http3:
+        assert send_h3("/c1031-api/" + framing) == (200, "hello")
 st_h1_nohost, _, body_h1_nohost = send_h1(
     "/c1031-api/proto", raw_request=b"GET /c1031-api/proto HTTP/1.0\r\n\r\n"
 )
-assert st_h1_nohost == 200 and "version=HTTP/1.0 host=magnus-upstream" in body_h1_nohost, (st_h1_nohost, body_h1_nohost)
+assert st_h1_nohost == 200 and "version=HTTP/1.1 host=magnus-upstream" in body_h1_nohost, (st_h1_nohost, body_h1_nohost)
 
 st_h2_ok, body_h2_ok = send_h2([
     (":method", "GET"), (":scheme", "https"),
     (":authority", "h2.example"), (":path", "/c1031-api/proto"),
 ])
-assert st_h2_ok == 200 and "version=HTTP/1.0 host=h2.example" in body_h2_ok, (st_h2_ok, body_h2_ok)
+assert st_h2_ok == 200 and "version=HTTP/1.1 host=h2.example" in body_h2_ok, (st_h2_ok, body_h2_ok)
 
 # Missing both :authority and host on H2 is rejected at framing layer (RST_STREAM).
 st_h2_missing, _ = send_h2([(":method", "GET"), (":scheme", "https"), (":path", "/c1031-api/proto")])
@@ -9883,16 +10172,17 @@ assert st_h2_missing == ("rst", 1), st_h2_missing
 
 if http3:
     st_h3_ok, body_h3_ok = send_h3("/c1031-api/proto", authority="h3.example")
-    assert st_h3_ok == 200 and "version=HTTP/1.0 host=h3.example" in body_h3_ok, (st_h3_ok, body_h3_ok)
+    assert st_h3_ok == 200 and "version=HTTP/1.1 host=h3.example" in body_h3_ok, (st_h3_ok, body_h3_ok)
 
     st_h3_host, body_h3_host = send_h3("/c1031-api/proto", omit_authority=True, host="fallback.example")
-    assert st_h3_host == 200 and "version=HTTP/1.0 host=fallback.example" in body_h3_host, (st_h3_host, body_h3_host)
+    assert st_h3_host == 200 and "version=HTTP/1.1 host=fallback.example" in body_h3_host, (st_h3_host, body_h3_host)
     assert "host=localhost" not in body_h3_host, body_h3_host
 
-    # M-1 defense-in-depth: rogue upstream sending Transfer-Encoding: chunked to H3
-    # must fail closed with 502 instead of relaying raw chunk framing bytes.
-    st_chunk, body_chunk = send_h3("/c1031-api/chunked")
-    assert st_chunk == 502, (st_chunk, body_chunk)
+# Even explicitly fresh responses need a declared length for storage.
+for path in ("/c1031-cache/eof", "/c1031-cache/chunks"):
+    for expected in ("1", "2"):
+        assert send_h2([(":method", "GET"), (":scheme", "https"),
+                        (":authority", "cache.test"), (":path", path)]) == (200, expected)
 
 # M-4: multiple Cache-Control / Vary headers and overflow never poison cache.
 for uncacheable in (
@@ -9907,12 +10197,33 @@ for uncacheable in (
     assert "x-cache: hit" not in h2.lower(), (uncacheable, h2)
     assert b1.endswith("-1") and b2.endswith("-2"), (uncacheable, b1, b2)
 
-# Valid merged Cache-Control (public + max-age=60) and duplicate Vary: Accept-Encoding still cache.
+# A valid merged Cache-Control (public + max-age=60) still caches -- with no
+# Vary at all. cycle1831 RT-125 moved the positive control onto this path:
+# the cache now stores nothing that declares a variation axis, because it
+# keys on (host, target) alone and has no secondary key to match one
+# against (RFC 9111 4.1).
+st1, h1, b1 = send_h1("/c1031-cache/multi-ok-novary")
+st2, h2, b2 = send_h1("/c1031-cache/multi-ok-novary")
+assert st1 == 200 and st2 == 200, (st1, st2)
+assert "x-cache: hit" in h2.lower(), h2
+assert b1 == "novary-1" and b2 == "novary-1", (b1, b2)
+
+# ...and the same merged Cache-Control alongside a duplicate
+# `Vary: Accept-Encoding` is NOT cached (cycle1831 RT-125 / F4). Until
+# 2.68.0 Accept-Encoding was admitted here as a degenerate axis, on the
+# strength of magnus_proxy_pick_and_start()'s own fixed outbound request
+# never negotiating an encoding -- an invariant of a different module that
+# the cache can neither see nor re-check, while the stored entry still
+# replayed `Vary: Accept-Encoding` to clients that negotiated nothing.
+# M-4's own property is unchanged and still asserted by this line: the two
+# Vary field lines are merged rather than overwritten, so the response is
+# refused on the axis they name instead of being stored.
 st1, h1, b1 = send_h1("/c1031-cache/multi-ok")
 st2, h2, b2 = send_h1("/c1031-cache/multi-ok")
 assert st1 == 200 and st2 == 200, (st1, st2)
-assert "x-cache: hit" in h2.lower(), h2
-assert b1 == "ok-1" and b2 == "ok-1", (b1, b2)
+assert "x-cache: hit" not in h2.lower(), h2
+assert b1 == "ok-1" and b2 == "ok-2", (b1, b2)
+assert "vary: accept-encoding" in h1.lower(), h1
 
 # M-5: SCGI and uWSGI Transfer-Encoding responses fail closed with 502;
 # other hop-by-hop headers (Keep-Alive, Upgrade) are stripped.
@@ -9935,7 +10246,7 @@ wait "$server_pid"
 wait "$backend_pid" 2>/dev/null || true
 server_pid=
 backend_pid=
-echo "cycle1031 (M-1+M-2+M-4+M-5): H3 HTTP/1.0+chunked-502, absent-authority magnus-upstream, multi Cache-Control/Vary+overflow, SCGI/uWSGI TE-502 ok"
+echo "cycle1031 (M-1+M-2+M-4+M-5): H3 HTTP/1.1+chunked, absent-authority magnus-upstream, multi Cache-Control/Vary+overflow, SCGI/uWSGI TE-502 ok"
 
 # ---------------------------------------------------------------------------
 # cycle1231 M-3 + M-6:

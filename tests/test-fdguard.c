@@ -1,0 +1,214 @@
+/* White-box unit coverage for src/magnus_fdguard.c (cycle1231 RT-122).
+ *
+ * WHY THIS FILE EXISTS. RT-121 shipped the inherited-descriptor sweep
+ * with behavioural coverage only (tests/test-fd-inherit.sh), which
+ * exercises exactly one of the module's three sweep paths: the
+ * close_range(2) fast path, because that is what the test host's kernel
+ * answers. The two fallbacks are the paths that run on the hosts the
+ * header file names as the reason they exist -- a pre-5.9 kernel, and
+ * `SystemCallFilter=@system-service` + `SystemCallErrorNumber=EPERM`
+ * from packaging/systemd/magnusd.service on a systemd whose @default set
+ * predates close_range -- and nothing proved either of them swept
+ * anything at all. They are reached here by calling them directly,
+ * which is also the only way to reach the /proc batch-refill loop (it
+ * needs more than 256 open strays) and the RLIMIT_NOFILE ceiling
+ * without a kernel or a container that this suite cannot conjure.
+ *
+ * The file #includes the .c rather than linking it: both fallbacks and
+ * the keep-set normalizer are static, and making them extern purely for
+ * a test would widen the module's surface for nothing.
+ *
+ * WHAT IS ASSERTED
+ *   1. keep-set normalization through the public entry point:
+ *      duplicates, descending order, negatives and stdio entries, and
+ *      descriptors that must survive on either side of a swept gap.
+ *   2. An over-long keep set keeps its LAST MAGNUS_FDGUARD_MAX_KEEP
+ *      entries, not its first -- the rule the argv pre-scans in
+ *      magnus.c/magnusd.c depend on, because every option parser in
+ *      this tree resolves a repeated flag to its last occurrence.
+ *      (Negative control: before RT-122 the normalizer kept the FIRST
+ *      entries, so this case closed the descriptor the parser would go
+ *      on to use.)
+ *   3. The /proc/self/fd fallback closes every stray and keeps the keep
+ *      set, including with more open strays than its 256-entry batch
+ *      holds, i.e. across the rewinddir() refill loop.
+ *   4. The bounded close() fallback does the same -- and still reaches a
+ *      descriptor numbered at or above the CURRENT RLIMIT_NOFILE soft
+ *      limit, which an inherited fd can be: setrlimit(2) never closes
+ *      anything already open, so a parent that lowered its own soft
+ *      limit after opening fd N hands down exactly that shape.
+ *      (Negative control: before RT-122 the ceiling was rlim_cur alone
+ *      and such a descriptor survived the sweep.)
+ */
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include "magnus_fdguard.c"
+
+/* Open `count` descriptors on /dev/null and report them. Every one is a
+ * stray from the sweep's point of view unless a test names it. */
+static void
+open_strays(int *out, size_t count)
+{
+    for (size_t index = 0; index < count; index++) {
+        out[index] = open("/dev/null", O_RDONLY);
+        assert(out[index] >= 0);
+    }
+}
+
+static bool
+fd_open(int fd)
+{
+    return fcntl(fd, F_GETFD) >= 0;
+}
+
+/* Parks a descriptor at an exact number so a test can reason about the
+ * ranges either side of it. */
+static int
+place_at(int wanted)
+{
+    int fd = open("/dev/null", O_RDONLY);
+    assert(fd >= 0);
+    if (fd == wanted) return fd;
+    assert(dup2(fd, wanted) == wanted);
+    close(fd);
+    return wanted;
+}
+
+static void
+test_keep_set_normalization(void)
+{
+    int strays[32];
+    int low = place_at(200);
+    int high = place_at(400);
+    int keep[] = { high, -1, 1, 2, low, low, 0, high };
+
+    open_strays(strays, sizeof(strays) / sizeof(strays[0]));
+    assert(fd_open(low) && fd_open(high));
+    magnus_fdguard_close_inherited(keep, sizeof(keep) / sizeof(keep[0]));
+
+    /* Duplicates and the descending order in `keep` must not matter, and
+     * the two entries at/below STDERR_FILENO plus the -1 sentinel must be
+     * dropped without consuming a slot. */
+    assert(fd_open(low));
+    assert(fd_open(high));
+    for (size_t index = 0; index < sizeof(strays) / sizeof(strays[0]); index++)
+        assert(!fd_open(strays[index]));
+    /* stdio is never swept, whatever the keep set says. */
+    assert(fd_open(0) && fd_open(1) && fd_open(2));
+    close(low);
+    close(high);
+    printf("fdguard: keep-set normalization (duplicates, order, stdio) ok\n");
+}
+
+static void
+test_keep_set_overflow_keeps_the_last(void)
+{
+    /* One more entry than the keep set holds. A caller that pre-scans
+     * argv hits this with a command line that names a descriptor flag
+     * more times than MAGNUS_FDGUARD_MAX_KEEP, and the entry that must
+     * survive is the LAST one, because that is the one the real option
+     * parser resolves the flag to. */
+    int keep[MAGNUS_FDGUARD_MAX_KEEP + 1];
+    int evicted;
+    for (size_t index = 0; index < MAGNUS_FDGUARD_MAX_KEEP + 1; index++)
+        keep[index] = place_at(300 + (int) index);
+    evicted = keep[0];
+
+    magnus_fdguard_close_inherited(keep, MAGNUS_FDGUARD_MAX_KEEP + 1);
+
+    for (size_t index = 1; index < MAGNUS_FDGUARD_MAX_KEEP + 1; index++) {
+        assert(fd_open(keep[index]));
+        close(keep[index]);
+    }
+    assert(!fd_open(evicted));
+    printf("fdguard: an over-long keep set keeps its last %d entries ok\n",
+           MAGNUS_FDGUARD_MAX_KEEP);
+}
+
+static void
+test_proc_fallback_refills_its_batch(void)
+{
+    /* More strays than the 256-entry batch holds, so the pass loop has to
+     * rewinddir() and come back for the rest. */
+    enum { STRAYS = 600 };
+    static int strays[STRAYS];
+    int kept = place_at(900);
+    int keep[] = { kept };
+    struct rlimit limit;
+
+    if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < STRAYS + 64) {
+        printf("fdguard: SKIP /proc batch refill (RLIMIT_NOFILE=%llu too low)\n",
+               (unsigned long long) limit.rlim_cur);
+        close(kept);
+        return;
+    }
+    open_strays(strays, STRAYS);
+    assert(magnus_fdguard_close_via_proc(keep, 1));
+    assert(fd_open(kept));
+    for (size_t index = 0; index < STRAYS; index++)
+        assert(!fd_open(strays[index]));
+    assert(fd_open(0) && fd_open(1) && fd_open(2));
+    close(kept);
+    printf("fdguard: /proc fallback closed %d strays across batch refills, "
+           "kept its keep set ok\n", STRAYS);
+}
+
+static void
+test_limit_fallback_reaches_above_the_soft_limit(void)
+{
+    /* Numbered inside MAGNUS_FDGUARD_BRUTE_MAX (the ceiling this path
+     * caps at on a host whose RLIMIT_NOFILE is enormous) but far above
+     * the soft limit the sweep then runs under. */
+    enum { STRAY_FD = 5000, KEEP_FD = 5001 };
+    struct rlimit original;
+    struct rlimit lowered;
+    int keep[1];
+
+    assert(getrlimit(RLIMIT_NOFILE, &original) == 0);
+    if (original.rlim_cur != RLIM_INFINITY
+        && (unsigned long long) original.rlim_cur <= KEEP_FD) {
+        printf("fdguard: SKIP soft-limit fallback (RLIMIT_NOFILE=%llu below "
+               "fd %d)\n", (unsigned long long) original.rlim_cur, KEEP_FD);
+        return;
+    }
+    assert(place_at(STRAY_FD) == STRAY_FD);
+    assert(place_at(KEEP_FD) == KEEP_FD);
+    keep[0] = KEEP_FD;
+
+    /* Exactly what a parent that opened the descriptor and then lowered
+     * its own soft limit hands down: both stay open and stay numbered
+     * where they were -- setrlimit(2) closes nothing. */
+    lowered = original;
+    lowered.rlim_cur = 64;
+    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+    assert(fd_open(STRAY_FD) && fd_open(KEEP_FD));
+
+    magnus_fdguard_close_by_limit(keep, 1);
+
+    assert(setrlimit(RLIMIT_NOFILE, &original) == 0);
+    assert(fd_open(KEEP_FD));
+    assert(!fd_open(STRAY_FD));
+    assert(fd_open(0) && fd_open(1) && fd_open(2));
+    close(KEEP_FD);
+    printf("fdguard: bounded close() fallback reached fd %d above a soft "
+           "limit of %llu ok\n", STRAY_FD,
+           (unsigned long long) lowered.rlim_cur);
+}
+
+int
+main(void)
+{
+    test_keep_set_normalization();
+    test_keep_set_overflow_keeps_the_last();
+    test_proc_fallback_refills_its_batch();
+    test_limit_fallback_reaches_above_the_soft_limit();
+    printf("test-fdguard: all sections ok\n");
+    return 0;
+}
