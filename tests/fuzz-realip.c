@@ -126,9 +126,9 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     /* cycle0631: an IPv6 prefix is in the list too, so a fuzzed IPv6 hop
      * can be judged *trusted* as well as untrusted -- without it the
      * walk's new "step past an IPv6 proxy" arm is unreachable. */

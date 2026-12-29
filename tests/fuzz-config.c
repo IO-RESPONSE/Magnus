@@ -181,8 +181,8 @@ write_all_fd(int fd, const char *data, size_t length)
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     unsigned long iterations;
     int fd;
     char path[256];
@@ -198,7 +198,7 @@ main(void)
     if (fd >= 0) {
         if (snprintf(path, sizeof(path), "/proc/self/fd/%d", fd) < 0) abort();
     } else {
-        const char *tmpdir = getenv("TMPDIR");
+        const char *tmpdir = secure_getenv("TMPDIR");
         if (tmpdir == NULL || tmpdir[0] == '\0') tmpdir = "/tmp";
         if (snprintf(path, sizeof(path), "%s/magnus-fuzz-config-XXXXXX", tmpdir) < 0) abort();
         fd = mkstemp(path);
