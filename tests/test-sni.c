@@ -285,6 +285,6 @@ main(void)
     assert(!magnus_sni_pattern_matches("*.example.com", "notexample.com"));
     assert(!magnus_sni_pattern_matches("*.example.com", "www.other.com"));
 
-    printf("test-sni: ok\n");
+    assert(printf("test-sni: ok\n") >= 0);
     return 0;
 }

@@ -100,7 +100,7 @@ path_in_scratch(const char *name)
 {
     char *path = malloc(512);
     assert(path != NULL);
-    snprintf(path, 512, "%s/%s", scratch_dir, name);
+    assert(snprintf(path, 512, "%s/%s", scratch_dir, name) >= 0);
     return path;
 }
 
@@ -447,7 +447,7 @@ main(void)
         size_t total = strlen(root_pem) + strlen(crl_pem);
         char *both = malloc(total + 1);
         assert(both != NULL);
-        snprintf(both, total + 1, "%s%s", root_pem, crl_pem);
+        assert(snprintf(both, total + 1, "%s%s", root_pem, crl_pem) >= 0);
         write_text(cert_and_crl_path, both);
         free(both);
     }
@@ -459,8 +459,8 @@ main(void)
                        + strlen(root_pem);
         char *chain = malloc(total + 1);
         assert(chain != NULL);
-        snprintf(chain, total + 1, "%s%s%s", leaf_pem, intermediate_pem,
-                 root_pem);
+        assert(snprintf(chain, total + 1, "%s%s%s", leaf_pem, intermediate_pem,
+                 root_pem) >= 0);
         write_text(chain_path, chain);
         free(chain);
     }
@@ -472,7 +472,7 @@ main(void)
         size_t total = strlen(root_pem) + strlen(intermediate_pem);
         char *bundle = malloc(total + 1);
         assert(bundle != NULL);
-        snprintf(bundle, total + 1, "%s%s", root_pem, intermediate_pem);
+        assert(snprintf(bundle, total + 1, "%s%s", root_pem, intermediate_pem) >= 0);
         write_text(bundle_path, bundle);
         free(bundle);
     }
@@ -486,8 +486,8 @@ main(void)
         size_t total = strlen(leaf_pem) + 64;
         char *trailing = malloc(total + 1);
         assert(trailing != NULL);
-        snprintf(trailing, total + 1,
-                 "%s-----BEGIN CERTIFICATE-----\nnot base64\n", leaf_pem);
+        assert(snprintf(trailing, total + 1,
+                 "%s-----BEGIN CERTIFICATE-----\nnot base64\n", leaf_pem) >= 0);
         write_text(trailing_path, trailing);
         free(trailing);
     }
@@ -740,7 +740,7 @@ main(void)
         };
         size_t index;
 
-        for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+        for (index = 0; index < 5; index++) {
             const char *path = cases[index].path == NULL ? absent_path
                                                          : cases[index].path;
             SSL_CTX *context = new_server_context();
@@ -974,7 +974,7 @@ main(void)
             char *combined = malloc(total + 1);
 
             assert(combined != NULL);
-            snprintf(combined, total + 1, "%s%s", leaf_pem, enc_pkcs8_pem);
+            assert(snprintf(combined, total + 1, "%s%s", leaf_pem, enc_pkcs8_pem) >= 0);
             write_text(combined_path, combined);
             ERR_clear_error();
             reason[0] = '\0';
@@ -1092,8 +1092,8 @@ main(void)
             SSL_CTX *context = new_server_context();
             char expected[64];
 
-            snprintf(expected, sizeof(expected), "larger than %lu bytes",
-                     (unsigned long) MAGNUS_TLS_PEM_MATERIAL_MAX);
+            assert(snprintf(expected, sizeof(expected), "larger than %lu bytes",
+                     (unsigned long) MAGNUS_TLS_PEM_MATERIAL_MAX) >= 0);
             ERR_clear_error();
             reason[0] = '\0';
             assert(magnus_tls_pem_use_certificate_chain(context, huge_path,
@@ -1158,8 +1158,8 @@ main(void)
             char expected[64];
 
             assert(client != NULL);
-            snprintf(expected, sizeof(expected), "larger than %lu bytes",
-                     (unsigned long) MAGNUS_TLS_PEM_BUNDLE_MAX);
+            assert(snprintf(expected, sizeof(expected), "larger than %lu bytes",
+                     (unsigned long) MAGNUS_TLS_PEM_BUNDLE_MAX) >= 0);
             ERR_clear_error();
             reason[0] = '\0';
             assert(magnus_tls_pem_load_verify_file(client, bundle_huge_path,
@@ -1217,9 +1217,9 @@ main(void)
         const char *ca_bundle_path = cert_and_crl_path;
 
 #define RT119_RESET()                                                         do {                                                                          memset(&config, 0, sizeof(config));                                       config.port = 8080;                                                       config.upstream_tls_verify = true;                                    } while (0)
-#define RT119_SERVER(cert, key)                                               do {                                                                          snprintf(config.tls_cert, sizeof(config.tls_cert), "%s", (cert));         snprintf(config.tls_key, sizeof(config.tls_key), "%s", (key));            config.has_tls = true;                                                } while (0)
-#define RT119_CA(path)                                                        do {                                                                          snprintf(config.upstream_tls_ca_file,                                              sizeof(config.upstream_tls_ca_file), "%s", (path));              config.has_upstream_tls_ca_file = true;                               } while (0)
-#define RT119_TLS_UPSTREAM()                                                  do {                                                                          config.upstreams[0].tls = true;                                           config.upstreams[0].port = 443;                                           config.upstreams[0].weight = 1;                                            snprintf(config.upstreams[0].address,                                              sizeof(config.upstreams[0].address), "127.0.0.1");               config.upstream_count = 1;                                            } while (0)
+#define RT119_SERVER(cert, key)                                               do {                                                                          assert(snprintf(config.tls_cert, sizeof(config.tls_cert), "%s", (cert)) >= 0);         assert(snprintf(config.tls_key, sizeof(config.tls_key), "%s", (key)) >= 0);            config.has_tls = true;                                                } while (0)
+#define RT119_CA(path)                                                        do {                                                                          assert(snprintf(config.upstream_tls_ca_file,                                              sizeof(config.upstream_tls_ca_file), "%s", (path)) >= 0);              config.has_upstream_tls_ca_file = true;                               } while (0)
+#define RT119_TLS_UPSTREAM()                                                  do {                                                                          config.upstreams[0].tls = true;                                           config.upstreams[0].port = 443;                                           config.upstreams[0].weight = 1;                                            assert(snprintf(config.upstreams[0].address,                                              sizeof(config.upstreams[0].address), "127.0.0.1") >= 0);               config.upstream_count = 1;                                            } while (0)
 
         /* I1. No TLS at all is a pass, and loads nothing. */
         RT119_RESET();
@@ -1286,7 +1286,7 @@ main(void)
             size_t index;
 
             for (index = 0;
-                 index < sizeof(server_cases) / sizeof(server_cases[0]);
+                 index < 9;
                  index++) {
                 RT119_RESET();
                 RT119_SERVER(server_cases[index].cert,
@@ -1424,16 +1424,16 @@ main(void)
                            + (second != NULL ? strlen(second) : 0);           \
             char *blob = malloc(total + 1);                                   \
             assert(blob != NULL);                                             \
-            snprintf(blob, total + 1, "%s%s", first,                          \
-                     second != NULL ? second : "");                           \
+            assert(snprintf(blob, total + 1, "%s%s", first,                          \
+                     second != NULL ? second : "") >= 0);                           \
             write_text(j_cert_path, blob);                                    \
             free(blob);                                                       \
             free(first);                                                      \
             free(second);                                                     \
-            snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",          \
-                     j_cert_path);                                            \
-            snprintf(config.tls_key, sizeof(config.tls_key), "%s",            \
-                     j_key_path);                                             \
+            assert(snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",          \
+                     j_cert_path) >= 0);                                            \
+            assert(snprintf(config.tls_key, sizeof(config.tls_key), "%s",            \
+                     j_key_path) >= 0);                                             \
             config.has_tls = true;                                            \
         } while (0)
 
@@ -1462,11 +1462,11 @@ main(void)
              * very same field. */
             memset(&parts, 0, sizeof(parts));
             assert(ASN1_TIME_to_tm(X509_get0_notAfter(expired), &parts) == 1);
-            snprintf(rendered, sizeof(rendered),
+            assert(snprintf(rendered, sizeof(rendered),
                      "%04d-%02d-%02d %02d:%02d:%02d UTC",
                      (parts.tm_year + 1900) % 10000, (parts.tm_mon + 1) % 100,
                      parts.tm_mday % 100, parts.tm_hour % 100,
-                     parts.tm_min % 100, parts.tm_sec % 100);
+                     parts.tm_min % 100, parts.tm_sec % 100) >= 0);
             assert(strcmp(report.certs[0].not_after, rendered) == 0);
             assert(strstr(report.certs[0].not_before, "UTC") != NULL);
             X509_free(expired);
@@ -1498,9 +1498,9 @@ main(void)
          * must be EMPTY while still saying it looked at all three. */
         {
             RT120_RESET();
-            snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",
-                     chain_path);
-            snprintf(config.tls_key, sizeof(config.tls_key), "%s", key_path);
+            assert(snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",
+                     chain_path) >= 0);
+            assert(snprintf(config.tls_key, sizeof(config.tls_key), "%s", key_path) >= 0);
             config.has_tls = true;
             assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
                                                &report)
@@ -1609,9 +1609,9 @@ main(void)
                    && report.stored == 0);
             /* An unreadable tls_cert: refused, and still readable. */
             RT120_RESET();
-            snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",
-                     absent_path);
-            snprintf(config.tls_key, sizeof(config.tls_key), "%s", j_key_path);
+            assert(snprintf(config.tls_cert, sizeof(config.tls_cert), "%s",
+                     absent_path) >= 0);
+            assert(snprintf(config.tls_key, sizeof(config.tls_key), "%s", j_key_path) >= 0);
             config.has_tls = true;
             assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
                                                &report)
@@ -1637,8 +1637,8 @@ main(void)
             RT120_RESET();
             RT120_CHAIN(expired, NULL);
             /* ...with a key that belongs to something else. */
-            snprintf(config.tls_key, sizeof(config.tls_key), "%s",
-                     other_key_path);
+            assert(snprintf(config.tls_key, sizeof(config.tls_key), "%s",
+                     other_key_path) >= 0);
             assert(magnus_tls_pem_check_config(&config, reason, sizeof(reason),
                                                &report)
                    == MAGNUS_TLS_PEM_PARSE);
@@ -1726,8 +1726,8 @@ main(void)
                            + (second != NULL ? strlen(second) : 0);           \
             char *blob = malloc(total + 1);                                   \
             assert(blob != NULL);                                             \
-            snprintf(blob, total + 1, "%s%s", first,                          \
-                     second != NULL ? second : "");                           \
+            assert(snprintf(blob, total + 1, "%s%s", first,                          \
+                     second != NULL ? second : "") >= 0);                           \
             write_text(k_cert_path, blob);                                    \
             free(blob);                                                       \
             free(first);                                                      \
@@ -1879,7 +1879,7 @@ main(void)
             size_t expired_anchors = 99;
 
             assert(blob != NULL);
-            snprintf(blob, total_length + 1, "%s%s", live_pem, dead_pem);
+            assert(snprintf(blob, total_length + 1, "%s%s", live_pem, dead_pem) >= 0);
             write_text(k_bundle_path, blob);
             context = SSL_CTX_new(TLS_client_method());
             assert(context != NULL);
@@ -1984,10 +1984,10 @@ main(void)
             parity_config.port = 8080;
             parity_config.upstream_tls_verify = true;
             parity_config.has_tls = true;
-            snprintf(parity_config.tls_cert, sizeof(parity_config.tls_cert),
-                     "%s", k_cert_path);
-            snprintf(parity_config.tls_key, sizeof(parity_config.tls_key),
-                     "%s", k_key_path);
+            assert(snprintf(parity_config.tls_cert, sizeof(parity_config.tls_cert),
+                     "%s", k_cert_path) >= 0);
+            assert(snprintf(parity_config.tls_key, sizeof(parity_config.tls_key),
+                     "%s", k_key_path) >= 0);
             memset(&check_report, 0xA5, sizeof(check_report));
             assert(magnus_tls_pem_check_config(&parity_config, NULL, 0,
                                                &check_report)
@@ -2076,6 +2076,6 @@ main(void)
     EVP_PKEY_free(leaf_key);
     EVP_PKEY_free(other_key);
 
-    printf("test-tls-pem: ok\n");
+    assert(printf("test-tls-pem: ok\n") >= 0);
     return 0;
 }

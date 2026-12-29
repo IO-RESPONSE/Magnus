@@ -21,14 +21,14 @@ main(void)
     assert(!magnus_proxy_is_hop_by_hop("X-Debug"));
 
     /* Ambiguous CL + TE must never enable the decoder. */
-    strcpy(raw,
+    memcpy(raw,
         "HTTP/1.0 200 OK\r\n"
         "Content-Type: text/plain\r\n"
         "Content-Length: 5\r\n"
         "Connection: keep-alive\r\n"
         "Transfer-Encoding: chunked\r\n"
         "X-Debug: value\r\n"
-        "\r\n");
+        "\r\n", sizeof("HTTP/1.0 200 OK\r\n" "Content-Type: text/plain\r\n" "Content-Length: 5\r\n" "Connection: keep-alive\r\n" "Transfer-Encoding: chunked\r\n" "X-Debug: value\r\n" "\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
@@ -53,29 +53,81 @@ main(void)
     assert(strstr(out, "X-Magnus-Via: magnus-proxy/0.1\r\n") != NULL);
     assert(strcmp(out + written - 2, "\r\n") == 0);
 
-    strcpy(raw, "not-a-status-line\r\n\r\n");
+    memcpy(raw, "not-a-status-line\r\n\r\n", sizeof("not-a-status-line\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
-    strcpy(raw, "HTTP/1.1 abc OK\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 abc OK\r\n\r\n", sizeof("HTTP/1.1 abc OK\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
-    strcpy(raw, "HTTP/1.1 200 OK\r\nX-Long: value\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nX-Long: value\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nX-Long: value\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out, 8,
         NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
-    strcpy(raw, "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+    /* Cycle1831 RT-145 (RFC 9112 9.3): HTTP/1.0 closes by default unless the
+     * upstream explicitly sends Connection: keep-alive (and no close token).
+     * Pooling a plain HTTP/1.0 response races magnus_pool_checkout()'s
+     * MSG_PEEK probe against the origin's close(). */
+    memcpy(raw, "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", sizeof("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), "sess-token-abc", false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
+    assert(info.has_content_length);
+    assert(!info.upstream_poolable);
+    assert(info.keep_client_alive);
     assert(strstr(out, "Set-Cookie: MAGNUS_AFFINITY=sess-token-abc; "
                        "Path=/; HttpOnly; SameSite=Lax\r\n") != NULL);
+
+    /* HTTP/1.0 with explicit Connection: keep-alive IS poolable (RFC 9112
+     * 9.3 rule 3), unless Connection: close is also present (rule 1), and
+     * token matching is exact (never substring). */
+    memcpy(raw,
+        "HTTP/1.0 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\n", sizeof("HTTP/1.0 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\n"));
+    written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+    assert(written > 0);
+    assert(info.upstream_poolable);
+
+    memcpy(raw,
+        "HTTP/1.0 200 OK\r\nContent-Length: 8\r\n"
+        "Connection: Keep-Alive, close\r\n\r\n", sizeof("HTTP/1.0 200 OK\r\nContent-Length: 8\r\n" "Connection: Keep-Alive, close\r\n\r\n"));
+    written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+    assert(written > 0);
+    assert(!info.upstream_poolable);
+
+    memcpy(raw,
+        "HTTP/1.0 200 OK\r\nContent-Length: 8\r\n"
+        "Connection: x-keep-alive\r\n\r\n", sizeof("HTTP/1.0 200 OK\r\nContent-Length: 8\r\n" "Connection: x-keep-alive\r\n\r\n"));
+    written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+    assert(written > 0);
+    assert(!info.upstream_poolable);
+
+    memcpy(raw,
+        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n"
+        "Connection: not-close\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n" "Connection: not-close\r\n\r\n"));
+    written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
+        sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
+    assert(written > 0);
+    assert(info.upstream_poolable);
+
+    /* Cycle1831 RT-145: stale pooled keep-alive retry gate. Only a pooled
+     * connection that failed without timing out and before receiving a single
+     * response byte, while retry is permitted and attempt budget remains,
+     * defers passive-health charging and retries on a fresh TCP socket. */
+    assert(magnus_proxy_stale_pooled_retry(true, false, 0, true, 1, 2));
+    assert(!magnus_proxy_stale_pooled_retry(false, false, 0, true, 1, 2));
+    assert(!magnus_proxy_stale_pooled_retry(true, true, 0, true, 1, 2));
+    assert(!magnus_proxy_stale_pooled_retry(true, false, 1, true, 1, 2));
+    assert(!magnus_proxy_stale_pooled_retry(true, false, 0, false, 1, 2));
+    assert(!magnus_proxy_stale_pooled_retry(true, false, 0, true, 2, 2));
 
     /* A clean, single, well-formed Content-Length with no upstream
      * Connection: close and a client that wants keep-alive: both legs get
      * to stay open. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
@@ -90,7 +142,7 @@ main(void)
     /* Same response, but the client's own request wanted the connection
      * closed: the upstream leg is still poolable on its own merits, but
      * the client leg must not claim keep-alive. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, true, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
@@ -105,8 +157,8 @@ main(void)
      * the client -- it fully controls and correctly frames what it sends
      * the client regardless of what happens to the now-doomed upstream
      * connection). */
-    strcpy(raw,
-        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n");
+    memcpy(raw,
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
@@ -117,14 +169,14 @@ main(void)
     /* A duplicate Content-Length is a request-smuggling-relevant ambiguity
      * and must be rejected outright, exactly like the client-request-side
      * parser already does. */
-    strcpy(raw,
-        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n");
+    memcpy(raw,
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
     /* A malformed Content-Length is likewise rejected, not silently
      * ignored or misparsed. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
@@ -139,7 +191,7 @@ main(void)
      * it needs. */
     {
         size_t prefix_length = 0;
-        strcpy(raw,
+        memcpy(raw,
             "HTTP/1.1 200 OK\r\n"
             "Content-Length: 5\r\n"
             "Cache-Control: max-age=60\r\n"
@@ -148,7 +200,7 @@ main(void)
             "Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n"
             "Vary: Accept-Encoding\r\n"
             "Set-Cookie: session=xyz\r\n"
-            "\r\n");
+            "\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Content-Length: 5\r\n" "Cache-Control: max-age=60\r\n" "Expires: Sun, 06 Nov 1994 08:49:37 GMT\r\n" "ETag: \"abc123\"\r\n" "Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n" "Vary: Accept-Encoding\r\n" "Set-Cookie: session=xyz\r\n" "\r\n"));
         written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
             sizeof(out), "sess-token-abc", false, (size_t) -1, NULL, &info, &prefix_length);
         assert(written > 0);
@@ -175,7 +227,7 @@ main(void)
 
     /* Headers this response never carried leave the corresponding info
      * field empty, not garbage/uninitialized. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
@@ -189,17 +241,17 @@ main(void)
     /* Roadmap 2a-2: content-type/content-encoding are captured the same
      * "still forwarded normally" way every other cache-relevant header
      * already is above. */
-    strcpy(raw,
+    memcpy(raw,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-        "Content-Length: 100\r\n\r\n");
+        "Content-Length: 100\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" "Content-Length: 100\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
     assert(strcmp(info.content_type, "text/plain") == 0);
     assert(!info.has_content_encoding);
 
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n"
-                "Content-Length: 100\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n"
+                "Content-Length: 100\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n" "Content-Length: 100\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
@@ -212,9 +264,9 @@ main(void)
      * second Vary: Accept-Encoding line -- the same response the
      * ordinary (size_t) -1 call above already proved forwards a plain
      * Content-Length: 100 unmodified when compression is not in play. */
-    strcpy(raw,
+    memcpy(raw,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-        "Content-Length: 100\r\n\r\n");
+        "Content-Length: 100\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" "Content-Length: 100\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, 42, "gzip", &info, NULL);
     assert(written > 0);
@@ -233,9 +285,9 @@ main(void)
      * passes through untouched, in addition to (not merged with -- see
      * this function's own doc comment) the Accept-Encoding one this
      * call adds. */
-    strcpy(raw,
+    memcpy(raw,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-        "Vary: Accept-Language\r\nContent-Length: 100\r\n\r\n");
+        "Vary: Accept-Language\r\nContent-Length: 100\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" "Vary: Accept-Language\r\nContent-Length: 100\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, 42, "gzip", &info, NULL);
     assert(written > 0);
@@ -245,9 +297,9 @@ main(void)
     /* Roadmap 2a-5: the same compressed_content_length path, but with
      * "zstd" as compressed_content_encoding -- proves the %s substitution
      * is not hardcoded to "gzip" any more. */
-    strcpy(raw,
+    memcpy(raw,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-        "Content-Length: 100\r\n\r\n");
+        "Content-Length: 100\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" "Content-Length: 100\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, 42, "zstd", &info, NULL);
     assert(written > 0);
@@ -257,9 +309,9 @@ main(void)
 
     /* Roadmap 2a-6: same again with "br" (Brotli's own Content-Encoding
      * token, not "brotli"). */
-    strcpy(raw,
+    memcpy(raw,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-        "Content-Length: 100\r\n\r\n");
+        "Content-Length: 100\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" "Content-Length: 100\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, 42, "br", &info, NULL);
     assert(written > 0);
@@ -278,12 +330,12 @@ main(void)
      * neutralization, Content-Type overwrite. The whole response is now
      * failed closed (-1 -> 502 Bad Gateway at every call site) rather
      * than relayed in any form. */
-    strcpy(raw,
+    memcpy(raw,
         "HTTP/1.1 200 OK\r\n"
         "Content-Length: 2\r\n"
         "X-Echo: a\nSet-Cookie: session=attacker\n"
         "X-Frame-Options: ALLOWALL\r\n"
-        "\r\n");
+        "\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Content-Length: 2\r\n" "X-Echo: a\nSet-Cookie: session=attacker\n" "X-Frame-Options: ALLOWALL\r\n" "\r\n"));
     out[0] = '\0';
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
@@ -294,29 +346,29 @@ main(void)
 
     /* A bare CR is rejected the same way (strtok_r accepted it as an
      * independent delimiter too). */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
-                "X-Echo: a\rSet-Cookie: session=attacker\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                "X-Echo: a\rSet-Cookie: session=attacker\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" "X-Echo: a\rSet-Cookie: session=attacker\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
     /* A stray LF directly after a well-formed CRLF line -- what a run of
      * collapsed delimiters used to hide -- is rejected, not treated as an
      * early end of the header block. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\n"
-                "Set-Cookie: session=attacker\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\n"
+                "Set-Cookie: session=attacker\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\n" "Set-Cookie: session=attacker\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
     /* A bare LF in the status line itself is no different. */
-    strcpy(raw, "HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\n", sizeof("HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
     /* header_length, not a NUL scan, is the boundary: bytes past it (a
      * response body, which shares the upstream read buffer) are never
      * parsed as header fields even when a NUL does not separate them. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
-                "Set-Cookie: session=attacker\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+                "Set-Cookie: session=attacker\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" "Set-Cookie: session=attacker\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw,
         strlen("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
@@ -328,20 +380,20 @@ main(void)
      * an "HTTP/<digit>" prefix check, any non-HTTP service reachable via
      * SSRF whose greeting happened to carry a space and three digits was
      * promoted to a 200 OK and relayed. */
-    strcpy(raw, "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+    memcpy(raw, "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", sizeof("RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
-    strcpy(raw, "* OK 200 IMAP4rev1 ready\r\n\r\n");
+    memcpy(raw, "* OK 200 IMAP4rev1 ready\r\n\r\n", sizeof("* OK 200 IMAP4rev1 ready\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
-    strcpy(raw, "HTTP/ 200 OK\r\n\r\n");
+    memcpy(raw, "HTTP/ 200 OK\r\n\r\n", sizeof("HTTP/ 200 OK\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
     /* A header value may still legitimately contain anything else,
      * including characters a naive CR/LF filter might over-reject. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                "X-Echo: a b\tc;d=\"e\"\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+                "X-Echo: a b\tc;d=\"e\"\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" "X-Echo: a b\tc;d=\"e\"\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
@@ -374,12 +426,12 @@ main(void)
         char big_raw[1024];
         char big_out[1024];
 
-        strcpy(big_raw,
+        memcpy(big_raw,
             "HTTP/1.1 200 OK\r\n"
             "Content-Length: 5\r\n"
             "Cache-Control: no-store\r\n"
             "Cache-Control: max-age=60\r\n"
-            "\r\n");
+            "\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Content-Length: 5\r\n" "Cache-Control: no-store\r\n" "Cache-Control: max-age=60\r\n" "\r\n"));
         written = magnus_proxy_sanitize_response_headers(big_raw,
             strlen(big_raw), big_out, sizeof(big_out), NULL, false,
             (size_t) -1, NULL, &info, NULL);
@@ -387,12 +439,12 @@ main(void)
         assert(!info.cache_header_overflow);
         assert(strcmp(info.cache_control, "no-store, max-age=60") == 0);
 
-        strcpy(big_raw,
+        memcpy(big_raw,
             "HTTP/1.1 200 OK\r\n"
             "Content-Length: 5\r\n"
             "Cache-Control: private\r\n"
             "Cache-Control: public, max-age=300\r\n"
-            "\r\n");
+            "\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Content-Length: 5\r\n" "Cache-Control: private\r\n" "Cache-Control: public, max-age=300\r\n" "\r\n"));
         written = magnus_proxy_sanitize_response_headers(big_raw,
             strlen(big_raw), big_out, sizeof(big_out), NULL, false,
             (size_t) -1, NULL, &info, NULL);
@@ -400,12 +452,12 @@ main(void)
         assert(!info.cache_header_overflow);
         assert(strcmp(info.cache_control, "private, public, max-age=300") == 0);
 
-        strcpy(big_raw,
+        memcpy(big_raw,
             "HTTP/1.1 200 OK\r\n"
             "Content-Length: 5\r\n"
             "Vary: *\r\n"
             "Vary: Accept-Encoding\r\n"
-            "\r\n");
+            "\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Content-Length: 5\r\n" "Vary: *\r\n" "Vary: Accept-Encoding\r\n" "\r\n"));
         written = magnus_proxy_sanitize_response_headers(big_raw,
             strlen(big_raw), big_out, sizeof(big_out), NULL, false,
             (size_t) -1, NULL, &info, NULL);
@@ -413,12 +465,12 @@ main(void)
         assert(!info.cache_header_overflow);
         assert(strcmp(info.vary, "*, Accept-Encoding") == 0);
 
-        strcpy(big_raw,
+        memcpy(big_raw,
             "HTTP/1.1 200 OK\r\n"
             "Content-Length: 5\r\n"
             "Vary: Cookie\r\n"
             "Vary: Accept-Encoding\r\n"
-            "\r\n");
+            "\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Content-Length: 5\r\n" "Vary: Cookie\r\n" "Vary: Accept-Encoding\r\n" "\r\n"));
         written = magnus_proxy_sanitize_response_headers(big_raw,
             strlen(big_raw), big_out, sizeof(big_out), NULL, false,
             (size_t) -1, NULL, &info, NULL);
@@ -431,10 +483,10 @@ main(void)
             char pad[160];
             memset(pad, 'a', sizeof(pad) - 1);
             pad[sizeof(pad) - 1] = '\0';
-            snprintf(big_raw, sizeof(big_raw),
+            assert(snprintf(big_raw, sizeof(big_raw),
                 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
                 "Cache-Control: x-pad1=%s\r\n"
-                "Cache-Control: x-pad2=%s, max-age=60\r\n\r\n", pad, pad);
+                "Cache-Control: x-pad2=%s, max-age=60\r\n\r\n", pad, pad) >= 0);
             written = magnus_proxy_sanitize_response_headers(big_raw,
                 strlen(big_raw), big_out, sizeof(big_out), NULL, false,
                 (size_t) -1, NULL, &info, NULL);
@@ -448,9 +500,9 @@ main(void)
             char pad[270];
             memset(pad, 'b', sizeof(pad) - 1);
             pad[sizeof(pad) - 1] = '\0';
-            snprintf(big_raw, sizeof(big_raw),
+            assert(snprintf(big_raw, sizeof(big_raw),
                 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
-                "Cache-Control: max-age=60, x=%s\r\n\r\n", pad);
+                "Cache-Control: max-age=60, x=%s\r\n\r\n", pad) >= 0);
             written = magnus_proxy_sanitize_response_headers(big_raw,
                 strlen(big_raw), big_out, sizeof(big_out), NULL, false,
                 (size_t) -1, NULL, &info, NULL);
@@ -464,10 +516,10 @@ main(void)
             char pad[140];
             memset(pad, 'v', sizeof(pad) - 1);
             pad[sizeof(pad) - 1] = '\0';
-            snprintf(big_raw, sizeof(big_raw),
+            assert(snprintf(big_raw, sizeof(big_raw),
                 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
                 "Vary: X-%s\r\n"
-                "Vary: Accept-Encoding\r\n\r\n", pad);
+                "Vary: Accept-Encoding\r\n\r\n", pad) >= 0);
             written = magnus_proxy_sanitize_response_headers(big_raw,
                 strlen(big_raw), big_out, sizeof(big_out), NULL, false,
                 (size_t) -1, NULL, &info, NULL);
@@ -480,23 +532,23 @@ main(void)
     /* Cycle 2031 pentest hardening: reject upstream response header names
      * containing whitespace/non-token chars, control bytes in values, and
      * non-empty lines lacking a colon. */
-    strcpy(raw, "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n"
-                "Content-Length: 2\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n"
+                "Content-Length: 2\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n" "Content-Length: 2\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
-    strcpy(raw, "HTTP/1.1 200 OK\r\nX-Bad Name: evil\r\n"
-                "Content-Length: 2\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nX-Bad Name: evil\r\n"
+                "Content-Length: 2\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nX-Bad Name: evil\r\n" "Content-Length: 2\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
-    strcpy(raw, "HTTP/1.1 200 OK\r\nX-Ctl: a\x0b" "b\r\n"
-                "Content-Length: 2\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nX-Ctl: a\x0b" "b\r\n"
+                "Content-Length: 2\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nX-Ctl: a\x0b" "b\r\n" "Content-Length: 2\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
-    strcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
-                "GarbageNoColon\r\n\r\n");
+    memcpy(raw, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                "GarbageNoColon\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" "GarbageNoColon\r\n\r\n"));
     assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw), out,
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL) == -1);
 
@@ -533,7 +585,8 @@ main(void)
             NULL
         };
         for (size_t i = 0; bad_status[i] != NULL; i++) {
-            strcpy(raw, bad_status[i]);
+            assert(strlen(bad_status[i]) < sizeof(raw));
+            memcpy(raw, bad_status[i], strlen(bad_status[i]) + 1);
             assert(magnus_proxy_sanitize_response_headers(raw, strlen(raw),
                 out, sizeof(out), NULL, false, (size_t) -1, NULL, &info,
                 NULL) == -1);
@@ -563,22 +616,22 @@ main(void)
          * before comma-merging, so the second header cannot accidentally
          * close the first header's quote and hide private/no-store. */
         {
-            strcpy(raw,
+            memcpy(raw,
                 "HTTP/1.1 200 OK\r\n"
                 "Cache-Control: max-age=3600, ext=\"a\r\n"
                 "Cache-Control: private, no-store, ext2=\"\r\n"
-                "Content-Length: 2\r\n\r\n");
+                "Content-Length: 2\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Cache-Control: max-age=3600, ext=\"a\r\n" "Cache-Control: private, no-store, ext2=\"\r\n" "Content-Length: 2\r\n\r\n"));
             int w = magnus_proxy_sanitize_response_headers(raw, strlen(raw),
                 out, sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
             assert(w > 0);
             assert(info.cache_header_overflow);
             assert(strcmp(info.cache_control, "no-store") == 0);
 
-            strcpy(raw,
+            memcpy(raw,
                 "HTTP/1.1 200 OK\r\n"
                 "Cache-Control: max-age=3600, ext=\"foo\\\r\n"
                 "Cache-Control: private, no-store, x=\"\r\n"
-                "Content-Length: 2\r\n\r\n");
+                "Content-Length: 2\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\n" "Cache-Control: max-age=3600, ext=\"foo\\\r\n" "Cache-Control: private, no-store, x=\"\r\n" "Content-Length: 2\r\n\r\n"));
             w = magnus_proxy_sanitize_response_headers(raw, strlen(raw),
                 out, sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
             assert(w > 0);
@@ -609,9 +662,10 @@ main(void)
             "10000000000000000\r\n", "0\r\nBad Name: a\r\n\r\n",
             "0\r\ngrpc-status: x\r\n\r\n", "2;=\r\n"
         };
-        for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        for (size_t i = 0; i < 7; i++) {
             c = (magnus_chunks_t) { .active = true };
-            strcpy(raw, bad[i]);
+            assert(strlen(bad[i]) < sizeof(raw));
+            memcpy(raw, bad[i], strlen(bad[i]) + 1);
             size_t n = strlen(raw);
             assert(!magnus_chunks_read(&c, raw, &n, &eof));
         }

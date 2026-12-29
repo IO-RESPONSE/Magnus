@@ -59,12 +59,18 @@ class Stats:
         return self.buckets.setdefault(key, [0, 0, 0])
 
 
-def make_context(plain):
+def make_context(plain, insecure=False, ca_files=()):
     if plain:
         return None
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if insecure:
+        # Explicit opt-in only, for self-signed test targets.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx = ssl.create_default_context()
+        for ca_file in ca_files:
+            ctx.load_verify_locations(cafile=ca_file)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_alpn_protocols(["http/1.1"])
     return ctx
@@ -99,7 +105,7 @@ async def read_response(reader, stats):
 
 
 async def connection_worker(args, endpoints, stats, deadline, counter):
-    ctx = make_context(args.plain)
+    ctx = make_context(args.plain, args.insecure, args.ca_file)
     request = (
         f"GET {args.path} HTTP/1.1\r\nHost: bench\r\n"
         "Accept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"
@@ -206,7 +212,7 @@ async def run_load(args):
 async def run_idle(args):
     """Open --concurrency TLS connections, one request each, then hold."""
     endpoints = [Endpoint(s) for s in args.endpoint]
-    ctx = make_context(args.plain)
+    ctx = make_context(args.plain, args.insecure, args.ca_file)
     stats = Stats(args.epoch or time.time())
     conns = []
 
@@ -247,6 +253,12 @@ def main():
     p.add_argument("--down-seconds", type=float, default=1.0)
     p.add_argument("--worker-index", type=int, default=0)
     p.add_argument("--plain", action="store_true", help="plain HTTP (self-test)")
+    p.add_argument("--insecure", action="store_true",
+                   help="skip certificate verification (self-signed "
+                        "test targets only)")
+    p.add_argument("--ca-file", action="append", default=[],
+                   help="verify against this CA/certificate file; "
+                        "repeatable")
     p.add_argument("--idle", action="store_true",
                    help="hold idle connections instead of loading")
     p.add_argument("--latency-file")
