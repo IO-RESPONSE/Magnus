@@ -4,7 +4,7 @@ Internal candidate. Magnus is licensed under Apache-2.0 (see `../LICENSE`);
 Fedora/EPEL submission still requires the release and review steps below.
 No published tag carries the HTTP3 switch, so `Source0` is a snapshot of this
 working tree - see "Building". The spec's `Version:` must equal `MAGNUS_VERSION`
-in `src/magnus_quic.h` (currently **2.73.0**); `check-assets.sh` compares the
+in `src/magnus_quic.h` (currently **2.76.0**); `check-assets.sh` compares the
 spec, the tree header and `magnus --version` and fails on any drift, so no
 version is hardcoded anywhere except the one `Version:` line.
 
@@ -112,7 +112,7 @@ dependency-resolving root (mock/koji) until nghttp3 is packaged. A source-built
 nghttp3 in `/usr/lib64` (which is what the development host has) links fine but
 is owned by no package and therefore establishes nothing for RPM.
 
-## First start and upgrades (2.73.0)
+## First start and upgrades (2.76.0)
 
 The spec substitutes RPM's `%{_sbindir}` in the base unit. Use `/usr/bin` on
 merged builds or `/usr/libexec/magnus-http3` with the drop-in in place of

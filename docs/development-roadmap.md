@@ -600,6 +600,22 @@ connection-pool and common-request-model decisions).
       exclusion stays deliberately unhonored, matching the old
       function's own already-established behavior (an existing unit
       test already asserted `magnus_accepts_gzip("GZip;q=0")` true).
+      (Corrected afterwards by cycle1231 RT-139, which is that decision
+      filed as the defect it was: `Accept-Encoding: gzip;q=0` is an
+      explicit refusal under RFC 9110 12.5.3 and was being answered
+      `Content-Encoding: gzip` on every protocol and route, overriding
+      the one switch a client or an intermediary has for turning a
+      coding off. `magnus_negotiate_encoding()` now parses the weight:
+      q=0 refuses that coding absolutely, `*` is honoured both ways,
+      `identity;q=0` is answered with the identity body rather than a
+      406 -- the fallback RFC 9110 12.5.3 itself recommends -- and a
+      malformed weight falls back to "no weight given" so compression is
+      never lost to an unparseable parameter. Weights above zero still
+      do not reorder the server's own benchmarked preference. The whole
+      policy, with the reasoning per clause, is on
+      `magnus_negotiate_encoding()` in `src/magnus_compression.h`;
+      `tests/test-pentest.sh` RT-139 is the live per-protocol half and
+      `tests/test-compression.c` the unit half.)
       `magnus_proxy_sanitize_response_headers()` gained a
       `compressed_content_encoding` parameter alongside its existing
       `compressed_content_length` override, so the one shared h1/h2/h3
@@ -1930,44 +1946,30 @@ connection-pool and common-request-model decisions).
   was consistent: connection torn down, cost bounded, no leak. Not a
   bug; recorded here for the same reason as the other findings above.
 
-  **Reviewed, no gap found: Slow Read (the write-side mirror of the
-  slow-POST/RUDY gap fixed in 6a-3).** `MAGNUS_IDLE_SECONDS` (30) is reset
-  by `last_active = time(NULL)` on *any* successful write, however small
-  -- there is no write-side counterpart of `MAGNUS_BODY_MIN_THROUGHPUT_
-  BYTES_PER_SEC`, so on paper a client acking a single TCP byte just
-  under every 30s could hold a response open indefinitely at near-zero
-  throughput. Worth checking rather than assuming safe by analogy to
-  6a-3 -- it looks like the same shape (a response-phase deadline with no
-  minimum-throughput floor) as a gap already fixed once in this exact
-  codebase. Verified with a live spike against the running binary: a
-  20MB static file served over plain HTTP/1.1, read back 1 byte at a
-  time with a 4s sleep between reads (~0.25 B/s, chosen to cross
-  `MAGNUS_IDLE_SECONDS` three times over within the test window) --
-  connection survived the full 95s run with no server-side kill, plus
-  `/proc/<pid>/stat` (utime+stime) and `VmRSS` sampled every 5s the whole
-  time: RSS flat at 4048 KB throughout (no per-connection buffer growth
-  at all), 3 CPU ticks (~30ms) total. The reason it costs nothing despite
-  having no throughput floor: `sendfile()` streams straight from the
-  page cache with zero userspace buffering on the plain-HTTP static-file
-  path (the `tls == NULL` branch of the write-relay loop, magnus.c), the
-  TLS static-file path uses one fixed 4096-byte `file_buffer` per
-  connection regardless of how slowly it drains, and the proxy/relay
-  paths (checked via `magnus_ws_update_interest()`'s own comment, the
-  clearest statement of the pattern) only re-arm reading from upstream
-  once the client-side write buffer has actually drained -- proper
-  backpressure, not "buffer everything upstream sends while the client
-  dawdles." So the actual worst case a Slow Read attacker achieves here
-  is occupying one of `MAGNUS_MAX_FDS` (65536) connection slots for a
-  long time at negligible per-connection cost -- the same generic
-  "many held-open connections" surface essentially every TCP server
-  bears by default (including nginx's own `send_timeout`, which resets
-  on any successful write the same way), not a magnus-specific
-  amplification gap the way 6a-3's missing `body_deadline` coverage
-  actually was. Deliberately not "fixed" by adding a symmetric
-  min-throughput floor to the write side purely for cosmetic symmetry
-  with 6a-3, since there is no measured cost here for such a floor to
-  reduce. Not a bug; recorded here for the same reason as the other
-  findings above.
+  **Re-evaluated & Fixed (RT-141): Slow Read (the write-side mirror of
+  the slow-POST/RUDY gap fixed in 6a-3).** The earlier Phase 6 review
+  tested only a plain HTTP/1.1 `sendfile()` static file and missed three
+  real slow-read DoS surfaces subsequently measured by the black-box
+  lane: (1) HTTP/1.1 and HTTP/2 reverse-proxy legs where a slow-trickle
+  reader (e.g., ~2 KiB/s via TCP reads or `WINDOW_UPDATE`) kept
+  resetting activity timers and held upstream sockets, endpoint slots,
+  and buffers indefinitely; (2) HTTP/2 streams pinned at
+  `SETTINGS_INITIAL_WINDOW_SIZE = 0` while `PING` or sibling streams
+  kept connection-level `last_active` fresh forever, leaking `file_fd`,
+  streaming compressors, and post-upstream-close `io_buffer`s; and
+  (3) 100%-CPU level-triggered epoll spinning on readable proxy upstream
+  fds while backpressured on a slow client. Fixed in RT-141 with a
+  monotonic write-progress budget (`magnus_write_budget_t` in
+  `src/magnus_policy.{h,c}`): configurable `write_timeout_seconds` /
+  `--write-timeout` (1–3600s, default 15s, hot-reloadable) plus an
+  internal 8 KiB/s (64 Kbps) minimum sustained throughput floor
+  (`MAGNUS_WRITE_MIN_THROUGHPUT_BYTES_PER_SEC`), paired with upstream
+  `EPOLLIN` pause/resume backpressure and per-stream H2
+  `RST_STREAM(CANCEL)` isolation (preserving healthy sibling streams).
+  Also fixed the pre-existing H1 `sendfile`/`pread` omission of
+  `last_active` updates so legitimate slow mobile downloads never hit
+  the 30s idle cutoff while making steady progress. Pinned by
+  `tests/test-pentest.sh` RT-141 and `tests/test-policy.c`.
 
   **Reviewed, no gap found: X-Forwarded-For / `Forwarded` spoofing to
   bypass per-IP rate limiting.** `--rate-limit` buckets by client IP

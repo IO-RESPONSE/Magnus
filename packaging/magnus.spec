@@ -53,7 +53,7 @@ Name:           magnus
 # Must equal MAGNUS_VERSION in src/magnus_quic.h. RPM cannot read the tree at
 # parse time, so packaging/check-assets.sh compares the two (and the built
 # `magnus --version`) and fails on drift instead of shipping a mislabelled RPM.
-Version:        2.73.0
+Version:        2.76.0
 Release:        1%{?http3_rel}%{?dist}
 Summary:        Native C17/epoll web gateway and reverse proxy
 
@@ -412,6 +412,15 @@ fi
 %endif
 
 %changelog
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.76.0-1
+- Release 2.76.0 (RT-142 error diagnostics/431, RT-143 conditional requests, RT-144 H2 control-frame limits).
+
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.75.0-1
+- Release 2.75.0 (RT-138 affinity cookie MAC, RT-141 slow-read write deadline).
+
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.74.0-1
+- Release 2.74.0 (RT-139 Accept-Encoding q-values, RT-140 QUIC bind address).
+
 * Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.73.0-1
 - Release 2.73.0 (RT-134 cache-key poisoning, RT-135 websocket/CGI headers, RT-137 Expect 100-continue).
 
