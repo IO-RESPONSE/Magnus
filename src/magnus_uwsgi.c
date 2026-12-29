@@ -61,10 +61,11 @@ magnus_uwsgi_is_hop_by_hop(const char *name)
 }
 
 int
-magnus_uwsgi_translate_headers(const char *header_text,
+magnus_uwsgi_translate_headers_ex(const char *header_text,
                                size_t header_text_length,
                                size_t body_length, bool close_connection,
                                const char *affinity_cookie_value,
+                               bool affinity_cookie_secure,
                                char *out, size_t out_capacity,
                                unsigned *out_status)
 {
@@ -208,8 +209,9 @@ magnus_uwsgi_translate_headers(const char *header_text,
     if (affinity_cookie_value != NULL) {
         written = snprintf(out + total, out_capacity - total,
                            "Set-Cookie: " MAGNUS_AFFINITY_COOKIE_NAME
-                           "=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
-                           affinity_cookie_value);
+                           "=%s; Path=/; HttpOnly; SameSite=Lax%s\r\n",
+                           affinity_cookie_value,
+                           affinity_cookie_secure ? "; Secure" : "");
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
@@ -220,4 +222,23 @@ magnus_uwsgi_translate_headers(const char *header_text,
 
     if (out_status != NULL) *out_status = status;
     return (int) total;
+}
+
+/* Plaintext-transport form (no Secure); TLS callers use the _ex form
+ * with affinity_cookie_secure=true, judged in magnus.c by
+ * `connection->tls != NULL`. Note the uwsgi dispatch route currently
+ * issues no affinity cookie at all (it passes NULL), so the flag is
+ * wired through ready for the day it does, rather than affinity
+ * issuance being invented here. */
+int
+magnus_uwsgi_translate_headers(const char *header_text,
+                               size_t header_text_length,
+                               size_t body_length, bool close_connection,
+                               const char *affinity_cookie_value,
+                               char *out, size_t out_capacity,
+                               unsigned *out_status)
+{
+    return magnus_uwsgi_translate_headers_ex(
+        header_text, header_text_length, body_length, close_connection,
+        affinity_cookie_value, false, out, out_capacity, out_status);
 }

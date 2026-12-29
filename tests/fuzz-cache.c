@@ -184,8 +184,8 @@ magnus_fuzz_pick(char *out, size_t capacity, const char *const *seeds,
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     unsigned long iterations;
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)

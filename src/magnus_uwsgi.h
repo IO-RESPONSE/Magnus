@@ -83,6 +83,19 @@ size_t magnus_uwsgi_encode_var(const char *name, const char *value,
  * the number of bytes written to `out` (excluding the NUL terminator),
  * or -1 if `out` is too small. `*out_status` is set to the real status
  * code decided whenever a non-negative value is returned. */
+/* Same as magnus_uwsgi_translate_headers(), plus
+ * `affinity_cookie_secure` (Secure attribute on the affinity
+ * Set-Cookie when the client-facing transport is TLS; magnus.c
+ * judges by `connection->tls != NULL`). The plain form passes false. */
+int magnus_uwsgi_translate_headers_ex(const char *header_text,
+                                   size_t header_text_length,
+                                   size_t body_length,
+                                   bool close_connection,
+                                   const char *affinity_cookie_value,
+                                   bool affinity_cookie_secure,
+                                   char *out, size_t out_capacity,
+                                   unsigned *out_status);
+
 int magnus_uwsgi_translate_headers(const char *header_text,
                                    size_t header_text_length,
                                    size_t body_length, bool close_connection,

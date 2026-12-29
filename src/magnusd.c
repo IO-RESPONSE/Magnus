@@ -50,6 +50,8 @@
 #include <time.h>
 #include <unistd.h>
 
+extern char **environ;
+
 /* Every Unix-domain endpoint magnusd binds or names must fit
  * sockaddr_un.sun_path, which is far tighter (108 bytes on Linux) than
  * the MAGNUS_CONFIG_PATH_MAX (256) buffers the operator-supplied paths
@@ -354,6 +356,12 @@ magnusd_audit_format(char *out, size_t capacity, const char *action,
     char bounded[MAGNUSD_AUDIT_FIELD_MAX + 1] = {0};
     char safe_detail[MAGNUSD_AUDIT_ESCAPED_MAX] = {0};
     char safe_actor[MAGNUSD_AUDIT_ESCAPED_MAX] = {0};
+    /* action/result are literals at every in-tree caller (see the
+     * block comment above), but they are parameters of a formatting
+     * function, so they go through the same log sanitizer as the
+     * escaped fields instead of being trusted by convention. */
+    char safe_action[128] = {0};
+    char safe_result[128] = {0};
     int n = 0;
 
     /* Bound, then escape, then apply the historical precision -- see
@@ -364,6 +372,12 @@ magnusd_audit_format(char *out, size_t capacity, const char *action,
      * that is still one line rather than reading `safe_*`
      * uninitialised -- the same contract magnus_access_log() gives its
      * own two escapes. */
+    if (magnus_diag_sanitize_log(safe_action, sizeof(safe_action),
+                                 action) == 0)
+        memcpy(safe_action, "-", sizeof("-"));
+    if (magnus_diag_sanitize_log(safe_result, sizeof(safe_result),
+                                 result) == 0)
+        memcpy(safe_result, "-", sizeof("-"));
     if (snprintf(bounded, sizeof(bounded), "%.*s", MAGNUSD_AUDIT_FIELD_MAX, actor) < 0) (bounded)[0] = 0;
     if (!magnus_cell_proto_escape_log_field_ctl(bounded, safe_actor,
                                                 sizeof(safe_actor)))
@@ -376,14 +390,14 @@ magnusd_audit_format(char *out, size_t capacity, const char *action,
         n = snprintf(out, capacity,
                      "ts=%lld actor=%.128s action=%s config_hash=%016llx "
                      "result=%s detail=\"%.512s\"\n",
-                     (long long) now, safe_actor, action,
-                     (unsigned long long) config_hash, result, safe_detail);
+                     (long long) now, safe_actor, safe_action,
+                     (unsigned long long) config_hash, safe_result, safe_detail);
     } else {
         n = snprintf(out, capacity,
                      "ts=%lld actor=%.128s action=%s config_hash=%016llx "
                      "result=%s\n",
-                     (long long) now, safe_actor, action,
-                     (unsigned long long) config_hash, result);
+                     (long long) now, safe_actor, safe_action,
+                     (unsigned long long) config_hash, safe_result);
     }
     if (n <= 0 || (size_t) n >= capacity) return 0;
     return (size_t) n;
@@ -635,6 +649,33 @@ magnusd_check_health_on_fd(const magnus_config_t *cfg, int fd, long long end)
         }
         free(pem);
         ctx = SSL_CTX_new(TLS_client_method());
+        if (ctx != NULL && leaf != NULL) {
+            /* Peer verification ON by default: the configured leaf
+             * itself is the trust anchor (partial-chain, so a
+             * CA-issued leaf anchors too, not only a self-signed
+             * one), and the exact-leaf X509_cmp() pin after the
+             * handshake below still applies on every path. The only
+             * way to relax the chain check is the operator's
+             * explicit `upstream_tls_verify = off` opt-out -- the
+             * one explicit verify-off switch the config has; there
+             * is no silent unverified mode. Even then the leaf pin
+             * remains, so "off" never means "any certificate". */
+            if (!cfg->upstream_tls_verify) {
+                SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+            } else {
+                X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+                X509_VERIFY_PARAM *param = SSL_CTX_get0_param(ctx);
+                if (store == NULL || param == NULL
+                    || X509_STORE_add_cert(store, leaf) != 1
+                    || X509_VERIFY_PARAM_set_flags(
+                           param, X509_V_FLAG_PARTIAL_CHAIN) != 1) {
+                    SSL_CTX_free(ctx);
+                    ctx = NULL;
+                } else {
+                    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+                }
+            }
+        }
         if (!leaf || !ctx || !(ssl = SSL_new(ctx)) || !SSL_set_fd(ssl, fd)
             || SSL_set_alpn_protos(ssl, (const unsigned char *)"\x08http/1.1", 9))
             goto done;
@@ -2182,8 +2223,12 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
          * loop from taking the host down between RSS polls. */
         setrlimit(RLIMIT_AS, &limit);
 #endif
-        execlp(magnusd_self_path, magnusd_self_path, cell->flag,
-               cell->socket_path, fd_arg, (char *) NULL);
+        {
+            /* execve with an absolute self path: no PATH search. */
+            char *const cell_argv[] = { magnusd_self_path, (char *) cell->flag,
+                                        cell->socket_path, fd_arg, NULL };
+            execve(magnusd_self_path, cell_argv, environ);
+        }
         _exit(127);
     }
     close(pair[1]);
@@ -2501,7 +2546,7 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
     }
     if (pid == 0) {
         magnusd_child_reset_signals(&saved_mask);
-        /* Built as an argv[] + execv() rather than a fixed execl() call
+        /* Built as an argv[] + execve() rather than a fixed execl() call
          * so the reuseport-or-not/inherit-or-not/gate-fd-or-not
          * combinations do not multiply into separate execl() call
          * sites -- adding --reuseport here as a fourth independent
@@ -2552,7 +2597,7 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
             args[argi++] = "on";
         }
         args[argi] = NULL;
-        execv(binary, (char * const *) args);
+        execve(binary, (char * const *) args, environ);
         _exit(127);
     }
     magnusd_child_exit_code = -1;
@@ -3556,10 +3601,15 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
         if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) == 0
             && getppid() != launcher)
             _exit(0);
-        execlp(self_path, self_path, "--config", magnusd_config_path,
-              "--magnus-binary", magnusd_magnus_binary, "--socket",
-              socket_path, "--audit-log", audit_path, "--rollback-path",
-              rollback_path, "--reuseport", "on", (char *) NULL);
+        {
+            char *const worker_argv[] = {
+                (char *) self_path, "--config", magnusd_config_path,
+                "--magnus-binary", magnusd_magnus_binary, "--socket",
+                socket_path, "--audit-log", audit_path, "--rollback-path",
+                rollback_path, "--reuseport", "on", NULL
+            };
+            execve(self_path, worker_argv, environ);
+        }
         _exit(127);
     }
     (void) setpgid(pid, pid);
@@ -3912,8 +3962,23 @@ main(int argc, char **argv)
         return magnusd_dns_cell_main(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--health-cell") == 0)
         return magnusd_health_cell_main(argv[2]);
-    if (strlen(argv[0]) < sizeof(magnusd_self_path))
-        memcpy(magnusd_self_path, argv[0], strlen(argv[0]) + 1);
+    {
+        /* Absolute self path from /proc/self/exe so cell/worker exec
+         * never depends on a PATH search; argv[0] is only a fallback
+         * when it already names a path. */
+        char *self_resolved = canonicalize_file_name("/proc/self/exe");
+        if (self_resolved != NULL
+            && strlen(self_resolved) < sizeof(magnusd_self_path)) {
+            memcpy(magnusd_self_path, self_resolved,
+                   strlen(self_resolved) + 1);
+        } else if (strchr(argv[0], '/') != NULL
+                   && strlen(argv[0]) < sizeof(magnusd_self_path)) {
+            memcpy(magnusd_self_path, argv[0], strlen(argv[0]) + 1);
+        } else {
+            magnusd_self_path[0] = '\0';
+        }
+        free(self_resolved);
+    }
 
     /* Reset SIGCHLD to its default disposition before anything forks: an
      * inherited SIG_IGN would make the kernel auto-reap the child on
@@ -4125,7 +4190,7 @@ main(int argc, char **argv)
                     magnusd_workers);
             return 2;
         }
-        return magnusd_launcher_main(argv[0]);
+        return magnusd_launcher_main(magnusd_self_path);
     }
 
     /* Refuse to start if another live magnusd or cell is already bound to

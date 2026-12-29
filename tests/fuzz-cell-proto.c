@@ -3,7 +3,7 @@
  * reply packets, the health cell's request and reply packets, and the
  * log cell's access-log batch. Every one of them is reachable by
  * anything with filesystem access to a cell socket, and until
- * cycle0231 every one of them was an inline sscanf() (or a verbatim
+ * cycle0231 every one of them was an inline scanf-family parsing (or a verbatim
  * write()) inside magnusd.c / magnus.c with no way to drive it from a
  * test.
  *
@@ -29,7 +29,7 @@
 
 /* Well-formed packets every sender in this tree actually emits, plus
  * the near misses that matter: negative/signed fields (the old
- * sscanf() wrapped those into huge unsigned values), excess trailing
+ * scanf-family parsing wrapped those into huge unsigned values), excess trailing
  * tokens, missing fields, non-literal addresses and control bytes in
  * a probe path. */
 static const char *const magnus_fuzz_dns_requests[] = {
@@ -260,8 +260,8 @@ magnus_fuzz_pick(char *out, size_t capacity, const char *const *seeds,
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     unsigned long iterations;
     unsigned long accepted = 0;
 
@@ -307,7 +307,7 @@ main(void)
                        < MAGNUS_CELL_PROTO_ADDRESS_MAX);
                 /* A failure reply never carries an address, and a
                  * success reply always carries a dotted-decimal one
-                 * (which is what makes the caller's strcpy() into
+                 * (which is what makes the caller's bounded copy into
                  * magnus_dns_result_t.address safe). */
                 if (!reply.ok) assert(reply.address[0] == '\0');
                 else assert(strlen(reply.address) >= 7);

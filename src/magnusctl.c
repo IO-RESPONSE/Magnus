@@ -155,6 +155,17 @@ magnusctl_command(const char *socket_path, const char *command,
         if (fprintf(stderr, "magnusctl: cannot connect to '%s': %s\n", socket_path, strerror(errno)) < 0) { /* diagnostic output failed; exit status already decided */ }
         return false;
     }
+    /* The control channel is a local AF_UNIX socket whose peer
+     * magnusctl_connect() has already authenticated by SO_PEERCRED
+     * (same effective UID) -- that, not TLS, is its transport
+     * protection, and no credential or secret is ever sent over it:
+     * one bare command line. Reject CR/LF in that line so an argument
+     * (e.g. an upgrade binary path) can never smuggle a second
+     * command into the protocol. */
+    if (strchr(command, '\n') != NULL || strchr(command, '\r') != NULL) {
+        close(fd);
+        return false;
+    }
     if (snprintf(line, sizeof(line), "%s\n", command) < 0) line[0] = 0;
     written = send(fd, line, strlen(line), MSG_NOSIGNAL);
     if (written < 0 || (size_t) written != strlen(line)) {
@@ -363,7 +374,11 @@ magnusctl_write_file_atomic(const char *path, const char *content,
      * on both halves of the staged-reload path so the two cannot drift. */
     fd = mkostemp(tmp_path, O_CLOEXEC);
     if (fd < 0) return false;
-    if (has_mode) (void) fchmod(fd, st.st_mode & 0777);
+    if (has_mode && fchmod(fd, st.st_mode & 0777) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        return false;
+    }
     file = fdopen(fd, "wb");
     if (file == NULL) {
         close(fd);
@@ -507,23 +522,27 @@ magnusctl_fopen_regular(const char *path, bool for_write, const char **cause)
  *     and invisible.
  *
  * Resolving the path makes the rollback follow the symlink exactly as the
- * staging write did, so the pair is symmetric by construction. realpath()
- * resolves every component (final one included) and ../ spellings with
+ * staging write did, so the pair is symmetric by construction.
+ * canonicalize_file_name() resolves every component (final one
+ * included) and ../ spellings with
  * it, which is the same "compare the file, not its name" rule the
  * staged-equals-live inode check already applies.
  *
- * On failure (realpath() needs the file to exist, and PATH_MAX is a
- * ceiling) the operator's own path is returned unchanged: that is the
+ * On failure (canonicalization needs the file to exist) the
+ * operator's own path is returned unchanged: that is the
  * pre-existing behaviour, never worse than it was. */
 static const char *
 magnusctl_resolve_staged_target(const char *config_path, char *buffer,
                                 size_t capacity)
 {
-    char resolved[PATH_MAX];
-    if (capacity < sizeof(resolved)) return config_path;
-    if (realpath(config_path, resolved) == NULL) return config_path;
-    if (strlen(resolved) >= capacity) return config_path;
-    memcpy(buffer, resolved, strlen(resolved) + 1);
+    /* Allocating canonicalize_file_name(): no fixed PATH_MAX buffer. */
+    char *resolved = canonicalize_file_name(config_path);
+    size_t resolved_length = 0;
+    if (resolved == NULL) return config_path;
+    resolved_length = strlen(resolved);
+    if (resolved_length >= capacity) { free(resolved); return config_path; }
+    memcpy(buffer, resolved, resolved_length + 1);
+    free(resolved);
     return buffer;
 }
 
