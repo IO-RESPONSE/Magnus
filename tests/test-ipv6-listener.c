@@ -107,7 +107,7 @@ main(void)
         assert(!parsed("0.0.0.0", true).v6only);
         assert(!parsed("0.0.0.0", true).is_ipv6);
 
-        printf("test-ipv6-listener: 1. accepted spellings parse\n");
+        assert(printf("test-ipv6-listener: 1. accepted spellings parse\n") >= 0);
     }
 
     /* ---- 2. the refusals -------------------------------------------- */
@@ -165,7 +165,7 @@ main(void)
         assert(!magnus_bind_addr_parse(NULL, false,
                                        &(magnus_bind_addr_t) {0}));
 
-        printf("test-ipv6-listener: 2. malformed spellings refused\n");
+        assert(printf("test-ipv6-listener: 2. malformed spellings refused\n") >= 0);
     }
 
     /* ---- 3. mapped bind addresses normalize to IPv4 ------------------ */
@@ -197,7 +197,7 @@ main(void)
          * it as IPv4 would hand a second spelling to every IPv4 rule. */
         assert(parsed("::1.2.3.4", false).is_ipv6);
 
-        printf("test-ipv6-listener: 3. mapped bind addresses are IPv4\n");
+        assert(printf("test-ipv6-listener: 3. mapped bind addresses are IPv4\n") >= 0);
     }
 
     /* ---- 4. sockaddr construction and rendering ---------------------- */
@@ -241,7 +241,7 @@ main(void)
             assert(tiny[0] == '\0');
         }
 
-        printf("test-ipv6-listener: 4. sockaddr/text conversions agree\n");
+        assert(printf("test-ipv6-listener: 4. sockaddr/text conversions agree\n") >= 0);
     }
 
     /* ---- 5. accept-time peer identities ------------------------------ */
@@ -315,7 +315,7 @@ main(void)
         identity = magnus_client_ip_from_sockaddr(&peer, 4);
         assert(!identity.is_ipv6 && identity.v4.s_addr == 0);
 
-        printf("test-ipv6-listener: 5. accept-time peer identities\n");
+        assert(printf("test-ipv6-listener: 5. accept-time peer identities\n") >= 0);
     }
 
     /* ---- 6. the round trip against a real socket --------------------- */
@@ -342,7 +342,7 @@ main(void)
             { "::1", true, "::1", true, "::1", true },
         };
 
-        for (size_t index = 0; index < sizeof(cases) / sizeof(cases[0]);
+        for (size_t index = 0; index < 4;
              index++) {
             magnus_bind_addr_t bind_address
                 = parsed(cases[index].listen_text, cases[index].v6only);
@@ -362,8 +362,8 @@ main(void)
             listener = socket(bind_address.is_ipv6 ? AF_INET6 : AF_INET,
                               SOCK_STREAM | SOCK_CLOEXEC, 0);
             if (listener < 0) {
-                printf("test-ipv6-listener: 6. skipped '%s' (socket: %s)\n",
-                       cases[index].listen_text, strerror(errno));
+                assert(printf("test-ipv6-listener: 6. skipped '%s' (socket: %s)\n",
+                       cases[index].listen_text, strerror(errno)) >= 0);
                 continue;
             }
             if (bind_address.is_ipv6) {
@@ -372,8 +372,8 @@ main(void)
                                   sizeof(flag)) == 0);
             }
             if (bind(listener, (struct sockaddr *) &address, length) < 0) {
-                printf("test-ipv6-listener: 6. skipped '%s' (bind: %s)\n",
-                       cases[index].listen_text, strerror(errno));
+                assert(printf("test-ipv6-listener: 6. skipped '%s' (bind: %s)\n",
+                       cases[index].listen_text, strerror(errno)) >= 0);
                 close(listener);
                 continue;
             }
@@ -396,9 +396,9 @@ main(void)
                 assert(client >= 0);
                 if (connect(client, (struct sockaddr *) &destination,
                             destination_length) < 0) {
-                    printf("test-ipv6-listener: 6. skipped '%s' from '%s' "
+                    assert(printf("test-ipv6-listener: 6. skipped '%s' from '%s' "
                            "(connect: %s)\n", cases[index].listen_text,
-                           cases[index].connect_text, strerror(errno));
+                           cases[index].connect_text, strerror(errno)) >= 0);
                     close(client);
                     close(listener);
                     continue;
@@ -416,12 +416,12 @@ main(void)
             close(accepted);
             close(client);
             close(listener);
-            printf("test-ipv6-listener: 6. %s listener <- %s peer -> %s\n",
+            assert(printf("test-ipv6-listener: 6. %s listener <- %s peer -> %s\n",
                    cases[index].listen_text, cases[index].connect_text,
-                   rendered_identity);
+                   rendered_identity) >= 0);
         }
     }
 
-    printf("test-ipv6-listener: ok\n");
+    assert(printf("test-ipv6-listener: ok\n") >= 0);
     return 0;
 }

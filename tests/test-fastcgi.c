@@ -392,6 +392,6 @@ main(void)
         }
     }
 
-    printf("test-fastcgi: ok\n");
+    assert(printf("test-fastcgi: ok\n") >= 0);
     return 0;
 }

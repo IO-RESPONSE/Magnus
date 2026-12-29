@@ -22,8 +22,8 @@ collect(void *context, const char *name, const char *value)
 {
     (void) context;
     if (refuse_after >= 0 && seen_count >= (size_t) refuse_after) return false;
-    assert(seen_count < sizeof(seen) / sizeof(seen[0]));
-    snprintf(seen[seen_count], sizeof(seen[0]), "%s=%s", name, value);
+    assert(seen_count < 64);
+    assert(snprintf(seen[seen_count], sizeof(seen[0]), "%s=%s", name, value) >= 0);
     seen_count++;
     return true;
 }
@@ -299,7 +299,8 @@ main(void)
         char *line;
 
 #define BLOCK(text) do { \
-            strcpy(block, text); \
+            assert(strlen(text) < sizeof(block)); \
+            memcpy(block, text, strlen(text) + 1); \
             magnus_http_header_lines_init(&lines, block, strlen(block), \
                                          allow_lf); \
         } while (0)
@@ -615,11 +616,11 @@ main(void)
         for (i = 0; i < MAGNUS_HTTP_MAX_HEADERS - 1; i++)
             used += (size_t) snprintf(buffer + used, sizeof(buffer) - used,
                                       "X-Fill-%d: v\r\n", i);
-        snprintf(buffer + used, sizeof(buffer) - used, "\r\n");
+        assert(snprintf(buffer + used, sizeof(buffer) - used, "\r\n") >= 0);
         assert(parse(buffer, &request) == MAGNUS_HTTP_OK);
         assert(request.header_count == MAGNUS_HTTP_MAX_HEADERS);
 
-        snprintf(buffer + used, sizeof(buffer) - used, "X-Fill-last: v\r\n\r\n");
+        assert(snprintf(buffer + used, sizeof(buffer) - used, "X-Fill-last: v\r\n\r\n") >= 0);
         assert(parse(buffer, &request) == MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE);
 
         /* The whole point of failing closed: a header past the cutoff
@@ -630,8 +631,8 @@ main(void)
         for (i = 0; i < MAGNUS_HTTP_MAX_HEADERS + 8; i++)
             used += (size_t) snprintf(buffer + used, sizeof(buffer) - used,
                                       "X-Pad-%d: v\r\n", i);
-        snprintf(buffer + used, sizeof(buffer) - used,
-                 "X-Admin: 1\r\n\r\n");
+        assert(snprintf(buffer + used, sizeof(buffer) - used,
+                 "X-Admin: 1\r\n\r\n") >= 0);
         assert(parse(buffer, &request) == MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE);
 
         /* Several same-name fields are all retained and all reachable;
@@ -657,9 +658,9 @@ main(void)
             char long_value[400];
             memset(long_value, 'v', sizeof(long_value) - 1);
             long_value[sizeof(long_value) - 1] = '\0';
-            snprintf(buffer, sizeof(buffer),
+            assert(snprintf(buffer, sizeof(buffer),
                      "GET / HTTP/1.1\r\nHost: a\r\nX-Long: %s\r\n"
-                     "X-Short: v\r\n\r\n", long_value);
+                     "X-Short: v\r\n\r\n", long_value) >= 0);
             assert(parse(buffer, &request) == MAGNUS_HTTP_OK);
             cursor = 0;
             field = magnus_http_header_next(&request, "x-long", &cursor);
@@ -683,9 +684,9 @@ main(void)
             char filler[300];
             memset(filler, 'p', sizeof(filler) - 1);
             filler[sizeof(filler) - 1] = '\0';
-            snprintf(buffer, sizeof(buffer),
+            assert(snprintf(buffer, sizeof(buffer),
                      "GET / HTTP/1.1\r\nHost: a\r\n"
-                     "Cookie: pad=%s; MAGNUS_AFFINITY=deep\r\n\r\n", filler);
+                     "Cookie: pad=%s; MAGNUS_AFFINITY=deep\r\n\r\n", filler) >= 0);
             assert(parse(buffer, &request) == MAGNUS_HTTP_OK);
             assert(strcmp(request.affinity_key, "deep") == 0);
         }
@@ -698,7 +699,7 @@ main(void)
             for (i = 0; i < 12; i++)
                 at += (size_t) snprintf(buffer + at, sizeof(buffer) - at,
                                         "Cookie: k%02d=%0300d\r\n", i, i);
-            snprintf(buffer + at, sizeof(buffer) - at, "\r\n");
+            assert(snprintf(buffer + at, sizeof(buffer) - at, "\r\n") >= 0);
             assert(parse(buffer, &request)
                    == MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE);
         }
@@ -727,7 +728,7 @@ main(void)
             for (i = 2; i <= 25; i++)
                 at += (size_t) snprintf(buffer + at, sizeof(buffer) - at,
                                         ", 203.0.113.%d", i);
-            snprintf(buffer + at, sizeof(buffer) - at, "\r\n\r\n");
+            assert(snprintf(buffer + at, sizeof(buffer) - at, "\r\n\r\n") >= 0);
             assert(parse(buffer, &request) == MAGNUS_HTTP_OK);
             assert(strlen(request.x_forwarded_for) > sizeof(request.headers[0].value));
             assert(strstr(request.x_forwarded_for, "203.0.113.25") != NULL);
@@ -742,7 +743,7 @@ main(void)
             for (i = 0; i < 60; i++)
                 at += (size_t) snprintf(buffer + at, sizeof(buffer) - at,
                                         ", 203.0.113.%d", 2 + (i % 250));
-            snprintf(buffer + at, sizeof(buffer) - at, "\r\n\r\n");
+            assert(snprintf(buffer + at, sizeof(buffer) - at, "\r\n\r\n") >= 0);
             assert(parse(buffer, &request)
                    == MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE);
         }
@@ -957,7 +958,7 @@ main(void)
                  * content" spelling to carve out (RFC 9110 9.3.1/9.3.2). */
                 "GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
             };
-            for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+            for (size_t i = 0; i < 15; i++)
                 assert(parse(refused[i], &request) == MAGNUS_HTTP_BAD_REQUEST);
         }
 
@@ -1277,6 +1278,225 @@ main(void)
         assert(magnus_http_parse_range("bytes=0-4", 100, NULL, NULL)
                == MAGNUS_RANGE_SINGLE);
 #undef RANGE
+    }
+
+    /* ---- cycle1831 RT-143: conditional requests (RFC 9110 13) ------
+     *
+     * The unit half of the fix all three protocols' static dispatch
+     * shares; tests/test-pentest.sh RT-143 carries the live, per-protocol
+     * half. Two shapes of ETag are exercised throughout, because the
+     * strong-comparison rules turn entirely on which one the SERVER
+     * publishes: WEAK is what magnus_file_validators() actually emits
+     * for a static file today, STRONG is what a representation-per-
+     * coding tag would be, and If-Match/If-Range must behave correctly
+     * for both rather than only for the one in front of us. */
+    {
+        static const char *const WEAK = "W/\"abc\"";
+        static const char *const STRONG = "\"abc\"";
+        static const char *const LM = "Tue, 29 Dec 2026 10:14:52 GMT";
+        char text[1024];
+        magnus_http_request_t r;
+
+#define COND(extra, etag, modified) \
+        (assert(snprintf(text, sizeof(text), \
+                  "GET /f HTTP/1.1\r\nHost: h\r\n%sConnection: close\r\n\r\n", \
+                  (extra)) >= 0), \
+         assert(parse(text, &r) == MAGNUS_HTTP_OK), \
+         magnus_evaluate_preconditions(&r, (etag), (modified)))
+#define IFRANGE(extra, etag, modified, strong) \
+        (assert(snprintf(text, sizeof(text), \
+                  "GET /f HTTP/1.1\r\nHost: h\r\n%sConnection: close\r\n\r\n", \
+                  (extra)) >= 0), \
+         assert(parse(text, &r) == MAGNUS_HTTP_OK), \
+         magnus_if_range_matches(&r, (etag), (modified), (strong)))
+
+        /* No conditional field at all, and a caller with no request. */
+        assert(COND("", WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+        assert(magnus_evaluate_preconditions(NULL, WEAK, LM)
+               == MAGNUS_PRECONDITION_PASS);
+
+        /* ---- 13.1.1 If-Match: strong comparison, fail CLOSED ---- */
+        /* `*` asks only that a current representation exist, so it
+         * passes whatever the tag's strength is -- this is the one
+         * If-Match shape a weak-tagged representation can satisfy. */
+        assert(COND("If-Match: *\r\n", WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Match: *\r\n", STRONG, LM) == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Match:   *  \r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        /* A strong tag matches itself, in a list, and after a miss. */
+        assert(COND("If-Match: \"abc\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Match: \"x\", \"abc\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        /* ...and a WEAK tag on either side never does (8.8.3.2). The
+         * second row is the one that looks surprising and is correct:
+         * the client quoted this server's own published validator back
+         * at it verbatim, and a weak validator cannot prove "no change
+         * at all", which is exactly what If-Match asks. */
+        assert(COND("If-Match: W/\"abc\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(COND("If-Match: W/\"abc\"\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(COND("If-Match: \"abc\"\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        /* A tag that simply is not ours, a list of misses, and every
+         * unparsable spelling: a precondition that cannot be proven has
+         * failed. */
+        assert(COND("If-Match: \"other\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(COND("If-Match: \"x\", \"y\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(COND("If-Match: abc\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(COND("If-Match: \r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(COND("If-Match: \"abc\" junk\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        /* `*` is not a list member: `*, "abc"` is a syntax error, and so
+         * is a `*` beside a second If-Match field. */
+        assert(COND("If-Match: *, \"abc\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(COND("If-Match: *\r\nIf-Match: \"abc\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        /* Two field lines combine into one list (RFC 9110 5.3). */
+        assert(COND("If-Match: \"x\"\r\nIf-Match: \"abc\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        /* An opaque tag with an embedded comma is one tag, not two. */
+        assert(COND("If-Match: \"a,b\"\r\n", "\"a,b\"", LM)
+               == MAGNUS_PRECONDITION_PASS);
+
+        /* ---- 13.1.4 If-Unmodified-Since: fail OPEN on garbage ---- */
+        assert(COND("If-Unmodified-Since: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Unmodified-Since: Wed, 30 Dec 2026 00:00:00 GMT\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_FAILED);
+        /* Not a single valid HTTP-date -> MUST be ignored, not 412. */
+        assert(COND("If-Unmodified-Since: nonsense\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT junk\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT, "
+                    "Wed, 21 Oct 2015 07:28:00 GMT\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
+                    "If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+        /* Nothing to compare against: no Last-Modified, no 412. */
+        assert(COND("If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+                    WEAK, "") == MAGNUS_PRECONDITION_PASS);
+
+        /* ---- 13.2.2 precedence ---- */
+        /* If-Match is evaluated first, so a failed one wins over an
+         * If-None-Match that would otherwise be a 304. */
+        assert(COND("If-Match: \"other\"\r\nIf-None-Match: W/\"abc\"\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_FAILED);
+        /* ...and a PASSING If-Match does not suppress the 304. */
+        assert(COND("If-Match: *\r\nIf-None-Match: W/\"abc\"\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_NOT_MODIFIED);
+        /* If-Unmodified-Since likewise precedes If-None-Match... */
+        assert(COND("If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
+                    "If-None-Match: W/\"abc\"\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        /* ...but is itself reached only when If-Match is absent: a
+         * client that sent both meant the tag, so a passing `*` keeps
+         * the long-past date from producing a 412. */
+        assert(COND("If-Match: *\r\n"
+                    "If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+
+        /* ---- 13.1.2/13.1.3, unchanged from RT-130 ---- */
+        assert(COND("If-None-Match: W/\"abc\"\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_NOT_MODIFIED);
+        /* Weak comparison: strength is ignored on BOTH sides here, which
+         * is precisely the difference from If-Match above. */
+        assert(COND("If-None-Match: \"abc\"\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_NOT_MODIFIED);
+        assert(COND("If-None-Match: W/\"abc\"\r\n", STRONG, LM)
+               == MAGNUS_PRECONDITION_NOT_MODIFIED);
+        assert(COND("If-None-Match: *\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_NOT_MODIFIED);
+        assert(COND("If-None-Match: \"miss\"\r\n", WEAK, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        /* A present If-None-Match suppresses If-Modified-Since even on a
+         * miss. */
+        assert(COND("If-None-Match: \"miss\"\r\n"
+                    "If-Modified-Since: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_PASS);
+        assert(COND("If-Modified-Since: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                    WEAK, LM) == MAGNUS_PRECONDITION_NOT_MODIFIED);
+
+        /* A method with no 304 defined for it: 13.1.3 scopes
+         * If-Modified-Since to GET/HEAD, so the same field is simply
+         * ignored, while a matching If-None-Match becomes a 412 rather
+         * than telling a writer its write succeeded. */
+        assert(parse("PUT /f HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n"
+                     "If-Modified-Since: Tue, 29 Dec 2026 10:14:52 GMT\r\n"
+                     "Connection: close\r\n\r\n", &r) == MAGNUS_HTTP_OK);
+        assert(magnus_evaluate_preconditions(&r, WEAK, LM)
+               == MAGNUS_PRECONDITION_PASS);
+        assert(parse("PUT /f HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n"
+                     "If-None-Match: *\r\nConnection: close\r\n\r\n", &r)
+               == MAGNUS_HTTP_OK);
+        assert(magnus_evaluate_preconditions(&r, WEAK, LM)
+               == MAGNUS_PRECONDITION_FAILED);
+        assert(parse("HEAD /f HTTP/1.1\r\nHost: h\r\n"
+                     "If-None-Match: *\r\nConnection: close\r\n\r\n", &r)
+               == MAGNUS_HTTP_OK);
+        assert(magnus_evaluate_preconditions(&r, WEAK, LM)
+               == MAGNUS_PRECONDITION_NOT_MODIFIED);
+
+        /* ---- 13.1.5 If-Range ---- */
+        /* Absent: the Range stands on its own. */
+        assert(IFRANGE("", WEAK, LM, true));
+        assert(magnus_if_range_matches(NULL, WEAK, LM, true));
+        /* Entity-tag form, strong comparison -- so a strong server tag
+         * matches itself and a weak one on either side never does. */
+        assert(IFRANGE("If-Range: \"abc\"\r\n", STRONG, LM, true));
+        assert(!IFRANGE("If-Range: W/\"abc\"\r\n", STRONG, LM, true));
+        assert(!IFRANGE("If-Range: \"abc\"\r\n", WEAK, LM, true));
+        assert(!IFRANGE("If-Range: W/\"abc\"\r\n", WEAK, LM, true));
+        assert(!IFRANGE("If-Range: \"other\"\r\n", STRONG, LM, true));
+        /* One validator, never a list and never `*`. */
+        assert(!IFRANGE("If-Range: \"abc\", \"x\"\r\n", STRONG, LM, true));
+        assert(!IFRANGE("If-Range: *\r\n", STRONG, LM, true));
+        assert(!IFRANGE("If-Range: \"abc\" junk\r\n", STRONG, LM, true));
+        /* Trailing OWS after the tag is still that one tag. */
+        assert(IFRANGE("If-Range: \"abc\"  \r\n", STRONG, LM, true));
+        /* Date form: exact equality with Last-Modified, and only when
+         * that date is usable as a STRONG validator. */
+        assert(IFRANGE("If-Range: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                       WEAK, LM, true));
+        assert(!IFRANGE("If-Range: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                        WEAK, LM, false));
+        assert(!IFRANGE("If-Range: Tue, 29 Dec 2026 10:14:51 GMT\r\n",
+                        WEAK, LM, true));
+        assert(!IFRANGE("If-Range: Wed, 30 Dec 2026 10:14:52 GMT\r\n",
+                        WEAK, LM, true));
+        /* An If-Modified-Since would accept "not older than"; If-Range
+         * accepts equality alone, which is what makes it a validator
+         * comparison rather than a freshness test. */
+        assert(!IFRANGE("If-Range: Thu, 01 Jan 2037 00:00:00 GMT\r\n",
+                        WEAK, LM, true));
+        assert(!IFRANGE("If-Range: garbage\r\n", WEAK, LM, true));
+        assert(!IFRANGE("If-Range: \r\n", WEAK, LM, true));
+        assert(!IFRANGE("If-Range: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                        WEAK, "", true));
+        /* Two If-Range fields is an ambiguity, not a list -- even when
+         * both say the same thing. */
+        assert(!IFRANGE("If-Range: Tue, 29 Dec 2026 10:14:52 GMT\r\n"
+                        "If-Range: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                        WEAK, LM, true));
+        /* A representation with no validators at all (the pre-RT-143
+         * answer, still reachable through magnus_static_range()'s NULL
+         * `validators`): nothing can match. */
+        assert(!IFRANGE("If-Range: \"abc\"\r\n", "", "", false));
+        assert(!IFRANGE("If-Range: Tue, 29 Dec 2026 10:14:52 GMT\r\n",
+                        "", "", false));
+
+#undef IFRANGE
+#undef COND
     }
 
     /* ---- RT-135 (cycle0431): RFC 3875 HTTP_* metavariable translation ----

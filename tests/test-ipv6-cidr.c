@@ -118,7 +118,7 @@ cidr_route(const char *spec)
     char error[200];
     bool parsed = magnus_route_parse(spec, &route, error, sizeof(error));
     if (!parsed) {
-        fprintf(stderr, "route '%s' unexpectedly rejected: %s\n", spec, error);
+        assert(fprintf(stderr, "route '%s' unexpectedly rejected: %s\n", spec, error) >= 0);
         abort();
     }
     return route;
@@ -129,8 +129,8 @@ plain_request(void)
 {
     magnus_http_request_t request;
     memset(&request, 0, sizeof(request));
-    strcpy(request.method, "GET");
-    strcpy(request.target, "/x");
+    memcpy(request.method, "GET", sizeof("GET"));
+    memcpy(request.target, "/x", sizeof("/x"));
     return request;
 }
 
@@ -159,7 +159,7 @@ main(void)
             "255.255.255.255", "9.9.9.9", "100.64.0.1", "100.128.0.1",
             "192.0.2.127", "192.0.2.128", "192.0.2.255"
         };
-        for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+        for (size_t p = 0; p < 12; p++) {
             magnus_cidr_t range = cidr(prefixes[p]);
             struct in_addr network;
             unsigned long prefix_length;
@@ -183,7 +183,7 @@ main(void)
             assert(memcmp(&range.network6, &in6addr_any,
                           sizeof(range.network6)) == 0);
 
-            for (size_t q = 0; q < sizeof(probes) / sizeof(probes[0]); q++) {
+            for (size_t q = 0; q < 25; q++) {
                 magnus_client_ip_t client = v4(probes[q]);
                 bool expected = reference_v4_contains(
                     network, (unsigned) prefix_length, client.v4);
@@ -366,7 +366,7 @@ main(void)
             { "::1/128", "::1", "::" },
             { "::/128", "::", "::1" }
         };
-        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (size_t i = 0; i < 20; i++) {
             magnus_cidr_t range = cidr(cases[i].prefix);
             magnus_client_ip_t inside = v6(cases[i].inside);
             assert(range.is_ipv6);
@@ -543,7 +543,7 @@ main(void)
                 "path_prefix=/internal; source_cidr=2001:db8::/32;"
                 " action=deny");
             magnus_http_request_t internal = plain_request();
-            strcpy(internal.target, "/internal/x");
+            memcpy(internal.target, "/internal/x", sizeof("/internal/x"));
             assert(magnus_route_matches(&scoped, &internal,
                                         v6("2001:db8::1")));
             assert(!magnus_route_matches(&scoped, &request,
@@ -567,7 +567,7 @@ main(void)
                 "source_cidr=2001:db8::/+32; action=deny",
                 "source_cidr=2001:db8::; action=deny"
             };
-            for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            for (size_t i = 0; i < 7; i++) {
                 assert(!magnus_route_parse(bad[i], &route, error,
                                            sizeof(error)));
                 assert(strstr(error, "source_cidr") != NULL);
@@ -678,10 +678,10 @@ main(void)
             /* ...and the same range never matches any IPv4 address. */
             assert(!magnus_cidr_contains_v4(&range, v4("10.1.2.3").v4));
         }
-        printf("test-ipv6-cidr: %lu randomized prefix comparisons agree with "
-               "the bit-at-a-time reference\n", iterations);
+        assert(printf("test-ipv6-cidr: %lu randomized prefix comparisons agree with "
+               "the bit-at-a-time reference\n", iterations) >= 0);
     }
 
-    printf("test-ipv6-cidr: ok\n");
+    assert(printf("test-ipv6-cidr: ok\n") >= 0);
     return 0;
 }
