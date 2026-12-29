@@ -10,6 +10,33 @@ parse(const char *text, magnus_http_request_t *request)
     return magnus_http_parse(text, strlen(text), request);
 }
 
+static int
+cond_eval(const char *extra, const char *etag, const char *modified)
+{
+    char text[1024] = {0};
+    magnus_http_request_t r = {0};
+    int written = snprintf(text, sizeof(text),
+                  "GET /f HTTP/1.1\r\nHost: h\r\n%sConnection: close\r\n\r\n",
+                  extra);
+    assert(written >= 0 && (size_t) written < sizeof(text));
+    assert(parse(text, &r) == MAGNUS_HTTP_OK);
+    return magnus_evaluate_preconditions(&r, etag, modified);
+}
+
+static int
+ifrange_eval(const char *extra, const char *etag, const char *modified,
+             bool strong)
+{
+    char text[1024] = {0};
+    magnus_http_request_t r = {0};
+    int written = snprintf(text, sizeof(text),
+                  "GET /f HTTP/1.1\r\nHost: h\r\n%sConnection: close\r\n\r\n",
+                  extra);
+    assert(written >= 0 && (size_t) written < sizeof(text));
+    assert(parse(text, &r) == MAGNUS_HTTP_OK);
+    return magnus_if_range_matches(&r, etag, modified, strong);
+}
+
 /* RT-135 (cycle0431): the sink magnus_http_cgi_http_meta() emits through in
  * this test -- records "NAME=value" per call, and can be told to start
  * refusing after N of them so the abort-on-refusal contract is covered. */
@@ -1294,21 +1321,12 @@ main(void)
         static const char *const WEAK = "W/\"abc\"";
         static const char *const STRONG = "\"abc\"";
         static const char *const LM = "Tue, 29 Dec 2026 10:14:52 GMT";
-        char text[1024];
         magnus_http_request_t r;
 
 #define COND(extra, etag, modified) \
-        (assert(snprintf(text, sizeof(text), \
-                  "GET /f HTTP/1.1\r\nHost: h\r\n%sConnection: close\r\n\r\n", \
-                  (extra)) >= 0), \
-         assert(parse(text, &r) == MAGNUS_HTTP_OK), \
-         magnus_evaluate_preconditions(&r, (etag), (modified)))
+        cond_eval((extra), (etag), (modified))
 #define IFRANGE(extra, etag, modified, strong) \
-        (assert(snprintf(text, sizeof(text), \
-                  "GET /f HTTP/1.1\r\nHost: h\r\n%sConnection: close\r\n\r\n", \
-                  (extra)) >= 0), \
-         assert(parse(text, &r) == MAGNUS_HTTP_OK), \
-         magnus_if_range_matches(&r, (etag), (modified), (strong)))
+        ifrange_eval((extra), (etag), (modified), (strong))
 
         /* No conditional field at all, and a caller with no request. */
         assert(COND("", WEAK, LM) == MAGNUS_PRECONDITION_PASS);

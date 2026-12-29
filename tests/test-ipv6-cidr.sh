@@ -168,8 +168,16 @@ sock.sendall(preamble(spec))
 if mode == "h2":
     import ssl
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    # TLS verification ON by default: fixture CA via
+    # MAGNUS_TEST_CA_FILE; unverified only on explicit
+    # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+    if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+        context.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
+    else:
+        context.load_default_certs()
     context.set_alpn_protocols(["h2"])
     sock = context.wrap_socket(sock, server_hostname="localhost")
     if sock.selected_alpn_protocol() != "h2":
