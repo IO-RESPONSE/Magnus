@@ -61,7 +61,16 @@
  * expiry on every run is what teaches an operator to skip warnings.
  * Throughout J the return value stays MAGNUS_TLS_PEM_OK: an expired
  * certificate is something the worker serves, so `check` reports it
- * and does not refuse it. */
+ * and does not refuse it.
+ *
+ * Section K is cycle1231 RT-123's: the same judgement, re-asked by the
+ * RUNNING WORKER against its live SSL_CTX. It pins the parity between
+ * the two judges field for field (one implementation, so they cannot
+ * drift), the countdown the report now carries for a HEALTHY chain as
+ * well as a broken one -- deliberately outside RT-120's span gate,
+ * because a measurement is not a notice -- and the CA-bundle anchor
+ * count, which answers RT-120's second recorded gap as two numbers and
+ * never as a warning line. */
 #include "magnus_tls_pem.h"
 #include "magnus_config.h"
 
@@ -1662,6 +1671,357 @@ main(void)
         free(j_key_pem);
         EVP_PKEY_free(j_key);
         EVP_PKEY_free(j_ca_key);
+    }
+
+    /* --- K. the worker's own re-judgement (cycle1231 RT-123) ---------
+     *
+     * RT-120 answered the validity question at CONFIG time. A
+     * certificate window is the one property of a configuration that
+     * goes bad with no configuration change at all, so the judge that
+     * matters is the running worker -- and on the 2.66.0 baseline the
+     * running worker said nothing at all (tests/test-pentest.sh RT-123
+     * A measures that on the real binary: a worker crossed its own
+     * notAfter mid-service, kept answering 200, and changed no
+     * diagnostic line, no access-log field and no /metrics series).
+     *
+     * This section is the unit-level half, and it pins three things:
+     *
+     *   1. magnus_tls_pem_report_validity() grades a LIVE context by
+     *      the identical rules magnus_tls_pem_check_config() uses --
+     *      the same implementation, so `check` and the worker can never
+     *      drift into disagreeing about the same bytes.
+     *   2. The report now carries a COUNTDOWN (remaining_seconds, and
+     *      the same instant as not_after_epoch), filled for a perfectly
+     *      healthy chain too and NOT subject to RT-120's span gate.
+     *      That asymmetry is the point: `certs[]` is a notice and the
+     *      countdown is a measurement, so a one-day certificate that
+     *      RT-120 deliberately says nothing about still publishes its
+     *      real remaining time for a dashboard to graph.
+     *   3. magnus_tls_pem_count_anchors() answers the CA-bundle half
+     *      as two numbers and never as a warning -- see its own
+     *      contract for why per-anchor warnings would be noise about a
+     *      bundle that is working correctly. */
+    {
+        magnus_tls_pem_validity_report_t report;
+        EVP_PKEY *k_key = make_key();
+        EVP_PKEY *k_ca_key = make_key();
+        char *k_key_pem = pem_of_key(k_key);
+        char *k_key_path = path_in_scratch("rt123.key");
+        char *k_cert_path = path_in_scratch("rt123.pem");
+        char *k_bundle_path = path_in_scratch("rt123-bundle.pem");
+        char rendered[64];
+        SSL_CTX *context;
+
+        write_text(k_key_path, k_key_pem);
+
+/* Loads `cert` (optionally followed by `extra`, in file order) into a
+ * fresh server context through the worker's own loader, exactly as
+ * magnus_apply_config() does, and re-judges it from that LIVE context
+ * -- never from a second read of the file. */
+#define RT123_JUDGE(cert, extra)                                              \
+        do {                                                                  \
+            char *first = pem_of_cert(cert);                                  \
+            char *second = (extra) != NULL ? pem_of_cert(extra) : NULL;       \
+            size_t total = strlen(first)                                      \
+                           + (second != NULL ? strlen(second) : 0);           \
+            char *blob = malloc(total + 1);                                   \
+            assert(blob != NULL);                                             \
+            snprintf(blob, total + 1, "%s%s", first,                          \
+                     second != NULL ? second : "");                           \
+            write_text(k_cert_path, blob);                                    \
+            free(blob);                                                       \
+            free(first);                                                      \
+            free(second);                                                     \
+            context = new_server_context();                                   \
+            assert(magnus_tls_pem_use_certificate_chain(context, k_cert_path, \
+                                                        NULL, 0)              \
+                   == MAGNUS_TLS_PEM_OK);                                     \
+            memset(&report, 0xA5, sizeof(report));                            \
+            magnus_tls_pem_report_validity(context, &report);                  \
+        } while (0)
+
+        /* K1. A HEALTHY long-lived certificate. Nothing is flagged --
+         * RT-120's silence is unchanged -- and yet the countdown is
+         * there, which is the whole addition: a series that only
+         * appears once something is already wrong cannot be the series
+         * an alert rule watches. */
+        {
+            X509 *healthy = make_cert_window("rt123-healthy", k_key, NULL,
+                                             k_key, false, 0, 365 * 86400);
+            time_t before = time(NULL);
+            RT123_JUDGE(healthy, NULL);
+            assert(report.examined == 1);
+            assert(report.flagged == 0 && report.stored == 0);
+            assert(report.remaining_known);
+            assert(report.remaining_seconds >= 365 * 86400 - 120);
+            assert(report.remaining_seconds <= 365 * 86400 + 120);
+            /* not_after_epoch is the SAME instant, derived from the one
+             * reading the judgement was taken at rather than from a
+             * second clock read -- so the two can never disagree. */
+            assert(report.not_after_epoch
+                   >= (long long) before + report.remaining_seconds - 5);
+            assert(report.not_after_epoch
+                   <= (long long) before + report.remaining_seconds + 5);
+            SSL_CTX_free(context);
+            X509_free(healthy);
+        }
+
+        /* K2. EXPIRED. The grade is RT-120's, unchanged, and the
+         * countdown has gone NEGATIVE -- which is the state this whole
+         * round exists to make visible, and is why the field is signed
+         * rather than clamped at zero. */
+        {
+            X509 *expired = make_cert_window("rt123-expired", k_key, NULL,
+                                             k_key, false,
+                                             -40 * 86400, -2 * 86400);
+            RT123_JUDGE(expired, NULL);
+            assert(report.examined == 1 && report.flagged == 1);
+            assert(report.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+            assert(report.certs[0].depth == 0);
+            assert(strstr(report.certs[0].subject, "rt123-expired") != NULL);
+            assert(report.remaining_known);
+            assert(report.remaining_seconds < 0);
+            assert(report.remaining_seconds <= -2 * 86400 + 120);
+            assert(report.remaining_seconds >= -2 * 86400 - 120);
+            SSL_CTX_free(context);
+            X509_free(expired);
+        }
+
+        /* K3. The span gate does NOT reach the countdown. A one-day
+         * certificate -- the shape every TLS fixture in this tree has,
+         * and the shape ACME's 6-day profiles are standardising -- is
+         * still silent in `certs[]` (RT-120 C's own decision, which an
+         * operator relies on) while reporting its real remaining time.
+         * A notice is withheld because a human can do nothing about it;
+         * a measurement is not a notice. */
+        {
+            X509 *one_day = make_cert_window("rt123-oneday", k_key, NULL,
+                                             k_key, false, 0, 86400);
+            RT123_JUDGE(one_day, NULL);
+            assert(report.examined == 1);
+            assert(report.flagged == 0);
+            assert(report.remaining_known);
+            assert(report.remaining_seconds > 86400 - 120);
+            assert(report.remaining_seconds <= 86400);
+            SSL_CTX_free(context);
+            X509_free(one_day);
+        }
+
+        /* K4. A chain: live leaf, EXPIRED intermediate. The countdown
+         * is the MINIMUM over the chain and not the leaf's, because an
+         * intermediate that dies first kills the handshake first --
+         * and the per-certificate record still names WHICH file to
+         * replace, which an intersected window alone could not. */
+        {
+            X509 *expired_ca = make_cert_window("rt123-expired-ca", k_ca_key,
+                                                NULL, k_ca_key, true,
+                                                -400 * 86400, -3 * 86400);
+            X509 *live_leaf = make_cert_window("localhost", k_key, expired_ca,
+                                               k_ca_key, false,
+                                               -86400, 300 * 86400);
+            RT123_JUDGE(live_leaf, expired_ca);
+            assert(report.examined == 2);
+            assert(report.flagged == 1 && report.stored == 1);
+            assert(report.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+            assert(report.certs[0].depth == 1);
+            assert(strstr(report.certs[0].subject, "rt123-expired-ca")
+                   != NULL);
+            assert(report.remaining_known);
+            /* The intermediate's -3 days, NOT the leaf's +300. */
+            assert(report.remaining_seconds < 0);
+            assert(report.remaining_seconds <= -3 * 86400 + 120);
+            SSL_CTX_free(context);
+            X509_free(live_leaf);
+            X509_free(expired_ca);
+        }
+
+        /* K5. "Nothing was looked at" is a distinct answer from "no
+         * findings", in the countdown as well as in `examined`: a
+         * context with no certificate in it reports remaining_known
+         * false, so nobody can read 0 as "expires right now". And the
+         * report is zeroed by this entry point itself -- the worker
+         * passes one straight in, with no material pass in front of it
+         * to do the zeroing. */
+        {
+            memset(&report, 0xA5, sizeof(report));
+            context = new_server_context();
+            magnus_tls_pem_report_validity(context, &report);
+            assert(report.examined == 0 && report.flagged == 0);
+            assert(report.stored == 0);
+            assert(!report.remaining_known);
+            SSL_CTX_free(context);
+
+            memset(&report, 0xA5, sizeof(report));
+            magnus_tls_pem_report_validity(NULL, &report);
+            assert(report.examined == 0 && !report.remaining_known);
+            /* Both arguments NULL-safe: the worker calls this from a
+             * periodic sweep that must not be able to crash it. */
+            magnus_tls_pem_report_validity(NULL, NULL);
+        }
+
+        /* K6. The CA-bundle half, as a COUNT. A bundle with one live
+         * anchor and one expired one reports 2 and 1 -- which is
+         * exactly the shape an ordinary cross-signed public store has,
+         * and exactly why `expired > 0` must not be read as breakage.
+         * The condition that is breakage is expired == total. */
+        {
+            X509 *live_anchor = make_cert_window("rt123-anchor-live", k_ca_key,
+                                                 NULL, k_ca_key, true,
+                                                 -86400, 500 * 86400);
+            X509 *dead_anchor = make_cert_window("rt123-anchor-dead", k_key,
+                                                 NULL, k_key, true,
+                                                 -900 * 86400, -30 * 86400);
+            char *live_pem = pem_of_cert(live_anchor);
+            char *dead_pem = pem_of_cert(dead_anchor);
+            size_t total_length = strlen(live_pem) + strlen(dead_pem);
+            char *blob = malloc(total_length + 1);
+            size_t anchors = 99;
+            size_t expired_anchors = 99;
+
+            assert(blob != NULL);
+            snprintf(blob, total_length + 1, "%s%s", live_pem, dead_pem);
+            write_text(k_bundle_path, blob);
+            context = SSL_CTX_new(TLS_client_method());
+            assert(context != NULL);
+            assert(magnus_tls_pem_load_verify_file(context, k_bundle_path,
+                                                   NULL, 0)
+                   == MAGNUS_TLS_PEM_OK);
+            magnus_tls_pem_count_anchors(context, &anchors, &expired_anchors);
+            assert(anchors == 2);
+            assert(expired_anchors == 1);
+            /* Either output may be dropped, and a NULL context answers
+             * 0 of 0 rather than crashing -- the gauge is published
+             * from a sweep, so every argument shape has to be safe. */
+            anchors = 99;
+            magnus_tls_pem_count_anchors(context, &anchors, NULL);
+            assert(anchors == 2);
+            expired_anchors = 99;
+            magnus_tls_pem_count_anchors(context, NULL, &expired_anchors);
+            assert(expired_anchors == 1);
+            magnus_tls_pem_count_anchors(NULL, &anchors, &expired_anchors);
+            assert(anchors == 0 && expired_anchors == 0);
+            magnus_tls_pem_count_anchors(NULL, NULL, NULL);
+            SSL_CTX_free(context);
+            free(blob);
+            free(live_pem);
+            free(dead_pem);
+            X509_free(live_anchor);
+            X509_free(dead_anchor);
+        }
+
+        /* K7. Why the gauge is published only for an EXPLICIT bundle.
+         *
+         * A context left on the default verify paths is not a store
+         * this function can count: OpenSSL installs a file lookup and a
+         * hashed-directory lookup there, and only the file half is
+         * loaded up front -- the directory half is resolved per
+         * verification and never enters the store. Whatever this
+         * returns for such a context is therefore a PARTIAL trust
+         * store, and publishing a partial count as a total is worse
+         * than publishing nothing, which is what
+         * magnus_upstream_ca_bundle_loaded in src/magnus.c gates on.
+         *
+         * The assertion here is accordingly the host-independent one --
+         * the call is safe and self-consistent -- and not a count,
+         * because the count legitimately differs between builds (0 on a
+         * certificate-directory-only configuration, the bundle's size
+         * on this host's own /etc/pki/tls/cert.pem). That variability
+         * IS the finding. */
+        {
+            size_t anchors = 99;
+            size_t expired_anchors = 99;
+            context = SSL_CTX_new(TLS_client_method());
+            assert(context != NULL);
+            (void) SSL_CTX_set_default_verify_paths(context);
+            magnus_tls_pem_count_anchors(context, &anchors, &expired_anchors);
+            assert(anchors != 99 && expired_anchors != 99);
+            assert(expired_anchors <= anchors);
+            SSL_CTX_free(context);
+        }
+
+        /* K8. The shared duration renderer: one finding must not
+         * render two ways between `magnusctl check` and the worker,
+         * which is why cycle0431's magnusctl_render_duration() became
+         * this. Same arithmetic, same boundaries. */
+        {
+            magnus_tls_pem_render_duration(0, rendered, sizeof(rendered));
+            assert(strcmp(rendered, "0m 0s") == 0);
+            magnus_tls_pem_render_duration(59, rendered, sizeof(rendered));
+            assert(strcmp(rendered, "0m 59s") == 0);
+            magnus_tls_pem_render_duration(60, rendered, sizeof(rendered));
+            assert(strcmp(rendered, "1m 0s") == 0);
+            magnus_tls_pem_render_duration(3600, rendered, sizeof(rendered));
+            assert(strcmp(rendered, "1h 0m") == 0);
+            magnus_tls_pem_render_duration(86400, rendered, sizeof(rendered));
+            assert(strcmp(rendered, "1d 0h 0m") == 0);
+            magnus_tls_pem_render_duration(12 * 86400 + 3 * 3600 + 20 * 60,
+                                           rendered, sizeof(rendered));
+            assert(strcmp(rendered, "12d 3h 20m") == 0);
+            /* Negative is clamped, not printed as a negative duration:
+             * the record's own `seconds` is a magnitude and the state
+             * carries the direction. */
+            magnus_tls_pem_render_duration(-5, rendered, sizeof(rendered));
+            assert(strcmp(rendered, "0m 0s") == 0);
+            /* NULL / zero capacity are no-ops, not writes. */
+            magnus_tls_pem_render_duration(60, NULL, 16);
+            magnus_tls_pem_render_duration(60, rendered, 0);
+            assert(strcmp(rendered, "0m 0s") == 0);
+        }
+
+        /* K9. `check` and the worker reach the IDENTICAL verdict over
+         * the identical bytes -- the parity RT-119 bought, extended to
+         * the new judge. Same file, both entry points, field for
+         * field. */
+        {
+            X509 *expired = make_cert_window("rt123-parity", k_key, NULL,
+                                             k_key, false,
+                                             -40 * 86400, -2 * 86400);
+            magnus_tls_pem_validity_report_t check_report;
+            magnus_config_t parity_config;
+
+            RT123_JUDGE(expired, NULL);
+            memset(&parity_config, 0, sizeof(parity_config));
+            parity_config.port = 8080;
+            parity_config.upstream_tls_verify = true;
+            parity_config.has_tls = true;
+            snprintf(parity_config.tls_cert, sizeof(parity_config.tls_cert),
+                     "%s", k_cert_path);
+            snprintf(parity_config.tls_key, sizeof(parity_config.tls_key),
+                     "%s", k_key_path);
+            memset(&check_report, 0xA5, sizeof(check_report));
+            assert(magnus_tls_pem_check_config(&parity_config, NULL, 0,
+                                               &check_report)
+                   == MAGNUS_TLS_PEM_OK);
+            assert(check_report.examined == report.examined);
+            assert(check_report.flagged == report.flagged);
+            assert(check_report.stored == report.stored);
+            assert(check_report.certs[0].state == report.certs[0].state);
+            assert(check_report.certs[0].depth == report.certs[0].depth);
+            assert(strcmp(check_report.certs[0].not_after,
+                          report.certs[0].not_after) == 0);
+            assert(strcmp(check_report.certs[0].not_before,
+                          report.certs[0].not_before) == 0);
+            assert(check_report.remaining_known == report.remaining_known);
+            /* Taken seconds apart, so the magnitudes agree to within
+             * the time this test takes rather than exactly. */
+            assert(check_report.remaining_seconds
+                   >= report.remaining_seconds - 60);
+            assert(check_report.remaining_seconds
+                   <= report.remaining_seconds + 60);
+            SSL_CTX_free(context);
+            X509_free(expired);
+        }
+
+#undef RT123_JUDGE
+        unlink(k_bundle_path);
+        unlink(k_cert_path);
+        unlink(k_key_path);
+        free(k_bundle_path);
+        free(k_cert_path);
+        free(k_key_path);
+        free(k_key_pem);
+        EVP_PKEY_free(k_key);
+        EVP_PKEY_free(k_ca_key);
     }
 
     unlink(chain_path);

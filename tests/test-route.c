@@ -210,6 +210,104 @@ main(void)
     strcpy(request.target, "/public/admin");
     assert(!magnus_route_matches(&route, &request, ip));
 
+    /* cycle1831 RT-124 (F2): the backslash spellings an origin that
+     * reads '\\' as a separator resolves back to the protected path --
+     * raw byte and %5C alike, including one that only becomes a ".."
+     * once folded. */
+    assert(magnus_route_parse("path_prefix=/admin; action=deny", &route,
+                              error, sizeof(error)));
+    strcpy(request.target, "/\\admin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/%5cadmin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/%5Cadmin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/x/..\\admin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/.\\admin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/admin\\users");
+    assert(magnus_route_matches(&route, &request, ip));
+    /* ...and the fold never invents a match out of a neighbouring name. */
+    strcpy(request.target, "/\\administrator/users");
+    assert(magnus_route_matches(&route, &request, ip));   /* prefix is /admin */
+    strcpy(request.target, "/public\\admin");
+    assert(!magnus_route_matches(&route, &request, ip));
+    /* A double-encoded backslash decodes strictly once and stays data. */
+    strcpy(request.target, "/%255cadmin");
+    assert(!magnus_route_matches(&route, &request, ip));
+
+    /* cycle1831 RT-124 (F1): a deny-natured rule folds ASCII case, so
+     * no spelling of the protected prefix walks past the guard -- while
+     * every other action keeps the byte-exact, case-sensitive match
+     * that legitimate case-sensitive proxy routing depends on. */
+    strcpy(request.target, "/ADMIN/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/Admin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/aDmIn/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/ADMIN");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/%41DMIN/users");             /* encoded 'A' */
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/x/..\\ADMIN/users");         /* F1 x F2 */
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/ADMIN%2Fusers");
+    assert(magnus_route_matches(&route, &request, ip));
+    /* The widening is symmetric in the operator's own spelling: a deny
+     * written in mixed case covers the lowercase request too. */
+    assert(magnus_route_parse("path_prefix=/AdMiN; action=deny", &route,
+                              error, sizeof(error)));
+    strcpy(request.target, "/admin/users");
+    assert(magnus_route_matches(&route, &request, ip));
+    /* Folding widens a deny; it never makes it match an unrelated path. */
+    strcpy(request.target, "/adminx");
+    assert(magnus_route_matches(&route, &request, ip));    /* still a prefix */
+    strcpy(request.target, "/adm");
+    assert(!magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/other/admin");
+    assert(!magnus_route_matches(&route, &request, ip));
+
+    /* Negative control -- the whole point of the asymmetry. Every
+     * non-deny action keeps a case-SENSITIVE path_prefix, so an
+     * operator routing /Assets and /assets to different places is not
+     * silently merged. One route per action, since the flag is derived
+     * from route->action alone. */
+    {
+        static const char *const actions[] = {
+            "proxy", "static; root=/srv/alt", "grpc", "fastcgi", "scgi",
+            "uwsgi",
+        };
+        for (size_t a = 0; a < sizeof(actions) / sizeof(actions[0]); a++) {
+            char spec[128];
+            snprintf(spec, sizeof(spec), "path_prefix=/Assets; action=%s",
+                     actions[a]);
+            assert(magnus_route_parse(spec, &route, error, sizeof(error)));
+            strcpy(request.target, "/Assets/logo.png");
+            assert(magnus_route_matches(&route, &request, ip));
+            strcpy(request.target, "/assets/logo.png");
+            assert(!magnus_route_matches(&route, &request, ip));
+            strcpy(request.target, "/ASSETS/logo.png");
+            assert(!magnus_route_matches(&route, &request, ip));
+            /* ...but the backslash fold is NOT action-dependent: it is
+             * normalization, shared by every action and every protocol. */
+            strcpy(request.target, "/Assets\\logo.png");
+            assert(magnus_route_matches(&route, &request, ip));
+        }
+    }
+
+    /* A deny rule's OTHER conditions are untouched by the path fold:
+     * `query:` stays case-sensitive (opaque application data) even on a
+     * deny route, exactly as documented. */
+    assert(magnus_route_parse("query:tok=AbC; action=deny", &route, error,
+                              sizeof(error)));
+    strcpy(request.target, "/x?tok=AbC");
+    assert(magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/x?tok=abc");
+    assert(!magnus_route_matches(&route, &request, ip));
+    strcpy(request.target, "/v1/widgets");
+
     /* The configured prefix is normalized too, so a prefix carrying its
      * own percent-escape matches the requests it names -- the two sides
      * are compared in one canonical form rather than one being rewritten

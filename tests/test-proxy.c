@@ -20,10 +20,7 @@ main(void)
     assert(!magnus_proxy_is_hop_by_hop("Content-Length"));
     assert(!magnus_proxy_is_hop_by_hop("X-Debug"));
 
-    /* Transfer-Encoding present (even alongside a Content-Length) means
-     * length-unknown -- not poolable, not keep-alive to the client -- and
-     * the chunked-encoded framing is never decoded so it must not be
-     * mistaken for something we understood. */
+    /* Ambiguous CL + TE must never enable the decoder. */
     strcpy(raw,
         "HTTP/1.0 200 OK\r\n"
         "Content-Type: text/plain\r\n"
@@ -36,7 +33,7 @@ main(void)
         sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
     assert(written > 0);
     assert(info.status == 200);
-    assert(info.has_transfer_encoding);
+    assert(info.has_transfer_encoding && !info.chunked);
     assert(!info.cache_header_overflow);
     assert(!info.has_content_length);
     assert(!info.upstream_poolable);
@@ -590,5 +587,34 @@ main(void)
         }
     }
 
+    /* RT-131: every delimiter split, including quoted extensions, a
+     * binary payload and the final CRLF. No output for metadata alone. */
+    {
+        const char wire[] = "2;x=\"a;b\"\r\na\0\r\n1\r\nb\r\n0\r\n"
+                            "Keep-Alive: ignored\r\ngrpc-status: 13\r\n\r\n";
+        magnus_chunks_t c = { .active = true };
+        bool eof = false;
+        size_t used = 0;
+        for (size_t i = 0; i < sizeof(wire) - 1; i++) {
+            char ch = wire[i];
+            size_t n = 1;
+            assert(!eof);
+            assert(magnus_chunks_read(&c, &ch, &n, &eof));
+            if (n) out[used++] = ch;
+        }
+        assert(eof && used == 3 && !memcmp(out, "a\0b", 3));
+        assert(!strcmp(c.grpc_status, "13"));
+        const char *bad[] = {
+            "1\na\r\n", "1\r\na!\n", "0\r\n\r\nextra",
+            "10000000000000000\r\n", "0\r\nBad Name: a\r\n\r\n",
+            "0\r\ngrpc-status: x\r\n\r\n", "2;=\r\n"
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+            c = (magnus_chunks_t) { .active = true };
+            strcpy(raw, bad[i]);
+            size_t n = strlen(raw);
+            assert(!magnus_chunks_read(&c, raw, &n, &eof));
+        }
+    }
     return 0;
 }

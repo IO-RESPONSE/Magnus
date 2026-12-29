@@ -43,12 +43,8 @@
 #      Without this, a shim that silently failed to load -- which is the
 #      exact failure mode the preload ordering above causes -- would make
 #      A pass for the wrong reason.
-#   B2. ...and the count of *wall-clock* reads is zero. With no access
-#      log and no TLS configured, a serving magnus reads time() and
-#      CLOCK_REALTIME not at all; this is the behavioural half of the
-#      `! grep time(NULL)` source checks the Makefile already runs over
-#      src/magnus.c and src/magnus_quic.c, and it is what makes clause A
-#      trustworthy rather than vacuous.
+#   B2. RT-130: exactly one wall-clock sample per static Date header.
+#      Verify the injected jumps on the wire while deadlines stay monotonic.
 #   C. Sanitizer builds only -- the naive preload form (shim alone, no
 #      runtime ahead of it) is what fails, and fails at startup rather
 #      than serving wrong answers. This is the negative control for the
@@ -213,6 +209,9 @@ port = int(sys.argv[1])
 req = b"GET /hello.txt HTTP/1.1\r\nHost: ex\r\nConnection: keep-alive\r\n\r\n"
 
 
+from email.utils import parsedate_to_datetime
+dates = []
+
 def read_response(sock):
     buf = b""
     while b"\r\n\r\n" not in buf:
@@ -222,6 +221,8 @@ def read_response(sock):
         buf += chunk
     head, _, rest = buf.partition(b"\r\n\r\n")
     status = head.split(b"\r\n", 1)[0].split(b" ")[1].decode()
+    date = next(line[6:] for line in head.split(b"\r\n") if line.startswith(b"Date: "))
+    dates.append(parsedate_to_datetime(date.decode()).timestamp())
     return status, rest
 
 
@@ -238,6 +239,8 @@ try:
     _t.sleep(2.5)
     s.sendall(req)
     second, _ = read_response(s)
+    if second is not None:
+        assert 7100 < abs(dates[1] - dates[0]) < 7300, dates
     print(f"{first} {second if second is not None else 'reaped'}")
 finally:
     s.close()
@@ -274,22 +277,13 @@ if [ "$monotonic_hits" -lt 1 ]; then
 fi
 echo "  B: shim interposed, magnus took $monotonic_hits CLOCK_MONOTONIC readings ok"
 
-# The behavioural half of Makefile's own `! grep time(NULL)` source checks
-# over src/magnus.c and src/magnus_quic.c: with no access log and no TLS
-# configured, a serving magnus reads the wall clock ZERO times. Every
-# duration it measured above came off CLOCK_MONOTONIC. A non-zero count
-# here is the regression those greps exist to prevent, caught on the wire
-# instead of in the source -- and it is why clause A can be trusted: the
-# jitter had nothing to perturb because there was nothing reading it.
-if [ "$wall_hits" -ne 0 ]; then
-  echo "magnus read the wall clock $wall_hits time(s) while serving" \
-    "(time() or CLOCK_REALTIME). Every data-plane duration and deadline" \
-    "must come off CLOCK_MONOTONIC -- see Makefile's own source checks" \
-    "over src/magnus.c and src/magnus_quic.c." >&2
-  sed -n '1,20p' "$work/magnus.log" >&2
+# One readiness GET and two keep-alive GETs. Any extra wall-clock
+# sample (including a deadline regression) still fails this test.
+if [ "$wall_hits" -ne 3 ]; then
+  echo "expected 3 Date samples, saw $wall_hits wall-clock reads" >&2
   exit 1
 fi
-echo "  B2: zero wall-clock reads while serving (time()/CLOCK_REALTIME) ok"
+echo "  B2: three Date samples, no additional wall-clock reads ok"
 
 # ---- C ---------------------------------------------------------------
 # Only meaningful where there is a runtime to mis-order.
