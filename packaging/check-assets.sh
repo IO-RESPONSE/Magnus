@@ -12,7 +12,7 @@
 # Two opt-in knobs, both off by default because they only make sense on
 # package-style input:
 #   CHECK_BASE_RPATH=1  run the spec's PACKAGE-only base-binary guards (no
-#                       RPATH/RUNPATH, and PIE + full RELRO + BIND_NOW) against
+#                       RPATH/RUNPATH, and PIE + NX + full RELRO + BIND_NOW) against
 #                       BIN_OFF_DIR. A development build legitimately fails
 #                       both: it may carry a private-prefix rpath and the plain
 #                       Makefile does not link -pie.
@@ -183,7 +183,7 @@ else
         if [ ! -s "$tmp/hardening-off.sh" ]; then
             bad "could not extract the base link-hardening guard"
         elif run_guard off "$off" "$tmp/hardening-off.sh"; then
-            ok "base binaries are PIE with full RELRO and BIND_NOW"
+            ok "base binaries are PIE with NX, full RELRO and BIND_NOW"
         else
             bad "base link-hardening guard failed: $(cat "$tmp/g.out")"
         fi

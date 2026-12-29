@@ -1140,7 +1140,15 @@ connection-pool and common-request-model decisions).
     and a `200` response with an explicit freshness signal (`Cache-Control:
     max-age` or `Expires`) is ever stored; `no-store`/`private`, a response
     carrying `Set-Cookie`, or a `Vary` other than (absent or) `Accept-
-    Encoding` are excluded outright. A fresh hit is served entirely
+    Encoding` are excluded outright. (Tightened afterwards by cycle1831
+    RT-125: *every* non-empty `Vary` is excluded, `Accept-Encoding`
+    included. This cache keys on (host, target) alone, so it has no
+    secondary key to match a variation axis against -- the degeneracy of
+    the Accept-Encoding axis was an invariant of the proxy's own fixed
+    outbound request, which the cache can neither see nor re-check, while
+    the stored entry still replayed `Vary: Accept-Encoding` to clients
+    that negotiated nothing. See magnus_cache_vary_ok() in
+    src/magnus_cache.c.) A fresh hit is served entirely
     without touching the upstream (`X-Cache: HIT`); a stale entry that
     still carries an `ETag`/`Last-Modified` validator is revalidated via a
     conditional GET (`If-None-Match`/`If-Modified-Since`) rather than

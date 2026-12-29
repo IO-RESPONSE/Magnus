@@ -53,7 +53,7 @@ Name:           magnus
 # Must equal MAGNUS_VERSION in src/magnus_quic.h. RPM cannot read the tree at
 # parse time, so packaging/check-assets.sh compares the two (and the built
 # `magnus --version`) and fails on drift instead of shipping a mislabelled RPM.
-Version:        2.66.0
+Version:        2.73.0
 Release:        1%{?http3_rel}%{?dist}
 Summary:        Native C17/epoll web gateway and reverse proxy
 
@@ -203,6 +203,11 @@ for bin in stage/off/magnus stage/off/magnusd stage/off/magnusctl; do
         echo "ERROR: $bin is not a position-independent executable (no -pie); the build root lacks the distribution hardening flags" >&2
         exit 1
     fi
+    # Fail closed if GNU_STACK is absent or requests executable memory.
+    if ! readelf -lW "$bin" | awk '$1 == "GNU_STACK" { seen = 1; if ($7 ~ /E/) exit 1 } END { if (!seen) exit 1 }'; then
+        echo "ERROR: $bin needs a non-executable GNU_STACK (NX)" >&2
+        exit 1
+    fi
     if ! readelf -lW "$bin" | grep -q GNU_RELRO; then
         echo "ERROR: $bin has no GNU_RELRO segment (no -Wl,-z,relro)" >&2
         exit 1
@@ -231,6 +236,11 @@ for bin in stage/on/magnus stage/on/magnusd stage/on/magnusctl; do
     fi
     if [ "$(readelf -hW "$bin" | awk '/^ *Type:/ { print $2 }')" != DYN ]; then
         echo "ERROR: $bin is not a position-independent executable (no -pie)" >&2
+        exit 1
+    fi
+    # Fail closed if GNU_STACK is absent or requests executable memory.
+    if ! readelf -lW "$bin" | awk '$1 == "GNU_STACK" { seen = 1; if ($7 ~ /E/) exit 1 } END { if (!seen) exit 1 }'; then
+        echo "ERROR: $bin needs a non-executable GNU_STACK (NX)" >&2
         exit 1
     fi
     if ! readelf -lW "$bin" | grep -q GNU_RELRO; then
@@ -402,6 +412,27 @@ fi
 %endif
 
 %changelog
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.73.0-1
+- Release 2.73.0 (RT-134 cache-key poisoning, RT-135 websocket/CGI headers, RT-137 Expect 100-continue).
+
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.72.0-1
+- Release 2.72.0 (RT-136 method token 405, H2 concurrent stream cap, explicit /healthz route).
+
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.71.0-1
+- Release 2.71.0 (RT-131 upstream HTTP/1.1 chunked, RT-132 chunked request bodies, RT-133 upstream early close).
+
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.70.0-1
+- Release 2.70.0 (RT-128 proxy header forwarding, RT-129 static dotfile/Range/MIME, RT-130 conditional 304).
+
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.69.0-1
++- Release 2.69.0 (RT-124 deny case/backslash, RT-125 fragment/Vary, RT-127 config reconciliation).
++
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.68.0-1
+- Release 2.68.0 (RT-126 magnusctl finite control-plane waits).
+
+* Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.67.0-1
+- Release 2.67.0 (RT-122 inherited-fd sweep edges, RT-123 in-service certificate expiry reporting, packaging NX guard).
+
 * Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.66.0-1
 - Release 2.66.0 (RT-121 inherited fd closure, RT-82 deterministic pentest waits, rpmbuild packaging hardening, benchmark dispersion).
 
