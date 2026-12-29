@@ -75,7 +75,7 @@ magnus_fuzz_mutate(unsigned char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -94,7 +94,7 @@ main(void)
         ? strtoul(iterations_env, NULL, 10) : MAGNUS_FUZZ_ITERATIONS;
 
     for (unsigned long iteration = 0; iteration < iterations; iteration++) {
-        size_t seed_count = sizeof(magnus_fuzz_seeds) / sizeof(magnus_fuzz_seeds[0]);
+        size_t seed_count = 7;
         size_t seed_index = magnus_fuzz_rand() % seed_count;
         size_t length = magnus_fuzz_seed_lengths[seed_index];
         unsigned mutations = 1 + (magnus_fuzz_rand() % 6);
@@ -110,7 +110,6 @@ main(void)
                                               (unsigned int) length, NULL);
     }
 
-    printf("fuzz-h2: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-h2: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

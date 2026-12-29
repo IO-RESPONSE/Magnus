@@ -51,6 +51,8 @@ magnus_fuzz_rand(void)
 static void
 magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 {
+    if (buffer == NULL || length == NULL || capacity == 0) return;
+    if (*length > capacity) *length = capacity;
     unsigned operation = magnus_fuzz_rand() % 5;
     switch (operation) {
     case 0: /* flip a random bit in a random byte */
@@ -84,7 +86,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -104,7 +106,7 @@ main(void)
 
     for (unsigned long iteration = 0; iteration < iterations; iteration++) {
         size_t seed_index = magnus_fuzz_rand()
-            % (sizeof(magnus_fuzz_seeds) / sizeof(magnus_fuzz_seeds[0]));
+            % (10);
         size_t length = strlen(magnus_fuzz_seeds[seed_index]);
         magnus_http_request_t request;
         unsigned mutations = 1 + (magnus_fuzz_rand() % 6);
@@ -120,7 +122,6 @@ main(void)
         (void) magnus_http_parse(buffer, length, &request);
     }
 
-    printf("fuzz-http: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-http: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

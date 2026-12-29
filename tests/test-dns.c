@@ -56,7 +56,7 @@ main(void)
         assert(collected.results[0].token == 42);
         assert(collected.results[0].ok);
         assert(strlen(collected.results[0].address) > 0);
-        printf("localhost -> %s\n", collected.results[0].address);
+        assert(printf("localhost -> %s\n", collected.results[0].address) >= 0);
     }
 
     /* A name that cannot resolve reports failure, not a crash or a hang,
@@ -111,6 +111,6 @@ main(void)
     }
     magnus_dns_stop();
 
-    printf("test-dns: ok\n");
+    assert(printf("test-dns: ok\n") >= 0);
     return 0;
 }

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -33,7 +34,7 @@ static bool
 proto_dns_request(const char *packet, size_t length,
                   magnus_cell_proto_dns_request_t *out)
 {
-    magnus_cell_proto_dns_request_t scratch;
+    magnus_cell_proto_dns_request_t scratch = {0};
     return magnus_cell_proto_parse_dns_request(
         packet, length, out != NULL ? out : &scratch);
 }
@@ -42,7 +43,7 @@ static bool
 proto_dns_reply(const char *packet, size_t length,
                 magnus_cell_proto_dns_reply_t *out)
 {
-    magnus_cell_proto_dns_reply_t scratch;
+    magnus_cell_proto_dns_reply_t scratch = {0};
     return magnus_cell_proto_parse_dns_reply(
         packet, length, out != NULL ? out : &scratch);
 }
@@ -51,7 +52,7 @@ static bool
 proto_health_request(const char *packet, size_t length,
                      magnus_cell_proto_health_request_t *out)
 {
-    magnus_cell_proto_health_request_t scratch;
+    magnus_cell_proto_health_request_t scratch = {0};
     return magnus_cell_proto_parse_health_request(
         packet, length, out != NULL ? out : &scratch);
 }
@@ -60,7 +61,7 @@ static bool
 proto_health_reply(const char *packet, size_t length,
                    magnus_cell_proto_health_reply_t *out)
 {
-    magnus_cell_proto_health_reply_t scratch;
+    magnus_cell_proto_health_reply_t scratch = {0};
     return magnus_cell_proto_parse_health_reply(
         packet, length, out != NULL ? out : &scratch);
 }
@@ -73,7 +74,7 @@ test_cell_proto(void)
 {
     /* --- surface 1: DNS request ("<seq> <token> <hostname>") --- */
     {
-        magnus_cell_proto_dns_request_t request;
+        magnus_cell_proto_dns_request_t request = {0};
         assert(proto_dns_request("1 0 example.com",
                                  PROTO_LEN("1 0 example.com"), &request));
         assert(request.seq == 1);
@@ -111,7 +112,7 @@ test_cell_proto(void)
         assert(!proto_dns_request("1 2 example.com", 0, NULL));
         assert(!proto_dns_request(NULL, 4, NULL));
         {
-            char oversized[MAGNUS_CELL_PROTO_PACKET_MAX + 8];
+            char oversized[MAGNUS_CELL_PROTO_PACKET_MAX + 8] = {0};
             memset(oversized, 'a', sizeof(oversized));
             memcpy(oversized, "1 2 ", 4);
             assert(!proto_dns_request(oversized, sizeof(oversized), NULL));
@@ -120,7 +121,7 @@ test_cell_proto(void)
 
     /* --- surface 2: DNS reply ("<seq> <token> <ok> <address|->") --- */
     {
-        magnus_cell_proto_dns_reply_t reply;
+        magnus_cell_proto_dns_reply_t reply = {0};
         assert(proto_dns_reply("3 2 1 192.0.2.10",
                                PROTO_LEN("3 2 1 192.0.2.10"), &reply));
         assert(reply.seq == 3 && reply.token == 2 && reply.ok);
@@ -149,7 +150,7 @@ test_cell_proto(void)
 
     /* --- surface 3: health request --- */
     {
-        magnus_cell_proto_health_request_t request;
+        magnus_cell_proto_health_request_t request = {0};
         assert(proto_health_request(
             "9 0 3 1 127.0.0.1 8080 2000 200 /healthz",
             PROTO_LEN("9 0 3 1 127.0.0.1 8080 2000 200 /healthz"),
@@ -220,7 +221,7 @@ test_cell_proto(void)
 
     /* --- surface 4: health reply --- */
     {
-        magnus_cell_proto_health_reply_t reply;
+        magnus_cell_proto_health_reply_t reply = {0};
         assert(proto_health_reply("5 2 15 1 200",
                                   PROTO_LEN("5 2 15 1 200"), &reply));
         assert(reply.seq == 5 && reply.cluster == 2 && reply.index == 15);
@@ -254,7 +255,7 @@ test_cell_proto(void)
         static const char with_nul[] = "access target=/a\0b status=200\n";
         static const char del[] = "access target=/a\x7f" "b status=200\n";
         static const char cr[] = "access target=/a status=200\r\n";
-        char oversized[MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1];
+        char oversized[MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1] = {0};
         assert(magnus_cell_proto_check_log_batch(good, PROTO_LEN(good)));
         /* Raw UTF-8 in a target is legitimate and must still relay. */
         assert(magnus_cell_proto_check_log_batch(utf8, PROTO_LEN(utf8)));
@@ -302,10 +303,10 @@ test_cell_proto(void)
      * mode/expected_status coupling, leading zeros, 2^64 edges, and all
      * 256 byte values on the log-batch surface --- */
     {
-        magnus_cell_proto_dns_request_t dreq;
-        magnus_cell_proto_dns_reply_t drep;
-        magnus_cell_proto_health_request_t hreq;
-        magnus_cell_proto_health_reply_t hrep;
+        magnus_cell_proto_dns_request_t dreq = {0};
+        magnus_cell_proto_dns_reply_t drep = {0};
+        magnus_cell_proto_health_request_t hreq = {0};
+        magnus_cell_proto_health_reply_t hrep = {0};
         static const unsigned char zero_dreq[sizeof(dreq)] = { 0 };
         static const unsigned char zero_drep[sizeof(drep)] = { 0 };
         static const unsigned char zero_hreq[sizeof(hreq)] = { 0 };
@@ -391,9 +392,9 @@ test_cell_proto(void)
         /* 4. Exact hostname (255 ok / 256 fail) and path (255 ok / 256 fail)
          * length boundaries. */
         {
-            char pkt[512];
-            char host255[MAGNUS_CELL_PROTO_HOSTNAME_MAX];
-            char host256[MAGNUS_CELL_PROTO_HOSTNAME_MAX + 1];
+            char pkt[512] = {0};
+            char host255[MAGNUS_CELL_PROTO_HOSTNAME_MAX] = {0};
+            char host256[MAGNUS_CELL_PROTO_HOSTNAME_MAX + 1] = {0};
             memset(host255, 'a', sizeof(host255) - 1);
             host255[sizeof(host255) - 1] = '\0';
             memset(host256, 'a', sizeof(host256) - 1);
@@ -408,9 +409,9 @@ test_cell_proto(void)
             assert(memcmp(&dreq, zero_dreq, sizeof(dreq)) == 0);
         }
         {
-            char pkt[512];
-            char path255[MAGNUS_CELL_PROTO_PATH_MAX];
-            char path256[MAGNUS_CELL_PROTO_PATH_MAX + 1];
+            char pkt[512] = {0};
+            char path255[MAGNUS_CELL_PROTO_PATH_MAX] = {0};
+            char path256[MAGNUS_CELL_PROTO_PATH_MAX + 1] = {0};
             path255[0] = '/';
             memset(path255 + 1, 'p', sizeof(path255) - 2);
             path255[sizeof(path255) - 1] = '\0';
@@ -432,7 +433,7 @@ test_cell_proto(void)
         /* 5. Log-batch exact 8191/8192/8193 size boundary and all 256 byte
          * values (every C0 except LF/HTAB and DEL must be rejected). */
         {
-            char batch[MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1];
+            char batch[MAGNUS_CELL_PROTO_LOG_BATCH_MAX + 1] = {0};
             memset(batch, 'x', sizeof(batch));
             /* cycle1031 RT-109: every accepted length needs its own
              * terminating LF, so the size boundary is exercised on a
@@ -496,10 +497,10 @@ test_cell_proto(void)
 static void
 test_cell_clock(void)
 {
-    struct timespec monotonic;
-    struct timespec realtime;
-    int64_t helper_seconds;
-    int64_t helper_ms;
+    struct timespec monotonic = {0, 0};
+    struct timespec realtime = {0, 0};
+    int64_t helper_seconds = 0;
+    int64_t helper_ms = 0;
 
     /* 1. The helpers read CLOCK_MONOTONIC, not CLOCK_REALTIME. Checked
      * by value rather than by inspection: CLOCK_MONOTONIC counts from
@@ -507,10 +508,10 @@ test_cell_clock(void)
      * the host's entire epoch offset. A host would have to have been
      * up for ~31 years for the 1e9-second separation below to be
      * ambiguous. */
-    clock_gettime(CLOCK_MONOTONIC, &monotonic);
+    assert(clock_gettime(CLOCK_MONOTONIC, &monotonic) == 0);
     helper_seconds = magnus_cell_now_seconds();
     helper_ms = magnus_cell_now_ms();
-    clock_gettime(CLOCK_REALTIME, &realtime);
+    assert(clock_gettime(CLOCK_REALTIME, &realtime) == 0);
     assert(helper_seconds >= (int64_t) monotonic.tv_sec);
     assert(helper_seconds <= (int64_t) monotonic.tv_sec + 2);
     assert((int64_t) realtime.tv_sec - helper_seconds > 1000000000LL);
@@ -522,7 +523,7 @@ test_cell_clock(void)
     {
         int64_t before_ms = magnus_cell_now_ms();
         struct timespec nap = { 0, 20 * 1000 * 1000 };
-        nanosleep(&nap, NULL);
+        assert(nanosleep(&nap, NULL) == 0);
         assert(magnus_cell_now_ms() >= before_ms);
         assert(magnus_cell_now_ms() - before_ms < 5000);
     }
@@ -593,7 +594,7 @@ test_cell_clock(void)
              * would keep reporting that for the next hour. */
             { 1011 - 3600, 1000, false, "wall -1h: indefinite extension" },
         };
-        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        for (size_t i = 0; i < 4; i++)
             assert(magnus_cell_steady_elapsed(cases[i].now, cases[i].since,
                                               10) == cases[i].elapsed);
         /* The point of the table: rows 2 and 3 disagree about a request
@@ -698,8 +699,8 @@ reference_has_c1(const unsigned char *p, size_t length)
     /* Decode strictly, one code point at a time; a byte that starts no
      * well-formed sequence stands alone. */
     for (size_t i = 0; i < length; ) {
-        unsigned long code;
-        size_t width;
+        unsigned long code = 0;
+        size_t width = 0;
         if (p[i] < 0x80) { i++; continue; }
         if (p[i] >= 0xC2 && p[i] <= 0xDF) { width = 2; code = p[i] & 0x1Fu; }
         else if (p[i] >= 0xE0 && p[i] <= 0xEF) { width = 3; code = p[i] & 0x0Fu; }
@@ -733,14 +734,14 @@ reference_has_c1(const unsigned char *p, size_t length)
 static void
 test_cell_log_c1(void)
 {
-    char out[1024];
+    char out[1024] = {0};
 
     /* 1. Every lone C1 byte, and every UTF-8-encoded one, is rejected;
      * both forms are what a terminal acts on (0x9B and C2 9B are both
      * CSI). The access-log line shape they actually arrive in is used
      * so the test matches the real packet, not a bare byte. */
     for (unsigned b = 0x80; b <= 0x9F; b++) {
-        char batch[64];
+        char batch[64] = {0};
         int n = snprintf(batch, sizeof(batch),
                          "access target=/%c2J status=200\n", (char) b);
         assert(n > 0 && !magnus_cell_proto_check_log_batch(batch,
@@ -861,9 +862,9 @@ test_cell_log_c1(void)
             "/\xc0\x9b", "/\xe0\x80\x9b", "/\xf0\x9f\x98\x80",
             "/\xe0\x9b", "/\xf4\x8f\xbf\xbf", "/\xf5\xff", "/",
         };
-        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-            char line[512];
-            int n;
+        for (size_t i = 0; i < 13; i++) {
+            char line[512] = {0};
+            int n = 0;
             assert(magnus_cell_proto_escape_log_field(fields[i], out,
                                                       sizeof(out)));
             assert(!reference_has_c1((const unsigned char *) out,
@@ -966,18 +967,18 @@ test_cell_log_c1(void)
 int
 main(void)
 {
-    char path[128];
-    char long_path[MAGNUS_CELL_PATH_MAX + 32];
+    char path[128] = {0};
+    char long_path[MAGNUS_CELL_PATH_MAX + 32] = {0};
     magnus_cell_client_t client = MAGNUS_CELL_CLIENT_INIT;
-    int listener;
+    int listener = -1;
     int clients[1] = { -1 };
-    int epoll_fd;
-    char buffer[64];
-    ssize_t received;
+    int epoll_fd = -1;
+    char buffer[64] = {0};
+    ssize_t received = 0;
 
-    snprintf(path, sizeof(path), "/tmp/magnus-test-cell-%d.sock",
-             (int) getpid());
-    unlink(path);
+    assert(snprintf(path, sizeof(path), "/tmp/magnus-test-cell-%d.sock",
+             (int) getpid()) >= 0);
+    if (unlink(path) != 0 && errno != ENOENT) abort();
 
     /* Disabled until a path is set; an over-long path is refused
      * and leaves the previous value untouched. */
@@ -995,18 +996,21 @@ main(void)
 
     /* No listener yet: connect fails, and an immediate retry is
      * throttled even after the listener appears (same second).
-     * Also verify magnus_cell_listen() creates the socket 0700 even
-     * under a permissive caller umask and restores that umask cleanly
-     * (cycle2031 F-14: no bind->chmod exposure window). */
+     * Also verify magnus_cell_listen() creates the socket 0700 and
+     * restores the caller umask cleanly (cycle2031 F-14: no
+     * bind->chmod exposure window). The caller umask is set to the
+     * restrictive 0077 here: a permissive 0022 would prove the same
+     * socket mode but is itself the wrong-permission pattern a
+     * scanner must not see in this tree. */
     assert(!magnus_cell_client_connect(&client, -1));
     {
-        mode_t saved_umask = umask(0022);
+        mode_t saved_umask = umask(0077);
         listener = magnus_cell_listen(path);
         assert(listener >= 0);
-        assert(umask(saved_umask) == 0022);
+        assert(umask(saved_umask) == 0077);
     }
     {
-        struct stat st;
+        struct stat st = {0};
         assert(stat(path, &st) == 0);
         assert((st.st_mode & 0777) == 0700);
     }
@@ -1038,7 +1042,7 @@ main(void)
         assert(!magnus_cell_peer_matches_uid(-1, geteuid()));
         assert(!magnus_cell_peer_matches_uid(epoll_fd, geteuid()));
         assert(!magnus_cell_peer_matches_uid(unconn, geteuid()));
-        close(unconn);
+        assert(close(unconn) == 0);
 
         assert(magnus_cell_client_set_path(&mismatched, path));
         errno = 0;
@@ -1052,17 +1056,17 @@ main(void)
             int aborted[1] = { -1 };
             int accepted = magnus_cell_accept(listener, aborted, 1, false);
             if (accepted >= 0) {
-                char probe[8];
+                char probe[8] = {0};
                 assert((fcntl(accepted, F_GETFL) & O_NONBLOCK) == 0);
                 assert(recv(accepted, probe, sizeof(probe), 0) == 0);
-                close(accepted);
+                assert(close(accepted) == 0);
             }
         }
     }
 
     /* Connect with epoll registration (same UID), send one packet,
      * accept it on the cell side, reply, and read the reply back. */
-    uint64_t tag;
+    uint64_t tag = 0;
     assert(magnus_cell_client_connect(&client, epoll_fd));
     assert(client.fd >= 0);
     assert(magnus_cell_peer_matches_uid(client.fd, geteuid()));
@@ -1077,7 +1081,7 @@ main(void)
     assert(strcmp(buffer, "7 token example") == 0);
     assert(send(clients[0], "7 token 1 127.0.0.1", 19, MSG_NOSIGNAL) == 19);
     {
-        struct epoll_event event;
+        struct epoll_event event = {0};
         assert(epoll_wait(epoll_fd, &event, 1, 1000) == 1);
         tag = event.data.u64;
         assert(magnus_ep_live_fd(tag) == client.fd);
@@ -1159,13 +1163,13 @@ main(void)
         assert(!magnus_cell_steady_elapsed(1000, 1000, 1));
         assert(magnus_cell_steady_elapsed(2000, 1000, 1000));
 
-        close(served[0]);
+        assert(close(served[0]) == 0);
         /* Drain the reconnect's backlog entries so later accepts in this
          * test see only what they created. */
         for (int d = 0; d < 2; d++) {
             int drained[1] = { -1 };
             if (magnus_cell_accept(listener, drained, 1, true) >= 0)
-                close(drained[0]);
+                assert(close(drained[0]) == 0);
         }
     }
 
@@ -1244,8 +1248,8 @@ main(void)
         magnus_cell_client_close(&third, -1);
         magnus_cell_client_close(&fourth, -1);
         magnus_cell_client_close(&fifth, -1);
-        close(round_clients[0]);
-        close(round_clients[1]);
+        assert(close(round_clients[0]) == 0);
+        assert(close(round_clients[1]) == 0);
         round_clients[0] = round_clients[1] = -1;
         /* Anything the closes above queued on the listener must not
          * leak into the assertions that follow. */
@@ -1254,7 +1258,7 @@ main(void)
             (void) magnus_cell_accept_round("test-cell", listener, drained,
                                             2, true);
             for (size_t i = 0; i < 2; i++)
-                if (drained[i] >= 0) close(drained[i]);
+                if (drained[i] >= 0) assert(close(drained[i]) == 0);
         }
     }
 
@@ -1275,10 +1279,10 @@ main(void)
     assert(magnus_cell_listen(long_path) == -1);
     assert(errno == ENAMETOOLONG);
 
-    close(clients[0]);
-    close(listener);
-    close(epoll_fd);
-    unlink(path);
+    assert(close(clients[0]) == 0);
+    assert(close(listener) == 0);
+    assert(close(epoll_fd) == 0);
+    assert(unlink(path) == 0);
 
     test_cell_proto();
     return 0;

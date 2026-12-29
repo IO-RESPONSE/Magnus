@@ -15,7 +15,7 @@ write_file(const char *path, const char *content)
 {
     FILE *file = fopen(path, "w");
     assert(file != NULL);
-    fputs(content, file);
+    assert(fputs(content, file) >= 0);
     fclose(file);
 }
 
@@ -23,7 +23,7 @@ static char *
 path_in_scratch(const char *name)
 {
     static char buffer[256];
-    snprintf(buffer, sizeof(buffer), "%s/%s", scratch_dir, name);
+    assert(snprintf(buffer, sizeof(buffer), "%s/%s", scratch_dir, name) >= 0);
     return buffer;
 }
 
@@ -56,6 +56,10 @@ main(void)
      * describes, same as every other config default in this block. */
     assert(config.upstream_tls_verify);
     assert(!config.has_upstream_tls_ca_file);
+    /* Session affinity cookie integrity (cycle1231 RT-138): absent by
+     * default, which means "draw a random per-process secret" -- see
+     * magnus_config_t::affinity_secret_file. */
+    assert(!config.has_affinity_secret_file);
     assert(!config.has_rate_limit);
     assert(config.access_log_enabled);
     assert(config.access_log_sample == 1);
@@ -89,7 +93,7 @@ main(void)
     /* full config: comments, blank lines, all fields */
     {
         char content[1536];
-        snprintf(content, sizeof(content),
+        if (snprintf(content, sizeof(content),
             "# a comment\n"
             "\n"
             "port = 9090\n"
@@ -101,6 +105,7 @@ main(void)
             "upstream = https://10.0.0.3:8443\n"
             "upstream_tls_verify = off\n"
             "upstream_tls_ca_file = %s\n"
+            "affinity_secret_file = %s\n"
             "rate_limit_rps = 50\n"
             "rate_limit_burst = 100\n"
             "access_log = off\n"
@@ -138,7 +143,8 @@ main(void)
             "quic_listen = 9093\n"
 #endif
             "admin_socket = %s/admin.sock\n",
-            scratch_dir, cert_path, key_path, cert_path, scratch_dir);
+            scratch_dir, cert_path, key_path, cert_path, cert_path,
+            scratch_dir) < 0) abort();
         write_file(config_path, content);
     }
     assert(magnus_config_load(config_path, &config, error, sizeof(error))
@@ -172,6 +178,8 @@ main(void)
     assert(!config.upstream_tls_verify);
     assert(config.has_upstream_tls_ca_file);
     assert(strcmp(config.upstream_tls_ca_file, cert_path) == 0);
+    assert(config.has_affinity_secret_file);
+    assert(strcmp(config.affinity_secret_file, cert_path) == 0);
     assert(config.has_rate_limit);
     assert(config.rate_limit_rps == 50.0);
     assert(config.rate_limit_burst == 100.0);
@@ -351,6 +359,23 @@ main(void)
     assert(magnus_config_load(config_path, &config, error, sizeof(error))
            == MAGNUS_CONFIG_ERROR);
     assert(strstr(error, "upstream_tls_ca_file") != NULL);
+
+    /* affinity_secret_file (cycle1231 RT-138) gets the identical
+     * existence check: a typo must be a load-time error rather than a
+     * gateway that silently falls back to a per-process random key and
+     * loses session affinity across workers and restarts. Its CONTENT is
+     * not this loader's business -- magnus.c's own
+     * magnus_affinity_secret_load() reads and grades that, so that
+     * rotating the secret only has to replace the file. */
+    write_file(config_path,
+        "port = 8080\naffinity_secret_file = /no/such/affinity.key\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "affinity_secret_file") != NULL);
+    write_file(config_path, "port = 8080\naffinity_secret_file =\n");
+    assert(magnus_config_load(config_path, &config, error, sizeof(error))
+           == MAGNUS_CONFIG_ERROR);
+    assert(strstr(error, "affinity_secret_file") != NULL);
 
     /* stream_listen/stream_upstream: each requires the other, the port
      * must differ from the main listener, a hostname is rejected (same
@@ -563,9 +588,9 @@ main(void)
     assert(strstr(error, "quic_listen") != NULL);
     {
         char content[512];
-        snprintf(content, sizeof(content),
+        assert(snprintf(content, sizeof(content),
             "port = 8080\ntls_cert = %s\ntls_key = %s\nquic_listen = 9093\n",
-            cert_path, key_path);
+            cert_path, key_path) >= 0);
         write_file(config_path, content);
 #ifndef MAGNUS_NO_HTTP3
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
@@ -581,16 +606,16 @@ main(void)
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "quic_max_connections") && strstr(error, "HTTP3=off"));
 #endif
-        snprintf(content, sizeof(content),
+        assert(snprintf(content, sizeof(content),
             "port = 8080\ntls_cert = %s\ntls_key = %s\nquic_listen = 0\n",
-            cert_path, key_path);
+            cert_path, key_path) >= 0);
         write_file(config_path, content);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "quic_listen") != NULL);
-        snprintf(content, sizeof(content),
+        assert(snprintf(content, sizeof(content),
             "port = 8080\ntls_cert = %s\ntls_key = %s\nquic_listen = 70000\n",
-            cert_path, key_path);
+            cert_path, key_path) >= 0);
         write_file(config_path, content);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
@@ -666,8 +691,8 @@ main(void)
     /* tls_cert without tls_key */
     {
         char content[512];
-        snprintf(content, sizeof(content), "port = 8080\ntls_cert = %s\n",
-                 cert_path);
+        assert(snprintf(content, sizeof(content), "port = 8080\ntls_cert = %s\n",
+                 cert_path) >= 0);
         write_file(config_path, content);
     }
     assert(magnus_config_load(config_path, &config, error, sizeof(error))
@@ -748,8 +773,8 @@ main(void)
      * time a request actually matches it. */
     {
         char content[512];
-        snprintf(content, sizeof(content),
-                "port = 8080\nroute = action=static; root=%s\n", scratch_dir);
+        assert(snprintf(content, sizeof(content),
+                "port = 8080\nroute = action=static; root=%s\n", scratch_dir) >= 0);
         write_file(config_path, content);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_OK);
@@ -757,9 +782,9 @@ main(void)
         assert(config.routes[0].root_set);
         assert(strcmp(config.routes[0].root, scratch_dir) == 0);
 
-        snprintf(content, sizeof(content),
+        assert(snprintf(content, sizeof(content),
                 "port = 8080\nroute = action=static; root=%s\n",
-                path_in_scratch("no-such-route-root"));
+                path_in_scratch("no-such-route-root")) >= 0);
         write_file(config_path, content);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
@@ -783,44 +808,44 @@ main(void)
             char link_path[256];
             char sub_dir[256];
             char mid_path[300];
-            snprintf(link_path, sizeof(link_path), "%s/route-root-symlink",
-                     scratch_dir);
-            snprintf(sub_dir, sizeof(sub_dir), "%s/sub-dir", scratch_dir);
+            assert(snprintf(link_path, sizeof(link_path), "%s/route-root-symlink",
+                     scratch_dir) >= 0);
+            assert(snprintf(sub_dir, sizeof(sub_dir), "%s/sub-dir", scratch_dir) >= 0);
             assert(mkdir(sub_dir, 0755) == 0 || errno == EEXIST);
             unlink(link_path);
             assert(symlink(scratch_dir, link_path) == 0);
-            snprintf(content, sizeof(content),
+            assert(snprintf(content, sizeof(content),
                      "port = 8080\nroute = action=static; root=%s\n",
-                     link_path);
+                     link_path) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
-            snprintf(content, sizeof(content),
+            assert(snprintf(content, sizeof(content),
                      "port = 8080\nroute = action=static; root=%s/\n",
-                     link_path);
+                     link_path) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
             /* Intermediate-path symlink in both route root= and global root=. */
-            snprintf(mid_path, sizeof(mid_path), "%s/sub-dir", link_path);
-            snprintf(content, sizeof(content),
+            assert(snprintf(mid_path, sizeof(mid_path), "%s/sub-dir", link_path) >= 0);
+            assert(snprintf(content, sizeof(content),
                      "port = 8080\nroute = action=static; root=%s\n",
-                     mid_path);
+                     mid_path) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
-            snprintf(content, sizeof(content),
-                     "port = 8080\nroot = %s\n", link_path);
+            assert(snprintf(content, sizeof(content),
+                     "port = 8080\nroot = %s\n", link_path) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
-            snprintf(content, sizeof(content),
-                     "port = 8080\nroot = %s/\n", link_path);
+            assert(snprintf(content, sizeof(content),
+                     "port = 8080\nroot = %s/\n", link_path) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
-            snprintf(content, sizeof(content),
-                     "port = 8080\nroot = %s\n", mid_path);
+            assert(snprintf(content, sizeof(content),
+                     "port = 8080\nroot = %s\n", mid_path) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
@@ -979,13 +1004,13 @@ main(void)
          * the gate's job is to refuse rootlessness, not to normalize. */
         assert(magnus_config_cgi_root_acceptable("//srv"));
 
-        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+        for (size_t k = 0; k < 3; k++) {
             /* "/" is a real directory, so the pre-existing stat()+
              * S_ISDIR check cannot be what rejects it -- this is the new
              * rule doing the work. */
-            snprintf(content, sizeof(content),
+            assert(snprintf(content, sizeof(content),
                      "port = 8080\n%s_upstream = 127.0.0.1:9000\n"
-                     "%s_root = /\n", kinds[k], kinds[k]);
+                     "%s_root = /\n", kinds[k], kinds[k]) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
@@ -993,18 +1018,18 @@ main(void)
 
             /* A relative root, likewise naming a directory that really
              * exists relative to this process's CWD ("." always does). */
-            snprintf(content, sizeof(content),
+            assert(snprintf(content, sizeof(content),
                      "port = 8080\n%s_upstream = 127.0.0.1:9000\n"
-                     "%s_root = .\n", kinds[k], kinds[k]);
+                     "%s_root = .\n", kinds[k], kinds[k]) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
             assert(strstr(error, "absolute path") != NULL);
 
             /* An absolute sub-root still loads: the gate is not a ban. */
-            snprintf(content, sizeof(content),
+            assert(snprintf(content, sizeof(content),
                      "port = 8080\n%s_upstream = 127.0.0.1:9000\n"
-                     "%s_root = %s\n", kinds[k], kinds[k], scratch_dir);
+                     "%s_root = %s\n", kinds[k], kinds[k], scratch_dir) >= 0);
             write_file(config_path, content);
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_OK);
@@ -1077,6 +1102,29 @@ main(void)
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
         write_file(config_path, "port = 8080\ndrain_timeout_seconds = 10s\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        /* RT-141: write_timeout_seconds default (15), valid bounds (1..3600),
+         * and malformed/out-of-range rejections. */
+        write_file(config_path, "port = 8080\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.write_timeout_seconds == 15);
+        write_file(config_path, "port = 8080\nwrite_timeout_seconds = 1\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.write_timeout_seconds == 1);
+        write_file(config_path, "port = 8080\nwrite_timeout_seconds = 3600\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_OK);
+        assert(config.write_timeout_seconds == 3600);
+        write_file(config_path, "port = 8080\nwrite_timeout_seconds = 0\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nwrite_timeout_seconds = 3601\n");
+        assert(magnus_config_load(config_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        write_file(config_path, "port = 8080\nwrite_timeout_seconds = 15s\n");
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
         write_file(config_path, "port = 8080\nrate_limit_rps = 0x1p4\n");
@@ -1181,7 +1229,7 @@ main(void)
                                      ", 2001:0db8:%04x:0000:0000:0000:0000:0000/64",
                                      i);
         }
-        snprintf(buf + off, sizeof(buf) - off, "\n");
+        assert(snprintf(buf + off, sizeof(buf) - off, "\n") >= 0);
         write_file(config_path, buf);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_OK);
@@ -1198,7 +1246,7 @@ main(void)
                                      ", 0000:0000:0000:0000:0000:ffff:198.51.100.%d/128",
                                      100 + i);
         }
-        snprintf(buf + off, sizeof(buf) - off, "\n");
+        assert(snprintf(buf + off, sizeof(buf) - off, "\n") >= 0);
         write_file(config_path, buf);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_OK);
@@ -1213,7 +1261,7 @@ main(void)
             off += (size_t) snprintf(buf + off, sizeof(buf) - off,
                                      ", 10.0.0.%d/32", i);
         }
-        snprintf(buf + off, sizeof(buf) - off, "\n");
+        assert(snprintf(buf + off, sizeof(buf) - off, "\n") >= 0);
         write_file(config_path, buf);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
@@ -1223,7 +1271,7 @@ main(void)
                                 "port = 8080\ntrusted_proxies = 127.0.0.1/32");
         memset(buf + off, ',', 1020);
         off += 1020;
-        snprintf(buf + off, sizeof(buf) - off, "10.0.0.1/32\n");
+        assert(snprintf(buf + off, sizeof(buf) - off, "10.0.0.1/32\n") >= 0);
         write_file(config_path, buf);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
@@ -1244,8 +1292,8 @@ main(void)
                 "source_cidr=0000:0000:0000:0000:0000:ffff:198.51.100.%d/128; ",
                 100 + i);
         }
-        snprintf(buf + off, sizeof(buf) - off,
-                 "name=long_ipv6_route_name; action=deny\n");
+        assert(snprintf(buf + off, sizeof(buf) - off,
+                 "name=long_ipv6_route_name; action=deny\n") >= 0);
         write_file(config_path, buf);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_OK);
@@ -1306,7 +1354,7 @@ main(void)
         buf[0] = '#';
         memset(buf + 1, 'x', 1277);
         buf[1278] = '\n';
-        strcpy(buf + 1279, "port = 8080\n");
+        memcpy(buf + 1279, "port = 8080\n", sizeof("port = 8080\n"));
         write_file(config_path, buf);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_OK);
@@ -1314,7 +1362,7 @@ main(void)
         buf[0] = '#';
         memset(buf + 1, 'x', 1278);
         buf[1279] = '\n';
-        strcpy(buf + 1280, "port = 8080\n");
+        memcpy(buf + 1280, "port = 8080\n", sizeof("port = 8080\n"));
         write_file(config_path, buf);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
@@ -1345,9 +1393,9 @@ main(void)
         size_t length = 12345;
         char *buffer;
 
-        snprintf(fifo_path, sizeof(fifo_path), "%s/reader.fifo", scratch_dir);
-        snprintf(absent_path, sizeof(absent_path), "%s/absent", scratch_dir);
-        snprintf(probe_path, sizeof(probe_path), "%s/probe.conf", scratch_dir);
+        assert(snprintf(fifo_path, sizeof(fifo_path), "%s/reader.fifo", scratch_dir) >= 0);
+        assert(snprintf(absent_path, sizeof(absent_path), "%s/absent", scratch_dir) >= 0);
+        assert(snprintf(probe_path, sizeof(probe_path), "%s/probe.conf", scratch_dir) >= 0);
 
         unlink(fifo_path);
         assert(mkfifo(fifo_path, 0600) == 0);

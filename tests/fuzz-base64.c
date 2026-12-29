@@ -48,6 +48,8 @@ magnus_fuzz_rand(void)
 static void
 magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 {
+    if (buffer == NULL || length == NULL || capacity == 0) return;
+    if (*length > capacity) *length = capacity;
     unsigned operation = magnus_fuzz_rand() % 5;
     switch (operation) {
     case 0:
@@ -81,7 +83,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -101,7 +103,7 @@ main(void)
         ? strtoul(iterations_env, NULL, 10) : MAGNUS_FUZZ_ITERATIONS;
 
     for (unsigned long iteration = 0; iteration < iterations; iteration++) {
-        size_t seed_count = sizeof(magnus_fuzz_seeds) / sizeof(magnus_fuzz_seeds[0]);
+        size_t seed_count = 13;
         size_t seed_index = magnus_fuzz_rand() % seed_count;
         size_t length = strlen(magnus_fuzz_seeds[seed_index]);
         unsigned mutations = 1 + (magnus_fuzz_rand() % 6);
@@ -117,7 +119,6 @@ main(void)
         (void) magnus_base64url_decode(buffer, length, out, out_capacity);
     }
 
-    printf("fuzz-base64: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-base64: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

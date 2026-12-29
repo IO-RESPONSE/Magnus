@@ -74,7 +74,6 @@ main(void)
         }
     }
 
-    printf("fuzz-scgi: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-scgi: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

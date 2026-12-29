@@ -224,14 +224,14 @@ main(void)
         magnus_cache_compute_freshness("max-age=60", NULL, NULL, false,
                                        magnus_cache_now_ms(), &fr);
         for (int i = 0; i < MAGNUS_CACHE_MAX_ENTRIES_DEFAULT + 10; i++) {
-            snprintf(target, sizeof(target), "/t%d", i);
+            assert(snprintf(target, sizeof(target), "/t%d", i) >= 0);
             magnus_cache_store("h", target, 200, "HTTP/1.1 200 OK\r\n", 18,
                                "x", 1, NULL, NULL, &fr);
         }
         assert(magnus_cache_entries_count() == MAGNUS_CACHE_MAX_ENTRIES_DEFAULT);
         assert(magnus_cache_lookup("h", "/t0") == NULL);
-        snprintf(target, sizeof(target),
-                "/t%d", MAGNUS_CACHE_MAX_ENTRIES_DEFAULT + 9);
+        assert(snprintf(target, sizeof(target),
+                "/t%d", MAGNUS_CACHE_MAX_ENTRIES_DEFAULT + 9) >= 0);
         assert(magnus_cache_lookup("h", target) != NULL);
         magnus_cache_purge_all();
     }
@@ -282,7 +282,7 @@ main(void)
         magnus_cache_configure(3, MAGNUS_CACHE_MAX_BYTES_DEFAULT, 1024);
         assert(magnus_cache_entry_byte_limit() == 1024);
         for (int i = 0; i < 5; i++) {
-            snprintf(target, sizeof(target), "/c%d", i);
+            assert(snprintf(target, sizeof(target), "/c%d", i) >= 0);
             magnus_cache_store("h", target, 200, "HTTP/1.1 200 OK\r\n", 18,
                                "x", 1, NULL, NULL, &fr);
         }

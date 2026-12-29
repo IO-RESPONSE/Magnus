@@ -186,6 +186,6 @@ main(void)
     assert(!magnus_phase_profile_check((magnus_auth_profile_t) -1, &engine,
                                        error, sizeof(error)));
 
-    printf("test-auth-profile: ok\n");
+    assert(printf("test-auth-profile: ok\n") >= 0);
     return 0;
 }

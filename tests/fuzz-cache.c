@@ -115,6 +115,8 @@ magnus_fuzz_rand(void)
 static void
 magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 {
+    if (buffer == NULL || length == NULL || capacity == 0) return;
+    if (*length > capacity) *length = capacity;
     unsigned operation = magnus_fuzz_rand() % 6;
     switch (operation) {
     case 0: /* flip a bit */
@@ -158,7 +160,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -211,20 +213,15 @@ main(void)
         size_t body_len;
 
         (void) magnus_fuzz_pick(host, sizeof(host), magnus_fuzz_hosts,
-                                sizeof(magnus_fuzz_hosts)
-                                    / sizeof(magnus_fuzz_hosts[0]));
+                                7);
         (void) magnus_fuzz_pick(target, sizeof(target), magnus_fuzz_targets,
-                                sizeof(magnus_fuzz_targets)
-                                    / sizeof(magnus_fuzz_targets[0]));
+                                12);
         (void) magnus_fuzz_pick(cc, sizeof(cc), magnus_fuzz_cc,
-                                sizeof(magnus_fuzz_cc)
-                                    / sizeof(magnus_fuzz_cc[0]));
+                                19);
         (void) magnus_fuzz_pick(expires, sizeof(expires), magnus_fuzz_expires,
-                                sizeof(magnus_fuzz_expires)
-                                    / sizeof(magnus_fuzz_expires[0]));
+                                9);
         (void) magnus_fuzz_pick(vary, sizeof(vary), magnus_fuzz_vary,
-                                sizeof(magnus_fuzz_vary)
-                                    / sizeof(magnus_fuzz_vary[0]));
+                                7);
 
         /* Exercise both small monotonic uptimes and large/near-UINT64_MAX
          * timestamps so wraparound bugs surface immediately. */
@@ -253,8 +250,7 @@ main(void)
 
         /* Drive store / lookup / revalidation / eviction / sweep. */
         hdr_len = magnus_fuzz_pick(hdr, sizeof(hdr), magnus_fuzz_headers,
-                                   sizeof(magnus_fuzz_headers)
-                                       / sizeof(magnus_fuzz_headers[0]));
+                                   6);
         body_len = magnus_fuzz_rand() % sizeof(body);
         memset(body, (int) (magnus_fuzz_rand() & 0xff), body_len);
 
@@ -293,7 +289,6 @@ main(void)
     assert(magnus_cache_entries_count() == 0);
     assert(magnus_cache_bytes_used() == 0);
 
-    printf("fuzz-cache: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    assert(printf("fuzz-cache: %lu iterations, no crash\n", iterations) >= 0);
     return 0;
 }
