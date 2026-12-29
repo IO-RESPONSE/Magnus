@@ -751,11 +751,132 @@ magnus_http_result_t magnus_http_parse(const char *data, size_t length,
 struct stat;
 typedef struct {
     char date[32], modified[32], etag[96];
+    /* Cycle1831 RT-143: may `modified` be used as a STRONG validator,
+     * i.e. may an If-Range that quotes it back honour a Range (RFC 9110
+     * 13.1.5)? A modification date is implicitly weak -- a second is an
+     * eternity next to a write -- and 8.8.2.1 makes it strong only where
+     * the origin "reliably knows that the associated representation did
+     * not change twice during the second covered by the presented
+     * validator". A static file lets that be decided rather than
+     * assumed: the second this date names is CLOSED once the response's
+     * own Date is strictly later than it, so no write can still land
+     * inside it with this same mtime, and any write that already landed
+     * inside it would have to have left st_mtime (whole seconds) equal
+     * and st_mtim.tv_nsec different -- which it cannot, since the tag
+     * and this flag are produced from one stat(2). False for a file
+     * written during this very second (and for one whose mtime is in the
+     * future, which magnus_file_validators() clamps), where the honest
+     * answer is "cannot tell": the Range is then ignored and the whole
+     * representation sent, which is the fail-safe direction -- a client
+     * splices the bytes of a document it believes unchanged, so a wrong
+     * "yes" here corrupts its file while a wrong "no" only costs it a
+     * re-download. Never consulted by If-Unmodified-Since/
+     * If-Modified-Since, which are defined on the weak comparison and so
+     * need no such deduction. */
+    bool modified_strong;
 } magnus_file_validators_t;
 
 void magnus_file_validators(const struct stat *st, magnus_file_validators_t *v);
 bool magnus_not_modified(const magnus_http_request_t *request,
                          const char *etag, const char *modified);
+
+/* ---- Conditional requests (RFC 9110 13, cycle1831 RT-143) ----------
+ *
+ * What this request's preconditions amount to for a selected
+ * representation whose validators are `etag`/`modified`. Lives here, in
+ * the one place every request field is already read, for the same reason
+ * magnus_http_parse_range() does: HTTP/1.1, HTTP/2 and HTTP/3 static
+ * dispatch must reach the identical verdict, and the only way to
+ * guarantee that is for there to be one implementation of it. Pure (no
+ * I/O, no globals), so tests/test-http.c pins every boundary directly.
+ *
+ * Before RT-143 only two of the five conditional fields were evaluated
+ * at all (If-None-Match and If-Modified-Since, cycle2031 RT-130): a
+ * static GET carrying `If-Match: "anything"` or a long-past
+ * `If-Unmodified-Since` was served an ordinary 200, so a precondition a
+ * client sent precisely to be told "no" was answered "here it is". */
+typedef enum {
+    /* No precondition failed and none was satisfied: serve normally. */
+    MAGNUS_PRECONDITION_PASS = 0,
+    /* RFC 9110 15.4.5: 304 Not Modified. */
+    MAGNUS_PRECONDITION_NOT_MODIFIED,
+    /* RFC 9110 15.5.13: 412 Precondition Failed. */
+    MAGNUS_PRECONDITION_FAILED
+} magnus_precondition_t;
+
+/* Evaluates, in RFC 9110 13.2.2's own order, the four preconditions that
+ * decide a STATUS -- If-Match, then If-Unmodified-Since, then
+ * If-None-Match, then If-Modified-Since. (If-Range decides a
+ * representation rather than a status and so is step 5, evaluated by
+ * magnus_if_range_matches() below once a Range is in hand.) The order is
+ * the whole point and not an implementation detail: If-Match is checked
+ * before If-None-Match so a client that sends both gets the 412 it asked
+ * for rather than a 304, and If-Unmodified-Since/If-Modified-Since are
+ * each reached only when their entity-tag counterpart is absent, because
+ * a client that sent both meant the tag.
+ *
+ * Fail directions differ by field, deliberately, and each follows the
+ * specification rather than a house style:
+ *
+ *   - If-Match uses strong comparison (13.1.1 makes it a MUST), so a
+ *     weak entity-tag on either side -- and Magnus's own static-file tag
+ *     IS weak, see magnus_file_validators() -- can never satisfy it, and
+ *     an unparsable or truncated value cannot either: a precondition that
+ *     cannot be PROVEN is a precondition that failed (412). `*` is the
+ *     exception that needs no tag at all: it asks only whether a current
+ *     representation exists, which is true of every caller here (the
+ *     caller has the file open), so `If-Match: *` passes.
+ *   - If-Unmodified-Since, by contrast, is ignored outright when its
+ *     value is not a single valid HTTP-date (13.1.4 makes THAT a MUST,
+ *     including for a value that looks like a list of dates), so a
+ *     malformed date is a 200 and not a 412.
+ *   - If-None-Match uses weak comparison (13.1.2) and keeps
+ *     magnus_not_modified()'s existing behaviour byte for byte, which is
+ *     what the cycle2031 RT-130 cache/static 304 contract is pinned on.
+ *   - If-Modified-Since is evaluated only for GET and HEAD (13.1.3), so
+ *     a conditional write never turns into a 304; a matching
+ *     If-None-Match on any other method is a 412 instead (13.2.2).
+ *
+ * `etag` and `modified` are the selected representation's own validators
+ * ("" for one it does not publish). A NULL `request` is PASS, so a
+ * protocol with no parsed request in hand behaves exactly as it did
+ * before this function existed. */
+magnus_precondition_t
+magnus_evaluate_preconditions(const magnus_http_request_t *request,
+                              const char *etag, const char *modified);
+
+/* RFC 9110 13.1.5, step 5: may this request's `Range` be honoured?
+ *
+ * True when the request carries no If-Range at all (the Range stands on
+ * its own), or exactly one whose validator matches. False means the
+ * Range MUST be ignored and the complete representation sent -- never a
+ * 416, and never an error: the client said "send me a piece only if it
+ * is still the same document", and anything other than a provable yes is
+ * answered with the whole document.
+ *
+ * The two validator forms are told apart the way 13.1.5 says to, by
+ * looking for a DQUOTE in the first two characters:
+ *
+ *   - An entity-tag is compared with the STRONG function (8.8.3.2), so a
+ *     weak tag on either side never matches. This is not pedantry here:
+ *     Magnus publishes ONE weak tag per static file across every content
+ *     coding, and a 206 is always identity bytes, so honouring a Range
+ *     under that tag would hand identity bytes to a client resuming a
+ *     gzip download of "the same" tag and corrupt its file. Until the
+ *     tag is split per coding (and so can be strong), every entity-tag
+ *     If-Range against a static file is correctly a complete 200.
+ *   - An HTTP-date must equal `modified` exactly AND `modified` must be
+ *     usable as a strong validator -- `modified_strong`, see
+ *     magnus_file_validators_t. This is the form that can produce a 206.
+ *
+ * Anything else -- a second If-Range field (13.1.5 defines exactly one
+ * validator, so two is an ambiguity), a value too long for its slot, an
+ * unparsable date, `*` (not a validator), a date against a
+ * representation with no Last-Modified -- is false. */
+bool magnus_if_range_matches(const magnus_http_request_t *request,
+                             const char *etag, const char *modified,
+                             bool modified_strong);
+
 /* Rewrites a private cached header block in place. Reserve 96 extra bytes. */
 size_t magnus_cached_304(char *block, size_t length);
 

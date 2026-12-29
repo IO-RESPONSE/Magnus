@@ -55,13 +55,84 @@ typedef enum {
  * first; Brotli still beats plain gzip on ratio at that same speed
  * budget, so it takes second over gzip rather than falling back to
  * gzip's worse compression for a client that already offered something
- * better than zstd. Deliberately ignores q-values (RFC 9110 12.5.3
- * permits any server policy that excludes q=0) the same way
- * magnus_accepts_gzip() always did -- a token's own mere presence (or
- * absence) decides this, not its weight; a real q-value-aware
- * negotiation is a later increment, not silently missing. Returns
- * MAGNUS_ENCODING_NONE for a NULL header or one offering none of the
- * three. */
+ * better than zstd.
+ *
+ * Q-VALUES (cycle1231 RT-139). Through 2.73.0 this function discarded
+ * every `;q=...` parameter, so `Accept-Encoding: gzip;q=0` -- an
+ * explicit refusal of gzip -- was served gzip anyway (measured on the
+ * 2.73.0 baseline on all of H1/H2/H3, static and proxied, one-shot and
+ * streaming, for each of gzip/br/zstd). That is an RFC 9110 12.5.3
+ * violation and it overrides the one mechanism a client or an
+ * intermediary has for switching a coding off. The policy now
+ * implemented, and the reasoning for each part of it:
+ *
+ *   * q=0 refuses that coding, absolutely. Any weight that parses to
+ *     zero ("q=0", "q=0.0", "q=0.000") excludes the coding it is
+ *     attached to, and no wildcard or later duplicate element can put
+ *     it back.
+ *   * "*" is honoured, both ways. A wildcard with a non-zero weight (or
+ *     none) makes a coding this field value does not otherwise name
+ *     acceptable, so a bare `Accept-Encoding: *` now negotiates zstd
+ *     where it used to negotiate nothing; "*;q=0" excludes every coding
+ *     the field value does not name explicitly. An explicitly named
+ *     coding always decides for itself, so "gzip, *;q=0" keeps gzip.
+ *   * Weights above zero do NOT reorder anything. The preference order
+ *     above stays the server's own: "gzip, br;q=0.1" negotiates br.
+ *     RFC 9110 12.1 leaves proactive negotiation to the server, q=0 is
+ *     the only part of a weight that constrains it, and the alternative
+ *     -- letting a client's relative weights pick a slower or
+ *     worse-ratio encoder -- is not what this order was benchmarked
+ *     for. A client that genuinely wants gzip over br says "gzip,
+ *     br;q=0".
+ *   * "identity;q=0" does not produce a 406, and does not change what
+ *     this function returns. Magnus can always fall back to the stored
+ *     identity body (a response below MAGNUS_COMPRESSION_MIN_SIZE, a
+ *     non-compressible content type, a spent per-turn compression
+ *     budget, an encoder allocation failure, or a cache hit, which is
+ *     always served identity) and no caller of this function has an
+ *     error path for "no acceptable representation". RFC 9110 12.5.3
+ *     blesses exactly this: "If ... none of the available
+ *     representations for the response have a content coding that is
+ *     listed as acceptable, the origin server SHOULD send a response
+ *     without any content coding." So `identity;q=0, gzip;q=0` is sent
+ *     uncompressed rather than refused.
+ *   * A malformed weight falls back to "no weight given", i.e. the
+ *     coding stays acceptable ("gzip;q=abc", "gzip;q=", "gzip;q=-1"
+ *     all negotiate gzip). Compression is an optimization, not a
+ *     security boundary: silently dropping it because an intermediary
+ *     wrote an unparseable parameter is a performance regression with
+ *     no diagnostic, whereas the one case that must not be guessed
+ *     wrong -- an unambiguous q=0 -- is parsed exactly. See
+ *     magnus_parse_qvalue() in magnus_compression.c for which spellings
+ *     count as parseable (it is deliberately laxer than the qvalue
+ *     ABNF's three-decimal cap).
+ *
+ * NOT fixed by RT-139, and measured rather than assumed: a field value
+ * longer than the 191-byte headers[].value slot (magnus_http.h) is
+ * silently truncated for every ordinary field, Accept-Encoding
+ * included, and a q=0 that falls past the cut is simply not seen. With
+ * the final element cut to "gzip;q=", "gzip;q", "gzip;" or "gzip" the
+ * refusal becomes an acceptance (measured: all four served
+ * Content-Encoding: gzip); cut any earlier the token itself is gone and
+ * the coding is not acceptable at all, which is the safe direction.
+ * Closing it needs a per-field truncation signal the shared header
+ * store does not currently expose (only the combined
+ * Cookie/X-Forwarded-For/Forwarded buffers report overflow, as a 431) --
+ * a separate increment, not something this parser can do from the value
+ * alone. A real Accept-Encoding is ~25 bytes ("deflate, gzip, br,
+ * zstd"), and a client that wants compression does not send q=0 at all,
+ * so the exposure is a cooperating peer losing its opt-out, not an
+ * attacker gaining anything.
+ *
+ * Nothing above changes what is stored in the cache or how a cache hit
+ * is served: a compressed response is never stored (magnus_cache.c's own
+ * Vary rule and magnus_proxy.h's out_cacheable_prefix_length contract)
+ * and a hit is replayed as the stored identity body, so a q=0 request
+ * only ever means one more identity response, never a differently keyed
+ * entry.
+ *
+ * Returns MAGNUS_ENCODING_NONE for a NULL header, an empty one, or one
+ * that leaves none of the three codings acceptable. */
 magnus_encoding_t magnus_negotiate_encoding(const char *accept_encoding);
 
 /* "gzip", "zstd", or "br" (the IANA-registered Content-Encoding token

@@ -42,7 +42,7 @@ magnus_cluster_add(magnus_cluster_t *cluster, const char *address,
         || strlen(address) >= sizeof(cluster->endpoints[0].address)
         || port == 0 || port > 65535) return -1;
     endpoint = &cluster->endpoints[cluster->count++];
-    strcpy(endpoint->address, address);
+    memcpy(endpoint->address, address, strlen(address) + 1);
     endpoint->port = port;
     endpoint->weight = weight == 0 ? 1 : weight;
     endpoint->healthy = true;
@@ -202,14 +202,14 @@ magnus_cluster_result(magnus_cluster_t *cluster, size_t endpoint_index,
 void
 magnus_cluster_endpoint_begin(magnus_cluster_t *cluster, size_t endpoint_index)
 {
-    if (endpoint_index >= cluster->count) return;
+    if (cluster == NULL || endpoint_index >= cluster->count) return;
     cluster->endpoints[endpoint_index].active_requests++;
 }
 
 void
 magnus_cluster_endpoint_end(magnus_cluster_t *cluster, size_t endpoint_index)
 {
-    if (endpoint_index >= cluster->count) return;
+    if (cluster == NULL || endpoint_index >= cluster->count) return;
     if (cluster->endpoints[endpoint_index].active_requests > 0)
         cluster->endpoints[endpoint_index].active_requests--;
 }
@@ -254,4 +254,105 @@ magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms)
     if (limit->tokens < 1.0) return false;
     limit->tokens -= 1.0;
     return true;
+}
+
+void
+magnus_write_budget_reset(magnus_write_budget_t *budget,
+                          unsigned timeout_seconds)
+{
+    budget->budget_ms = (uint64_t) timeout_seconds * 1000ULL;
+    budget->blocked_since_ms = 0;
+    budget->credit_rem = 0;
+    budget->active = true;
+    budget->blocked = false;
+}
+
+void
+magnus_write_budget_clear(magnus_write_budget_t *budget)
+{
+    budget->budget_ms = 0;
+    budget->blocked_since_ms = 0;
+    budget->credit_rem = 0;
+    budget->active = false;
+    budget->blocked = false;
+}
+
+void
+magnus_write_budget_block(magnus_write_budget_t *budget, uint64_t now_ms,
+                          unsigned timeout_seconds)
+{
+    if (!budget->active) {
+        magnus_write_budget_reset(budget, timeout_seconds);
+    }
+    if (!budget->blocked) {
+        budget->blocked = true;
+        budget->blocked_since_ms = now_ms;
+    }
+}
+
+void
+magnus_write_budget_unblock(magnus_write_budget_t *budget, uint64_t now_ms)
+{
+    uint64_t elapsed;
+    if (!budget->active || !budget->blocked) return;
+    elapsed = now_ms > budget->blocked_since_ms
+        ? now_ms - budget->blocked_since_ms : 0;
+    budget->budget_ms = elapsed >= budget->budget_ms
+        ? 0 : budget->budget_ms - elapsed;
+    budget->blocked = false;
+}
+
+void
+magnus_write_budget_progress(magnus_write_budget_t *budget, size_t bytes,
+                             uint64_t now_ms, unsigned timeout_seconds,
+                             size_t min_rate_bps)
+{
+    uint64_t max_ms = (uint64_t) timeout_seconds * 1000ULL;
+    if (!budget->active) {
+        magnus_write_budget_reset(budget, timeout_seconds);
+    }
+    if (budget->blocked) {
+        uint64_t elapsed = now_ms > budget->blocked_since_ms
+            ? now_ms - budget->blocked_since_ms : 0;
+        budget->budget_ms = elapsed >= budget->budget_ms
+            ? 0 : budget->budget_ms - elapsed;
+        budget->blocked_since_ms = now_ms;
+    }
+    if (bytes == 0 || min_rate_bps == 0) {
+        if (budget->budget_ms > max_ms) budget->budget_ms = max_ms;
+        return;
+    }
+    {
+        uint64_t whole_sec = (uint64_t) (bytes / min_rate_bps);
+        uint64_t rem_bytes = (uint64_t) (bytes % min_rate_bps);
+        uint64_t total_rem = budget->credit_rem + rem_bytes * 1000ULL;
+        uint64_t extra_ms = total_rem / (uint64_t) min_rate_bps;
+        uint64_t earned;
+        budget->credit_rem = total_rem % (uint64_t) min_rate_bps;
+        if (whole_sec > max_ms / 1000ULL + 1ULL) {
+            budget->budget_ms = max_ms;
+            return;
+        }
+        earned = whole_sec * 1000ULL + extra_ms;
+        if (earned >= max_ms || budget->budget_ms >= max_ms - earned) {
+            budget->budget_ms = max_ms;
+        } else {
+            budget->budget_ms += earned;
+        }
+    }
+}
+
+bool
+magnus_write_budget_expired(const magnus_write_budget_t *budget,
+                            uint64_t now_ms, unsigned timeout_seconds)
+{
+    uint64_t max_ms;
+    uint64_t effective_budget;
+    uint64_t elapsed;
+    if (!budget->active || !budget->blocked) return false;
+    max_ms = (uint64_t) timeout_seconds * 1000ULL;
+    effective_budget = budget->budget_ms > max_ms ? max_ms : budget->budget_ms;
+    elapsed = now_ms > budget->blocked_since_ms
+        ? now_ms - budget->blocked_since_ms : 0;
+    return elapsed >= effective_budget;
 }

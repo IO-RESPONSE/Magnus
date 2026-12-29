@@ -21,10 +21,14 @@ typedef struct {
      * same way. */
     bool keep_client_alive;
     /* Whether the *upstream* connection this response came in on may be
-     * pooled for reuse: has_content_length, and the upstream did not
-     * itself send Connection: close. Independent of keep_client_alive --
-     * the upstream leg and the client leg are pooled/kept-alive on their
-     * own separate merits. */
+     * pooled for reuse (RFC 9112 9.3, cycle1831 RT-145): has_content_length,
+     * the upstream did not send Connection: close, AND the response is
+     * persistent under its HTTP version -- HTTP/1.1 by default, or HTTP/1.0
+     * only when the upstream explicitly sent Connection: keep-alive.
+     * Pooling an HTTP/1.0 connection without explicit keep-alive hands the
+     * next request a socket the origin is already closing. Independent of
+     * keep_client_alive -- the upstream leg and the client leg are
+     * pooled/kept-alive on their own separate merits. */
     bool upstream_poolable;
     /* True if exactly one well-formed Content-Length was present and no
      * Transfer-Encoding was (chunked is length-unknown).

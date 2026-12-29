@@ -73,16 +73,16 @@ magnus_cache_entry_byte_limit(void)
 uint64_t
 magnus_cache_now_ms(void)
 {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    struct timespec now = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
     return (uint64_t) now.tv_sec * 1000 + (uint64_t) now.tv_nsec / 1000000;
 }
 
 static uint64_t
 magnus_cache_wall_now_ms(void)
 {
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
+    struct timespec now = {0, 0};
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) return 0;
     return (uint64_t) now.tv_sec * 1000 + (uint64_t) now.tv_nsec / 1000000;
 }
 
@@ -91,20 +91,41 @@ magnus_cache_wall_now_ms(void)
  * host/target comparison in magnus_cache_find() is what actually decides
  * a match, so hash quality only affects lookup speed, never correctness,
  * even in the (unavoidable, with any hash) event of a collision. */
+/* (a * b) modulo 2^64, computed from 32-bit limbs so that no
+ * intermediate can overflow: each limb product is below 2^64, the
+ * cross term is masked to 32 bits before it is added, and the high
+ * half is masked before it is shifted back. FNV-1a below is defined
+ * modulo 2^64, so this returns exactly the wrapped product the plain
+ * unsigned multiplication would -- without relying on wraparound. */
+static uint64_t
+magnus_cache_hash_mul(uint64_t a, uint64_t b)
+{
+    uint64_t a_lo = a & UINT64_C(0xffffffff);
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = b & UINT64_C(0xffffffff);
+    uint64_t b_hi = b >> 32;
+    uint64_t lo = a_lo * b_lo;
+    uint64_t cross = ((a_lo * b_hi) & UINT64_C(0xffffffff))
+        + ((a_hi * b_lo) & UINT64_C(0xffffffff));
+    uint64_t hi = (lo >> 32) + (cross & UINT64_C(0xffffffff));
+    return ((hi & UINT64_C(0xffffffff)) << 32)
+        | (lo & UINT64_C(0xffffffff));
+}
+
 static uint64_t
 magnus_cache_hash(const char *host, const char *target)
 {
-    uint64_t hash = 1469598103934665603ULL;
-    const char *p;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    const char *p = NULL;
     for (p = host; *p != '\0'; p++) {
-        hash ^= (unsigned char) *p;
-        hash *= 1099511628211ULL;
+        hash ^= (uint64_t) (unsigned char) *p;
+        hash = magnus_cache_hash_mul(hash, UINT64_C(1099511628211));
     }
-    hash ^= '\0'; /* separator, so "ab"+"c" cannot collide with "a"+"bc" */
-    hash *= 1099511628211ULL;
+    hash ^= UINT64_C(0); /* separator, so "ab"+"c" cannot collide with "a"+"bc" */
+    hash = magnus_cache_hash_mul(hash, UINT64_C(1099511628211));
     for (p = target; *p != '\0'; p++) {
-        hash ^= (unsigned char) *p;
-        hash *= 1099511628211ULL;
+        hash ^= (uint64_t) (unsigned char) *p;
+        hash = magnus_cache_hash_mul(hash, UINT64_C(1099511628211));
     }
     return hash;
 }
@@ -220,16 +241,16 @@ magnus_cache_normalize_key(const char *host, const char *target,
                            char *out_host, size_t out_host_capacity,
                            char *out_target, size_t out_target_capacity)
 {
-    char raw_path[MAGNUS_HTTP_NORMALIZED_MAX];
-    char norm_path[MAGNUS_HTTP_NORMALIZED_MAX];
-    size_t host_len;
-    size_t raw_path_len;
-    const char *raw_query;
-    size_t raw_query_len;
-    size_t norm_path_len;
-    bool path_has_qmark;
-    size_t total_len;
-    size_t pos;
+    char raw_path[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
+    char norm_path[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
+    size_t host_len = 0;
+    size_t raw_path_len = 0;
+    const char *raw_query = NULL;
+    size_t raw_query_len = 0;
+    size_t norm_path_len = 0;
+    bool path_has_qmark = false;
+    size_t total_len = 0;
+    size_t pos = 0;
 
     if (host == NULL || target == NULL || out_host == NULL
         || out_target == NULL || out_host_capacity == 0
@@ -303,8 +324,8 @@ magnus_cache_normalize_key(const char *host, const char *target,
 magnus_cache_entry_t *
 magnus_cache_lookup_normalized(const char *host, const char *target)
 {
-    uint64_t hash;
-    magnus_cache_entry_t *entry;
+    uint64_t hash = 0;
+    magnus_cache_entry_t *entry = NULL;
     if (host == NULL || target == NULL) return NULL;
     hash = magnus_cache_hash(host, target);
     entry = magnus_cache_find(host, target, hash);
@@ -321,8 +342,8 @@ magnus_cache_lookup_normalized(const char *host, const char *target)
 magnus_cache_entry_t *
 magnus_cache_lookup(const char *host, const char *target)
 {
-    char norm_host[256];
-    char norm_target[256];
+    char norm_host[256] = {0};
+    char norm_target[256] = {0};
     if (!magnus_cache_normalize_key(host, target, norm_host, sizeof(norm_host),
                                     norm_target, sizeof(norm_target)))
         return NULL;
@@ -390,7 +411,7 @@ magnus_cache_strip_content_length(const char *in, size_t in_length,
     if (out == NULL) return NULL;
     while (read_index < in_length) {
         size_t line_start = read_index;
-        size_t line_length;
+        size_t line_length = 0;
         while (read_index + 1 < in_length
                && !(in[read_index] == '\r' && in[read_index + 1] == '\n'))
             read_index++;
@@ -416,14 +437,14 @@ magnus_cache_store_normalized(const char *host, const char *target,
                               const char *last_modified,
                               const magnus_cache_freshness_t *freshness)
 {
-    uint64_t hash;
-    magnus_cache_entry_t *entry;
-    char *headers_copy;
-    size_t headers_copy_length;
+    uint64_t hash = 0;
+    magnus_cache_entry_t *entry = NULL;
+    char *headers_copy = NULL;
+    size_t headers_copy_length = 0;
     char *body_copy = NULL;
-    size_t total_bytes;
+    size_t total_bytes = 0;
 
-    size_t effective_entry_limit;
+    size_t effective_entry_limit = 0;
 
     if (host == NULL || target == NULL || freshness == NULL
         || !freshness->cacheable)
@@ -493,8 +514,8 @@ magnus_cache_store_normalized(const char *host, const char *target,
         }
         entry->in_use = true;
         entry->hash = hash;
-        strcpy(entry->host, host);
-        strcpy(entry->target, target);
+        memcpy(entry->host, host, strlen(host) + 1);
+        memcpy(entry->target, target, strlen(target) + 1);
         magnus_cache_used_entries++;
         magnus_cache_hash_insert(entry);
     }
@@ -504,10 +525,9 @@ magnus_cache_store_normalized(const char *host, const char *target,
     entry->headers_length = headers_copy_length;
     entry->body = body_copy;
     entry->body_length = body_length;
-    strncpy(entry->etag, etag != NULL ? etag : "", sizeof(entry->etag) - 1);
+    (memcpy(entry->etag, etag != NULL ? etag : "", strnlen(etag != NULL ? etag : "", sizeof(entry->etag) - 1)), (entry->etag)[strnlen(etag != NULL ? etag : "", sizeof(entry->etag) - 1)] = 0);
     entry->etag[sizeof(entry->etag) - 1] = '\0';
-    strncpy(entry->last_modified, last_modified != NULL ? last_modified : "",
-           sizeof(entry->last_modified) - 1);
+    (memcpy(entry->last_modified, last_modified != NULL ? last_modified : "", strnlen(last_modified != NULL ? last_modified : "", sizeof(entry->last_modified) - 1)), (entry->last_modified)[strnlen(last_modified != NULL ? last_modified : "", sizeof(entry->last_modified) - 1)] = 0);
     entry->last_modified[sizeof(entry->last_modified) - 1] = '\0';
     entry->stored_at_ms = magnus_cache_now_ms();
     entry->expires_at_ms = freshness->expires_at_ms;
@@ -522,8 +542,8 @@ magnus_cache_store(const char *host, const char *target, unsigned status,
                    const char *last_modified,
                    const magnus_cache_freshness_t *freshness)
 {
-    char norm_host[256];
-    char norm_target[256];
+    char norm_host[256] = {0};
+    char norm_target[256] = {0};
     if (freshness == NULL || !freshness->cacheable) return;
     if (!magnus_cache_normalize_key(host, target, norm_host, sizeof(norm_host),
                                     norm_target, sizeof(norm_target)))
@@ -615,7 +635,7 @@ magnus_cache_parse_delta_seconds(const char *value, size_t length,
     if (length == 0) return false;
     for (size_t i = 0; i < length; i++) {
         unsigned char c = (unsigned char) value[i];
-        uint64_t digit;
+        uint64_t digit = 0;
         if (c < '0' || c > '9') return false;
         digit = (uint64_t) (c - '0');
         if (acc > (UINT64_MAX - digit) / 10) acc = UINT64_MAX;
@@ -725,7 +745,7 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
             *private_flag = true;
         } else if (magnus_cache_control_token_is(cursor, remaining,
                                                  "s-maxage")) {
-            uint64_t parsed;
+            uint64_t parsed = 0;
             if (remaining >= 9 && cursor[8] == '='
                 && magnus_cache_parse_delta_seconds(cursor + 9, remaining - 9,
                                                     &parsed)) {
@@ -737,7 +757,7 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
             }
         } else if (magnus_cache_control_token_is(cursor, remaining,
                                                  "max-age")) {
-            uint64_t parsed;
+            uint64_t parsed = 0;
             if (remaining >= 8 && cursor[7] == '='
                 && magnus_cache_parse_delta_seconds(cursor + 8, remaining - 8,
                                                     &parsed)) {
@@ -762,7 +782,7 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
 static bool
 magnus_cache_parse_http_date(const char *value, time_t *out)
 {
-    struct tm parsed;
+    struct tm parsed = {0};
     static const char *const formats[] = {
         "%a, %d %b %Y %H:%M:%S GMT",  /* IMF-fixdate (RFC 7231 preferred) */
         "%A, %d-%b-%y %H:%M:%S GMT",  /* RFC 850 (obsolete) */
@@ -833,7 +853,7 @@ magnus_cache_parse_http_date(const char *value, time_t *out)
 static bool
 magnus_cache_vary_ok(const char *vary)
 {
-    const char *cursor;
+    const char *cursor = NULL;
     if (vary == NULL || vary[0] == '\0') return true;
     for (cursor = vary; *cursor != '\0'; cursor++) {
         if (*cursor != ' ' && *cursor != '\t' && *cursor != ',') return false;
@@ -846,11 +866,15 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
                                const char *vary, bool has_set_cookie,
                                uint64_t now_ms, magnus_cache_freshness_t *out)
 {
-    bool no_store, no_cache, private_flag;
-    bool has_s_maxage, invalid_s_maxage;
-    bool has_max_age, invalid_max_age;
-    uint64_t s_maxage_seconds;
-    uint64_t max_age_seconds;
+    bool no_store = false;
+    bool no_cache = false;
+    bool private_flag = false;
+    bool has_s_maxage = false;
+    bool invalid_s_maxage = false;
+    bool has_max_age = false;
+    bool invalid_max_age = false;
+    uint64_t s_maxage_seconds = 0;
+    uint64_t max_age_seconds = 0;
 
     out->cacheable = false;
     out->expires_at_ms = 0;
@@ -875,7 +899,7 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
         out->expires_at_ms = clamped >= max_seconds
             ? UINT64_MAX : now_ms + clamped * 1000;
     } else if (expires != NULL && expires[0] != '\0') {
-        time_t when;
+        time_t when = 0;
         if (!magnus_cache_parse_http_date(expires, &when)) return;
         {
             /* Expires is a wall-clock (CLOCK_REALTIME) deadline, but

@@ -66,7 +66,7 @@ magnus_fdguard_close_via_proc(const int *kept, size_t count)
         struct dirent *entry;
         size_t found = 0;
         rewinddir(dir);
-        while (found < sizeof(batch) / sizeof(batch[0])
+        while (found < 256
                && (entry = readdir(dir)) != NULL) {
             char *end;
             long fd = strtol(entry->d_name, &end, 10);

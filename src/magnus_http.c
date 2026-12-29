@@ -68,7 +68,7 @@ magnus_equal_ci(const char *left, size_t left_length, const char *right)
 static bool
 magnus_proxy_field_blocked(const char *name, size_t n)
 {
-    static const char *const blocked[] = {
+    static const char *const blocked[21] = {
         /* (1) hop-by-hop, RFC 9110 7.6.1 */
         "connection", "keep-alive", "proxy-authenticate",
         "proxy-authorization", "proxy-connection", "te", "trailer",
@@ -81,7 +81,7 @@ magnus_proxy_field_blocked(const char *name, size_t n)
         "forwarded", "via", "x-forwarded-for", "x-forwarded-host",
         "x-forwarded-port", "x-forwarded-proto", "x-real-ip",
     };
-    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++)
+    for (size_t i = 0; i < 21; i++)
         if (magnus_equal_ci(name, n, blocked[i])) return true;
     return false;
 }
@@ -1941,7 +1941,7 @@ magnus_http_parse_range(const char *value, long long size,
 static void
 http_date(char out[32], time_t t)
 {
-    struct tm tm;
+    struct tm tm = {0};
     if (!gmtime_r(&t, &tm) ||
         !strftime(out, 32, "%a, %d %b %Y %H:%M:%S GMT", &tm))
         out[0] = 0;
@@ -1954,19 +1954,29 @@ magnus_file_validators(const struct stat *st, magnus_file_validators_t *v)
     http_date(v->date, now);
     http_date(v->modified, st->st_mtime > now ? now : st->st_mtime);
     /* Metadata, shared across content codings, only warrants a weak tag. */
-    snprintf(v->etag, sizeof(v->etag), "W/\"%llx-%llx-%lx-%llx\"",
-             (unsigned long long) st->st_ino, (unsigned long long) st->st_mtime,
-             (unsigned long) st->st_mtim.tv_nsec, (unsigned long long) st->st_size);
+    if (snprintf(v->etag, sizeof(v->etag), "W/\"%llx-%llx-%lx-%llx\"",
+                 (unsigned long long) st->st_ino,
+                 (unsigned long long) st->st_mtime,
+                 (unsigned long) st->st_mtim.tv_nsec,
+                 (unsigned long long) st->st_size) < 0)
+        v->etag[0] = '\0';
+    /* Cycle1831 RT-143: whether that date may be used as a STRONG
+     * validator -- see magnus_file_validators_t. Strictly later, not
+     * ">=": within the same second a write is still possible, and the
+     * clamped branch above (an mtime in the future, i.e. a clock the
+     * server does not control) can never qualify since it makes the two
+     * equal. */
+    v->modified_strong = now > st->st_mtime;
 }
 
 static bool
 condition_date(const char *s, time_t *t)
 {
-    static const char *const formats[] = {
+    static const char *const formats[3] = {
         "%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT",
         "%a %b %e %H:%M:%S %Y"
     };
-    for (size_t i = 0; i < sizeof(formats)/sizeof(*formats); i++) {
+    for (size_t i = 0; i < 3; i++) {
         struct tm tm = {0};
         char *end = strptime(s, formats[i], &tm);
         if (!end || end[strspn(end, " \t")]) continue;
@@ -1977,27 +1987,43 @@ condition_date(const char *s, time_t *t)
     return false;
 }
 
-/* RFC 9110 13.1.2/13.1.3. INM presence suppresses IMS even on a miss.
- * Compare quoted opaque bytes (including embedded commas) case-sensitively.
- * Never trust a partial tag from a truncated request slot. */
-bool
-magnus_not_modified(const magnus_http_request_t *request,
-                    const char *etag, const char *modified)
+/* Does `etag` appear in every `field` occurrence's entity-tag list?
+ * Compare quoted opaque bytes (including embedded commas)
+ * case-sensitively; never trust a partial tag from a truncated request
+ * slot. A lone `*` matches whatever the representation's tag is (it asks
+ * only that one exist), and only when it is the whole field value --
+ * `*, "x"` is not a list, it is a syntax error.
+ *
+ * `strong` selects RFC 9110 8.8.3.2's strong comparison function over
+ * 8.8.3.1's weak one: under it a `W/` prefix on EITHER side -- the
+ * client's candidate or this server's own tag -- can never match, which
+ * is what If-Match (13.1.1) and If-Range (13.1.5) both require and what
+ * If-None-Match (13.1.2) must not do.
+ *
+ * Returns false for every value it cannot parse, which is "no match" and
+ * NOT a verdict: each caller reads that in its own fail direction (a 200
+ * for If-None-Match, a 412 for If-Match), because the direction is a
+ * property of the field, not of the parser. */
+static bool
+etag_list_match(const magnus_http_request_t *request, const char *field,
+                const char *etag, bool strong)
 {
     size_t cursor = 0;
     const magnus_http_header_t *h;
     bool seen = false, match = false;
-    if (!strncmp(etag, "W/", 2)) etag += 2;
-    while ((h = magnus_http_header_next(request, "if-none-match", &cursor))) {
+    bool server_weak = !strncmp(etag, "W/", 2);
+    if (server_weak) etag += 2;
+    while ((h = magnus_http_header_next(request, field, &cursor))) {
         const char *p = h->value;
         if (h->value_truncated) return false;
         p += strspn(p, " \t");
         if (*p == '*')
             return !seen && !p[1 + strspn(p + 1, " \t")] &&
-                !magnus_http_header_next(request, "if-none-match", &cursor);
+                !magnus_http_header_next(request, field, &cursor);
         seen = true;
         while (*(p += strspn(p, ", \t"))) {
-            if (!strncmp(p, "W/", 2)) p += 2;
+            bool weak = !strncmp(p, "W/", 2);
+            if (weak) p += 2;
             if (*p != '"') return false;
             const char *start = p++;
             while (*p != '"') {
@@ -2006,13 +2032,24 @@ magnus_not_modified(const magnus_http_request_t *request,
             }
             p++;
             size_t n = (size_t)(p - start);
-            if (strlen(etag) == n && !memcmp(start, etag, n)) match = true;
+            if (!(strong && (weak || server_weak)) &&
+                strlen(etag) == n && !memcmp(start, etag, n)) match = true;
             p += strspn(p, " \t");
             if (*p && *p != ',') return false;
         }
     }
-    if (seen) return match;
-    cursor = 0;
+    return seen && match;
+}
+
+/* RFC 9110 13.1.2/13.1.3. INM presence suppresses IMS even on a miss. */
+bool
+magnus_not_modified(const magnus_http_request_t *request,
+                    const char *etag, const char *modified)
+{
+    size_t cursor = 0;
+    const magnus_http_header_t *h;
+    if (magnus_http_header_find(request, "if-none-match") != NULL)
+        return etag_list_match(request, "if-none-match", etag, false);
     h = magnus_http_header_next(request, "if-modified-since", &cursor);
     time_t since, last;
     return h && !h->value_truncated && *modified &&
@@ -2021,12 +2058,97 @@ magnus_not_modified(const magnus_http_request_t *request,
         last <= since;
 }
 
+/* RFC 9110 13.1.4. A value that is not a single valid HTTP-date -- a
+ * list of dates, an unparsable one, a second field line, one too long
+ * for its slot -- MUST be ignored rather than treated as a failed
+ * precondition, so this answers true (pass) for all of them, and also
+ * for a representation that publishes no Last-Modified at all: there is
+ * then nothing to compare and no basis for a 412. */
+static bool
+unmodified_since(const magnus_http_request_t *request, const char *modified)
+{
+    size_t cursor = 0;
+    const magnus_http_header_t *h
+        = magnus_http_header_next(request, "if-unmodified-since", &cursor);
+    time_t until, last;
+    if (h == NULL) return true;
+    if (h->value_truncated
+        || magnus_http_header_next(request, "if-unmodified-since", &cursor)
+        || !*modified
+        || !condition_date(h->value, &until)
+        || !condition_date(modified, &last))
+        return true;
+    return last <= until;
+}
+
+magnus_precondition_t
+magnus_evaluate_preconditions(const magnus_http_request_t *request,
+                              const char *etag, const char *modified)
+{
+    bool safe, conditional_etag;
+    if (request == NULL) return MAGNUS_PRECONDITION_PASS;
+    /* 1. If-Match, and 2. If-Unmodified-Since only in its absence. */
+    if (magnus_http_header_find(request, "if-match") != NULL) {
+        if (!etag_list_match(request, "if-match", etag, true))
+            return MAGNUS_PRECONDITION_FAILED;
+    } else if (!unmodified_since(request, modified)) {
+        return MAGNUS_PRECONDITION_FAILED;
+    }
+    /* 3. If-None-Match, and 4. If-Modified-Since only in its absence --
+     * which is exactly magnus_not_modified(), unchanged. Step 4 is
+     * defined for GET and HEAD alone, so a non-safe method consults it
+     * only when an If-None-Match is actually present; a match there is
+     * 412 rather than 304, since a 304 would tell a writer its write
+     * succeeded. */
+    safe = !strcmp(request->method, "GET") || !strcmp(request->method, "HEAD");
+    conditional_etag = magnus_http_header_find(request, "if-none-match") != NULL;
+    if ((safe || conditional_etag)
+        && magnus_not_modified(request, etag, modified)) {
+        return safe ? MAGNUS_PRECONDITION_NOT_MODIFIED
+                    : MAGNUS_PRECONDITION_FAILED;
+    }
+    return MAGNUS_PRECONDITION_PASS;
+}
+
+bool
+magnus_if_range_matches(const magnus_http_request_t *request,
+                        const char *etag, const char *modified,
+                        bool modified_strong)
+{
+    size_t cursor = 0;
+    const magnus_http_header_t *h;
+    const char *p;
+    time_t given, last;
+    if (request == NULL) return true;
+    h = magnus_http_header_next(request, "if-range", &cursor);
+    if (h == NULL) return true;
+    if (h->value_truncated) return false;
+    if (magnus_http_header_next(request, "if-range", &cursor) != NULL)
+        return false;
+    p = h->value + strspn(h->value, " \t");
+    /* "A valid entity-tag can be distinguished from a valid HTTP-date by
+     * examining the first two characters for a DQUOTE" (13.1.5). */
+    if (*p == '"' || (!strncmp(p, "W/", 2) && p[2] == '"')) {
+        /* One validator, never a list, so etag_list_match()'s `*` and
+         * comma handling would be wrong here -- an exact strong
+         * comparison against the single tag given. */
+        size_t n = strlen(etag);
+        if (*p == 'W' || !strncmp(etag, "W/", 2)) return false;
+        if (strncmp(p, etag, n) != 0) return false;
+        p += n + strspn(p + n, " \t");
+        return *p == '\0';
+    }
+    if (!modified_strong || !*modified) return false;
+    return condition_date(p, &given) && condition_date(modified, &last)
+        && given == last;
+}
+
 /* RFC 9110 15.4.5. Keep cache metadata only, regenerate Date and omit
  * entity framing. The stored 200 and its body remain untouched. */
 size_t
 magnus_cached_304(char *block, size_t length)
 {
-    static const char *const fields[] = {
+    static const char *const fields[6] = {
         "etag:", "last-modified:", "cache-control:", "expires:",
         "content-location:", "vary:"
     };
@@ -2039,7 +2161,7 @@ magnus_cached_304(char *block, size_t length)
         char *end = memchr(block + i, '\n', length - i);
         if (!end) break;
         size_t len = (size_t)(end - (block + i)) + 1;
-        for (size_t j = 0; j < sizeof(fields)/sizeof(*fields); j++) {
+        for (size_t j = 0; j < 6; j++) {
             size_t k = strlen(fields[j]);
             if (len >= k && !strncasecmp(block + i, fields[j], k)) {
                 memmove(block + used, block + i, len);

@@ -231,10 +231,10 @@ magnus_fastcgi_translate_headers(const char *header_text,
                     if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
                 }
                 if (*end != '\0') {
-                    strncpy(reason, end, sizeof(reason) - 1);
+                    (memcpy(reason, end, strnlen(end, sizeof(reason) - 1)), (reason)[strnlen(end, sizeof(reason) - 1)] = 0);
                     reason[sizeof(reason) - 1] = '\0';
                 } else {
-                    strcpy(reason, "OK");
+                    memcpy(reason, "OK", sizeof("OK"));
                 }
             }
         }

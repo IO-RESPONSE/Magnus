@@ -89,6 +89,28 @@ magnus_proxy_merge_header(char *dst, size_t dst_capacity, const char *value,
 }
 
 static bool
+magnus_proxy_header_has_token(const char *value, const char *token)
+{
+    size_t token_len = strlen(token);
+    const char *p = value;
+
+    while (*p != '\0') {
+        const char *start;
+        const char *end;
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        start = p;
+        while (*p != '\0' && *p != ',') p++;
+        end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t) (end - start) == token_len
+            && strncasecmp(start, token, token_len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool
 magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
                                size_t reason_capacity)
 {
@@ -134,7 +156,7 @@ magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
         if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
     }
     if (reason_capacity > 0) {
-        strncpy(reason, reason_start, reason_capacity - 1);
+        (memcpy(reason, reason_start, strnlen(reason_start, reason_capacity - 1)), (reason)[strnlen(reason_start, reason_capacity - 1)] = 0);
         reason[reason_capacity - 1] = '\0';
     }
     *status = code;
@@ -162,6 +184,7 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     bool transfer_encoding_seen = false;
     bool drop_grpc_status = false;
     bool upstream_wants_close = false;
+    bool upstream_wants_keep_alive = false;
     unsigned long content_length = 0;
     bool has_set_cookie = false;
     bool has_content_encoding = false;
@@ -220,7 +243,9 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         return -1;
     }
 
-    bool chunked = strncmp(line, "HTTP/1.1 ", 9) == 0;
+    bool upstream_http_11 = strncmp(line, "HTTP/1.1 ", 9) == 0;
+    bool upstream_http_10 = strncmp(line, "HTTP/1.0 ", 9) == 0;
+    bool chunked = upstream_http_11;
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
     if (written < 0 || (size_t) written >= out_capacity) return -1;
     total = (size_t) written;
@@ -261,8 +286,12 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
          * pool actually see is decided from these facts, not by passing
          * the upstream's own header through. */
         if (strcasecmp(name, "connection") == 0) {
-            if (strcasestr(value, "grpc-status")) drop_grpc_status = true;
-            if (strcasestr(value, "close") != NULL) upstream_wants_close = true;
+            if (magnus_proxy_header_has_token(value, "grpc-status"))
+                drop_grpc_status = true;
+            if (magnus_proxy_header_has_token(value, "close"))
+                upstream_wants_close = true;
+            if (magnus_proxy_header_has_token(value, "keep-alive"))
+                upstream_wants_keep_alive = true;
         } else if (strcasecmp(name, "transfer-encoding") == 0) {
             if (transfer_encoding_seen || strncasecmp(value, "chunked", 7)
                 || value[7 + strspn(value + 7, " \t")] != 0)
@@ -302,19 +331,19 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
                                           value, &cache_control_overflow);
             }
         } else if (strcasecmp(name, "expires") == 0) {
-            strncpy(expires, value, sizeof(expires) - 1);
+            (memcpy(expires, value, strnlen(value, sizeof(expires) - 1)), (expires)[strnlen(value, sizeof(expires) - 1)] = 0);
             expires[sizeof(expires) - 1] = '\0';
         } else if (strcasecmp(name, "etag") == 0) {
-            strncpy(etag, value, sizeof(etag) - 1);
+            (memcpy(etag, value, strnlen(value, sizeof(etag) - 1)), (etag)[strnlen(value, sizeof(etag) - 1)] = 0);
             etag[sizeof(etag) - 1] = '\0';
         } else if (strcasecmp(name, "last-modified") == 0) {
-            strncpy(last_modified, value, sizeof(last_modified) - 1);
+            (memcpy(last_modified, value, strnlen(value, sizeof(last_modified) - 1)), (last_modified)[strnlen(value, sizeof(last_modified) - 1)] = 0);
             last_modified[sizeof(last_modified) - 1] = '\0';
         } else if (strcasecmp(name, "vary") == 0) {
             magnus_proxy_merge_header(vary, sizeof(vary), value,
                                       &vary_overflow);
         } else if (strcasecmp(name, "content-type") == 0) {
-            strncpy(content_type, value, sizeof(content_type) - 1);
+            (memcpy(content_type, value, strnlen(value, sizeof(content_type) - 1)), (content_type)[strnlen(value, sizeof(content_type) - 1)] = 0);
             content_type[sizeof(content_type) - 1] = '\0';
         } else if (strcasecmp(name, "content-encoding") == 0) {
             /* Presence alone matters (roadmap 2a-2) -- a response the
@@ -394,8 +423,8 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         total += (size_t) written;
     }
 
-    if (cache_control_overflow) strcpy(cache_control, "no-store");
-    if (vary_overflow) strcpy(vary, "*");
+    if (cache_control_overflow) memcpy(cache_control, "no-store", sizeof("no-store"));
+    if (vary_overflow) memcpy(vary, "*", sizeof("*"));
 
     info->status = status;
     info->drop_grpc_status = drop_grpc_status;
@@ -404,7 +433,16 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     info->cache_header_overflow = cache_control_overflow || vary_overflow;
     info->has_content_length = content_length_seen && !transfer_encoding_seen;
     info->content_length = info->has_content_length ? content_length : 0;
-    info->upstream_poolable = info->has_content_length && !upstream_wants_close;
+    /* RFC 9112 9.3 (cycle1831 RT-145): HTTP/1.1 persists by default unless
+     * Connection: close is present; HTTP/1.0 closes by default unless
+     * Connection: keep-alive is explicitly present (and Connection: close
+     * is absent). Pooling a non-persistent HTTP/1.0 socket hands the next
+     * request an fd the origin is already closing, racing
+     * magnus_pool_checkout()'s MSG_PEEK probe. */
+    info->upstream_poolable = info->has_content_length
+        && !upstream_wants_close
+        && (upstream_http_11
+            || (upstream_http_10 && upstream_wants_keep_alive));
     /* Roadmap 2a-14: streaming_chunked never needs has_content_length
      * (chunked framing has no use for the upstream's own declared
      * length at all) and is never forced false the way streaming_
@@ -416,12 +454,12 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         : !client_wants_close && info->has_content_length
               && !streaming_compressed;
     info->has_set_cookie = has_set_cookie;
-    strcpy(info->cache_control, cache_control);
-    strcpy(info->expires, expires);
-    strcpy(info->etag, etag);
-    strcpy(info->last_modified, last_modified);
-    strcpy(info->vary, vary);
-    strcpy(info->content_type, content_type);
+    memcpy(info->cache_control, cache_control, strlen(cache_control) + 1);
+    memcpy(info->expires, expires, strlen(expires) + 1);
+    memcpy(info->etag, etag, strlen(etag) + 1);
+    memcpy(info->last_modified, last_modified, strlen(last_modified) + 1);
+    memcpy(info->vary, vary, strlen(vary) + 1);
+    memcpy(info->content_type, content_type, strlen(content_type) + 1);
     info->has_content_encoding = has_content_encoding;
 
     written = snprintf(out + total, out_capacity - total,

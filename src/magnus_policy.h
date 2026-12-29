@@ -151,4 +151,46 @@ void magnus_rate_init(magnus_rate_limit_t *limit, double rate, double burst,
                       uint64_t now_ms);
 bool magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms);
 
+/* Write-progress deadline tracker (RT-141, slow-read DoS defence).
+ *
+ * Bounds how long a response writer (an HTTP/1.1 connection, an HTTP/2
+ * connection's TCP output buffer, or an individual HTTP/2 stream waiting on
+ * peer flow control) may stay blocked on the client without meaningful write
+ * progress. Works as a leaky/refilling millisecond budget capped at
+ * `timeout_seconds * 1000`:
+ *   - While `blocked` is true (client socket EAGAIN or H2 remote window <= 0
+ *     with response bytes ready to send), wall-elapsed monotonic milliseconds
+ *     drain `budget_ms`.
+ *   - Each successful write of `bytes` earns `bytes * 1000 / min_rate_bps`
+ *     milliseconds of budget (with exact sub-millisecond remainder tracking
+ *     in `credit_rem`), clamped to `timeout_seconds * 1000` so fast bursts
+ *     cannot bank unbounded future stall time.
+ *   - Pausing (`unblock`) when waiting on upstream I/O or a compression turn
+ *     yield commits elapsed blocked time without refilling `budget_ms`, so
+ *     upstream latency and compression yield never charge the client, while
+ *     a trickling client cannot reset its budget by pacing across upstream
+ *     buffer refills.
+ *   - `now_ms` must come from CLOCK_MONOTONIC; backwards readings are floored
+ *     at zero elapsed defensively. */
+typedef struct {
+    uint64_t budget_ms;
+    uint64_t blocked_since_ms;
+    uint64_t credit_rem;
+    bool active;
+    bool blocked;
+} magnus_write_budget_t;
+
+void magnus_write_budget_reset(magnus_write_budget_t *budget,
+                               unsigned timeout_seconds);
+void magnus_write_budget_clear(magnus_write_budget_t *budget);
+void magnus_write_budget_block(magnus_write_budget_t *budget, uint64_t now_ms,
+                               unsigned timeout_seconds);
+void magnus_write_budget_unblock(magnus_write_budget_t *budget,
+                                 uint64_t now_ms);
+void magnus_write_budget_progress(magnus_write_budget_t *budget, size_t bytes,
+                                  uint64_t now_ms, unsigned timeout_seconds,
+                                  size_t min_rate_bps);
+bool magnus_write_budget_expired(const magnus_write_budget_t *budget,
+                                 uint64_t now_ms, unsigned timeout_seconds);
+
 #endif

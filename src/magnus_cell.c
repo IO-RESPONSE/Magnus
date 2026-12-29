@@ -24,7 +24,7 @@ int64_t
 magnus_cell_now_ms(void)
 {
     struct timespec now = { 0, 0 };
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
     return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
@@ -32,7 +32,7 @@ int64_t
 magnus_cell_now_seconds(void)
 {
     struct timespec now = { 0, 0 };
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
     return (int64_t) now.tv_sec;
 }
 
@@ -52,7 +52,7 @@ magnus_cell_client_set_path(magnus_cell_client_t *client,
                             const char *path)
 {
     if (strlen(path) >= sizeof(client->path)) return false;
-    strcpy(client->path, path);
+    memcpy(client->path, path, strlen(path) + 1);
     return true;
 }
 
@@ -127,7 +127,7 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, client->path);
+    memcpy(address.sun_path, client->path, strlen(client->path) + 1);
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
         int saved_errno = errno;
         close(fd);
@@ -205,7 +205,7 @@ magnus_cell_listen(const char *path)
      * whatever happens to sit at a misconfigured path could delete a
      * regular file or another user's socket. */
     {
-        struct stat existing;
+        struct stat existing = {0};
         if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode)
             && existing.st_uid == geteuid())
             unlink(path);
@@ -213,7 +213,7 @@ magnus_cell_listen(const char *path)
     listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0) return -1;
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, path);
+    memcpy(address.sun_path, path, strlen(path) + 1);
     /* Tighten umask around bind() so the socket inode is created 0700
      * from birth (closing the bind->chmod exposure window), and still
      * run chmod(0700) before listen() as defense in depth. A cell

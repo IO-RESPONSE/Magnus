@@ -24,18 +24,25 @@ static int stderr_private_fd = -1;
  * documented. A swapped-in fd of the SAME kind still re-adjudicates
  * correctly -- that is the point of comparing st_ino/st_dev/st_rdev
  * rather than just the kind. */
-static bool stderr_identity_valid;
-static dev_t stderr_identity_dev;
-static ino_t stderr_identity_ino;
-static dev_t stderr_identity_rdev;
-static mode_t stderr_identity_mode;
+static bool stderr_identity_valid = false;
+static dev_t stderr_identity_dev = 0;
+static ino_t stderr_identity_ino = 0;
+static dev_t stderr_identity_rdev = 0;
+static mode_t stderr_identity_mode = 0;
 static int stderr_identity_access = -1;
 
 static void
 stderr_drop_private(void)
 {
-    if (stderr_private_fd >= 0) close(stderr_private_fd);
+    int private_fd = stderr_private_fd;
     stderr_private_fd = -1;
+    if (private_fd >= 0 && close(private_fd) != 0) {
+        /* Nothing safe remains to do: on Linux the descriptor is
+         * released even when close() reports EINTR, and retrying
+         * could close an unrelated descriptor that reused the
+         * number. The fd is already forgotten above, so no later
+         * path can close it a second time. */
+    }
 }
 
 /* What kind of thing fd 2 is, and therefore which no-stall mechanism
@@ -131,8 +138,8 @@ stderr_drop_private(void)
 magnus_stderr_mode_t
 magnus_stderr_mode(void)
 {
-    struct stat info;
-    int access_mode;
+    struct stat info = {0};
+    int access_mode = -1;
     int saved = errno;
 
     if (fstat(STDERR_FILENO, &info) != 0) {
@@ -179,8 +186,19 @@ magnus_stderr_mode(void)
     else                             stderr_mode = MAGNUS_STDERR_PRIVATE;
 
     if (stderr_mode == MAGNUS_STDERR_PRIVATE) {
-        stderr_private_fd = open("/proc/self/fd/2",
-                                 O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        int private_fd = open("/proc/self/fd/2",
+                              O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        if (private_fd >= 0) {
+            /* stderr_drop_private() above already released any
+             * previous private descriptor; close again here, in the
+             * same function as the assignment, so no path can
+             * overwrite a still-open descriptor and leak it. */
+            if (stderr_private_fd >= 0
+                && close(stderr_private_fd) != 0) {
+                /* As in stderr_drop_private(): no safe retry. */
+            }
+            stderr_private_fd = private_fd;
+        }
         if (stderr_private_fd < 0) {
             /* No /proc, or a pts that has been released. The poll path
              * is the fallback: still never a flag on the shared
@@ -219,12 +237,12 @@ size_t
 magnus_stderr_try_write(const void *data, size_t length)
 {
     const char *bytes = (const char *) data;
-    ssize_t written;
+    ssize_t written = 0;
     size_t sent = 0;
-    unsigned chunk;
+    unsigned chunk = 0;
     int saved = errno;
 
-    if (length == 0) return 0;
+    if (data == NULL || length == 0) return 0;
     switch (magnus_stderr_mode()) {
     case MAGNUS_STDERR_DEAD:
         errno = saved;
@@ -263,7 +281,7 @@ magnus_stderr_try_write(const void *data, size_t length)
      * instead of silently accepting zero bytes for the rest of the
      * process's life. */
     for (chunk = 0; chunk < MAGNUS_STDERR_WRITE_CHUNKS; chunk++) {
-        struct pollfd probe;
+        struct pollfd probe = {0};
         size_t want = length - sent;
         if (want == 0) break;
         if (want > MAGNUS_STDERR_WRITE_MAX) want = MAGNUS_STDERR_WRITE_MAX;
@@ -302,12 +320,12 @@ magnus_stderr_try_write(const void *data, size_t length)
  * the thing that creates a fragment. */
 #define MAGNUS_DIAG_MAX ((size_t) PIPE_BUF)
 
-static bool diag_bounded;
-static char diag_park[MAGNUS_DIAG_MAX];
-static size_t diag_park_length;
-static unsigned long long diag_dropped;
-static unsigned long long diag_dropped_bytes;
-static unsigned long long diag_reported;
+static bool diag_bounded = false;
+static char diag_park[MAGNUS_DIAG_MAX] = {0};
+static size_t diag_park_length = 0;
+static unsigned long long diag_dropped = 0;
+static unsigned long long diag_dropped_bytes = 0;
+static unsigned long long diag_reported = 0;
 
 void
 magnus_diag_set_bounded(bool bounded) { diag_bounded = bounded; }
@@ -346,7 +364,7 @@ void
 magnus_diag_pump(void)
 {
     while (diag_park_length > 0) {
-        size_t sent;
+        size_t sent = 0;
         if (magnus_stderr_dead()) {
             /* The tail can never leave; stop owing it and count it. */
             diag_dropped++;
@@ -382,7 +400,7 @@ magnus_diag_pump(void)
 static void
 diag_emit_bounded(const char *bytes, size_t length)
 {
-    size_t sent;
+    size_t sent = 0;
 
     magnus_diag_pump();
     if (diag_park_length > 0 || magnus_stderr_dead()) {
@@ -418,8 +436,8 @@ diag_emit_bounded(const char *bytes, size_t length)
 static void
 diag_report_drops(void)
 {
-    char line[160];
-    int n;
+    char line[160] = {0};
+    int n = 0;
 
     if (diag_dropped <= diag_reported || diag_park_length > 0) return;
     n = snprintf(line, sizeof(line),
@@ -434,26 +452,26 @@ diag_report_drops(void)
 void
 magnus_diag_v(const char *format, va_list args)
 {
-    char message[MAGNUS_DIAG_MAX];
-    va_list copy;
-    int formatted;
+    char message[MAGNUS_DIAG_MAX] = {0};
+    va_list copy = {0};
+    int formatted = 0;
     int saved = errno;
 
+    if (format == NULL) return;
     va_copy(copy, args);
-    formatted = vsnprintf(message, sizeof(message), format, args);
-    if (formatted < 0) { va_end(copy); errno = saved; return; }
+    formatted = vsnprintf(message, sizeof(message), format, copy);
+    va_end(copy);
+    if (formatted < 0) { errno = saved; return; }
     if ((size_t) formatted >= sizeof(message)) {
         /* Longer than any current caller produces. Rather than publish a
          * silently cut line, fall back to stdio -- which keeps the
          * pre-2.58 behaviour (blocking, complete) for a case that does
          * not exist in this tree and would otherwise be a new, invisible
          * truncation bug the day someone adds a longer message. */
-        vfprintf(stderr, format, copy);
-        va_end(copy);
+        if (vfprintf(stderr, format, args) < 0) { }
         errno = saved;
         return;
     }
-    va_end(copy);
     if (!diag_bounded) {
         diag_write_blocking(message, (size_t) formatted);
         errno = saved;
@@ -467,7 +485,7 @@ magnus_diag_v(const char *format, va_list args)
 void
 magnus_diag(const char *format, ...)
 {
-    va_list args;
+    va_list args = {0};
     va_start(args, format);
     magnus_diag_v(format, args);
     va_end(args);
@@ -477,6 +495,8 @@ void
 magnus_diag_errno(const char *context)
 {
     int saved = errno;
-    magnus_diag("%s: %s\n", context, strerror(saved));
+    magnus_diag("%s: %s\n",
+                context != NULL ? context : "(null context)",
+                strerror(saved));
     errno = saved;
 }

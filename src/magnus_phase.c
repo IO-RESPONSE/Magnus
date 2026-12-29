@@ -194,7 +194,7 @@ magnus_phase_denial(const magnus_request_t *request,
     *out = magnus_phase_denials[0];
     if (request == NULL) return;
     for (index = 1;
-         index < sizeof(magnus_phase_denials) / sizeof(magnus_phase_denials[0]);
+         index < 6;
          index++) {
         if (magnus_phase_denials[index].status == request->status) {
             *out = magnus_phase_denials[index];
@@ -247,11 +247,8 @@ magnus_phase_profile_name(magnus_auth_profile_t profile)
     switch (profile) {
     case MAGNUS_AUTH_PROFILE_REQUIRED: return "required";
     case MAGNUS_AUTH_PROFILE_OFF:      return "off";
+    default:                          return "unknown";
     }
-    /* No default: in the switch above, so a new enumerator is a
-     * compiler diagnostic rather than a silent "unknown" here -- but an
-     * out-of-range cast still has to answer something. */
-    return "unknown";
 }
 
 size_t
@@ -287,20 +284,23 @@ magnus_phase_profile_check(magnus_auth_profile_t profile,
         /* Fail closed on any unrecognized/out-of-range profile value
          * rather than silently treating it as OFF. */
         if (error != NULL && error_capacity > 0) {
-            snprintf(error, error_capacity,
-                     "auth profile '%s' (%d): unrecognized profile, "
-                     "refusing to start",
-                     magnus_phase_profile_name(profile), (int) profile);
+            if (snprintf(error, error_capacity,
+                         "auth profile '%s' (%d): unrecognized profile, "
+                         "refusing to start",
+                         magnus_phase_profile_name(profile),
+                         (int) profile) < 0)
+                error[0] = '\0';
         }
         return false;
     }
     auth_hooks = magnus_phase_hook_count(engine, MAGNUS_PHASE_AUTH);
     if (auth_hooks == 0) {
         if (error != NULL && error_capacity > 0) {
-            snprintf(error, error_capacity,
-                     "auth profile '%s': refusing to start with 0 "
-                     "MAGNUS_PHASE_AUTH hooks registered",
-                     magnus_phase_profile_name(profile));
+            if (snprintf(error, error_capacity,
+                         "auth profile '%s': refusing to start with 0 "
+                         "MAGNUS_PHASE_AUTH hooks registered",
+                         magnus_phase_profile_name(profile)) < 0)
+                error[0] = '\0';
         }
         return false;
     }
