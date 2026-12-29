@@ -63,7 +63,18 @@
  * clients that all reject it. The worker's behaviour is deliberately
  * unchanged (refusing would be an outage, and would re-open the
  * divergence RT-119 closed); `check` now says so out loud instead. See
- * magnus_tls_pem_validity_report_t below. */
+ * magnus_tls_pem_validity_report_t below.
+ *
+ * cycle1231 RT-123 moved that same judgement into the RUNNING WORKER.
+ * `check` answers the question once, before deployment, and a
+ * certificate window is the one property of a configuration that goes
+ * bad with no configuration change at all -- so a gateway that has
+ * passed every pre-deployment check still crosses its own notAfter
+ * mid-service, in silence, which is what the 2.66.0 baseline measured.
+ * The grading rules are not duplicated: the worker calls
+ * magnus_tls_pem_report_validity() below, the same implementation
+ * `check` uses, on a periodic cadence of its own. See that function's
+ * own comment. */
 #ifndef MAGNUS_TLS_PEM_H
 #define MAGNUS_TLS_PEM_H
 
@@ -391,6 +402,39 @@ typedef struct {
     /* How many records in `certs` are filled (min(flagged, MAX)). */
     size_t stored;
     magnus_tls_pem_validity_t certs[MAGNUS_TLS_PEM_VALIDITY_MAX];
+    /* The chain's EFFECTIVE expiry (cycle1231 RT-123): the earliest
+     * notAfter across every examined certificate, as seconds from the
+     * moment the report was taken -- positive while the chain is still
+     * in force, NEGATIVE once it is past. Unlike `certs`, which carries
+     * only what needs saying, this is filled for a perfectly healthy
+     * chain too: it is the countdown a monitoring system graphs, and a
+     * number that only appears once something is already wrong is of no
+     * use for that. The span gate that withholds the EXPIRING notice
+     * (MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS) does NOT apply here either --
+     * this is a measurement, not a notice, so a one-day fixture
+     * certificate reports its real 86400 rather than nothing.
+     *
+     * `remaining_known` is false when nothing was examined at all, and
+     * when no examined certificate had a readable notAfter -- which is
+     * the same distinction `examined` draws for the records, and is why
+     * a caller must not read 0 as "expires right now".
+     *
+     * GRANULARITY: the gap is whole seconds (ASN1_TIME_diff), so for
+     * the first second AFTER notAfter this reads 0 rather than -1. The
+     * unambiguous "already past" signal is the EXPIRED state, not the
+     * sign of this field; an alert written on `< 0` is a second late
+     * on a condition measured in days, which is why that is documented
+     * rather than papered over. */
+    bool remaining_known;
+    long long remaining_seconds;
+    /* The same instant as a Unix time, so a scrubber/scraper can alert
+     * on it without agreeing with this process about what "now" is --
+     * and so a caller that may read no wall clock of its own (src/
+     * magnus.c is pinned at zero time(NULL) calls) can still publish an
+     * absolute date. Derived from the one reading this report was taken
+     * at, never from a second one, so the two fields can never
+     * disagree. Meaningless unless `remaining_known`. */
+    long long not_after_epoch;
 } magnus_tls_pem_validity_report_t;
 
 /* Loads exactly the TLS material a worker built from `config` would
@@ -448,5 +492,115 @@ typedef struct {
 int magnus_tls_pem_check_config(const magnus_config_t *config, char *reason,
                                 size_t reason_capacity,
                                 magnus_tls_pem_validity_report_t *report);
+
+/* ---- the WORKER's own re-judgement (cycle1231 RT-123) --------------
+ *
+ * WHAT WAS STILL WRONG after RT-120. `magnusctl check` answers the
+ * validity question ONCE, before deployment -- and a certificate's
+ * window is the one property of a configuration that goes bad with NO
+ * configuration change at all. Measured on the 2.66.0 baseline (tests/
+ * test-pentest.sh RT-123 A): a worker started on a certificate with 25
+ * seconds of life left kept serving HTTPS 200 straight through its own
+ * notAfter, with the peer's verification of the same handshake moving
+ * from 18 (self-signed, the fixture's own baseline) to 10 (certificate
+ * has expired) -- and said NOTHING about it anywhere. Not one
+ * diagnostic line on stderr, not one access-log field, and not one of
+ * the 2.66.0 /metrics series changed: `curl /metrics` before and after
+ * expiry returned byte-identical name sets. Every pre-deployment check
+ * in the world had already passed; the only judge that could still see
+ * it was the one that was silent.
+ *
+ * These two entry points are what the worker re-judges with, and they
+ * live HERE rather than in src/magnus.c for a reason the Makefile
+ * enforces: a certificate window is a DATE, so judging one needs the
+ * wall clock, and src/magnus.c is pinned at zero time(NULL) calls (see
+ * its own clock comment and `make test`'s source checks -- a wall
+ * clock in that file is a connection deadline an NTP step breaks). The
+ * date reading stays in the file whose whole subject is dates. The
+ * worker contributes only the CADENCE, measured on CLOCK_MONOTONIC
+ * like every other interval it keeps.
+ *
+ * STILL NOT A REFUSAL, in the worker least of all. Everything
+ * magnus_tls_pem_validity_report_t's own comment says about why
+ * applies with more force here: the whole point of re-judging during
+ * service is to report an expiry that happens WHILE TRAFFIC IS
+ * FLOWING, and a worker that reacted to its own finding by refusing
+ * connections would convert the degraded state into the outage. */
+
+/* Re-reads the validity windows of every certificate `context` will
+ * PRESENT -- leaf first, then each intermediate in chain order -- and
+ * fills `report` exactly as magnus_tls_pem_check_config() does, by the
+ * identical grading rules (one implementation, so `check` and the
+ * worker cannot drift into disagreeing about the same bytes; that
+ * parity is what RT-119 bought and what RT-120 and this round keep).
+ *
+ * `report` is zeroed on entry; a NULL or certificate-less `context`
+ * leaves it zeroed, which is the "nothing was looked at" answer
+ * (`examined` 0, `remaining_known` false). The certificates come out
+ * of the live SSL_CTX by borrowed pointer (SSL_CTX_get0_certificate()
+ * / SSL_CTX_get0_chain_certs()), so this neither re-reads the file --
+ * which may since have been rotated under a worker still presenting
+ * the old bytes, and the bytes being presented are the question -- nor
+ * takes a reference it could leak. Nothing in `context` is modified.
+ *
+ * Reads the wall clock once per call. Intended for a periodic caller,
+ * never a per-request one. */
+void magnus_tls_pem_report_validity(SSL_CTX *context,
+                                    magnus_tls_pem_validity_report_t *report);
+
+/* Counts the trust anchors in `context`'s verify store and how many of
+ * them are past their own notAfter, into `*out_total` / `*out_expired`
+ * (either may be NULL; both are set to 0 on any failure).
+ *
+ * This is the SECOND gap RT-120 recorded and left open, and it is
+ * answered here as a COUNT and never as a warning line, which is the
+ * whole of the design. RT-120's reasoning for refusing to warn
+ * per-anchor stands unchanged and is restated in
+ * magnus_tls_pem_validity_report_t's own comment: a trust store is not
+ * presented material, and a bundle may deliberately carry expired
+ * anchors beside live ones, because that is how cross-signing retires
+ * a root -- this host's own 146-anchor public store has such entries.
+ * A per-anchor warning would therefore print a wall of lines about a
+ * bundle that is working correctly, which is exactly the noise that
+ * teaches an operator to skip warning lines.
+ *
+ * Two numbers are not noise, though, and they answer the one question
+ * the prose could not: an operator who can see `expired` against
+ * `total` can write the rule that actually matters -- expired ==
+ * total, i.e. NOTHING in this bundle can still anchor a chain -- which
+ * is unambiguous breakage rather than ordinary cross-signing residue.
+ * `expired > 0` deliberately is NOT an alarm condition and the
+ * documentation says so where the metric is published.
+ *
+ * COUNTS ONLY WHAT IS ACTUALLY IN THE STORE, which is why its one
+ * caller publishes it only for a context an explicit bundle was loaded
+ * into. magnus_tls_pem_load_verify_file() loads a bundle eagerly and
+ * whole, so for that context the count is complete. A context left on
+ * SSL_CTX_set_default_verify_paths() is a different thing: OpenSSL
+ * installs both a FILE lookup and a hashed-DIRECTORY lookup, and only
+ * the file half lands in the store up front (146 anchors from
+ * /etc/pki/tls/cert.pem on this host, measured) -- the directory half
+ * is resolved per verification and never appears here at all. The
+ * number would therefore be a partial count of the trust store
+ * presented as a total, silently, and on a build configured with only
+ * a certificate directory it would be a flat 0 about a store that
+ * works. A partial count is worse than no count, so that context is
+ * not published. Reads the wall clock once per call. */
+void magnus_tls_pem_count_anchors(SSL_CTX *context, size_t *out_total,
+                                  size_t *out_expired);
+
+/* "12d 3h 20m", or seconds as well once the magnitude is small enough
+ * for them to be the useful unit, from a count of seconds (negative is
+ * clamped to 0). The absolute notBefore/notAfter is always printed next
+ * to it, so the job here is only to spare the operator the arithmetic.
+ *
+ * Lives here, beside the records whose `seconds` field it renders,
+ * because BOTH judges print it now: `magnusctl check` (cycle0431
+ * RT-120) and the running worker's own periodic report (cycle1231
+ * RT-123). Two spellings of "11d 23h 0m" for the same finding, in the
+ * same incident, is exactly the kind of difference that makes an
+ * operator doubt which of the two is telling the truth. */
+void magnus_tls_pem_render_duration(long long seconds, char *out,
+                                    size_t capacity);
 
 #endif /* MAGNUS_TLS_PEM_H */

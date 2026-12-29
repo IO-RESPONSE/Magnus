@@ -594,10 +594,39 @@ magnus_route_host_matches(const char *request_host, const char *pattern)
     return req_port == pat_port;
 }
 
+/* ASCII-only case-folded prefix comparison for MAGNUS_ROUTE_MATCH_PATH_PREFIX
+ * on a deny-natured route (cycle1831 RT-124, defect F1). Deliberately not
+ * strncasecmp(): that function's folding is locale-dependent, and a path
+ * is bytes, not text in the process's locale -- a Turkish locale would
+ * otherwise decide whether `/ADMIN` matches `path_prefix=/admin`. Only
+ * 'A'..'Z' fold here; every byte >= 0x80 compares exactly, so no
+ * multi-byte sequence is ever half-folded into a different path.
+ *
+ * Returns true when `prefix`'s whole length matches `subject`'s leading
+ * bytes under that folding (a NUL in `subject` ends the comparison the
+ * way strncmp()'s own does, since the fold maps NUL to NUL). */
+static bool
+magnus_route_path_prefix_equal_ci(const char *subject, const char *prefix,
+                                  size_t prefix_length)
+{
+    for (size_t i = 0; i < prefix_length; i++) {
+        unsigned char a = (unsigned char) subject[i];
+        unsigned char b = (unsigned char) prefix[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char) (a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char) (b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+/* `fold_path_case` is true only for a route whose action is
+ * MAGNUS_ROUTE_ACTION_DENY -- see magnus_route_matches() below, which is
+ * the single place that decides it. */
 static bool
 magnus_route_condition_matches(const magnus_route_condition_t *condition,
                                const magnus_http_request_t *request,
-                               magnus_client_ip_t client_ip)
+                               magnus_client_ip_t client_ip,
+                               bool fold_path_case)
 {
     switch (condition->kind) {
     case MAGNUS_ROUTE_MATCH_HOST:
@@ -634,7 +663,39 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
         if (magnus_http_normalize_target(condition->value, normalized_prefix,
                                          sizeof(normalized_prefix)))
             prefix = normalized_prefix;
-        return strncmp(subject, prefix, strlen(prefix)) == 0;
+        /* Case folding is asymmetric by action, and deliberately so
+         * (cycle1831 RT-124, defect F1). A `path_prefix` on an
+         * action=proxy/static/grpc/fastcgi/scgi/uwsgi route keeps the
+         * exact, case-SENSITIVE comparison it always had: paths are
+         * case-sensitive by RFC 3986 and by every POSIX origin, and an
+         * operator who routes `/Assets` and `/assets` to two different
+         * upstreams is expressing something real that a fold would
+         * silently merge. A `path_prefix` on an action=deny route folds
+         * ASCII case, because a deny rule is not a routing decision but
+         * a *guard*, and a guard has to cover every spelling the thing
+         * it guards will answer to. Measured on the 2.68.0 baseline:
+         * with `route = path_prefix=/admin; action=deny` in front of a
+         * proxy route, `/ADMIN`, `/Admin` and `/aDmIn` each walked past
+         * the 403 and were relayed to the upstream (H1 and TLS/H2
+         * alike, and cached on a `cache=on` route), where a
+         * case-insensitive origin -- IIS, a macOS/Windows case-folding
+         * filesystem, a framework router that lowercases -- serves them
+         * as the protected /admin.
+         *
+         * The two directions of error are not symmetric, which is the
+         * whole argument: folding a deny rule can only ever make it
+         * cover MORE spellings (a `path_prefix=/Admin` deny now also
+         * denies `/admin`), while not folding it lets a guard be
+         * bypassed by the shift key. Widening a deny is fail-closed;
+         * narrowing one is the bug. Nothing here reorders routes: the
+         * table is still first-match-wins in file order, so a deny
+         * placed after a route that matches the same request is still
+         * unreachable -- the fold decides what a deny rule MEANS, never
+         * when it is consulted. */
+        return fold_path_case
+            ? magnus_route_path_prefix_equal_ci(subject, prefix,
+                                                strlen(prefix))
+            : strncmp(subject, prefix, strlen(prefix)) == 0;
     }
     case MAGNUS_ROUTE_MATCH_METHOD:
         return strcasecmp(request->method, condition->value) == 0;
@@ -718,9 +779,14 @@ magnus_route_matches(const magnus_route_t *route,
                      const magnus_http_request_t *request,
                      magnus_client_ip_t client_ip)
 {
+    /* The one place the deny-natured reading is decided, so every
+     * protocol's dispatch inherits it from a single magnus_route_matches()
+     * call (cycle1831 RT-124). */
+    const bool fold_path_case = route->action == MAGNUS_ROUTE_ACTION_DENY;
+
     for (size_t i = 0; i < route->condition_count; i++)
         if (!magnus_route_condition_matches(&route->conditions[i], request,
-                                            client_ip))
+                                            client_ip, fold_path_case))
             return false;
     return true;
 }

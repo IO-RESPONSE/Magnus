@@ -1786,3 +1786,108 @@ kill -TERM "$magnusd_pid"
 wait "$magnusd_pid"
 magnusd_pid=
 echo "h4-workers-launcher: length-guard (.wN) + backoff (1s->2s) + exit(2)-storm-block ok"
+
+# RT-126: a same-uid listener can accept a command and never finish a line.
+python3 - "$magnusctl_bin" "$work" <<'PY'
+import contextlib
+import socket
+import subprocess
+import sys
+import time
+
+ctl, work = sys.argv[1:]
+path = work + "/rt126.sock"
+with contextlib.ExitStack() as stack:
+    server = stack.enter_context(socket.socket(socket.AF_UNIX))
+    server.bind(path)
+    server.listen()
+    server.settimeout(3)
+
+    def request(*args):
+        proc = stack.enter_context(subprocess.Popen(
+            [ctl, *args, "--socket", path], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE))
+        stack.callback(proc.kill)
+        peer = stack.enter_context(server.accept()[0])
+        peer.settimeout(2)
+        assert peer.recv(128) == " ".join([args[0].upper(), *args[1:]]).encode() + b"\n"
+        return proc, peer
+
+    silent, _ = request("status")
+    partial, stream = request("drain")
+    truncated, end = request("shutdown")
+    end.sendall(b"OK")
+    end.close()
+    assert truncated.wait(timeout=2) == 1
+    slow = [request("reload"), request("upgrade"), request("upgrade", "/candidate")]
+    stream.sendall(b"OK")
+    time.sleep(3)
+    stream.sendall(b" ")
+    for proc, verb, count in [(silent, b"STATUS", b"0"), (partial, b"DRAIN", b"3")]:
+        out, err = proc.communicate(timeout=3.5)
+        assert proc.returncode == 1 and not out, (out, err)
+        assert verb + b" timed out after 5000 ms" in err, err
+        assert count + b" bytes received" in err, err
+    for proc, peer in slow:
+        peer.sendall(b"O")
+        time.sleep(0.05)
+        peer.sendall(b"K done\n")
+        out, err = proc.communicate(timeout=2)
+        assert proc.returncode == 0 and out == b"OK done\n", (out, err)
+print("RT-126: silent, partial, truncated and delayed replacement replies ok")
+PY
+
+# RT-127: real replacement, silent relay, production 90s deadline.
+config="$work/rt127.conf"
+socket="$work/rt127.sock"
+staged="$work/rt127-next.conf"
+mkdir -p "$work/rt127-v1" "$work/rt127-v2"
+for v in 1 2; do echo "root-v$v" > "$work/rt127-v$v/hello.txt"; done
+printf 'port = %s\nroot = %s\n' "$port" "$work/rt127-v1" > "$config"
+printf 'port = %s\nroot = %s\n' "$port" "$work/rt127-v2" > "$staged"
+cp "$config" "$work/rt127-original"
+"$magnusd_bin" --config "$config" --magnus-binary "$magnus_bin" \
+  --socket "$socket" --audit-log "$work/rt127.audit" 2>>"$log" &
+magnusd_pid=$!
+for attempt in $(seq 1 100); do
+  [ -S "$socket" ] && break
+  sleep .1
+done
+ctl status --config "$config" | grep -q 'config_match=yes$'
+python3 - "$magnusctl_bin" "$socket" "$config" "$staged" <<'PY'
+import socket, subprocess, sys, time
+ctl, real, config, staged = sys.argv[1:]
+with socket.socket(socket.AF_UNIX) as proxy:
+    proxy.bind(real + ".silent")
+    proxy.listen()
+    proxy.settimeout(10)
+    start = time.monotonic()
+    with subprocess.Popen([ctl, "reload", "--socket", real + ".silent",
+                           "--config", config, staged], stderr=subprocess.PIPE,
+                          text=True) as client:
+        with proxy.accept()[0] as conn, socket.socket(socket.AF_UNIX) as daemon:
+            daemon.settimeout(15)
+            daemon.connect(real)
+            daemon.sendall(conn.makefile("rb").readline())
+            reply = daemon.makefile("rb").readline()
+            print("RT-127 daemon", reply, flush=True)
+            assert reply.startswith(b"OK ")
+            # Withhold the successful response until the client restores v1.
+            err = client.communicate(timeout=100)[1]
+            print("RT-127", time.monotonic()-start, client.returncode, err)
+            assert client.returncode == 1 and "timed out" in err
+            assert "does not cancel" in err and "local restore" in err
+            assert "status --socket" in err and config in err
+PY
+cmp "$config" "$work/rt127-original"
+test "$(curl -fsS "http://127.0.0.1:$port/hello.txt")" = root-v2
+ctl status | grep -q 'last_action=reload last_result=ok'
+rc=0
+comparison=$(ctl status --config "$config") || rc=$?
+test "$rc" = 1
+echo "$comparison" | grep -q 'config_match=no$'
+ctl status --config "$staged" | grep -q 'config_match=yes$'
+ctl shutdown
+wait "$magnusd_pid"
+magnusd_pid=
+echo "RT-127: applied reload and restored file divergence detected"

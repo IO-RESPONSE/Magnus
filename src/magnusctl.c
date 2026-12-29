@@ -49,12 +49,15 @@
  * src/magnusd_protocol.h. */
 
 #include "magnus_config.h"
+#include "magnus_fdguard.h"
 #include "magnus_tls_pem.h"
 #include "magnusd_protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <time.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,7 +74,7 @@ magnusctl_usage(const char *program)
             "usage: %s check <config-path>\n"
             "       %s reload --socket <path> --config <path> "
             "[<new-content-path>]\n"
-            "       %s status --socket <path>\n"
+            "       %s status --socket <path> [--config <path>]\n"
             "       %s drain --socket <path>\n"
             "       %s upgrade --socket <path> [<new-binary-path>]\n"
             "       %s shutdown --socket <path>\n",
@@ -82,7 +85,7 @@ magnusctl_usage(const char *program)
 static int
 magnusctl_connect(const char *socket_path)
 {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     struct sockaddr_un address = {0};
     struct ucred cred = { .pid = 0, .uid = (uid_t) -1, .gid = (gid_t) -1 };
     socklen_t cred_len = sizeof(cred);
@@ -117,6 +120,21 @@ magnusctl_connect(const char *socket_path)
     return fd;
 }
 
+/* RT-126: magnusd sends one final line, with no progress frames.
+ * Both replacement commands can spend tens of seconds in health checks
+ * and rollback. Give them 90s even before the first byte. Other commands
+ * normally reply immediately. Neither fragments nor EINTR renew the
+ * monotonic budget. Timeout returns through the usual rc=1 failure path
+ * (including staged reload restoration), without cancelling daemon work.
+ * Nonblocking AF_UNIX also fails promptly on a full listen queue. */
+static long long
+magnusctl_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 /* Sends `command` (without a trailing newline) to magnusd at
  * `socket_path`, reads one response line into `response`, and returns
  * true on success (connection + round trip completed; the response
@@ -134,6 +152,12 @@ magnusctl_command(const char *socket_path, const char *command,
     char line[MAGNUS_CONFIG_PATH_MAX + 16];
     size_t length = 0;
     ssize_t written;
+    int verb = (int) strcspn(command, " ");
+    bool replacement = strcmp(command, MAGNUSD_CMD_RELOAD) == 0
+        || strncmp(command, MAGNUSD_CMD_UPGRADE, sizeof(MAGNUSD_CMD_UPGRADE)-1) == 0;
+    int timeout_ms = replacement ? 90000 : 5000;
+    long long deadline;
+    struct pollfd reply = { .fd = fd, .events = POLLIN };
 
     if (fd < 0) {
         fprintf(stderr, "magnusctl: cannot connect to '%s': %s\n",
@@ -146,16 +170,44 @@ magnusctl_command(const char *socket_path, const char *command,
         close(fd);
         return false;
     }
-    while (length + 1 < response_capacity) {
+    deadline = magnusctl_now_ms();
+    if (deadline < 0) goto fail;
+    deadline += timeout_ms;
+    while (length < response_capacity) {
         char byte;
-        ssize_t received = recv(fd, &byte, 1, 0);
-        if (received <= 0) break;
-        if (byte == '\n') break;
+        ssize_t received;
+        long long now = magnusctl_now_ms();
+        int ready;
+        if (now < 0) goto fail;
+        if (now >= deadline) {
+            fprintf(stderr, "magnusctl: %.*s timed out after %d ms "
+                    "waiting for complete reply (%zu bytes received); "
+                    "outcome unknown\n", verb, command, timeout_ms, length);
+            if (replacement)
+                fprintf(stderr, "magnusctl: timeout does not cancel server work. "
+                        "Before retrying, wait for magnusd and run magnusctl "
+                        "status --socket '%s' --config <live-config> to compare "
+                        "config_hash with disk and inspect last_action, "
+                        "last_result and pid. Verify audit log and serving "
+                        "behavior.\n", socket_path);
+            goto fail;
+        }
+        ready = poll(&reply, 1, (int) (deadline - now));
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) goto fail;
+        received = recv(fd, &byte, 1, 0);
+        if (received < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (received <= 0 || byte == '\0') goto fail;
+        if (byte == '\n') {
+            response[length] = '\0';
+            close(fd);
+            return true;
+        }
         response[length++] = byte;
     }
-    response[length] = '\0';
+fail:
     close(fd);
-    return true;
+    return false;
 }
 
 /* What the material pass actually opened, named in the OK line so a
@@ -167,29 +219,6 @@ magnusctl_tls_material(const magnus_config_t *config)
     bool ca = magnus_tls_pem_config_loads_ca_bundle(config);
     if (config->has_tls) return ca ? "cert+key+ca_bundle" : "cert+key";
     return ca ? "ca_bundle" : "none";
-}
-
-/* "12d 3h 20m", or seconds as well once the magnitude is small enough
- * for them to be the useful unit. The absolute notBefore/notAfter is
- * always printed next to this, so the job here is only to spare the
- * operator the arithmetic. */
-static void
-magnusctl_render_duration(long long seconds, char *out, size_t capacity)
-{
-    long long days;
-    long long hours;
-    long long minutes;
-
-    if (seconds < 0) seconds = 0;
-    days = seconds / 86400;
-    hours = (seconds % 86400) / 3600;
-    minutes = (seconds % 3600) / 60;
-    if (days > 0)
-        snprintf(out, capacity, "%lldd %lldh %lldm", days, hours, minutes);
-    else if (hours > 0)
-        snprintf(out, capacity, "%lldh %lldm", hours, minutes);
-    else
-        snprintf(out, capacity, "%lldm %llds", minutes, seconds % 60);
 }
 
 /* The operator-facing half of cycle0431 RT-120.
@@ -228,7 +257,10 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report)
         else
             snprintf(position, sizeof(position),
                      "intermediate certificate %zu", cert->depth);
-        magnusctl_render_duration(cert->seconds, duration, sizeof(duration));
+        /* cycle1231 RT-123: shared with the worker's own periodic
+         * report, so one finding never renders two ways. */
+        magnus_tls_pem_render_duration(cert->seconds, duration,
+                                       sizeof(duration));
 
         switch (cert->state) {
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRED:
@@ -560,7 +592,7 @@ magnusctl_reload(int argc, char **argv)
     const char *socket_path = magnusctl_find_flag(argc, argv, "--socket");
     const char *config_path = magnusctl_find_flag(argc, argv, "--config");
     const char *stage_path = NULL;
-    char response[256];
+    char response[320];
     static char previous_content[MAGNUSCTL_SNAPSHOT_MAX];
     /* The path a rollback must actually write back to. Normally
      * `config_path` itself; see magnusctl_resolve_staged_target() for the
@@ -693,6 +725,12 @@ magnusctl_reload(int argc, char **argv)
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_RELOAD, response,
                            sizeof(response))) {
         fprintf(stderr, "magnusctl: reload: no response from magnusd\n");
+        if (staged_over_config)
+            fprintf(stderr, "magnusctl: attempting local restore of '%s'. "
+                    "The server may still apply the staged config. "
+                    "Check for divergence with magnusctl status --socket "
+                    "'%s' --config '%s' before retrying.\n",
+                    config_path, socket_path, config_path);
         if (staged_over_config
             && !magnusctl_restore_config(restore_path, has_previous,
                                          previous_content, previous_length)) {
@@ -724,12 +762,42 @@ static int
 magnusctl_status(int argc, char **argv)
 {
     const char *socket_path = magnusctl_find_flag(argc, argv, "--socket");
-    char response[256];
+    const char *path = magnusctl_find_flag(argc, argv, "--config");
+    if (strcmp(argv[argc - 1], "--config") == 0) magnusctl_usage(argv[0]);
+    char response[320];
     if (socket_path == NULL) magnusctl_usage(argv[0]);
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_STATUS, response,
                            sizeof(response))) {
         fprintf(stderr, "magnusctl: status: no response from magnusd\n");
         return 1;
+    }
+    /* RT-127: opt-in comparison keeps legacy STATUS output unchanged.
+     * These are two snapshots, not a barrier against concurrent reloads.
+     * Compare parsed generations, just like check, not raw file bytes. */
+    if (path && strncmp(response, "OK ", 3) == 0) {
+        magnus_config_t config;
+        char error[192], disk[17];
+        const char *hash = strstr(response, " config_hash=");
+        if (hash) hash += strlen(" config_hash=");
+        if (!hash || strspn(hash, "0123456789abcdef") != 16
+            || (hash[16] && hash[16] != ' ')) {
+            fprintf(stderr, "magnusctl: status: missing or invalid config_hash\n");
+            return 1;
+        }
+        if (magnus_config_load(path, &config, error, sizeof(error))
+            != MAGNUS_CONFIG_OK) {
+            fprintf(stderr, "magnusctl: status: cannot compare '%s': %s\n",
+                    path, error);
+            return 1;
+        }
+        snprintf(disk, sizeof(disk), "%016llx",
+                 (unsigned long long) magnus_config_hash(&config));
+        bool match = memcmp(hash, disk, 16) == 0;
+        printf("%s disk_hash=%s config_match=%s\n", response, disk,
+               match ? "yes" : "no");
+        if (!match)
+            fprintf(stderr, "magnusctl: status: config mismatch with '%s'\n", path);
+        return match ? 0 : 1;
     }
     printf("%s\n", response);
     return strncmp(response, "OK", 2) == 0 ? 0 : 1;
@@ -744,7 +812,7 @@ static int
 magnusctl_drain(int argc, char **argv)
 {
     const char *socket_path = magnusctl_find_flag(argc, argv, "--socket");
-    char response[256];
+    char response[320];
     if (socket_path == NULL) magnusctl_usage(argv[0]);
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_DRAIN, response,
                            sizeof(response))) {
@@ -800,7 +868,7 @@ static int
 magnusctl_shutdown(int argc, char **argv)
 {
     const char *socket_path = magnusctl_find_flag(argc, argv, "--socket");
-    char response[256];
+    char response[320];
     if (socket_path == NULL) magnusctl_usage(argv[0]);
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_SHUTDOWN, response,
                            sizeof(response))) {
@@ -811,9 +879,41 @@ magnusctl_shutdown(int argc, char **argv)
     return strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
+/* cycle1231 RT-122: the third binary in the RT-121 family.
+ *
+ * RT-121 closed inherited strays in `magnus` and `magnusd` and left
+ * `magnusctl` alone, on the reading that a control command is short
+ * enough not to matter. Before RT-126 it was unbounded:
+ * magnusctl_command() sent one line and then blocked in recv(2) with
+ * no SO_RCVTIMEO until a reply arrives, so a control socket that
+ * accepts and never answers -- a magnusd wedged inside a candidate
+ * health wait, one stopped with SIGSTOP, or any same-uid process
+ * holding that path (magnusctl_connect() authenticates the peer's UID,
+ * which a wedged or hostile peer of the operator's own UID satisfies)
+ * -- parks magnusctl indefinitely. Measured on the 2.66.0 tree against
+ * a socket that accepts and never replies: `magnusctl status` was
+ * still alive after 4.5s holding the invoker's `deploy.lock` on fd 9,
+ * i.e. precisely round 49's shape. And magnusctl is the binary a
+ * deploy script, an ExecStartPre= and this project's own
+ * `flock -o /tmp/magnus-test.lock -c 'make test'` harness run INSIDE
+ * the lock they hold.
+ *
+ * The keep set is empty, and that is not a simplification: magnusctl is
+ * handed no descriptor by number by anything in this product. Its own
+ * control socket, its mkostemp() staging file and every config read are
+ * created after this line (all O_CLOEXEC/SOCK_CLOEXEC already), it
+ * never forks or exec()s, and its only inherited contract is
+ * stdout/stderr -- which this never touches. See src/magnus_fdguard.h. */
+static void
+magnusctl_close_inherited_fds(void)
+{
+    magnus_fdguard_close_inherited(NULL, 0);
+}
+
 int
 main(int argc, char **argv)
 {
+    magnusctl_close_inherited_fds();
     if (argc < 2) magnusctl_usage(argv[0]);
     if (strcmp(argv[1], "check") == 0) return magnusctl_check(argc, argv);
     if (strcmp(argv[1], "reload") == 0) return magnusctl_reload(argc, argv);

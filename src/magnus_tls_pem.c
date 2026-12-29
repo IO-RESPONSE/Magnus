@@ -568,6 +568,7 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
     int after_cmp;
     long long gap = 0;
     long long span = 0;
+    long long remaining = 0;
 
     if (certificate == NULL || report == NULL) return;
     report->examined++;
@@ -596,6 +597,23 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
     /* X509_cmp_time() returns 0 on a time it cannot parse, and it
      * never returns 0 for a successful comparison (-1 or 1 only), so 0
      * is unambiguously "unreadable" here. */
+    /* cycle1231 RT-123: the chain's effective countdown, tracked for
+     * EVERY examined certificate and not just the flagged ones --
+     * `report->certs` carries only what needs saying, but
+     * `remaining_seconds` is the number a monitoring system graphs, so
+     * a healthy chain has to report one too. Signed: it keeps counting
+     * down past zero once notAfter is behind us, which is precisely
+     * the state this round exists to make visible. The minimum across
+     * the chain is the chain's own expiry -- an intermediate that dies
+     * first kills the handshake first. */
+    if (magnus_tls_pem_time_gap(reference, not_after, &remaining)
+        && (!report->remaining_known
+            || remaining < report->remaining_seconds)) {
+        report->remaining_known = true;
+        report->remaining_seconds = remaining;
+        report->not_after_epoch = (long long) now + remaining;
+    }
+
     before_cmp = X509_cmp_time(not_before, &now);
     after_cmp = X509_cmp_time(not_after, &now);
     if (before_cmp == 0 || after_cmp == 0) {
@@ -647,8 +665,13 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
  * filled, never from a second read of the path: SSL_CTX_get0_*() hand
  * back borrowed pointers into the context's own copy, so the dates
  * reported are provably those of the bytes that passed. Nothing is
- * freed here -- SSL_CTX_free() owns all of it. */
-static void
+ * freed here -- SSL_CTX_free() owns all of it.
+ *
+ * Non-static since cycle1231 RT-123, so the running worker re-asks the
+ * same question on its own cadence against its LIVE context -- same
+ * borrowed-pointer read, same grading rules, no second opinion. The
+ * contract for that caller is in src/magnus_tls_pem.h. */
+void
 magnus_tls_pem_report_validity(SSL_CTX *context,
                                magnus_tls_pem_validity_report_t *report)
 {
@@ -656,7 +679,20 @@ magnus_tls_pem_report_validity(SSL_CTX *context,
     time_t now;
     int index;
 
-    if (context == NULL || report == NULL) return;
+    if (report == NULL) return;
+    /* Zeroed here as well as by magnus_tls_pem_check_config() (which
+     * has to do it before anything can fail) so that the worker's own
+     * periodic caller -- which passes a report straight in, with no
+     * material pass in front of it -- gets the same "nothing was
+     * looked at" answer from a NULL or certificate-less context rather
+     * than last scan's numbers (cycle1231 RT-123). */
+    memset(report, 0, sizeof(*report));
+    if (context == NULL) return;
+    /* The ONE wall-clock read in the validity path, and the reason
+     * this function lives in this file rather than in src/magnus.c:
+     * see the RT-123 block in src/magnus_tls_pem.h. A window is a date;
+     * the cadence that decides how often to ask is a duration and stays
+     * on the caller's monotonic clock. */
     now = time(NULL);
     magnus_tls_pem_judge_certificate(SSL_CTX_get0_certificate(context), 0, now,
                                     report);
@@ -666,6 +702,84 @@ magnus_tls_pem_report_validity(SSL_CTX *context,
         magnus_tls_pem_judge_certificate(sk_X509_value(chain, index),
                                         (size_t) index + 1, now, report);
     }
+}
+
+/* The trust-store half of cycle1231 RT-123 -- a count, deliberately
+ * never a warning line. See magnus_tls_pem_count_anchors()'s own
+ * contract in src/magnus_tls_pem.h for why that asymmetry with the
+ * presented chain is the design and not a shortcut.
+ *
+ * X509_STORE_get0_objects() hands back the store's own stack by
+ * borrowed pointer; X509_OBJECT_get0_X509() returns NULL for any entry
+ * that is not a certificate (a CRL, which RT-118 already established a
+ * bundle may legitimately contain alongside anchors), and those are
+ * counted in neither total. The comparison is X509_cmp_time() against
+ * notAfter -- the same call the presented chain is graded with, and the
+ * same one OpenSSL's own path validation uses, so "expired" means here
+ * exactly what it means everywhere else in this file. notBefore is NOT
+ * examined: a not-yet-valid anchor is a different and far rarer
+ * condition, and adding a third number to a signal whose whole value is
+ * being two numbers an operator can compare would dilute it. */
+void
+magnus_tls_pem_count_anchors(SSL_CTX *context, size_t *out_total,
+                             size_t *out_expired)
+{
+    STACK_OF(X509_OBJECT) *objects;
+    X509_STORE *store;
+    size_t total = 0;
+    size_t expired = 0;
+    time_t now;
+    int index;
+
+    if (out_total != NULL) *out_total = 0;
+    if (out_expired != NULL) *out_expired = 0;
+    if (context == NULL) return;
+    store = SSL_CTX_get_cert_store(context);
+    if (store == NULL) return;
+    objects = X509_STORE_get0_objects(store);
+    if (objects == NULL) return;
+    now = time(NULL);
+    for (index = 0; index < sk_X509_OBJECT_num(objects); index++) {
+        X509 *anchor = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objects,
+                                                                  index));
+        const ASN1_TIME *not_after;
+
+        if (anchor == NULL) continue;
+        total++;
+        not_after = X509_get0_notAfter(anchor);
+        /* 0 is X509_cmp_time()'s unreadable answer and never a
+         * successful comparison, so an anchor whose notAfter this build
+         * cannot parse counts toward `total` and not toward `expired`:
+         * "we could not tell" must not read as "it is dead". */
+        if (X509_cmp_time(not_after, &now) < 0) expired++;
+    }
+    if (out_total != NULL) *out_total = total;
+    if (out_expired != NULL) *out_expired = expired;
+}
+
+/* See src/magnus_tls_pem.h. The body is cycle0431 RT-120's own
+ * magnusctl_render_duration() verbatim, moved here unchanged when the
+ * worker became the second caller (cycle1231 RT-123) -- so every
+ * duration RT-120's pentest cases pin is still rendered by the same
+ * arithmetic. */
+void
+magnus_tls_pem_render_duration(long long seconds, char *out, size_t capacity)
+{
+    long long days;
+    long long hours;
+    long long minutes;
+
+    if (out == NULL || capacity == 0) return;
+    if (seconds < 0) seconds = 0;
+    days = seconds / 86400;
+    hours = (seconds % 86400) / 3600;
+    minutes = (seconds % 3600) / 60;
+    if (days > 0)
+        snprintf(out, capacity, "%lldd %lldh %lldm", days, hours, minutes);
+    else if (hours > 0)
+        snprintf(out, capacity, "%lldh %lldm", hours, minutes);
+    else
+        snprintf(out, capacity, "%lldm %llds", minutes, seconds % 60);
 }
 
 /* Prefixes the loader's own cause with the config key it came from, so

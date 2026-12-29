@@ -274,15 +274,45 @@ bool magnus_route_parse_cidr(const char *text, magnus_cidr_t *out);
  * true if it has none). `client_ip` is the connection's peer address, used
  * for MAGNUS_ROUTE_MATCH_SOURCE_CIDR. HOST/METHOD/HEADER/HEADER_PREFIX/
  * COOKIE values are compared case-insensitively (HTTP header/method
- * conventions); PATH_PREFIX and QUERY are compared case-sensitively (paths
- * and query values are conventionally case-sensitive).
+ * conventions); QUERY is compared case-sensitively (query values are
+ * opaque application data, not a protocol token). PATH_PREFIX is
+ * case-sensitive on every action BUT action=deny, where it folds ASCII
+ * case -- see the asymmetry paragraph below.
  *
  * PATH_PREFIX compares the *normalized* request target against the
- * normalized prefix -- percent-decoded, duplicate '/' merged, "."/".."
- * resolved (magnus_http_normalize_target(), src/magnus_http.h) -- so a
- * route (an `action=deny` above all) cannot be bypassed by sending an
+ * normalized prefix -- percent-decoded, backslash folded to '/',
+ * duplicate '/' merged, "."/".." resolved
+ * (magnus_http_normalize_target(), src/magnus_http.h) -- so a route (an
+ * `action=deny` above all) cannot be bypassed by sending an
  * equivalent-but-differently-spelled path that the upstream or
  * application framework resolves back to the protected one.
+ *
+ * PATH_PREFIX case semantics (cycle1831 RT-124, defect F1). The
+ * comparison's case sensitivity is chosen per ACTION, not globally:
+ *
+ *   - action=proxy/static/grpc/fastcgi/scgi/uwsgi -- case-SENSITIVE,
+ *     byte-exact, exactly as before. Paths are case-sensitive in RFC
+ *     3986 and on every POSIX origin, and `path_prefix=/Assets` vs.
+ *     `path_prefix=/assets` routed to two different upstreams is a
+ *     distinction an operator is entitled to make.
+ *   - action=deny -- ASCII case-INSENSITIVE
+ *     (magnus_route_path_prefix_equal_ci(), src/magnus_route.c:
+ *     locale-independent, 'A'..'Z' only, every byte >= 0x80 exact).
+ *     A deny rule is a guard rather than a routing decision, and on the
+ *     2.68.0 baseline `route = path_prefix=/admin; action=deny` was
+ *     walked past by `/ADMIN`, `/Admin` and `/aDmIn` on H1 and TLS/H2
+ *     alike -- relayed to the upstream (and cached, on a `cache=on`
+ *     route) where a case-insensitive origin serves them as the
+ *     protected /admin.
+ *
+ * The asymmetry is the point: folding a deny can only WIDEN what it
+ * covers (`path_prefix=/Admin; action=deny` now denies `/admin` too),
+ * which is fail-closed; not folding it lets the shift key bypass a
+ * guard. The fold applies to the whole configured prefix, including any
+ * tail past a '?' that a `path_prefix` happens to carry -- again the
+ * widening direction. Nothing about route PRECEDENCE changes: the table
+ * stays first-match-wins in file order, so a deny rule placed behind a
+ * route that matches the same request is as unreachable as it ever was.
  *
  * HEADER/HEADER_PREFIX evaluate *every* occurrence of the named field
  * (magnus_http_header_next()) and hold if any one of them satisfies the

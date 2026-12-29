@@ -116,6 +116,14 @@ static char g_response_vary[32]; /* roadmap 4e */
 static char g_response_set_cookie[128]; /* roadmap 4h */
 static char g_response_x_cache[32]; /* roadmap 4i */
 static char g_response_request_id[64]; /* cycle1431 */
+/* cycle2031 RT-129: the three response headers a byte-range answer is
+ * made of, so the HTTP/3 half of that case can be measured the same way
+ * `curl -D-` measures the HTTP/1.1 and HTTP/2 halves. Printed only
+ * under QUIC_PRINT_RANGE_HEADERS, like every other opt-in field here,
+ * so no existing caller's stdout line count moves. */
+static char g_response_content_type[96];
+static char g_response_content_range[64];
+static char g_response_accept_ranges[32];
 static uint8_t *g_response_body;
 static size_t g_response_body_len;
 static bool g_response_done;
@@ -303,6 +311,25 @@ http_begin_headers_cb(nghttp3_conn *conn, int64_t stream_id,
     return 0;
 }
 
+/* RT-131: inspect trailers independently of the initial header block. */
+static int
+http_recv_trailer_cb(nghttp3_conn *conn, int64_t stream_id, int32_t token,
+                     nghttp3_rcbuf *name, nghttp3_rcbuf *value, uint8_t flags,
+                     void *conn_user_data, void *stream_user_data)
+{
+    (void) conn;
+    (void) stream_id;
+    (void) token;
+    (void) flags;
+    (void) conn_user_data;
+    (void) stream_user_data;
+    nghttp3_vec n = nghttp3_rcbuf_get_buf(name);
+    nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+    fprintf(stderr, "trailer: %.*s: %.*s\n", (int) n.len, (char *) n.base,
+            (int) v.len, (char *) v.base);
+    return 0;
+}
+
 static int
 http_recv_header_cb(nghttp3_conn *conn, int64_t stream_id, int32_t token,
                     nghttp3_rcbuf *name, nghttp3_rcbuf *value, uint8_t flags,
@@ -331,6 +358,18 @@ http_recv_header_cb(nghttp3_conn *conn, int64_t stream_id, int32_t token,
             ? v.len : sizeof(g_response_vary) - 1;
         memcpy(g_response_vary, v.base, length);
         g_response_vary[length] = '\0';
+    } else if (token == NGHTTP3_QPACK_TOKEN_CONTENT_TYPE) {
+        nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+        size_t length = v.len < sizeof(g_response_content_type) - 1
+            ? v.len : sizeof(g_response_content_type) - 1;
+        memcpy(g_response_content_type, v.base, length);
+        g_response_content_type[length] = '\0';
+    } else if (token == NGHTTP3_QPACK_TOKEN_ACCEPT_RANGES) {
+        nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+        size_t length = v.len < sizeof(g_response_accept_ranges) - 1
+            ? v.len : sizeof(g_response_accept_ranges) - 1;
+        memcpy(g_response_accept_ranges, v.base, length);
+        g_response_accept_ranges[length] = '\0';
     } else if (token == NGHTTP3_QPACK_TOKEN_SET_COOKIE) {
         nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
         size_t length = v.len < sizeof(g_response_set_cookie) - 1
@@ -350,6 +389,17 @@ http_recv_header_cb(nghttp3_conn *conn, int64_t stream_id, int32_t token,
                 ? v.len : sizeof(g_response_x_cache) - 1;
             memcpy(g_response_x_cache, v.base, length);
             g_response_x_cache[length] = '\0';
+        } else if (n.len == 13
+                   && strncasecmp((const char *) n.base, "content-range", 13)
+                      == 0) {
+            /* cycle2031 RT-129: no QPACK static-table token for
+             * `content-range`, so -- like `x-cache` above -- it is
+             * matched by name rather than by token. */
+            nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+            size_t length = v.len < sizeof(g_response_content_range) - 1
+                ? v.len : sizeof(g_response_content_range) - 1;
+            memcpy(g_response_content_range, v.base, length);
+            g_response_content_range[length] = '\0';
         } else if (n.len == 19
                    && strncasecmp((const char *) n.base,
                                   "x-magnus-request-id", 19) == 0) {
@@ -817,6 +867,7 @@ setup_httpconn(void)
     callbacks.deferred_consume = http_deferred_consume_cb;
     callbacks.begin_headers = http_begin_headers_cb;
     callbacks.recv_header = http_recv_header_cb;
+    callbacks.recv_trailer = http_recv_trailer_cb;
     callbacks.end_headers = http_end_headers_cb;
     callbacks.end_stream = http_end_stream_cb;
     callbacks.acked_stream_data = http_acked_stream_data_cb;
@@ -1214,6 +1265,9 @@ reset_response_state(void)
     g_response_set_cookie[0] = '\0';
     g_response_x_cache[0] = '\0';
     g_response_request_id[0] = '\0';
+    g_response_content_type[0] = '\0';
+    g_response_content_range[0] = '\0';
+    g_response_accept_ranges[0] = '\0';
 }
 
 static int
@@ -1481,7 +1535,8 @@ main(int argc, char **argv)
         const char *no_fin_env = getenv("QUIC_BODY_NO_FIN");
         unsigned long kib = no_fin_env != NULL
             ? strtoul(no_fin_env, NULL, 10) : 0;
-        if (kib > 0) {
+        /* RT-137: "hold" keeps HEADERS open without sending any DATA. */
+        if (kib > 0 || (no_fin_env && strcmp(no_fin_env, "hold") == 0)) {
             if (kib > 64 * 1024) kib = 64 * 1024;
             g_no_fin_body = true;
             g_no_fin_body_total = (size_t) kib * 1024;
@@ -2818,6 +2873,16 @@ main(int argc, char **argv)
     if (getenv("QUIC_PRINT_REQUEST_ID") != NULL
         && g_response_request_id[0] != '\0')
         printf("x-magnus-request-id: %s\n", g_response_request_id);
+    /* cycle2031 RT-129 -- same convention, one line per header actually
+     * present, so a caller can tell "absent" from "empty". */
+    if (getenv("QUIC_PRINT_RANGE_HEADERS") != NULL) {
+        if (g_response_content_type[0] != '\0')
+            printf("content-type: %s\n", g_response_content_type);
+        if (g_response_accept_ranges[0] != '\0')
+            printf("accept-ranges: %s\n", g_response_accept_ranges);
+        if (g_response_content_range[0] != '\0')
+            printf("content-range: %s\n", g_response_content_range);
+    }
     fwrite(g_response_body, 1, g_response_body_len, stdout);
     /* Skipped for a compressed body (roadmap 4e): gzip's own trailing
      * bytes are effectively random, so this readability nicety would

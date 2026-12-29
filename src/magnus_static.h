@@ -18,6 +18,7 @@
 #include <openssl/ssl.h>
 
 #include "magnus_config.h"
+#include "magnus_http.h"
 #include "magnus_phase.h"
 #include "magnus_policy.h"
 #include "magnus_route.h"
@@ -26,6 +27,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -51,8 +53,50 @@ int magnus_open_static(const char *target, struct stat *metadata,
                        const char *root_override);
 
 /* MIME type for `path`, by extension; a safe generic default when the
- * extension is unrecognized or absent. Never fails. */
+ * extension is unrecognized or absent. Never fails. `path` may be a full
+ * request target -- the query string is not part of the resource's name
+ * and is not read (cycle2031 RT-129). */
 const char *magnus_content_type(const char *path);
+
+/* cycle2031 RT-129: what this request's `Range` field means for a static
+ * file of `size` bytes, for every protocol. Wraps
+ * magnus_http_parse_range() (src/magnus_http.h, which owns the grammar
+ * and the satisfiability arithmetic) with the three decisions that are
+ * about the REQUEST rather than the range-set, and that HTTP/1.1,
+ * HTTP/2 and HTTP/3 must therefore all take identically:
+ *
+ *   - Method. RFC 9110 14.2: GET is the only method this specification
+ *     defines range handling for, so HEAD -- and anything else that ever
+ *     reaches static dispatch -- ignores Range and gets the ordinary
+ *     200 with the complete Content-Length. `head_only` is the caller's
+ *     own already-computed HEAD flag, passed in rather than re-derived,
+ *     so a protocol cannot disagree with itself about what it is
+ *     answering.
+ *
+ *   - If-Range. RFC 9110 13.1.5 honours a Range only when the If-Range
+ *     validator matches the selected representation. Magnus publishes no
+ *     validator for a static file at all -- no ETag, no Last-Modified --
+ *     so no If-Range value can ever match one, and the specified
+ *     behaviour for a non-matching validator is to ignore the Range and
+ *     send the whole representation. Answering 206 to a request whose
+ *     If-Range we cannot evaluate would be the one genuinely unsafe
+ *     reading: the client is saying "only send me a piece if it is still
+ *     the same document", and we do not know whether it is.
+ *
+ *   - Duplicate `Range` fields. Two Range fields on one request is an
+ *     ambiguity, not a range-set, and resolving it by silently taking
+ *     the first is how a gateway and its origin come to disagree about
+ *     which bytes a response holds. Ignored (whole representation),
+ *     fail-open to correctness rather than to a guess.
+ *
+ * `first`/`last` are inclusive offsets, written only for
+ * MAGNUS_RANGE_SINGLE (and zeroed otherwise, so no caller can read a
+ * stale offset). Defined in magnus.c for the same reason
+ * magnus_route_decide() is -- magnus_quic.c reaches it across this
+ * header, the other two protocols inline. */
+magnus_range_result_t magnus_static_range(const magnus_http_request_t *parsed,
+                                          bool head_only, long long size,
+                                          long long *first, long long *last);
 
 /* True once --admin-socket/admin_socket is configured -- /metrics is
  * withdrawn from every *public* listener (the main TCP one already,
@@ -177,6 +221,7 @@ typedef struct {
      * route", and conflating either with route 0 would hand a policy
      * hook the wrong identifier in exactly the cases it is least able to
      * check. */
+    bool overrides_healthz;
     int route_index;
     /* The matched route's `name=` (magnus_route_t::name), or NULL when
      * either no route matched or the matched one carries no name -- the
@@ -332,6 +377,72 @@ ssize_t magnus_upstream_socket_read(int fd, SSL *tls, void *buffer,
                                     size_t length);
 ssize_t magnus_upstream_socket_write(int fd, SSL *tls, const void *buffer,
                                      size_t length);
+
+/* RFC 9110 9.2.2 idempotency, as a reverse proxy needs it: whether
+ * sending this method's request a second time can be assumed to leave
+ * the origin in the same state as sending it once. GET/HEAD/PUT/DELETE/
+ * OPTIONS/TRACE qualify; POST and PATCH do not, and neither does any
+ * other spelling -- an unrecognized method token (including a lowercase
+ * spelling of a known one) is treated as non-idempotent, which is the
+ * only safe direction for a gateway that must decide whether to replay
+ * a request it has already handed to an upstream. */
+static inline bool
+magnus_method_idempotent(const char *method)
+{
+    return strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0
+        || strcmp(method, "PUT") == 0 || strcmp(method, "DELETE") == 0
+        || strcmp(method, "OPTIONS") == 0 || strcmp(method, "TRACE") == 0;
+}
+
+/* Cycle2231 RT-133: may a failed proxy attempt be retried against
+ * another endpoint, or must it end right here with a status of its own?
+ * Shared by all three protocols' give-up paths (magnus_proxy_connect_
+ * failed(), magnus_h2_proxy_connect_failed(), magnus_quic_proxy_fail())
+ * so one rule covers H1/H2/H3 instead of three that drifted apart.
+ *
+ * `request_written` is the whole question. While it is false nothing of
+ * this request has reached any upstream -- a refused connect(), a failed
+ * TLS handshake, a selection that produced no endpoint -- and retrying
+ * elsewhere is exactly what the attempt budget exists for, unchanged
+ * from before RT-133. Once it is true the upstream has already been
+ * handed (part of) the request, so a retry is a *replay*: the origin may
+ * have acted on it, and this gateway cannot tell whether it did. Only
+ * one shape of replay is provably harmless, and it is the one real
+ * deployments actually need -- the stale pooled keep-alive race, where
+ * the FIN this attempt just read was already queued by the origin's own
+ * idle timeout before the request arrived, so the request was never
+ * processed at all:
+ *
+ *   - pooled_connection: the attempt rode a connection out of
+ *     magnus_upstream_pool (requests_served > 0 -- a pooled connection
+ *     has by definition served at least one request already), not a
+ *     freshly connected socket. A *fresh* connection that accepted the
+ *     request and then closed with no response is a broken origin, not a
+ *     race, and retrying it only doubles the client's wait.
+ *   - request_replayable: the request block this gateway still holds is
+ *     byte-for-byte what the failed attempt put on the wire, and sending
+ *     it again is defined to be harmless -- an idempotent method
+ *     (magnus_method_idempotent(), above) carrying no body. Bodyless is
+ *     required, not merely convenient: H1 releases its per-attempt body
+ *     buffer the moment the body is on the wire
+ *     (magnus_handle_upstream()'s own free), so a replay there would
+ *     resend the header block -- its Content-Length and all -- with no
+ *     body behind it and hang the retried attempt for a full read
+ *     timeout. The condition is uniform across protocols so the rule
+ *     means the same thing on all three, even where one of them happens
+ *     to still hold the body.
+ *
+ * Anything else ends immediately with its caller's own give-up status
+ * and exactly one passive-health failure recorded for the endpoint that
+ * failed -- never two, which is what a retry that cannot work used to
+ * charge the cluster for one client request. */
+static inline bool
+magnus_proxy_retry_permitted(bool request_written, bool pooled_connection,
+                             bool request_replayable)
+{
+    if (!request_written) return true;
+    return pooled_connection && request_replayable;
+}
 
 /* Upstream epoll event fatality predicate shared across every upstream
  * path (H1 proxy, WebSocket relay, H2 proxy, gRPC, FastCGI, SCGI,

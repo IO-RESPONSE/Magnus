@@ -31,16 +31,35 @@ main(void)
     magnus_cache_compute_freshness("max-age=60", NULL, NULL, true, now, &f);
     assert(!f.cacheable);
 
-    /* Vary: Accept-Encoding (any case) is fine; any other Vary is not. */
+    /* cycle1831 RT-125 (F4): ANY non-empty Vary is uncacheable -- this
+     * cache keys on (host, target) alone and has no secondary key to
+     * match a variation axis against (RFC 9111 4.1). Accept-Encoding was
+     * admitted here before 2.68.0 as a "degenerate" axis (Magnus's own
+     * upstream request never negotiates one) and is now refused like any
+     * other field name: the degeneracy was an invariant of a different
+     * module, and the stored entry still replayed `Vary: Accept-Encoding`
+     * to clients that negotiated nothing. A Vary made of nothing but
+     * separators names no axis and stays cacheable. */
     magnus_cache_compute_freshness("max-age=60", NULL, "Accept-Encoding",
                                    false, now, &f);
-    assert(f.cacheable);
+    assert(!f.cacheable);
     magnus_cache_compute_freshness("max-age=60", NULL, "accept-encoding",
                                    false, now, &f);
-    assert(f.cacheable);
+    assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL, " Accept-Encoding ",
+                                   false, now, &f);
+    assert(!f.cacheable);
     magnus_cache_compute_freshness("max-age=60", NULL, "Cookie", false, now,
                                    &f);
     assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL, "Accept-Language",
+                                   false, now, &f);
+    assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL, "", false, now, &f);
+    assert(f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL, " , \t", false, now,
+                                   &f);
+    assert(f.cacheable);
 
     /* Cycle 1031 M-4: merged multi-header Cache-Control and Vary rules. */
     magnus_cache_compute_freshness("no-store, max-age=60", NULL, NULL, false,
@@ -60,7 +79,14 @@ main(void)
     magnus_cache_compute_freshness("max-age=60", NULL,
                                    "Accept-Encoding, Accept-Encoding", false,
                                    now, &f);
-    assert(f.cacheable);
+    assert(!f.cacheable);
+    /* RT-125 negative control on the tightening's own direction: the
+     * spellings that were already refused before 2.68.0 are refused by
+     * exactly the same return now -- `Vary: *` (RFC 9111 4.1 "never
+     * matches", and magnus_proxy_sanitize_response()'s own fail-closed
+     * value for an over-long Vary) and the CACHE-04 pair. */
+    magnus_cache_compute_freshness("max-age=60", NULL, "*", false, now, &f);
+    assert(!f.cacheable);
     magnus_cache_compute_freshness("max-age=60", NULL, "*, Accept-Encoding",
                                    false, now, &f);
     assert(!f.cacheable);
@@ -69,6 +95,9 @@ main(void)
     assert(!f.cacheable);
     magnus_cache_compute_freshness("max-age=60", NULL,
                                    "Cookie, Accept-Encoding", false, now, &f);
+    assert(!f.cacheable);
+    magnus_cache_compute_freshness("max-age=60", NULL, "Authorization", false,
+                                   now, &f);
     assert(!f.cacheable);
 
     /* Expires (future and past), converted from wall-clock to this
@@ -495,6 +524,17 @@ main(void)
             "relative",
             "",
             "/ok?bad=\n",
+            /* cycle1831 RT-125 (F3): a raw '#' anywhere in the target --
+             * in the path, in the query, or alone -- is not a cache key.
+             * Before 2.68.0 "/cache-x", "/cache-x#a" and "/cache-x#b"
+             * each took their own slot for one resource (measured), and
+             * every protocol's dispatch now answers 400 for them long
+             * before the cache is consulted at all. */
+            "/frag#a",
+            "/frag#",
+            "/frag?q=1#a",
+            "/frag?q=1#",
+            "/#",
             NULL
         };
         for (size_t i = 0; bad_targets[i] != NULL; i++) {
@@ -520,6 +560,19 @@ main(void)
                                            norm_host, sizeof(norm_host),
                                            norm_target, 4));
         assert(magnus_cache_misses_total() == misses_before);
+
+        /* RT-125 positive control: `%23` is ordinary percent-encoded path
+         * data (RFC 3986 2.1), not a fragment. It still normalizes, still
+         * caches, and keeps its own slot distinct from the undecoded
+         * spelling -- only a RAW '#' is refused. */
+        assert(magnus_cache_normalize_key("example.com", "/pct%23enc",
+                                          norm_host, sizeof(norm_host),
+                                          norm_target, sizeof(norm_target)));
+        assert(strcmp(norm_target, "/pct#enc") == 0);
+        assert(magnus_cache_normalize_key("example.com", "/pct%23enc?q=1",
+                                          norm_host, sizeof(norm_host),
+                                          norm_target, sizeof(norm_target)));
+        assert(strcmp(norm_target, "/pct#enc?q=1") == 0);
 
         /* Regression: past Expires (e.g. 1994 or 1970) on a freshly booted
          * host whose monotonic now_ms < -delta_ms must clamp to 0 (already

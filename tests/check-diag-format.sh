@@ -45,6 +45,18 @@
 # magnus_diag_set_bounded(true), i.e. on the path whose contract is
 # already "block until delivered in full".
 #
+# A %s written with an explicit PRECISION is budgeted at that precision
+# instead (cycle1231 RT-123): printf copies at most that many bytes for
+# a string conversion, so `%.192s` is a 192-byte field whatever is
+# passed to it. That moves the bound from the caller's buffer -- which
+# this check cannot see and has to take on trust -- into the format
+# string, which is the one thing it can prove. It is the right spelling
+# for a diagnostic carrying SEVERAL bounded strings at once: five
+# unqualified %s exceeds the 4 KiB ceiling on budget alone even though
+# every argument is a char[64] or smaller. (A precision on a NUMERIC
+# conversion is a minimum digit count and bounds nothing, so it is
+# ignored there.)
+#
 # WHAT IT DOES NOT PROVE. That an in-bounds message is not itself
 # truncated (vsnprintf's own job), and that no caller passes a longer
 # %s than the budget. The second is why the budget is written down
@@ -227,6 +239,23 @@ for path in sorted(glob.glob(os.path.join(SRC_DIR, "*.c"))
                 key = None
             if key is not None:
                 field = BUDGET[key]
+                # A PRECISION caps %s, and only %s: for a string
+                # conversion printf copies at most that many bytes, so
+                # `%.192s` is a 192-byte field whatever the argument is
+                # -- the bound becomes a property of the FORMAT, which
+                # is the only thing this check can see, instead of a
+                # property of a caller's buffer that it cannot. For
+                # every numeric conversion a precision is a MINIMUM
+                # number of digits and bounds nothing, so it is ignored
+                # there. Added in cycle1231 RT-123, whose per-certificate
+                # diagnostics carry five bounded strings each (a chain
+                # position, a subject, a duration and two rendered
+                # dates): five unqualified %s is 5 KiB of budget against
+                # a 4 KiB ceiling, while the same line written with the
+                # precisions its own buffers already guarantee is under
+                # 500 bytes and provably so.
+                if conv == "s" and precision is not None:
+                    field = int(precision)
                 if width is not None and int(width) > field:
                     field = int(width)
                 worst += field
