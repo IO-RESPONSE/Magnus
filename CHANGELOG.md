@@ -1,5 +1,180 @@
 # Changelog
 
+## 2.80.0
+
+### Fixed
+
+- **Upstream 1xx interim responses are handled (RT-156, black-box
+  62-round finding).** An upstream `100`/`102`/`103`/other 1xx before
+  the final response no longer turns into a client 502 with the final
+  response discarded. HTTP/1.1 and HTTP/2 clients receive the interim
+  response (103 Early Hints included), HTTP/1.0 clients have it
+  consumed, HTTP/3 uses nghttp3 info submission, and `101` keeps the
+  existing upgrade path. At most 16 interim responses of 16 KiB each
+  are accepted per request, interim responses carrying
+  `Content-Length`/`Transfer-Encoding` are refused, and nothing from
+  an interim response enters the cache.
+- **Affinity cookie `Secure` and bare-LF requests (RT-158, black-box
+  observations).** `MAGNUS_AFFINITY` issued over TLS (HTTP/3 always)
+  now carries `Secure`; plaintext keeps the previous attributes. An
+  HTTP/1 request head using bare LF line endings is refused with 400
+  immediately instead of hanging ~11 s to a silent EOF.
+
+## 2.79.0
+
+### Fixed
+
+- **Client cache directives are honoured (RT-155, black-box O-1/O-2).**
+  `Cache-Control: no-cache`, `no-store` and `max-age=0` requests now
+  bypass both cache lookup and storage and re-request from the origin
+  instead of being served a stored HIT. `OPTIONS *` answers 200 with
+  `Allow` instead of 400, and absolute-form request targets are
+  accepted when the URI authority matches `Host` (mismatched authority,
+  scheme/TLS mismatch and other schemes still get 400).
+- **RT-93 pentest harness race removed (RT-152).** The readiness probe
+  no longer writes an access-log record that the 1 Hz flush could
+  deliver into the first attribution window; the probe uses
+  `--ready-fd` and the attribution assertion is exact. Product code
+  was not at fault (10/10 deterministic repro before, 10/10 pass
+  after).
+
+### Security
+
+- **Secure-coding sweep 1 (RT-154).** `SECURE-CODING.md` is now in the
+  tree with a comment-stripping counter (`tools/secure-coding-count.sh`).
+  Every `strcpy`/`strcat`/`sprintf`-class and unchecked-format call in
+  `src/` outside `magnus.c`/`magnusd.c` is replaced by length-based
+  helpers (`magnus_strcopy` family) or checked `snprintf`; the counter
+  reads A/B/C = 0 for those files. `magnus.c` and `magnusd.c` remain
+  for the next sweep rounds.
+- **H2/H3 phase AUTH gating audited (RT-150).** 47 framing vectors per
+  target over H1, h2c, TLS+ALPN h2 and HTTP/3 against gated and open
+  builds show zero AUTH bypass; the matrix is pinned as
+  `tests/test-rt150.py` with negative controls. No product code
+  changed.
+
+## 2.78.0
+
+### Fixed
+
+- **Response trailers propagate in full (RT-146).** Upstream trailers
+  beyond `grpc-status` -- `grpc-message` and custom trailing metadata --
+  were dropped, and `Trailer: grpc-status` was announced even when no
+  trailer existed. Trailers now relay across H1/H2 front and upstream
+  combinations with hop-by-hop and forbidden fields filtered, and the
+  `Trailer` header is sent only when a real trailer section follows,
+  listing exactly what survives.
+- **HTTP/3 response bodies stream instead of buffering (RT-147).**
+  A stalled H3 client previously burned a full CPU core in the reactor
+  (99.9% measured) and large bodies were held in memory. Bodies now
+  stream with backpressure: a 12 MiB body moves byte-exact with
+  near-zero anonymous RSS growth, and a stalled client costs 0.0% CPU.
+- **Certificate expiry is warned about at runtime (RT-151).** Leaf and
+  upstream CA anchor expiry now produce runtime warnings, metrics and
+  `magnusctl check` parity, including plain-HTTP workers with HTTPS
+  upstreams and SIGHUP rotation; an expired CA anchor surfaces as a
+  handshake diagnostic instead of a silent 502.
+- **Unsafe methods invalidate the cache (RT-153, black-box F-1).**
+  A successful PUT/POST/DELETE/PATCH now invalidates the stored GET
+  response for the target URI per RFC 9111 section 4.4, so clients no
+  longer receive the pre-change (or deleted) representation as a cache
+  HIT until TTL expiry. Failed responses do not invalidate.
+
+## 2.77.0
+
+### Fixed
+
+- **RPM packaging survives a real rpmbuild (RT-149).** The spec now
+  isolates the build environment (inherited CFLAGS/LDFLAGS from a
+  developer shell no longer leak a private rpath into the payload),
+  pins `PROFILE=default` for the base build, declares the systemd
+  scriptlet dependencies on the http3 subpackage, and runs
+  `magnus --version` in `%check`. Verified end to end on EL9:
+  `rpmbuild -ba` and `--with http3` both succeed, the payloads pass
+  asset/RPATH checks, and the extracted `magnus-http3` binary starts
+  and serves HTTPS with QUIC bound. `pkgconfig(libnghttp3)` remains
+  unavailable in EL9/EPEL 9, so the http3 subpackage still needs a
+  COPR-side dependency before it can build there.
+
+### Verified
+
+- **Soak: no leak evidence over 515,586 mixed requests (RT-148).**
+  A 20m50s H1/H2 static+proxy+cache run with cell supervision
+  completed with zero errors; gateway RSS rose 20 KiB early and
+  stayed flat for the last 700 seconds, fd count held at 16-17,
+  and supervisor/cell PID, RSS and fd were identical in every
+  sample. The soak tooling and a short regression case are in tree.
+
+## 2.76.0
+
+### Fixed
+
+- **Error responses no longer leak internal diagnostics, and oversized
+  request headers get a real 431 (RT-142, black-box BB-06/F2).**
+  Client error responses drop the internal engine/phase diagnostic
+  headers that successful responses keep as the product identity
+  contract. A request head over the size limit is answered with
+  `431 Request Header Fields Too Large` and a bounded drain instead
+  of a TCP reset, consistently across HTTP/1.1, HTTP/2 and HTTP/3.
+- **Conditional requests are evaluated in RFC 9110 order (RT-143,
+  black-box N-07/F1).** `If-Match`, `If-Unmodified-Since`,
+  `If-None-Match`, `If-Modified-Since` and `If-Range` are now all
+  honoured for static, cached and proxied responses: a matching
+  `If-Range` yields the 206 range, a failed `If-Match` or
+  `If-Unmodified-Since` yields 412 instead of 200, and the existing
+  304 behaviour is unchanged.
+- **HTTP/2 control-frame floods are cut off (RT-144, black-box
+  F3).** SETTINGS/PING/RST_STREAM rates above the documented
+  per-connection budget now draw `GOAWAY` with
+  `ENHANCE_YOUR_CALM` and connection close, so a client cannot burn
+  gateway CPU indefinitely with control frames. Normal client
+  SETTINGS/PING patterns stay well under the budget.
+- **Stale pooled upstream connections no longer cascade into 502s
+  (RT-145).** Non-persistent HTTP/1.0 upstream connections are no
+  longer pooled (RFC 9112 section 9.3), and a pooled connection
+  that closes before any response byte on an idempotent,
+  bodyless request is retried on a fresh connection without
+  marking the endpoint unhealthy. This was the root cause of the
+  intermittent health-cell 502 cascade.
+
+## 2.75.0
+
+### Fixed
+
+- **Session affinity cookies are authenticated (RT-138, black-box
+  BB-01).** The `MAGNUS_AFFINITY` cookie now carries an HMAC-SHA256
+  MAC over the endpoint index and a nonce, keyed by a server secret.
+  A forged or tampered cookie no longer pins a backend: it is
+  ignored, the request falls back to the configured load-balancing
+  policy, and the response carries a fresh valid cookie. The new
+  `affinity_secret_file` setting shares one secret across workers,
+  restarts and rolling replacement; without it the secret is random
+  per process.
+- **Slow-read clients hit a write-progress deadline (RT-141,
+  black-box BB-05).** A client that stops reading no longer holds an
+  upstream connection and buffers indefinitely. Write progress is
+  budgeted per H1 connection, per H2 connection and per H2 stream,
+  with a minimum-throughput floor that keeps slow mobile clients
+  connected. `write_timeout_seconds` (default 15, SIGHUP-reloadable)
+  and `--write-timeout` expose the budget, and proxy backpressure
+  now pauses upstream reads instead of spinning in epoll.
+
+## 2.74.0
+
+### Fixed
+
+- **Accept-Encoding q-values are honored (RT-139, black-box BB-02).**
+  A coding refused with q=0 (for example `gzip;q=0`) is no longer
+  sent anyway. Per-coding weights, the `*` wildcard, `identity;q=0`
+  and malformed-weight fallback follow RFC 9110 across H1/H2/H3,
+  static, streaming, proxy and cache paths, and the cache keeps
+  storing the identity body.
+- **QUIC/H3 listener follows listen_address (RT-140, black-box
+  BB-04).** With `--listen-address 127.0.0.1` the UDP listener no
+  longer binds 0.0.0.0 while TCP stays on loopback. CLI and config
+  forms share the same bind scope for IPv4 and IPv6, and a bind
+  conflict fails startup instead of falling back to a wildcard.
+
 ## 2.73.0
 
 ### Fixed

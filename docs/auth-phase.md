@@ -453,7 +453,94 @@ admin 404·gRPC·FastCGI/SCGI/uwsgi·캐시 조회·WebSocket 업그레이드·�
   "업스트림으로 중계될 때만 문제인" 결함(과대 헤더 블록, 중복 Content-Type)도
   섞여 있고, 그것까지 모든 라우트 종류로 넓히는 것은 별개의 결정이다.
 
-## 7. 아직 없는 것
+## 7. 프레이밍 계층 우회 감사 (RT-150)
+
+AUTH 호출 지점이 세 디스패처에 **존재한다**는 것과, 그 게이트를 **프레이밍
+계층에서 돌아갈 수 없다**는 것은 다른 명제다. 전자는 1절·2절과
+`tests/test-auth-phase.sh`(평범한 GET 한 발, 네 진입점)가 고정한다. 후자를
+H2/H3 경로에 대해 실측한 것이 RT-150이며, 결과를
+`tests/test-rt150.py`가 회귀로 고정한다.
+
+### 7.1 측정 방법 (양방향 대조)
+
+"막혔다"만 보면 감사가 스스로를 속인다 -- 프로브가 디스패치에 도달조차 못
+했을 때도 똑같이 막힌 것처럼 보이기 때문이다. 그래서 같은 벡터 행렬을 두
+바이너리에 동일하게 쏜다.
+
+* **음성 대조(gated)** -- `build/magnus-phase-block` +
+  `MAGNUS_PHASE_AUTH_DENY_ALL`. AUTH 훅이 모든 요청을 403으로 거부한다.
+  단정: 어떤 벡터도 200이 아니고, 어떤 응답 바이트에도 비밀 정적 본문 마커가
+  없으며, 게이팅된 `action=proxy` 라우트에 대한 업스트림 적중이 0이다.
+* **양성 대조(open)** -- AUTH 훅이 0개인 평범한 `build/magnus`. 단정:
+  디스패치까지 도달하는 벡터는 실제로 200 + 비밀 본문을 돌려준다.
+
+두 대조의 차집합이 결론이다. 양성 대조에서 비밀을 흘리는 벡터가 음성
+대조에서 단 하나도 흘리지 않으면, 그 벡터로는 AUTH를 우회할 수 없다. 2.78.0
+기준 측정에서 정적 타깃·프록시 타깃 각각 **47벡터 중 26벡터가 디스패치에
+도달**(양성 대조에서 비밀 유출)했고, 음성 대조에서는 **47벡터 전부 비유출 ·
+비200 · 업스트림 적중 0**이었다. 즉 우회는 없다.
+
+양성 대조가 비어 있으면(어떤 프로토콜에서 단 하나의 벡터도 디스패치에
+도달하지 못하면) 테스트는 그 자체로 실패한다 -- 음성 대조가 아무것도 증명하지
+못하는 상태를 통과로 기록하지 않기 위해서다.
+
+### 7.2 감사한 벡터
+
+| 프로토콜 | 벡터 |
+| --- | --- |
+| HTTP/1.1 | 평문 GET · 잘못된 자격증명 · HTTP/1.0 · absolute-form 타깃 · `TRACE` · 파이프라이닝 · `Upgrade: websocket` · `Upgrade: h2c`(101 전환 후 스트림 1) · chunked 본문 · CL+TE 스머글링 · `CONNECT` · 중복 `Authorization` · `Expect: 100-continue` |
+| HTTP/2 (h2c prior knowledge **및** TLS+ALPN h2 양쪽) | 평문 GET · 잘못된 자격증명 · HEADERS + 빈 DATA(FIN) · `:path`를 덮어쓰는 트레일러 · `authorization`을 뒤늦게 보내는 트레일러 · HEADERS(FIN) + 같은 패킷 RST_STREAM · CONTINUATION 분할 헤더 블록 · `CONNECT`(authority-form) · 확장 `CONNECT`(`:protocol`) · 한 연결 위 연속 2스트림 · GET + `content-length: 5` + 빈 FIN · PRIORITY 선행 |
+| HTTP/3 | 평문 GET · 트레일러 · 같은 UDP 패킷 형제 스트림 · FIN 없는 본문 · 본문 도중 취소 + 후속 요청 · 한 연결 위 3연속 요청 · 중복/빈 `Authorization` · `Proxy-Authorization` 단독 · 경로 이전(NAT 리바인드) |
+
+### 7.3 왜 우회가 성립하지 않는가 (구조적 이유)
+
+* **트레일러는 요청 뷰를 바꾸지 못한다.** H2는 `magnus_h2_on_header()`가
+  `frame->headers.cat != NGHTTP2_HCAT_REQUEST`를 먼저 거르므로 트레일러
+  필드가 `stream->parsed`에 들어가지 않는다. `:path`를 담은 트레일러는
+  nghttp2 자신이 PROTOCOL_ERROR로 스트림을 리셋한다. H3도 같은 결과다
+  (`QUIC_TRAILERS` 벡터, 양쪽 대조 모두에서 상태가 헤더 섹션의 것과 동일).
+* **스트림 리셋은 디스패치를 앞당기지 않는다.** HEADERS(FIN) 직후 같은
+  패킷에 RST_STREAM이 오면 `magnus_h2_on_invalid_frame_recv()`가
+  `stream->dispatched = true`로 디스패치를 **취소**한다(팬텀 로그 방지).
+  H3는 `magnus_quic_flush_pending_dispatches()`가 `ngtcp2_conn_read_pkt()`
+  성공 이후에만 돌므로 같은 성질을 갖는다. 어느 쪽도 "AUTH를 건너뛴 응답"이
+  아니라 "응답 자체가 없음"이다.
+* **`CONNECT`는 디스패치 분기에 도달하지 않는다.** 이 증분은 RFC 9113 8.5 /
+  RFC 9220의 확장 `CONNECT`를 구현하지 않는다. H2의 authority-form
+  `CONNECT`는 `:path`가 없으므로 `stream->parsed.target[0] == '\0'`
+  조기 거부(400)에 걸리고, `:protocol`을 단 확장형은 nghttp2가 리셋한다.
+  H1은 파서가 400이다. 어느 경우도 콘텐츠를 내보내지 않는다.
+* **`Upgrade: h2c`의 101은 AUTH 앞에서 나가지만 오라클이 아니다.**
+  `magnus_process_request()`는 `magnus_h2c_upgrade_eligible()`을
+  `magnus_dispatch_request()`보다 먼저 보므로, 업그레이드 요청 자체는 H1의
+  INGRESS/ROUTE/AUTH를 거치지 않고 101을 받는다. 그러나 `101`의 조건은
+  `Upgrade`/`Connection`/`HTTP2-Settings` 세 헤더뿐이고 **요청 타깃을 전혀
+  보지 않으므로**, 존재하는 경로든 없는 경로든 게이팅된 경로든 답이 같다 --
+  즉 상태로 경로를 구분할 수 없다. 실제 요청은 101이 플러시된 뒤
+  `magnus_h2c_activate()`가 여는 스트림 1에서 `magnus_h2_dispatch()`를 거치며,
+  거기서 INGRESS -> rate limit -> ROUTE -> AUTH를 전부 받는다. 요청당
+  액세스 로그 1줄과 rate-limit 토큰 1개도 그 스트림 1 쪽에서 소비된다
+  (요청 1건 = 로그 1줄 = 토큰 1개, 4절의 보장 그대로).
+* **조기 거부는 우회가 아니다.** 1절·4절대로 라우팅 이전 거부(405/414/431/
+  400/429)는 AUTH에 도달하지 않는다. 그 응답들은 모두 고정 문자열이며 어떤
+  경로의 존재도, 어떤 콘텐츠도 노출하지 않는다. 양성 대조에서도 똑같이 비밀을
+  흘리지 않는다는 점이 "거절"과 "우회"의 구분을 눈에 보이게 만든다.
+* **라이브러리 경계에서 끊기는 요청.** `:authority`를 뺀 H3 요청, 요청
+  스트림 위의 SETTINGS, 예약된 H2 프레임, QPACK 오류 등은 nghttp3가
+  malformed로 판정해 스트림/연결을 끊는다(`magnus_quic_arm_h3_error()`가
+  RFC 9114 8.1 응용 오류 코드로 CONNECTION_CLOSE를 보낸다). 응답이 없으므로
+  AUTH 판정도 필요 없다.
+
+### 7.4 이 감사가 덮지 않는 것
+
+* Auth 훅이 **실제 자격증명 값**으로 판정하는 경우의 우회(토큰 위조, 재생,
+  `Authorization` 파싱). 현재 뷰는 유무 비트만 전달하므로(2절) 그 표면 자체가
+  아직 없다 -- Auth/Policy 셀이 생길 때 별도 감사가 필요하다.
+* 0-RTT/early data 상의 재생. 현재 QUIC 리스너는 0-RTT를 수락하지 않으며
+  이 행렬의 H3 벡터는 전부 1-RTT 핸드셰이크 확정 후에 나간다.
+* `magnusd` 감독 경로와 셀 IPC. 데이터 평면 밖이다.
+
+## 8. 아직 없는 것
 
 * Auth/Policy 셀 자체(요청 경로, 캐시, 비동기 조회)와 그 설정 키.
 * 헤더 값 기반 판정. 현재 뷰는 `Authorization` **유무**만 전달한다.

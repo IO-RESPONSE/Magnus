@@ -4,7 +4,7 @@ Internal candidate. Magnus is licensed under Apache-2.0 (see `../LICENSE`);
 Fedora/EPEL submission still requires the release and review steps below.
 No published tag carries the HTTP3 switch, so `Source0` is a snapshot of this
 working tree - see "Building". The spec's `Version:` must equal `MAGNUS_VERSION`
-in `src/magnus_quic.h` (currently **2.73.0**); `check-assets.sh` compares the
+in `src/magnus_quic.h` (currently **2.80.0**); `check-assets.sh` compares the
 spec, the tree header and `magnus --version` and fails on any drift, so no
 version is hardcoded anywhere except the one `Version:` line.
 
@@ -112,7 +112,7 @@ dependency-resolving root (mock/koji) until nghttp3 is packaged. A source-built
 nghttp3 in `/usr/lib64` (which is what the development host has) links fine but
 is owned by no package and therefore establishes nothing for RPM.
 
-## First start and upgrades (2.73.0)
+## First start and upgrades (2.80.0)
 
 The spec substitutes RPM's `%{_sbindir}` in the base unit. Use `/usr/bin` on
 merged builds or `/usr/libexec/magnus-http3` with the drop-in in place of
@@ -249,13 +249,19 @@ Constraints found in the source that the unit respects (and the operator must kn
 
 Check for the build executable with `command -v rpmbuild`. The rpm Python
 bindings and rpm-build-libs alone can parse the spec but cannot supply the
-CLI. Start with a clean distribution build environment. In particular,
-`%set_build_flags` can inherit a developer LDFLAGS containing a private rpath.
+CLI. `%build` clears ambient shell `CFLAGS`, `CXXFLAGS`, `FFLAGS`, `FCFLAGS`,
+`LDFLAGS` and `LDLIBS` before calling `%set_build_flags` (and pins
+`PROFILE=default`), so an exported developer `LDFLAGS` carrying a private rpath
+cannot bypass the distribution `%{optflags}`/`%{build_ldflags}` macros.
 
-### Measured (round 50, first real rpmbuild)
+### Measured (round 50 and round 60 RT-149 real rpmbuild)
 
 Until round 50 the spec had only ever been *parsed*; "does it actually produce
-an RPM" was a pending item. It does. On an EL9 host with rpm 4.16.1.3:
+an RPM" was a pending item. It does, and round 60 (RT-149) re-verified the full
+build, metadata, scriptlets and isolated payload startup on 2.76.0 on an EL9
+host with rpm 4.16.1.3 (including with developer `CPPFLAGS`/`LDFLAGS` exported,
+and fixing `magnus-http3`'s `Requires(post)`/`Requires(postun)` for `systemd`
+and a stray diff marker in `%changelog`):
 
 | command | rc | artefacts |
 | --- | --- | --- |

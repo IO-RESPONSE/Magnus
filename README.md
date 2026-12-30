@@ -76,6 +76,16 @@ independently by IORESPONSE.
   the event loop on slow upstreams or large responses; relays any HTTP
   method with a request body (POST/PUT/PATCH/DELETE/...), buffered up to
   1 MiB before dispatch -- every other route stays GET/HEAD-only
+- Slow-read protection across HTTP/1.1 and HTTP/2 (static and proxied
+  responses, including streaming compression): write-progress-based
+  deadline (`write_timeout_seconds` / `--write-timeout`, 1–3600s,
+  default 15s, hot-reloadable) with an internal 8 KiB/s (64 Kbps)
+  minimum sustained throughput floor so throttled mobile clients and
+  brief RF/handover stalls complete cleanly while zero-window/trickle
+  slow readers are closed (or cancelled per-stream via `RST_STREAM(CANCEL)`
+  on HTTP/2 without disturbing healthy sibling streams) and upstream
+  sockets/buffers are released promptly with paused upstream `EPOLLIN`
+  backpressure
 - Per-endpoint pool of idle upstream connections (avoids a fresh TCP
   handshake per proxied request); a response with a known length also
   keeps the *client* connection alive, independent of whether the
@@ -174,8 +184,9 @@ independently by IORESPONSE.
   `::ffff:a.b.c.d` normalizes straight back to that IPv4 identity. The
   bind address is restart-only, like `port` (a reload or zero-downtime
   upgrade inherits the already-bound socket and so refuses a change
-  rather than ignoring it). The L4 TCP stream, UDP passthrough and
-  QUIC/H3 listeners remain IPv4-only. Both `trusted_proxies` and route
+  rather than ignoring it). QUIC/H3 shares the HTTP listener's bind
+  address and IPv6-only setting, with its own UDP port. L4 TCP stream
+  and UDP passthrough listeners remain IPv4-only. Both `trusted_proxies` and route
   `source_cidr=` take IPv6 prefixes as well as IPv4 ones
   (`2001:db8::/32`, `::1/128`, `::/0`, and `::ffff:a.b.c.d/N` normalized
   to the IPv4 range it denotes), so an IPv6 balancer can be named as
@@ -340,8 +351,40 @@ independently by IORESPONSE.
   pre-existing `MAGNUS_AFFINITY` cookie affinity both resolve through one
   rendezvous (highest-random-weight) hash, so adding or removing an
   endpoint only remaps the traffic that endpoint's own score was
-  responsible for. A client's own affinity cookie, when present, always
-  takes priority over whichever policy is configured
+  responsible for. A client's own affinity cookie, when present *and
+  verified*, always takes priority over whichever policy is configured
+- Magnus adds `Secure` to its `MAGNUS_AFFINITY` cookie on client TLS
+  connections (including HTTP/3). Plain HTTP retains the original attributes.
+  Forwarded scheme headers and upstream TLS do not control this choice.
+- HTTP/1.x request lines and headers require CRLF. A bare LF triggers
+  a 400 response and connection close without waiting for the header timeout.
+- Session affinity cookie integrity: the `MAGNUS_AFFINITY` cookie is
+  `<endpoint:2hex>-<nonce:16hex><mac:16hex>`, where the MAC is
+  HMAC-SHA256 over the endpoint index and the nonce, keyed by a server
+  secret. A cookie whose MAC does not verify -- forged, tampered with,
+  minted under a different secret, or simply spelled in a form this
+  gateway never issues -- is **ignored**: the request falls back to the
+  configured load-balancing policy exactly as if no cookie had been sent,
+  and the response carries a fresh, valid `Set-Cookie`. It is never
+  answered with an error, since an unusable affinity hint is the only
+  thing wrong with it. Without the MAC a client could pick its own
+  backend by inventing the index prefix, which handed the gateway's
+  load-balancing decision to whoever asked for it.
+
+  The secret defaults to 32 random bytes drawn at startup and held in
+  memory only, which verifies that process's own cookies and nobody
+  else's -- so with `--workers N`, across a rolling replacement, or over
+  a plain restart, affinity silently stops holding. Set
+  `affinity_secret_file = <path>` for any deployment that needs affinity
+  to survive those: every process reading the same file derives the same
+  key (the file's bytes are hashed into it, so length, encoding and a
+  trailing newline are immaterial; at least 16 bytes are required), so
+  each accepts the others' cookies. Replacing the file and sending
+  `SIGHUP` rotates the key, invalidating every outstanding cookie at
+  once -- each affected client loses exactly one request's stickiness and
+  is immediately re-pinned. A `SIGHUP` whose config does not name the key
+  deliberately leaves the live secret alone, so an unrelated reload never
+  drops every client's pin as a side effect
 - L4 TCP passthrough: a second, independent listener with zero HTTP
   awareness (`stream_listen`/`stream_upstream`/`stream_lb_policy`,
   `--stream-listen`/`--stream-upstream`/`--stream-lb-policy`) -- raw bytes

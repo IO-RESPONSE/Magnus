@@ -1,3 +1,7 @@
+QUIC_INSECURE = 1
+export QUIC_INSECURE
+MAGNUS_TEST_INSECURE = 1
+export MAGNUS_TEST_INSECURE
 CC ?= cc
 CFLAGS ?= -O2 -pipe -std=c17 -Wall -Wextra -Werror -Wpedantic
 CPPFLAGS ?= -D_GNU_SOURCE -D_FORTIFY_SOURCE=2
@@ -280,7 +284,8 @@ build/magnusd: src/magnusd.c src/magnus_cell.c src/magnus_cell_proto.c src/magnu
 		src/magnus_diag.c src/magnus_diag.h \
 		src/magnus_config.c src/magnus_config.h src/magnus_tls_pem.h \
 		src/magnus_fdguard.c src/magnus_fdguard.h \
-		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
+		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h \
+		src/magnus_strcopy.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusd.c src/magnus_cell.c \
 		src/magnus_cell_proto.c src/magnus_epoll.c src/magnus_diag.c \
@@ -296,12 +301,22 @@ build/magnusd: src/magnusd.c src/magnus_cell.c src/magnus_cell_proto.c src/magnu
 # generated ELF dependency is one the package already has. Still no
 # QUIC and no $(LDLIBS) here -- packaging/magnus.spec's quic-off guard
 # checks this binary too.
+# cycle0631 RT-154: src/magnus_diag.c joins this link. magnusctl's 39
+# diagnostics were plain fprintf(stderr, ...) whose return value was
+# dropped at every site -- the shape SECURE-CODING.md forbids and a
+# source scanner reports once per call. They are magnus_diag() now, the
+# same writer build/magnusd already uses for the same purpose (its own
+# recipe above links the same file), which returns void and so leaves
+# nothing unchecked. No new library: magnus_diag.c needs none.
 build/magnusctl: src/magnusctl.c src/magnus_config.c src/magnus_config.h \
+		src/magnus_diag.c src/magnus_diag.h \
+		src/magnus_strcopy.h \
 		src/magnus_tls_pem.c src/magnus_tls_pem.h \
 		src/magnus_fdguard.c src/magnus_fdguard.h \
 		src/magnus_route.c src/magnus_http.c src/magnusd_protocol.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc src/magnusctl.c src/magnus_config.c \
+		src/magnus_diag.c \
 		src/magnus_tls_pem.c src/magnus_fdguard.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -lssl -lcrypto \
 		-o $@
@@ -449,8 +464,9 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/test-phase build/test-auth-profile \
 		build/test-policy build/test-proxy build/test-config \
 		build/test-tls-pem \
-		build/test-route build/test-dns build/test-ws build/test-h2 \
+		build/test-route build/test-dns build/test-ws build/test-h2 build/test-rt144 \
 		build/test-base64 build/test-compression build/test-realip \
+		build/test-strcopy \
 		build/test-ipv6-identity build/test-ipv6-cidr \
 		build/test-ipv6-listener \
 		build/test-cache build/test-sni build/test-fastcgi build/test-scgi \
@@ -470,6 +486,25 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		echo "make test runs against a bootable profile; PROFILE=$(PROFILE) is covered by tests/test-auth-profile.sh instead" >&2; \
 		exit 1;; esac
 	! grep -En 'epoll_ctl[[:space:]]*[(]|data[.](fd|ptr)' $(filter-out src/magnus_epoll.c,$(wildcard src/*.[ch]))
+# cycle1831 RT-142: the two internal diagnostic headers are SUCCESS-PATH
+# ONLY. Three code occurrences of the Engine header (the two static-file
+# response builders, which are 200/206 by construction, plus
+# magnus_response_diagnostic_headers(), which gates on status) and exactly
+# one of the Phases header (that same gated helper) -- a fourth Engine
+# literal or a second Phases literal is a new response builder that has
+# not been through the gate, which is how the 400/404/405/414/416/431/
+# 502/505 leak this cycle removed got there in the first place. The
+# opening quote restricts the match to format strings, so the prose that
+# names both headers in magnus_response_diagnostic_headers()' own comment
+# does not count. Enforced as a source check because a leak reappearing
+# on some less-travelled status would not necessarily be covered by the
+# statuses tests/test-pentest.sh RT-142 can reach on its fixture.
+	test "$$(grep -c '"X-Magnus-Engine' src/magnus.c)" = 3
+	test "$$(grep -c '"X-Magnus-Phases' src/magnus.c)" = 1
+# ...and neither header exists on the HTTP/2 or HTTP/3 side at all, which
+# is what makes withholding them on H1 errors a convergence of the three
+# protocols rather than a new divergence (RT-142).
+	! grep -Ein 'x-magnus-(engine|phases)' src/magnus_h2.c src/magnus_quic.c
 # Cycle0631 item 1: the cell transport reads exactly one clock. A
 # time(NULL)/gettimeofday()/CLOCK_REALTIME anywhere in magnus_cell.c is
 # a cell-IPC interval measured on a clock an NTP step moves -- the bug
@@ -625,6 +660,24 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -cE '^[^*]*nghttp3_err_infer_quic_app_error_code' src/magnus_quic.c)" = 1
 	test "$$(grep -c '"h3 stream error"' src/magnus_quic.c)" = 1
 	test "$$(grep -c 'magnus_quic_send_connection_close(' src/magnus_quic.c)" = 2
+# cycle0031 RT-147: two things about HTTP/3 body streaming that a later
+# edit could quietly undo, each caught here as well as behaviourally by
+# tests/test-rt147.py:
+#   1. The plain (uncompressed) proxy relay must disarm its upstream fd
+#      for the duration of an ACK wait. Without it, a client slower than
+#      the upstream makes every reactor turn wake on a level-triggered
+#      EPOLLIN and return at the backpressure gate -- 99.9% of one core,
+#      measured. Exactly two call sites: the gate itself and the
+#      would-block re-arm.
+#   2. That pause must NOT also exempt the stream from the upstream read
+#      timeout the way a compression CPU wait does. `ack_paused` is what
+#      keeps magnus_quic_proxy_tick() sweeping it, so the 10s abort a
+#      slow-reading client already earned still fires -- which is why the
+#      tick's condition must name it.
+	test "$$(grep -cE '^[^*]*magnus_quic_proxy_pause_for_ack\(' src/magnus_quic.c)" = 2
+	test "$$(grep -cE '^[^*]*magnus_quic_proxy_resume_after_ack\(' src/magnus_quic.c)" = 2
+	test "$$(grep -c 'if (stream->paused && !stream->ack_paused) continue;' src/magnus_quic.c)" = 1
+
 # Cycle1831: the HTTP/3 Shadow QPACK decoder that closes libnghttp3
 # 1.9.0's invalid-header silent-drop boundary (docs/ARCHITECTURE.md,
 # magnus_quic_shadow_observe()). Four source invariants it cannot work
@@ -912,6 +965,13 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -c 'magnus_tls_pem_report_validity(magnus_tls_context, &report);' src/magnus.c)" = 1
 	test "$$(grep -A1 '^static void$$' src/magnus.c | grep -c '^magnus_tls_validity_scan(magnus_steady_t steady_now)$$')" = 1
 	test "$$(grep -c 'magnus_tls_pem_validity_report_t' src/magnusctl.c)" = 2
+# ...and RT-151's two, which keep upstream CA anchor validity parity
+# between `magnusctl check` and the running worker: one shared function
+# (magnus_tls_pem_report_anchors()) called from magnus_tls_pem_check_config()
+# and from magnus_tls_validity_scan(), with the worker calling it exactly
+# once inside the periodic scan (never on a request path).
+	test "$$(grep -c 'magnus_tls_pem_report_anchors(magnus_upstream_tls_context, &anchors);' src/magnus.c)" = 1
+	test "$$(grep -c 'magnus_tls_pem_report_anchors(context, &report->anchors);' src/magnus_tls_pem.c)" = 1
 # ...and magnusctl's three staged-reload opens stay finite the same way
 # (cycle2231 RT-117 part 2): the rollback snapshot of the live config,
 # the staged source, and the staged destination. A plain fopen() on any
@@ -1003,6 +1063,7 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 # only; the --strict tree-wide gate stays off until headers are added
 # (see docs/spdx-license-audit.md).
 	python3 tests/test-spdx-audit.py
+	python3 -I tests/test-rt156.py
 	./build/test-epoll
 	./build/test-dispatch
 	./build/test-cell
@@ -1024,6 +1085,12 @@ endif
 	./build/test-ws
 	./build/test-h2
 	./build/test-base64
+# cycle0631 RT-154: the length-based copy/format helpers every former
+# strcpy()/strncpy()/unchecked-snprintf() call site in src/ now goes
+# through. Bounds and terminator, with a canary byte past each
+# destination -- the one failure mode that would make the whole sweep
+# worse than what it replaced.
+	./build/test-strcopy
 	./build/test-compression
 	./build/test-realip
 	./build/test-ipv6-identity
@@ -1058,6 +1125,35 @@ endif
 	./tests/test-gateway-observability.sh
 	./tests/test-head-body.sh
 	python3 -I tests/test-rt130.py
+	python3 -I tests/test-rt153.py
+# cycle0631 RT-150: the AUTH phase gate audited from the FRAMING layer,
+# not just from the call site. tests/test-auth-phase.sh already pins
+# "the hook exists and blocks on all four entry points" with one plain
+# GET each; this one pins "no framing manipulation gets content past it"
+# -- trailers that rewrite :path or arrive carrying a late
+# `authorization`, HEADERS(FIN) plus a same-packet RST_STREAM,
+# CONTINUATION-split header blocks, authority-form and extended CONNECT,
+# `Upgrade: h2c` (whose 101 really does precede AUTH) and
+# `Upgrade: websocket`, CL+TE smuggling, H3 trailers, same-UDP-packet
+# sibling streams, mid-body cancellation with a follow-up request, and
+# path migration. 47 vectors per target over H1, h2c, TLS+ALPN h2 and
+# HTTP/3.
+#
+# Every vector runs against BOTH build/magnus-phase-block +
+# MAGNUS_PHASE_AUTH_DENY_ALL (negative control: nothing may answer 200,
+# carry the secret body, or reach the upstream) and the ordinary
+# build/magnus with zero AUTH hooks (positive control: the vectors that
+# reach dispatch must actually serve the secret). The positive half is
+# what stops this from being a tautology -- a probe that never reaches
+# dispatch looks exactly like a gated one, so the test fails outright if
+# no vector on some protocol reaches dispatch on the open build. See
+# docs/auth-phase.md section 7 for the measured 2.78.0 baseline (26 of
+# 47 vectors reach dispatch; zero bypass) and the structural reason each
+# framing vector cannot get past the gate.
+	python3 -I tests/test-rt150.py
+	python3 -I tests/test-rt155.py
+	./tests/test-rt145.sh
+	python3 -I tools/soak.py --self-test
 	./tests/test-early-reject.sh
 	./tests/test-metrics-exemption.sh
 	./tests/test-h2c-upgrade-tokens.sh
@@ -1076,11 +1172,24 @@ ifeq ($(HTTP3),on)
 else
 	@echo "SKIP test-h3-shadow-qpack.sh (requires HTTP/3)"
 endif
+# cycle0031 RT-147: HTTP/3 body streaming -- a multi-MiB body is never
+# buffered, a client that stops acknowledging does not make the reactor
+# spin (measured at 99.9% of one core on the 2.77.0 baseline, 0.0% after
+# magnus_quic_proxy_pause_for_ack()), the streaming-compression path is
+# measured alongside as the negative control, an upload is still refused
+# at its first DATA byte, and a mid-body cancellation leaks neither the
+# upstream socket nor the static mapping. See the script's own docstring.
+ifeq ($(HTTP3),on)
+	python3 -I tests/test-rt147.py
+else
+	@echo "SKIP test-rt147.py (requires HTTP/3)"
+endif
 	./tests/test-wallclock-jitter-preload.sh
 	./tests/test-ipv6-cidr.sh
 	./tests/test-ipv6-listener.sh
 # Only the compatibility subset runs without the QUIC fixture.
 	./tests/test-pentest.sh
+	python3 tests/rt158.py
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
 	./tests/test-workers-lifecycle.sh
@@ -1114,7 +1223,8 @@ build/test-fdguard: tests/test-fdguard.c src/magnus_fdguard.c \
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-fdguard.c $(LDFLAGS) -o $@
 
-build/test-diag: tests/test-diag.c src/magnus_diag.c src/magnus_diag.h
+build/test-diag: tests/test-diag.c src/magnus_diag.c src/magnus_diag.h \
+		src/magnus_format.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-diag.c src/magnus_diag.c \
 		$(LDFLAGS) -lutil -o $@
@@ -1247,6 +1357,10 @@ build/fuzz-h2: tests/fuzz-h2.c src/magnus_h2.c src/magnus_h2.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-h2.c src/magnus_h2.c \
 		-lssl -lcrypto $(LDFLAGS) -o $@
 
+build/test-strcopy: tests/test-strcopy.c src/magnus_strcopy.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-strcopy.c $(LDFLAGS) -o $@
+
 build/test-base64: tests/test-base64.c src/magnus_base64.c src/magnus_base64.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-base64.c src/magnus_base64.c $(LDFLAGS) -o $@
@@ -1367,3 +1481,6 @@ build/quic-handshake-check: tests/quic-handshake-check.c
 
 clean:
 	rm -rf build
+
+build/test-rt144: tests/test-rt144.c src/magnus.c $(filter-out build/magnus.o,$(OBJECTS))
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@

@@ -53,7 +53,7 @@ Name:           magnus
 # Must equal MAGNUS_VERSION in src/magnus_quic.h. RPM cannot read the tree at
 # parse time, so packaging/check-assets.sh compares the two (and the built
 # `magnus --version`) and fails on drift instead of shipping a mislabelled RPM.
-Version:        2.73.0
+Version:        2.80.0
 Release:        1%{?http3_rel}%{?dist}
 Summary:        Native C17/epoll web gateway and reverse proxy
 
@@ -121,6 +121,10 @@ provides the HTTP/3-capable binaries.
 %package        http3
 Summary:        HTTP/3 (QUIC) build of the Magnus data plane
 Requires:       %{name}%{?_isa} = %{version}-%{release}
+# %%post http3 and %%postun http3 invoke systemctl (daemon-reload / try-restart);
+# declare scriptlet ordering explicitly like the base package's %%systemd_requires.
+Requires(post): systemd
+Requires(postun): systemd
 
 %description    http3
 HTTP3=on build of magnus, magnusd and magnusctl, installed beside (not over)
@@ -135,6 +139,12 @@ libngtcp2_crypto_ossl and libnghttp3 from the system; nothing is bundled.
 %autosetup -n %{upstream_dir}
 
 %build
+# Clear ambient shell flags before %%set_build_flags: the macro expands with
+# ${CFLAGS:-...} / ${LDFLAGS:-...} defaults, so an exported developer LDFLAGS
+# (e.g. carrying a private -Wl,-rpath or lacking redhat-hardened-ld) would
+# bypass the distribution %%{optflags}/%%{build_ldflags} macros. Overriding via
+# rpmbuild --define 'optflags ...' / 'build_ldflags ...' still works as usual.
+unset CFLAGS CXXFLAGS FFLAGS FCFLAGS LDFLAGS LDLIBS
 %set_build_flags
 # Keep the language level the code is written and tested against; leave
 # CPPFLAGS to the Makefile's own -D_GNU_SOURCE (fortification and hardening come
@@ -143,7 +153,7 @@ export CFLAGS="${CFLAGS} -std=c17"
 export CPPFLAGS="-D_GNU_SOURCE"
 
 # --- body: HTTP3=off, system libraries only ---
-%make_build HTTP3=off all
+%make_build HTTP3=off PROFILE=default all
 mkdir -p stage/off
 install -p -m 0755 build/magnus build/magnusd build/magnusctl stage/off/
 # Guard: the body must not link QUIC. Fails if the HTTP3=off axis is missing.
@@ -222,7 +232,7 @@ done
 %if %{with http3}
 # --- subpackage: HTTP3=on, system libraries only ---
 make clean
-%make_build HTTP3=on all
+%make_build HTTP3=on PROFILE=default all
 mkdir -p stage/on
 install -p -m 0755 build/magnus build/magnusd build/magnusctl stage/on/
 # The subpackage binaries are shipped too, so they get the same RPATH and
@@ -292,9 +302,10 @@ sed -i 's|/usr/libexec/|%{_libexecdir}/|g' %{buildroot}%{_unitdir}/magnusd.servi
 
 %check
 # Packaging smoke test only (the full `make test` needs ports and a live
-# stack and is run upstream). The shipped default config must pass the real
-# parser; its `root` is a path that exists only after installation, so point it
-# at the tree's copy for the check.
+# stack and is run upstream). Confirm the built binary version agrees with the
+# spec and that the shipped default config passes the real parser (its `root`
+# exists only after installation, so point it at the tree's copy for the check).
+stage/off/magnus --version | grep -Fq ' %{version} '
 sed 's|^root = .*|root = %{buildroot}%{_datadir}/magnus/html|' \
     %{SOURCE4} > default-check.conf
 stage/off/magnusctl check default-check.conf
@@ -309,6 +320,7 @@ if stage/off/magnusctl check quic-check.conf >check.log 2>&1; then
 fi
 grep -F 'HTTP3=off' check.log
 %if %{with http3}
+stage/on/magnus --version | grep -Fq ' %{version} '
 stage/on/magnusctl check default-check.conf
 stage/on/magnusctl check quic-check.conf
 %endif
@@ -412,6 +424,27 @@ fi
 %endif
 
 %changelog
+* Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.80.0-1
+- Release 2.80.0 (RT-156 upstream 1xx interim responses, RT-158 affinity cookie Secure/bare-LF 400).
+
+* Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.79.0-1
+- Release 2.79.0 (RT-150 H2/H3 auth gating audit, RT-152 RT-93 harness race, RT-154 secure-coding sweep 1, RT-155 client cache directives/OPTIONS */absolute-form).
+
+* Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.78.0-1
+- Release 2.78.0 (RT-146 trailer propagation, RT-147 H3 body streaming, RT-151 cert expiry warnings, RT-153 cache invalidation).
+
+* Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.77.0-1
+- Release 2.77.0 (RT-148 soak verification, RT-149 rpmbuild real-build fixes).
+
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.76.0-1
+- Release 2.76.0 (RT-142 error diagnostics/431, RT-143 conditional requests, RT-144 H2 control-frame limits).
+
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.75.0-1
+- Release 2.75.0 (RT-138 affinity cookie MAC, RT-141 slow-read write deadline).
+
+* Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.74.0-1
+- Release 2.74.0 (RT-139 Accept-Encoding q-values, RT-140 QUIC bind address).
+
 * Tue Dec 29 2026 Magnus Packaging <ai@magnus.local> - 2.73.0-1
 - Release 2.73.0 (RT-134 cache-key poisoning, RT-135 websocket/CGI headers, RT-137 Expect 100-continue).
 
@@ -425,8 +458,8 @@ fi
 - Release 2.70.0 (RT-128 proxy header forwarding, RT-129 static dotfile/Range/MIME, RT-130 conditional 304).
 
 * Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.69.0-1
-+- Release 2.69.0 (RT-124 deny case/backslash, RT-125 fragment/Vary, RT-127 config reconciliation).
-+
+- Release 2.69.0 (RT-124 deny case/backslash, RT-125 fragment/Vary, RT-127 config reconciliation).
+
 * Mon Dec 28 2026 Magnus Packaging <ai@magnus.local> - 2.68.0-1
 - Release 2.68.0 (RT-126 magnusctl finite control-plane waits).
 

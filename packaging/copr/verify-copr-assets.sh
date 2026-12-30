@@ -51,7 +51,11 @@ if [ "$version" = "$tree_version" ]; then
 else
     bad "spec Version ($version) != MAGNUS_VERSION ($tree_version)"
 fi
-note "License: $license (submission blocker until the Apache-2.0 core lands; see COPR.md)"
+if [ "$license" = "Apache-2.0" ]; then
+    ok "License: $license"
+else
+    note "License: $license (not Apache-2.0; see COPR.md)"
+fi
 
 # --- BuildRequires: base vs http3 -------------------------------------------
 # Track the %if %{with http3} ... %endif regions so a QUIC BuildRequires

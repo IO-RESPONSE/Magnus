@@ -427,6 +427,21 @@ for w in (True,):
     ok_ = not miss and not extra and not orphan_dirs
     print("PASS" if ok_ else "FAIL", f" %install vs %files (all %if branches, {len(dests)} install targets, {len(listed)+len(dirs)} files entries): installed-not-listed={miss} listed-not-installed={extra} orphan-%dir={orphan_dirs}")
     if not ok_: sys.exit(1)
+    # %changelog must not carry stray diff markers (e.g. `+-` or `+`).
+    cl_bad = [ln for ln in text.split("\n%changelog\n", 1)[1].splitlines() if ln.startswith("+")]
+    print("PASS" if not cl_bad else "FAIL", f" %changelog has no stray diff markers ({len(cl_bad)} found)")
+    if cl_bad: sys.exit(1)
+    # magnus-http3 scriptlets invoke systemctl, so it must declare systemd
+    # Requires(post) and Requires(postun) for transaction ordering.
+    s_h3, _ = parse(True)
+    h3_hdr = s_h3.packages[1].header
+    req_names = [n.decode() if isinstance(n, bytes) else n for n in (h3_hdr[rpm.RPMTAG_REQUIRENAME] or [])]
+    req_flags = list(h3_hdr[rpm.RPMTAG_REQUIREFLAGS] or [])
+    has_post = any(n == "systemd" and (f & rpm.RPMSENSE_SCRIPT_POST) for n, f in zip(req_names, req_flags))
+    has_postun = any(n == "systemd" and (f & rpm.RPMSENSE_SCRIPT_POSTUN) for n, f in zip(req_names, req_flags))
+    print("PASS" if (has_post and has_postun) else "FAIL",
+          f" magnus-http3 declares Requires(post)/Requires(postun) for systemd (post={has_post}, postun={has_postun})")
+    if not (has_post and has_postun): sys.exit(1)
     rpm.delMacro("buildroot")
     if w: rpm.delMacro("_with_http3")
 PY

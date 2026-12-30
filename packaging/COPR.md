@@ -8,14 +8,10 @@ when the blockers in the next section are cleared.
 
 ## Blockers before any submission
 
-1. **License.** This tree still declares
-   `License: LicenseRef-Magnus-Proprietary` and the root `LICENSE` is
-   proprietary; `packaging/README.md` states this blocks Fedora/EPEL
-   submission. The core is to become Apache-2.0, but until that change is
-   merged into the tree being built *and* the spec's `License:` is updated
-   to the SPDX identifier `Apache-2.0`, do not submit to COPR. That change
-   is deliberately not made here, to avoid colliding with the parallel
-   license work.
+1. **License (cleared in tree).** Root `LICENSE` and `packaging/magnus.spec`
+   now declare `Apache-2.0` (verified by `tools/spdx-audit.py`). Upstream
+   Fedora/EPEL submission still requires a tagged release and formal package
+   review.
 2. **No release tag.** `Source0` is the snapshot tarball written by
    `prepare-sources.sh`, because no published tag carries the HTTP3
    on/off axis (see README "Building"). COPR can build a snapshot SRPM
@@ -40,12 +36,13 @@ and it is the right first validation.
 `magnus-http3` is **not** validated by this path. Building it needs
 `--with http3`, which additionally requires `pkgconfig(libngtcp2)`,
 `pkgconfig(libngtcp2_crypto_ossl)`, `pkgconfig(libnghttp3)` and
-`pkgconfig(openssl) >= 3.5` for the whole build root. Per the spec and
-Makefile comments, ngtcp2 comes from EPEL (EL10), no EL provider of
-libnghttp3 is assumed, and stock EL9/EL10 OpenSSL is below 3.5 - so an
-http3 validation would need a Fedora chroot that provides all four, or a
-separate spec/package whose bcond defaults the other way. That is a
-later decision; nothing here pre-empts it.
+`pkgconfig(openssl) >= 3.5` for the whole build root. On Rocky 9 (EL9.8/9.9),
+`openssl-devel` 3.5.10 clears the `>= 3.5` floor and EPEL 9 provides
+`ngtcp2-devel` and `ngtcp2-crypto-ossl-devel` 1.22.1, leaving
+`pkgconfig(libnghttp3)` as the single missing EL9 dependency - so an
+http3 validation would need a Fedora chroot (or a custom repo providing
+libnghttp3), or a separate spec/package whose bcond defaults the other way.
+That is a later decision; nothing here pre-empts it.
 
 ## Assets
 
@@ -68,6 +65,7 @@ Base build (what COPR will resolve):
 | --- | --- |
 | `gcc`, `make`, `binutils` | `binutils` provides the `readelf` the `%build` guards use |
 | `openssl` | CLI used by `%check` to mint the throwaway test certificate |
+| `redhat-rpm-config` | supplies distribution `%optflags`/`%build_ldflags` hardening (PIE, RELRO, BIND_NOW) |
 | `systemd-rpm-macros` | unit/sysusers/tmpfiles macros and directory definitions |
 | `pkgconfig(openssl)`, `pkgconfig(zlib)`, `pkgconfig(libzstd)`, `pkgconfig(libbrotlienc)` | system shared libraries only |
 | `pkgconfig(libnghttp2)` | `libnghttp2-devel` lives in **CRB** on EL9; this is the canary for CRB being present in the chroot |
@@ -199,7 +197,7 @@ no `rpmbuild`, `rpmspec`, `python3-rpm`, `copr-cli`, or `mock`):
 
 ## Remaining before submission
 
-- [ ] Apache-2.0 core merged; spec `License:` updated to `Apache-2.0`;
+- [x] Apache-2.0 core merged; spec `License:` updated to `Apache-2.0`;
       root `LICENSE`/`README.md` license statements agree.
 - [ ] SRPM actually built with `build-srpm.sh` on Fedora/EL
       (`verify-copr-assets.sh --strict` green there), payload and

@@ -84,9 +84,13 @@ Each check is PASS, WARN or FAIL; the overall verdict is the worst.
   above `max(2×concurrency, concurrency+32)` FAILs: connections are
   accumulating instead of closing.
 - **error_rate** — post-warmup errors/requests above 1% FAIL, above
-  0.1% WARN.
+  0.1% WARN. With post-warmup samples but no completed requests
+  the run FAILs because the error rate is undefined. With only warmup
+  samples this check reports WARN.
 - **throughput_degradation / latency_degradation** — last-third vs
-  first-third medians: rps below 50% FAIL, below 80% WARN; interval
+  first-third medians (including zero rps intervals). A zero initial
+  median makes the throughput ratio undefined (WARN). Otherwise
+  rps below 50% FAIL, below 80% WARN. For latency, interval
   p99 above max(4×, +50 ms) FAIL, above max(2×, +10 ms) WARN. Host
   contention can move these, as with bench.py's timing checks; treat a
   lone WARN here as "rerun on a quiet host", not a finding.
