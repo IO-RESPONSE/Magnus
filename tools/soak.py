@@ -39,11 +39,12 @@ degradation detection over time, not peak throughput (that is bench.py).
 """
 
 import argparse
+import hashlib
 import http.client as h
 import json
 import math
 import os
-import random
+import secrets
 import shlex
 import signal
 import ssl
@@ -55,7 +56,7 @@ import time
 from pathlib import Path
 from statistics import median
 
-HOST = "127.0.0.1"
+HOST = os.getenv("SOAK_HOST", "127.0.0.1")
 DEFAULT_PORT = 52231  # bench.py's reserved range is 52231-52233
 
 
@@ -166,25 +167,32 @@ def analyze(samples, meta):
 
     reqs = sum(s.get("reqs", 0) for s in live)
     errors = sum(s.get("errors", 0) for s in live)
-    rate = errors / reqs if reqs else 0.0
-    checks.append({
-        "name": "error_rate",
-        "status": "FAIL" if rate > 0.01 else "WARN" if rate > 0.001
-                  else "PASS",
-        "reqs": reqs, "errors": errors,
-        "detail": "%d errors / %d requests (%.4f%%) post-warmup"
-                  % (errors, reqs, 100.0 * rate)})
+    if reqs:
+        rate = errors / reqs
+        status = "FAIL" if rate > 0.01 else "WARN" if rate > 0.001 else "PASS"
+        detail = "%d errors / %d requests (%.4f%%) post-warmup" % (
+            errors, reqs, 100.0 * rate)
+    else:
+        status = "FAIL" if live else "WARN"
+        detail = "no completed requests post-warmup (error rate undefined)"
+    checks.append({"name": "error_rate", "status": status,
+                   "reqs": reqs, "errors": errors, "detail": detail})
 
-    rps = [s["rps"] for s in live if s.get("rps")]
+    # A stalled interval measures zero throughput. Dropping it can make
+    # a complete stop in the last third look like steady service.
+    rps = [s["rps"] for s in live if s.get("rps") is not None]
     if len(rps) >= 6:
         first, last = third_medians(rps)
-        ratio = last / first if first else 1.0
-        checks.append({
-            "name": "throughput_degradation",
-            "status": "FAIL" if ratio < 0.5 else "WARN" if ratio < 0.8
-                      else "PASS",
-            "detail": "median rps %.1f -> %.1f (%.1f%% of initial)"
-                      % (first, last, 100.0 * ratio)})
+        detail = "median rps %.1f -> %.1f" % (first, last)
+        if first:
+            ratio = last / first
+            status = "FAIL" if ratio < 0.5 else "WARN" if ratio < 0.8 else "PASS"
+            detail += " (%.1f%% of initial)" % (100.0 * ratio)
+        else:
+            status = "WARN"
+            detail += " (zero baseline, ratio undefined)"
+        checks.append({"name": "throughput_degradation", "status": status,
+                       "detail": detail})
 
     p99 = [s["p99_ms"] for s in live if s.get("p99_ms")]
     if len(p99) >= 6:
@@ -341,7 +349,13 @@ class WorkerStats:
 def worker(args, stats, stop):
     ctx = None
     if args.tls:
-        ctx = ssl._create_unverified_context()
+        if args.insecure:
+            # Explicit opt-in only, for self-signed test targets.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        else:
+            ctx = ssl.create_default_context(cafile=args.ca_file)
         ctx.set_alpn_protocols(["http/1.1"])
     conn = None
     since_connect = 0
@@ -393,13 +407,13 @@ def worker(args, stats, stop):
 # Target lifecycle
 # --------------------------------------------------------------------------
 
-def seed_root(root):
-    """The 1 KiB fixture bench.py serves, byte for byte."""
+def seed_root(root, seed):
+    """The 1 KiB fixture bench.py serves for the same --seed."""
     www = Path(root) / "www"
     www.mkdir(parents=True, exist_ok=True)
     (www / "1.txt").write_bytes(
-        random.Random(2231)
-        .randbytes(1024)
+        hashlib.shake_256(str(seed).encode())
+        .digest(1024)
         .translate(bytes(65 + i % 26 for i in range(256))))
     return str(www)
 
@@ -471,7 +485,19 @@ def build_parser():
                    help="attach to this running process instead of "
                         "spawning; it is never signalled")
     p.add_argument("--tls", action="store_true",
-                   help="load over TLS (unverified, ALPN http/1.1)")
+                   help="load over TLS (verified, ALPN http/1.1)")
+    p.add_argument("--insecure", action="store_true",
+                   help="with --tls, skip certificate verification "
+                        "(self-signed test targets only)")
+    p.add_argument("--ca-file", default=None,
+                   help="with --tls, verify against this CA/certificate "
+                        "file instead of the system trust store")
+    p.add_argument("--seed", type=int,
+                   default=(int(os.environ["SOAK_SEED"])
+                            if os.getenv("SOAK_SEED") else None),
+                   help="fixture seed for reproducibility (default "
+                        "$SOAK_SEED, else drawn from secrets and "
+                        "recorded in the meta line)")
     p.add_argument("--max-rss-slope-kib-per-min", type=float, default=256.0,
                    help="RSS leak slope limit (default 256 KiB/min)")
     p.add_argument("--max-rss-growth-kib", type=float, default=4096.0,
@@ -503,6 +529,10 @@ def run(args):
         setup_error("warmup must be shorter than duration")
     if args.pid and args.exec_cmd:
         setup_error("--pid and --exec are mutually exclusive")
+    if args.insecure and args.ca_file:
+        setup_error("--insecure and --ca-file are mutually exclusive")
+    if args.seed is None:
+        args.seed = secrets.randbits(64)
     if args.path is None:
         args.path = "/healthz" if args.pid else "/1.txt"
 
@@ -515,7 +545,7 @@ def run(args):
         target = "pid %d" % pid
     else:
         tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
-        root = seed_root(tmp.name)
+        root = seed_root(tmp.name, args.seed)
         if args.exec_cmd:
             cmd = shlex.split(args.exec_cmd.format(
                 port=args.port, host=HOST, root=root))
@@ -541,6 +571,8 @@ def run(args):
         "duration_s": args.duration, "interval_s": args.interval,
         "warmup_s": args.warmup, "concurrency": args.concurrency,
         "rate": args.rate, "reconnect_every": args.reconnect_every,
+        "seed": args.seed, "tls": args.tls,
+        "tls_insecure": bool(args.tls and args.insecure),
         "started_unix": time.time(),
         "thresholds": {
             "max_rss_slope_kib_per_min": args.max_rss_slope_kib_per_min,
@@ -690,6 +722,16 @@ def self_test():
     # Error storm: FAIL.
     expect("errors", _synthetic(120, lambda i: 20000, lambda i: 40,
                                 errors=500), "FAIL")
+    # RT-148: healthy process and flat resource use can mask a load stall.
+    for name, idle, verdict in [
+        ("RT-148 idle", slice(None), "FAIL"),
+        ("RT-148 tail", slice(8, None), "FAIL"),
+        ("RT-148 recovery", slice(0, 4), "WARN"),
+    ]:
+        stalled = _synthetic(12, lambda i: 20000, lambda i: 40)
+        for sample in stalled[idle]:
+            sample.update(reqs=0, rps=0.0, p50_ms=0.0, p99_ms=0.0, max_ms=0.0)
+        expect(name, stalled, verdict)
     # Stuck connections far above concurrency: FAIL.
     expect("stuck conns", _synthetic(120, lambda i: 20000, lambda i: 40,
                                      conns=200), "FAIL")

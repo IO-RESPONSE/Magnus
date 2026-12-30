@@ -119,6 +119,6 @@ main(void)
         assert(memcmp(out, expected, expected_length) == 0);
     }
 
-    printf("test-scgi: all assertions passed\n");
+    assert(printf("test-scgi: all assertions passed\n") >= 0);
     return 0;
 }

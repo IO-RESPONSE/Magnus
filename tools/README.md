@@ -165,13 +165,17 @@ WARN), 2 = usage error. soak-summary.py re-derives the verdict from the
 raw lines, like bench-summary.py; keep the raw JSON lines.
 
 Defaults: port 52231 (the bench range), 16 keep-alive connections
-(bench.py's h1 case) fetching the same seeded 1 KiB file, 5 s sampling,
+(bench.py's h1 case) fetching a 1 KiB file (seed drawn from secrets
+and recorded in the meta line; `--seed N`/`SOAK_SEED` replays it,
+matching bench.py's `--seed`), 5 s sampling,
 30 s warmup excluded from analysis, 1 h duration. SOAK_BINARY (falling
 back to BENCH_BINARY) selects another binary. `--reconnect-every N`
 churns connections to exercise accept/close; `--rate` paces aggregate
 req/s; `--exec CMD` soaks an arbitrary server (`{port}`/`{host}`/`{root}`
 substituted); `--pid PID` attaches to a running process without
-signalling it; `--tls` loads over TLS.
+signalling it; `--tls` loads over TLS with certificate verification
+(`--ca-file` for a self-signed target's certificate, `--insecure`
+only to skip verification explicitly).
 
 A resource check FAILs only when both the least-squares slope and the
 first-third vs last-third median growth exceed their limits (defaults:

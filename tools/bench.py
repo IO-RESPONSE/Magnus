@@ -21,9 +21,10 @@ where they previously had the machine; those probe latencies therefore
 shift under pinning by construction.
 """
 
+import hashlib
 import os
 import subprocess as sp
-import random
+import secrets
 import time
 import http.client as h
 import ssl
@@ -35,8 +36,36 @@ import tempfile
 import math
 from pathlib import Path
 
+# Options: --seed N (or $BENCH_SEED) makes the fixture bytes
+# reproducible; without it the seed is drawn from secrets and printed
+# to stderr so the run can still be replayed. --insecure skips TLS
+# verification in the rss section; by default the generated
+# self-signed certificate is verified as its own trust anchor.
+seed = None
+insecure = False
+argv = []
+it = iter(sys.argv[1:])
+for arg in it:
+    if arg == "--seed":
+        seed = next(it, None)
+        if seed is None:
+            sys.exit("--seed needs an integer value")
+    elif arg.startswith("--seed="):
+        seed = arg.split("=", 1)[1]
+    elif arg == "--insecure":
+        insecure = True
+    else:
+        argv.append(arg)
+if seed is None:
+    seed = os.getenv("BENCH_SEED")
+if seed is not None and not str(seed).lstrip("-").isdecimal():
+    sys.exit("--seed/$BENCH_SEED needs an integer")
+seed = int(seed) if seed is not None else secrets.randbits(64)
+print(f"bench seed: {seed}", file=sys.stderr)
+sys.argv[1:] = argv
 if not __debug__ or set(sys.argv[1:]) - {"web", "zip", "rss", "split"}:
-    sys.exit("Run without -O and select web, zip, rss or split")
+    sys.exit("Run without -O and select web, zip, rss or split "
+             "[--seed N] [--insecure]")
 if len(sys.argv) == 1:
     sys.argv.extend(["web", "zip", "rss"])
 js = Path(__file__).resolve().with_suffix(".js")
@@ -63,13 +92,13 @@ if cpus:
 
 tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
 os.chdir(tmp.name)
-host = "127.0.0.1"
+host = os.getenv("BENCH_HOST", "127.0.0.1")
 a, b, t = 52231, 52232, 52233
 os.mkdir("www")
 for k in [1, 256, 5120]:
     Path(f'www/{k}.{"txt" if k == 1 else "html"}').write_bytes(
-        random.Random(2231)
-        .randbytes(k * 1024)
+        hashlib.shake_256(str(seed).encode())
+        .digest(k * 1024)
         .translate(bytes(65 + i % 26 for i in range(256)))
     )
 
@@ -174,15 +203,29 @@ if "zip" in sys.argv:
                 for i in range(3):
                     probe(k, e)
 if "rss" in sys.argv:
+    tls_cert = os.getenv("BENCH_TLS_CERT", "cert")
+    tls_key = os.getenv("BENCH_TLS_KEY", "key")
+    san = (f"IP:{host}" if all(part.isdecimal() for part in host.split("."))
+           else f"DNS:{host}")
     sp.run(
-        "openssl req -x509 -newkey rsa:2048 -nodes -keyout key -out cert -subj /CN=localhost -days 1".split(),
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", tls_key, "-out", tls_cert, "-subj", "/CN=localhost",
+         "-days", "1", "-addext",
+         f"subjectAltName={san},DNS:localhost"],
         stderr=sp.DEVNULL,
         check=True,
     )
-    ctx = ssl._create_unverified_context()
+    if insecure:
+        # Explicit opt-in only: skip verification of the throwaway
+        # self-signed certificate generated above.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx = ssl.create_default_context(cafile=tls_cert)
     ctx.set_alpn_protocols(["http/1.1"])
     for i in range(3):
-        with server(t, "--tls-cert", "cert", "--tls-key", "key") as p:
+        with server(t, "--tls-cert", tls_cert, "--tls-key", tls_key) as p:
 
             def rss():
                 return int(

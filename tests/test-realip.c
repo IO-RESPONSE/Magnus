@@ -24,8 +24,8 @@ set_header(magnus_http_request_t *request, const char *name, const char *value)
     magnus_http_header_t *h = &request->headers[request->header_count++];
     assert(strlen(name) < sizeof(h->name));
     assert(strlen(value) < sizeof(h->value));
-    strcpy(h->name, name);
-    strcpy(h->value, value);
+    memcpy(h->name, name, strlen(name) + 1);
+    memcpy(h->value, value, strlen(value) + 1);
     assert(magnus_http_collect_field(request, name, strlen(name), value,
                                      strlen(value)));
 }
@@ -719,7 +719,7 @@ main(void)
             "for=\"203.0.113.1",                    /* unbalanced quote */
             "by=\"a\\",                             /* trailing backslash */
         };
-        for (size_t i = 0; i < sizeof(non_yielding) / sizeof(non_yielding[0]);
+        for (size_t i = 0; i < 20;
              i++) {
             memset(&req, 0, sizeof(req));
             set_header(&req, "Forwarded", non_yielding[i]);
@@ -935,7 +935,7 @@ main(void)
         };
 
         /* NEGATIVE: one count per request, with and without an XFF. */
-        for (size_t index = 0; index < sizeof(counted) / sizeof(counted[0]);
+        for (size_t index = 0; index < 10;
              index++) {
             for (int with_xff = 0; with_xff < 2; with_xff++) {
                 before = magnus_realip_forwarded_unresolved_total();
@@ -1014,7 +1014,7 @@ main(void)
                 "for=\"[::ffff:198.51.100.7]\"",
             };
             for (size_t index = 0;
-                 index < sizeof(resolving_v6) / sizeof(resolving_v6[0]);
+                 index < 7;
                  index++) {
                 for (int with_xff = 0; with_xff < 2; with_xff++) {
                     before = magnus_realip_forwarded_unresolved_total();
@@ -1064,7 +1064,7 @@ main(void)
                 "203.0.113.66, fe80::1%eth0",
             };
             for (size_t index = 0;
-                 index < sizeof(xff_only) / sizeof(xff_only[0]); index++) {
+                 index < 6; index++) {
                 before = magnus_realip_forwarded_unresolved_total();
                 memset(&req, 0, sizeof(req));
                 unresolved = false;
@@ -2204,6 +2204,6 @@ main(void)
         assert(!magnus_realip_resolve_headers(&req, trusted, 1, &resolved));
     }
 
-    printf("test-realip: ok\n");
+    assert(printf("test-realip: ok\n") >= 0);
     return 0;
 }

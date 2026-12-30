@@ -25,7 +25,7 @@ import json
 import math
 import os
 import platform
-import random
+import secrets
 import shutil
 import socket
 import ssl
@@ -67,6 +67,10 @@ class Spec:
         self.repeats = args.repeats
         self.loadgen_workers = args.loadgen_workers
         self.idle_conns = args.idle_conns
+        # Optional in tests that build Spec from a bare Namespace.
+        self.seed = getattr(args, "seed", None)
+        self.insecure = getattr(args, "insecure", False)
+        self.ca_files = list(getattr(args, "ca_file", None) or [])
 
     def totals(self, name):
         count, cpus, mem, pids, nofile = self.topologies[name]
@@ -442,12 +446,50 @@ def start_load(spec, out, endpoints, path, duration, concurrency=None,
                "--latency-file", str(lat_file)]
         for ep in endpoints:
             cmd += ["--endpoint", ep]
+        if spec.insecure:
+            cmd.append("--insecure")
+        else:
+            for ca_file in configure_tls(spec, out):
+                cmd += ["--ca-file", ca_file]
         if idle:
             cmd.append("--idle")
         procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                       text=True))
         latency_files.append(lat_file)
     return LoadHandle(procs, latency_files, epoch, duration)
+
+
+# TLS verification for tls_get: verified by default. run_all fills in
+# the harness-generated self-signed certificates as trust anchors
+# (both cert-a and cert-b, so rotation stays verifiable); --insecure
+# is the only way to skip verification, for external self-signed
+# targets the harness did not generate.
+_TLS = {"insecure": False, "ca_files": []}
+
+
+def configure_tls(spec, out):
+    ca_files = list(spec.ca_files)
+    if not ca_files and not spec.insecure:
+        for label in ("a", "b"):
+            cert = out / "generated" / f"cert-{label}.pem"
+            if cert.exists():
+                ca_files.append(str(cert))
+    _TLS["insecure"] = bool(spec.insecure)
+    _TLS["ca_files"] = ca_files
+    return ca_files
+
+
+def tls_context():
+    if _TLS["insecure"]:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx = ssl.create_default_context()
+        for ca_file in _TLS["ca_files"]:
+            ctx.load_verify_locations(cafile=ca_file)
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
 
 
 def endpoints_for(topology):
@@ -463,10 +505,7 @@ def path_for(topology, payload):
 
 
 def tls_get(port, path="/healthz", timeout=5.0):
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.set_alpn_protocols(["http/1.1"])
+    ctx = tls_context()
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as raw:
         with ctx.wrap_socket(raw, server_hostname="bench.local") as tls:
             der = tls.getpeercert(binary_form=True) or b""
@@ -736,6 +775,7 @@ def run_all(spec, out):
         raise SystemExit("preflight not ready: "
                          + json.dumps(checks, indent=2))
     manifest = gen_files(spec, out)
+    configure_tls(spec, out)
     results = {
         "mock": False,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -796,6 +836,25 @@ def run_all(spec, out):
     return results
 
 
+class _SeededRng:
+    """Deterministic uniform() stream from a seed (mock data only).
+
+    Hash-chained so no weak PRNG is involved; --seed replays a mock
+    run exactly, otherwise the seed is drawn from secrets.
+    """
+
+    def __init__(self, seed):
+        self._state = str(seed).encode()
+        self._counter = 0
+
+    def uniform(self, low, high):
+        self._counter += 1
+        digest = hashlib.shake_256(
+            self._state + b":" + str(self._counter).encode()).digest(8)
+        fraction = int.from_bytes(digest, "big") / 2**64
+        return low + (high - low) * fraction
+
+
 # --------------------------------------------------------------------- mock
 
 def mock_results(spec):
@@ -804,7 +863,8 @@ def mock_results(spec):
     Numbers are invented by a seeded RNG and watermarked; they must
     never be quoted as measurements.
     """
-    rng = random.Random(20261227)
+    seed = spec.seed if spec.seed is not None else secrets.randbits(64)
+    rng = _SeededRng(seed)
 
     def load(rps, p99, errors=0, attempt=0, duration=30):
         ok = int(rps * duration)
@@ -1047,6 +1107,17 @@ def add_spec_args(p):
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--loadgen-workers", type=int, default=4)
     p.add_argument("--idle-conns", type=int, default=500)
+    p.add_argument("--seed", type=int, default=None,
+                   help="mock-data seed for reproducibility (default: "
+                        "drawn from secrets)")
+    p.add_argument("--insecure", action="store_true",
+                   help="skip TLS certificate verification "
+                        "(self-signed targets not generated by this "
+                        "harness only)")
+    p.add_argument("--ca-file", action="append", default=[],
+                   help="verify TLS against this CA/certificate file "
+                        "instead of the generated cert-a/cert-b; "
+                        "repeatable")
 
 
 def main():

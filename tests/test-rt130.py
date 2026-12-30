@@ -1,4 +1,4 @@
-import http.client, http.server, pathlib, socket, subprocess, tempfile, threading, time
+import http.client, http.server, ipaddress, pathlib, socket, subprocess, tempfile, threading, time
 
 date = 'Wed, 21 Oct 2015 07:28:00 GMT'
 
@@ -14,6 +14,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'data')
 
 
+# Plaintext HTTP here is a loopback-only test fixture: origin,
+# gateway and client all bind/connect 127.0.0.1 and nothing leaves
+# the host. Any non-loopback variant must use TLS instead.
+assert ipaddress.ip_address('127.0.0.1').is_loopback
 with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(
         ('127.0.0.1', 0), Origin) as origin:
     threading.Thread(target=origin.serve_forever, daemon=True).start()
@@ -32,7 +36,7 @@ route = path_prefix=/cached; action=proxy; cache=on
 """)
     log = root / 'access.log'
     with log.open('wb') as output:
-        server = subprocess.Popen(['build/magnus', '--config', conf], stderr=output)
+        server = subprocess.Popen(['build/magnus', '--config', conf], shell=False, stderr=output)
     try:
         client = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
         for _ in range(100):

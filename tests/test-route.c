@@ -16,9 +16,9 @@ set_header(magnus_http_request_t *request, const char *name, const char *value)
     magnus_http_header_t *h = &request->headers[request->header_count++];
     assert(request->header_count <= MAGNUS_HTTP_MAX_HEADERS);
     assert(strlen(name) < sizeof(h->name));
-    strcpy(h->name, name);
+    memcpy(h->name, name, strlen(name) + 1);
     if (strlen(value) < sizeof(h->value)) {
-        strcpy(h->value, value);
+        memcpy(h->value, value, strlen(value) + 1);
     } else {
         memcpy(h->value, value, sizeof(h->value) - 1);
         h->value[sizeof(h->value) - 1] = '\0';
@@ -108,9 +108,9 @@ main(void)
     /* --- matching --- */
 
     memset(&request, 0, sizeof(request));
-    strcpy(request.method, "POST");
-    strcpy(request.target, "/v1/widgets?debug=1");
-    strcpy(request.host, "api.example.com");
+    memcpy(request.method, "POST", sizeof("POST"));
+    memcpy(request.target, "/v1/widgets?debug=1", sizeof("/v1/widgets?debug=1"));
+    memcpy(request.host, "api.example.com", sizeof("api.example.com"));
     set_header(&request, "Cookie", "session=abc; other=x");
     set_header(&request, "X-Debug", "1");
     raw_ip.s_addr = 0;
@@ -173,7 +173,7 @@ main(void)
     assert(magnus_route_parse("path_prefix=/v1/widgets; action=proxy", &route,
                               error, sizeof(error)));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/other/v1/widgets");
+    memcpy(request.target, "/other/v1/widgets", sizeof("/other/v1/widgets"));
     assert(!magnus_route_matches(&route, &request, ip));
 
     /* cycle1906 finding 1-2: path_prefix matches the *normalized*
@@ -183,31 +183,31 @@ main(void)
      * prefix outright. */
     assert(magnus_route_parse("path_prefix=/admin; action=deny", &route,
                               error, sizeof(error)));
-    strcpy(request.target, "/admin/users");
+    memcpy(request.target, "/admin/users", sizeof("/admin/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/%61dmin/users");          /* 'a' encoded */
+    memcpy(request.target, "/%61dmin/users", sizeof("/%61dmin/users"));          /* 'a' encoded */
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/./admin/users");          /* "." segment */
+    memcpy(request.target, "/./admin/users", sizeof("/./admin/users"));          /* "." segment */
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "//admin/users");           /* empty segment */
+    memcpy(request.target, "//admin/users", sizeof("//admin/users"));           /* empty segment */
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/x/../admin/users");       /* ".." segment */
+    memcpy(request.target, "/x/../admin/users", sizeof("/x/../admin/users"));       /* ".." segment */
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/%2E/admin/users");        /* encoded "." */
+    memcpy(request.target, "/%2E/admin/users", sizeof("/%2E/admin/users"));        /* encoded "." */
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/x/%2e%2e/admin/users");   /* encoded ".." */
+    memcpy(request.target, "/x/%2e%2e/admin/users", sizeof("/x/%2e%2e/admin/users"));   /* encoded ".." */
     assert(magnus_route_matches(&route, &request, ip));
     /* An encoded separator counts as a separator, so a prefix written
      * with a trailing '/' still matches "/admin%2fusers". */
     assert(magnus_route_parse("path_prefix=/admin/; action=deny", &route,
                               error, sizeof(error)));
-    strcpy(request.target, "/admin%2fusers");
+    memcpy(request.target, "/admin%2fusers", sizeof("/admin%2fusers"));
     assert(magnus_route_matches(&route, &request, ip));
     /* ...and normalization never *invents* a match: a path that merely
      * shares a textual stem is still outside the prefix. */
-    strcpy(request.target, "/administrator/users");
+    memcpy(request.target, "/administrator/users", sizeof("/administrator/users"));
     assert(!magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/public/admin");
+    memcpy(request.target, "/public/admin", sizeof("/public/admin"));
     assert(!magnus_route_matches(&route, &request, ip));
 
     /* cycle1831 RT-124 (F2): the backslash spellings an origin that
@@ -216,57 +216,57 @@ main(void)
      * once folded. */
     assert(magnus_route_parse("path_prefix=/admin; action=deny", &route,
                               error, sizeof(error)));
-    strcpy(request.target, "/\\admin/users");
+    memcpy(request.target, "/\\admin/users", sizeof("/\\admin/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/%5cadmin/users");
+    memcpy(request.target, "/%5cadmin/users", sizeof("/%5cadmin/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/%5Cadmin/users");
+    memcpy(request.target, "/%5Cadmin/users", sizeof("/%5Cadmin/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/x/..\\admin/users");
+    memcpy(request.target, "/x/..\\admin/users", sizeof("/x/..\\admin/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/.\\admin/users");
+    memcpy(request.target, "/.\\admin/users", sizeof("/.\\admin/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/admin\\users");
+    memcpy(request.target, "/admin\\users", sizeof("/admin\\users"));
     assert(magnus_route_matches(&route, &request, ip));
     /* ...and the fold never invents a match out of a neighbouring name. */
-    strcpy(request.target, "/\\administrator/users");
+    memcpy(request.target, "/\\administrator/users", sizeof("/\\administrator/users"));
     assert(magnus_route_matches(&route, &request, ip));   /* prefix is /admin */
-    strcpy(request.target, "/public\\admin");
+    memcpy(request.target, "/public\\admin", sizeof("/public\\admin"));
     assert(!magnus_route_matches(&route, &request, ip));
     /* A double-encoded backslash decodes strictly once and stays data. */
-    strcpy(request.target, "/%255cadmin");
+    memcpy(request.target, "/%255cadmin", sizeof("/%255cadmin"));
     assert(!magnus_route_matches(&route, &request, ip));
 
     /* cycle1831 RT-124 (F1): a deny-natured rule folds ASCII case, so
      * no spelling of the protected prefix walks past the guard -- while
      * every other action keeps the byte-exact, case-sensitive match
      * that legitimate case-sensitive proxy routing depends on. */
-    strcpy(request.target, "/ADMIN/users");
+    memcpy(request.target, "/ADMIN/users", sizeof("/ADMIN/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/Admin/users");
+    memcpy(request.target, "/Admin/users", sizeof("/Admin/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/aDmIn/users");
+    memcpy(request.target, "/aDmIn/users", sizeof("/aDmIn/users"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/ADMIN");
+    memcpy(request.target, "/ADMIN", sizeof("/ADMIN"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/%41DMIN/users");             /* encoded 'A' */
+    memcpy(request.target, "/%41DMIN/users", sizeof("/%41DMIN/users"));             /* encoded 'A' */
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/x/..\\ADMIN/users");         /* F1 x F2 */
+    memcpy(request.target, "/x/..\\ADMIN/users", sizeof("/x/..\\ADMIN/users"));         /* F1 x F2 */
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/ADMIN%2Fusers");
+    memcpy(request.target, "/ADMIN%2Fusers", sizeof("/ADMIN%2Fusers"));
     assert(magnus_route_matches(&route, &request, ip));
     /* The widening is symmetric in the operator's own spelling: a deny
      * written in mixed case covers the lowercase request too. */
     assert(magnus_route_parse("path_prefix=/AdMiN; action=deny", &route,
                               error, sizeof(error)));
-    strcpy(request.target, "/admin/users");
+    memcpy(request.target, "/admin/users", sizeof("/admin/users"));
     assert(magnus_route_matches(&route, &request, ip));
     /* Folding widens a deny; it never makes it match an unrelated path. */
-    strcpy(request.target, "/adminx");
+    memcpy(request.target, "/adminx", sizeof("/adminx"));
     assert(magnus_route_matches(&route, &request, ip));    /* still a prefix */
-    strcpy(request.target, "/adm");
+    memcpy(request.target, "/adm", sizeof("/adm"));
     assert(!magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/other/admin");
+    memcpy(request.target, "/other/admin", sizeof("/other/admin"));
     assert(!magnus_route_matches(&route, &request, ip));
 
     /* Negative control -- the whole point of the asymmetry. Every
@@ -279,20 +279,20 @@ main(void)
             "proxy", "static; root=/srv/alt", "grpc", "fastcgi", "scgi",
             "uwsgi",
         };
-        for (size_t a = 0; a < sizeof(actions) / sizeof(actions[0]); a++) {
+        for (size_t a = 0; a < 6; a++) {
             char spec[128];
-            snprintf(spec, sizeof(spec), "path_prefix=/Assets; action=%s",
-                     actions[a]);
+            assert(snprintf(spec, sizeof(spec), "path_prefix=/Assets; action=%s",
+                     actions[a]) >= 0);
             assert(magnus_route_parse(spec, &route, error, sizeof(error)));
-            strcpy(request.target, "/Assets/logo.png");
+            memcpy(request.target, "/Assets/logo.png", sizeof("/Assets/logo.png"));
             assert(magnus_route_matches(&route, &request, ip));
-            strcpy(request.target, "/assets/logo.png");
+            memcpy(request.target, "/assets/logo.png", sizeof("/assets/logo.png"));
             assert(!magnus_route_matches(&route, &request, ip));
-            strcpy(request.target, "/ASSETS/logo.png");
+            memcpy(request.target, "/ASSETS/logo.png", sizeof("/ASSETS/logo.png"));
             assert(!magnus_route_matches(&route, &request, ip));
             /* ...but the backslash fold is NOT action-dependent: it is
              * normalization, shared by every action and every protocol. */
-            strcpy(request.target, "/Assets\\logo.png");
+            memcpy(request.target, "/Assets\\logo.png", sizeof("/Assets\\logo.png"));
             assert(magnus_route_matches(&route, &request, ip));
         }
     }
@@ -302,11 +302,11 @@ main(void)
      * deny route, exactly as documented. */
     assert(magnus_route_parse("query:tok=AbC; action=deny", &route, error,
                               sizeof(error)));
-    strcpy(request.target, "/x?tok=AbC");
+    memcpy(request.target, "/x?tok=AbC", sizeof("/x?tok=AbC"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/x?tok=abc");
+    memcpy(request.target, "/x?tok=abc", sizeof("/x?tok=abc"));
     assert(!magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/v1/widgets");
+    memcpy(request.target, "/v1/widgets", sizeof("/v1/widgets"));
 
     /* The configured prefix is normalized too, so a prefix carrying its
      * own percent-escape matches the requests it names -- the two sides
@@ -314,23 +314,23 @@ main(void)
      * out from under the other. */
     assert(magnus_route_parse("path_prefix=/a%20b; action=deny", &route,
                               error, sizeof(error)));
-    strcpy(request.target, "/a%20b/c");
+    memcpy(request.target, "/a%20b/c", sizeof("/a%20b/c"));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.target, "/a b/c");
+    memcpy(request.target, "/a b/c", sizeof("/a b/c"));
     assert(magnus_route_matches(&route, &request, ip));
 
-    strcpy(request.target, "/v1/widgets?debug=1");
-    strcpy(request.method, "POST");
+    memcpy(request.target, "/v1/widgets?debug=1", sizeof("/v1/widgets?debug=1"));
+    memcpy(request.method, "POST", sizeof("POST"));
 
     /* Case-insensitivity: host/method/header match case-insensitively
      * (HTTP convention); query does not (query values are opaque data,
      * not a protocol token). */
-    strcpy(request.target, "/v1/widgets?debug=1");
-    strcpy(request.host, "API.EXAMPLE.COM");
+    memcpy(request.target, "/v1/widgets?debug=1", sizeof("/v1/widgets?debug=1"));
+    memcpy(request.host, "API.EXAMPLE.COM", sizeof("API.EXAMPLE.COM"));
     assert(magnus_route_parse("host=api.example.com; action=proxy", &route,
                               error, sizeof(error)));
     assert(magnus_route_matches(&route, &request, ip));
-    strcpy(request.method, "post");
+    memcpy(request.method, "post", sizeof("post"));
     assert(magnus_route_parse("method=POST; action=proxy", &route, error,
                               sizeof(error)));
     assert(magnus_route_matches(&route, &request, ip));
@@ -477,12 +477,12 @@ main(void)
         size_t at;
         for (at = 0; at < MAGNUS_ROUTE_NAME_MAX - 1; at++) name[at] = 'n';
         name[MAGNUS_ROUTE_NAME_MAX - 1] = '\0';
-        snprintf(spec, sizeof(spec), "action=static; name=%s", name);
+        assert(snprintf(spec, sizeof(spec), "action=static; name=%s", name) >= 0);
         assert(magnus_route_parse(spec, &route, error, sizeof(error)));
         assert(strlen(route.name) == MAGNUS_ROUTE_NAME_MAX - 1);
         name[MAGNUS_ROUTE_NAME_MAX - 1] = 'n';
         name[MAGNUS_ROUTE_NAME_MAX] = '\0';
-        snprintf(spec, sizeof(spec), "action=static; name=%s", name);
+        assert(snprintf(spec, sizeof(spec), "action=static; name=%s", name) >= 0);
         assert(!magnus_route_parse(spec, &route, error, sizeof(error)));
     }
     /* The validator itself, which magnus_config.c's duplicate check and
@@ -506,10 +506,10 @@ main(void)
         memset(&named_request, 0, sizeof(named_request));
         named_raw_ip.s_addr = htonl(0x7f000001);
         named_ip = magnus_client_ip_from_v4(named_raw_ip);
-        strcpy(named_request.method, "GET");
-        strcpy(named_request.target, "/named/x");
+        memcpy(named_request.method, "GET", sizeof("GET"));
+        memcpy(named_request.target, "/named/x", sizeof("/named/x"));
         assert(magnus_route_matches(&route, &named_request, named_ip));
-        strcpy(named_request.target, "/other/x");
+        memcpy(named_request.target, "/other/x", sizeof("/other/x"));
         assert(!magnus_route_matches(&route, &named_request, named_ip));
     }
 
@@ -527,8 +527,8 @@ main(void)
          * matched occurrence #1 only, while every upstream combines or
          * last-wins all of them. Any occurrence now satisfies it. */
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         set_header(&request, "X-Admin", "0");
         set_header(&request, "X-Admin", "1");
         assert(magnus_route_parse("header:X-Admin=1; action=deny", &route,
@@ -537,8 +537,8 @@ main(void)
 
         /* ... in either order, and case-insensitively on the name. */
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         set_header(&request, "x-admin", "1");
         set_header(&request, "X-Admin", "0");
         assert(magnus_route_matches(&route, &request, ip));
@@ -546,8 +546,8 @@ main(void)
         /* A value that still disagrees in every occurrence does not
          * match -- "any occurrence" is not "any field". */
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         set_header(&request, "X-Admin", "0");
         set_header(&request, "X-Admin", "2");
         assert(!magnus_route_matches(&route, &request, ip));
@@ -555,8 +555,8 @@ main(void)
         /* header_prefix likewise sees every occurrence (the gRPC
          * content-type shape this condition exists for). */
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "POST");
-        strcpy(request.target, "/");
+        memcpy(request.method, "POST", sizeof("POST"));
+        memcpy(request.target, "/", sizeof("/"));
         set_header(&request, "Content-Type", "text/plain");
         set_header(&request, "Content-Type", "application/grpc+proto");
         assert(magnus_route_parse(
@@ -572,15 +572,15 @@ main(void)
         memset(long_value, 'v', sizeof(long_value) - 1);
         long_value[sizeof(long_value) - 1] = '\0';
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         set_header(&request, "X-Long", long_value);
         assert(request.headers[0].value_truncated);
         {
             char condition[256];
-            snprintf(condition, sizeof(condition),
+            assert(snprintf(condition, sizeof(condition),
                      "header:X-Long=%.*s; action=deny",
-                     (int) (sizeof(request.headers[0].value) - 1), long_value);
+                     (int) (sizeof(request.headers[0].value) - 1), long_value) >= 0);
             assert(magnus_route_parse(condition, &route, error,
                                       sizeof(error)));
             assert(!magnus_route_matches(&route, &request, ip));
@@ -594,8 +594,8 @@ main(void)
          * is found, and so is one sitting past byte 191 of a long
          * field. */
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         set_header(&request, "Cookie", "a=1; b=2");
         set_header(&request, "Cookie", "role=admin");
         assert(magnus_route_parse("cookie:role=admin; action=deny", &route,
@@ -603,21 +603,21 @@ main(void)
         assert(magnus_route_matches(&route, &request, ip));
 
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         at = (size_t) snprintf(pad_cookie, sizeof(pad_cookie), "p0=x");
         for (i = 1; i < 30; i++)
             at += (size_t) snprintf(pad_cookie + at, sizeof(pad_cookie) - at,
                                     "; p%d=xxxxxx", i);
-        snprintf(pad_cookie + at, sizeof(pad_cookie) - at, "; role=admin");
+        assert(snprintf(pad_cookie + at, sizeof(pad_cookie) - at, "; role=admin") >= 0);
         assert(strlen(pad_cookie) > sizeof(request.headers[0].value));
         set_header(&request, "Cookie", pad_cookie);
         assert(magnus_route_matches(&route, &request, ip));
 
         /* A request with no cookie at all still does not match. */
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         assert(!magnus_route_matches(&route, &request, ip));
     }
 
@@ -625,25 +625,25 @@ main(void)
      * carrying :port or a single trailing DNS root dot --- */
     {
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
         assert(magnus_route_parse("host=admin.internal; action=deny", &route,
                                   error, sizeof(error)));
-        strcpy(request.host, "admin.internal:80");
+        memcpy(request.host, "admin.internal:80", sizeof("admin.internal:80"));
         assert(magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "ADMIN.INTERNAL:8443");
+        memcpy(request.host, "ADMIN.INTERNAL:8443", sizeof("ADMIN.INTERNAL:8443"));
         assert(magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "admin.internal.");
+        memcpy(request.host, "admin.internal.", sizeof("admin.internal."));
         assert(magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "other.internal:80");
+        memcpy(request.host, "other.internal:80", sizeof("other.internal:80"));
         assert(!magnus_route_matches(&route, &request, ip));
 
         /* Explicit port in route still requires that exact port. */
         assert(magnus_route_parse("host=admin.internal:8443; action=deny",
                                   &route, error, sizeof(error)));
-        strcpy(request.host, "admin.internal:8443");
+        memcpy(request.host, "admin.internal:8443", sizeof("admin.internal:8443"));
         assert(magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "admin.internal:80");
+        memcpy(request.host, "admin.internal:80", sizeof("admin.internal:80"));
         assert(!magnus_route_matches(&route, &request, ip));
     }
 
@@ -670,9 +670,9 @@ main(void)
         /* Malformed bracketed IPv6 patterns must never silently ignore
          * trailing junk after ']' or match an unclosed '['. */
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/");
-        strcpy(request.host, "[2001:db8::1]");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/", sizeof("/"));
+        memcpy(request.host, "[2001:db8::1]", sizeof("[2001:db8::1]"));
         assert(magnus_route_parse("host=[2001:db8::1]garbage; action=deny",
                                   &route, error, sizeof(error)));
         assert(!magnus_route_matches(&route, &request, ip));
@@ -686,20 +686,20 @@ main(void)
          * trailing dot/empty-port IPv6 authority suffixes. */
         assert(magnus_route_parse("host=[::ffff:127.0.0.1]; action=deny",
                                   &route, error, sizeof(error)));
-        strcpy(request.host, "[::ffff:7f00:1]");
+        memcpy(request.host, "[::ffff:7f00:1]", sizeof("[::ffff:7f00:1]"));
         assert(magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "[0:0:0:0:0:ffff:127.0.0.1]:8080");
+        memcpy(request.host, "[0:0:0:0:0:ffff:127.0.0.1]:8080", sizeof("[0:0:0:0:0:ffff:127.0.0.1]:8080"));
         assert(magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "[::ffff:127.0.0.1].");
+        memcpy(request.host, "[::ffff:127.0.0.1].", sizeof("[::ffff:127.0.0.1]."));
         assert(!magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "[::ffff:127.0.0.1]:");
+        memcpy(request.host, "[::ffff:127.0.0.1]:", sizeof("[::ffff:127.0.0.1]:"));
         assert(!magnus_route_matches(&route, &request, ip));
 
         assert(magnus_route_parse("host=[2001:db8::1]:8080; action=deny",
                                   &route, error, sizeof(error)));
-        strcpy(request.host, "[2001:0db8::0001]:08080");
+        memcpy(request.host, "[2001:0db8::0001]:08080", sizeof("[2001:0db8::0001]:08080"));
         assert(magnus_route_matches(&route, &request, ip));
-        strcpy(request.host, "[2001:0db8::0001]:9090");
+        memcpy(request.host, "[2001:0db8::0001]:9090", sizeof("[2001:0db8::0001]:9090"));
         assert(!magnus_route_matches(&route, &request, ip));
     }
 

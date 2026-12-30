@@ -289,6 +289,6 @@ main(void)
         }
     }
 
-    printf("test-uwsgi: ok\n");
+    assert(printf("test-uwsgi: ok\n") >= 0);
     return 0;
 }

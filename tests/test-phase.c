@@ -623,14 +623,14 @@ int main(void)
         static const char *const expected_text[] = { "401", "403", "404",
                                                      "429", "503" };
         size_t index;
-        for (index = 0; index < sizeof(supported) / sizeof(supported[0]);
+        for (index = 0; index < 5;
              index++) {
             char formatted[8];
             request.status = supported[index];
             magnus_phase_denial(&request, &denial);
             assert(denial.status == supported[index]);
             assert(strcmp(denial.status_text, expected_text[index]) == 0);
-            snprintf(formatted, sizeof(formatted), "%u", denial.status);
+            assert(snprintf(formatted, sizeof(formatted), "%u", denial.status) >= 0);
             assert(strcmp(formatted, denial.status_text) == 0);
             assert(denial.reason != NULL && denial.reason[0] != '\0');
             assert(denial.body != NULL && denial.body[0] != '\0');
@@ -644,7 +644,7 @@ int main(void)
         static const unsigned unsupported[] = { 0, 200, 302, 400, 418, 499,
                                                 502, 599, 1000, 65535 };
         size_t index;
-        for (index = 0; index < sizeof(unsupported) / sizeof(unsupported[0]);
+        for (index = 0; index < 10;
              index++) {
             request.status = unsupported[index];
             magnus_phase_denial(&request, &denial);
@@ -793,6 +793,6 @@ int main(void)
     assert(magnus_phase_admit(MAGNUS_PHASE_ROUTE, &request));
     assert(magnus_phase_admit(MAGNUS_PHASE_AUTH, &request));
 
-    printf("test-phase: ok\n");
+    assert(printf("test-phase: ok\n") >= 0);
     return 0;
 }

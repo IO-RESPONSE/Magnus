@@ -183,5 +183,84 @@ int main(void)
         }
     }
 
+    /* RT-141: write-progress deadline tracker (magnus_write_budget_t). */
+    {
+        magnus_write_budget_t wb;
+        const unsigned timeout_s = 2;
+        const size_t min_rate = 8 * 1024;
+
+        /* Uninitialized / cleared budget is never expired. */
+        magnus_write_budget_clear(&wb);
+        assert(!wb.active && !wb.blocked);
+        assert(!magnus_write_budget_expired(&wb, 100000, timeout_s));
+
+        /* Complete stall expires at exact timeout_s * 1000, never earlier. */
+        magnus_write_budget_block(&wb, 1000, timeout_s);
+        assert(wb.active && wb.blocked);
+        assert(!magnus_write_budget_expired(&wb, 2999, timeout_s));
+        assert(magnus_write_budget_expired(&wb, 3000, timeout_s));
+
+        /* Backwards monotonic reading is floored defensively at 0 elapsed. */
+        assert(!magnus_write_budget_expired(&wb, 500, timeout_s));
+
+        /* Fast burst cannot bank stall time beyond timeout_s * 1000. */
+        magnus_write_budget_clear(&wb);
+        magnus_write_budget_progress(&wb, 1024 * 1024, 1000, timeout_s,
+                                     min_rate);
+        assert(wb.budget_ms == 2000);
+        magnus_write_budget_block(&wb, 1000, timeout_s);
+        assert(!magnus_write_budget_expired(&wb, 2999, timeout_s));
+        assert(magnus_write_budget_expired(&wb, 3000, timeout_s));
+
+        /* Slow trickle below floor (2 KiB/s = 0.25x of 8 KiB/s floor) burns
+         * 750ms/s net from a 2000ms budget and expires at 2667ms. */
+        magnus_write_budget_clear(&wb);
+        magnus_write_budget_block(&wb, 0, timeout_s);
+        magnus_write_budget_progress(&wb, 2048, 1000, timeout_s, min_rate);
+        assert(wb.budget_ms == 1250);
+        assert(!magnus_write_budget_expired(&wb, 2000, timeout_s));
+        magnus_write_budget_progress(&wb, 2048, 2000, timeout_s, min_rate);
+        assert(wb.budget_ms == 500);
+        assert(!magnus_write_budget_expired(&wb, 2499, timeout_s));
+        assert(magnus_write_budget_expired(&wb, 2500, timeout_s));
+
+        /* Legitimate slow mobile rate (16 KiB/s = 2x floor) keeps budget
+         * topped up indefinitely across arbitrarily long downloads. */
+        magnus_write_budget_clear(&wb);
+        magnus_write_budget_block(&wb, 0, timeout_s);
+        for (uint64_t t = 500; t <= 20000; t += 500) {
+            magnus_write_budget_progress(&wb, 8192, t, timeout_s, min_rate);
+            assert(wb.budget_ms == 2000);
+            assert(!magnus_write_budget_expired(&wb, t, timeout_s));
+        }
+
+        /* Unblock pauses charging during upstream waits without refilling
+         * spent budget, so a trickler cannot reset credit across refills. */
+        magnus_write_budget_clear(&wb);
+        magnus_write_budget_block(&wb, 1000, timeout_s);
+        magnus_write_budget_unblock(&wb, 2500);
+        assert(!wb.blocked && wb.budget_ms == 500);
+        assert(!magnus_write_budget_expired(&wb, 99999, timeout_s));
+        magnus_write_budget_block(&wb, 50000, timeout_s);
+        assert(!magnus_write_budget_expired(&wb, 50499, timeout_s));
+        assert(magnus_write_budget_expired(&wb, 50500, timeout_s));
+
+        /* Hot-reload tightening immediately caps effective deadline. */
+        magnus_write_budget_clear(&wb);
+        magnus_write_budget_block(&wb, 1000, 30);
+        assert(!magnus_write_budget_expired(&wb, 4000, 30));
+        assert(magnus_write_budget_expired(&wb, 4000, 2));
+
+        /* Sub-millisecond byte remainder accumulates without losing small writes. */
+        magnus_write_budget_clear(&wb);
+        magnus_write_budget_block(&wb, 0, timeout_s);
+        magnus_write_budget_unblock(&wb, 1000);
+        assert(wb.budget_ms == 1000);
+        for (int i = 0; i < 8192; i++) {
+            magnus_write_budget_progress(&wb, 1, 1000, timeout_s, min_rate);
+        }
+        assert(wb.budget_ms == 2000);
+    }
+
     return 0;
 }
