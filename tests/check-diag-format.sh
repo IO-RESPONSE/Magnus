@@ -114,7 +114,8 @@ BUDGET = {
 NON_LITERAL = {
     ("magnus_diag.h", "magnus_diag(const char *format, ...) "
                       "__attribute__((format(printf, 1, 2)))"),
-    ("magnus_diag.h", "magnus_diag_v(const char *format, va_list args)"),
+    ("magnus_diag.h", "magnus_diag_v(const char *format, va_list args) "
+                      "__attribute__((format(printf, 1, 0)))"),
     ("magnus_diag.c", "magnus_diag_v(const char *format, va_list args)"),
     ("magnus_diag.c", "magnus_diag(const char *format, ...)"),
     ("magnus_diag.c", "magnus_diag_v(format, args)"),

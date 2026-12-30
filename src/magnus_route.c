@@ -1,8 +1,11 @@
 #include "magnus_route.h"
 
+#include "magnus_strcopy.h"
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +15,8 @@
 static bool
 magnus_route_equal_ci(const char *value, size_t value_length, const char *expected)
 {
+    if (expected == NULL || (value == NULL && value_length > 0))
+        return false;
     return value_length == strlen(expected)
         && strncasecmp(value, expected, value_length) == 0;
 }
@@ -58,15 +63,20 @@ magnus_route_find_pair(const char *text, size_t text_length, char separator,
                        const char *name, char *out, size_t out_capacity,
                        bool trim_ows)
 {
-    size_t name_length = strlen(name);
+    size_t name_length = 0;
     const char *cursor = text;
-    const char *end = text + text_length;
+    const char *end = NULL;
+    if (text == NULL || name == NULL || out == NULL || out_capacity == 0)
+        return false;
+    if (text_length > (size_t) (INTPTR_MAX)) return false;
+    name_length = strlen(name);
+    end = text + text_length;
 
     while (cursor < end) {
         const char *pair_end = memchr(cursor, separator, (size_t) (end - cursor));
         const char *stop = pair_end != NULL ? pair_end : end;
         const char *scan = cursor;
-        const char *eq;
+        const char *eq = NULL;
         while (scan < stop
                && (*scan == ' ' || (trim_ows && *scan == '\t')))
             scan++;
@@ -85,7 +95,7 @@ magnus_route_find_pair(const char *text, size_t text_length, char separator,
             if ((size_t) (name_end - scan) == name_length
                 && strncmp(scan, name, name_length) == 0) {
                 const char *value = eq + 1;
-                size_t value_length;
+                size_t value_length = 0;
                 if (trim_ows)
                     while (value < value_end
                            && (*value == ' ' || *value == '\t'))
@@ -109,7 +119,7 @@ magnus_route_find_pair(const char *text, size_t text_length, char separator,
 bool
 magnus_route_name_valid(const char *name)
 {
-    size_t index;
+    size_t index = 0;
 
     if (name == NULL || name[0] == '\0') return false;
     for (index = 0; name[index] != '\0'; index++) {
@@ -130,13 +140,13 @@ magnus_route_name_valid(const char *name)
 bool
 magnus_route_parse_cidr(const char *text, magnus_cidr_t *out)
 {
-    char address[64];
-    const char *slash;
-    unsigned long prefix;
-    char *end;
-    size_t address_length;
-    struct in6_addr parsed6;
-    bool wrote_ipv6;
+    char address[64] = {0};
+    const char *slash = NULL;
+    unsigned long prefix = 0;
+    char *end = NULL;
+    size_t address_length = 0;
+    struct in6_addr parsed6 = {0};
+    bool wrote_ipv6 = false;
 
     if (text == NULL || out == NULL) return false;
     memset(out, 0, sizeof(*out));
@@ -204,32 +214,38 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
      * a single-line route carrying up to MAGNUS_ROUTE_MAX_CONDITIONS (8)
      * full-length IPv6/mapped `source_cidr=` clauses plus `name=`/`root=`
      * parses identically from config files and CLI `--route`. */
-    char buffer[1024];
+    char buffer[1024] = {0};
     char *saveptr = NULL;
-    char *token;
+    char *token = NULL;
     bool action_seen = false;
     bool cache_seen = false;
 
+    if (out == NULL || value == NULL) return false;
     memset(out, 0, sizeof(*out));
     if (strlen(value) >= sizeof(buffer)) {
-        if (error != NULL && error_capacity > 0)
-            snprintf(error, error_capacity, "route spec too long");
+        magnus_strfmt_trunc(error, error_capacity, "route spec too long");
         return false;
     }
-    strcpy(buffer, value);
+    /* RT-154: every former strcpy() in this function sat below a
+     * length check against the very destination it copied into (the
+     * `>= sizeof(...)` tests that produce the "too long" errors). Those
+     * checks stay -- they are what turns an over-long field into a
+     * refusal with a message instead of a truncation -- and the copies
+     * now carry the destination capacity themselves, so a checker can
+     * see the bound without having to follow the check. */
+    magnus_strcopy_trunc(buffer, sizeof(buffer), value);
 
     for (token = strtok_r(buffer, ";", &saveptr); token != NULL;
          token = strtok_r(NULL, ";", &saveptr)) {
         char *cursor = token;
-        char *equals;
-        char *colon;
+        char *equals = NULL;
+        char *colon = NULL;
         while (*cursor == ' ') cursor++;
         equals = strchr(cursor, '=');
         if (equals == NULL) {
-            if (error != NULL && error_capacity > 0)
-                snprintf(error, error_capacity,
-                        "expected 'key=value' or 'key:name=value', got '%s'",
-                        cursor);
+            magnus_strfmt_trunc(error, error_capacity,
+                                "expected 'key=value' or 'key:name=value', got '%s'",
+                                cursor);
             return false;
         }
         colon = memchr(cursor, ':', (size_t) (equals - cursor));
@@ -238,8 +254,8 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
             && (size_t) (equals - cursor) == 6) {
             char *action_value = equals + 1;
             if (action_seen) {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity, "duplicate 'action'");
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "duplicate 'action'");
                 return false;
             }
             if (strcmp(action_value, "proxy") == 0)
@@ -257,10 +273,9 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
             else if (strcmp(action_value, "uwsgi") == 0)
                 out->action = MAGNUS_ROUTE_ACTION_UWSGI;
             else {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity,
-                            "'action' must be proxy, deny, static, grpc, "
-                            "fastcgi, scgi, or uwsgi, got '%s'", action_value);
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "'action' must be proxy, deny, static, grpc, "
+                                    "fastcgi, scgi, or uwsgi, got '%s'", action_value);
                 return false;
             }
             action_seen = true;
@@ -271,8 +286,8 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
             && (size_t) (equals - cursor) == 5) {
             char *cache_value = equals + 1;
             if (cache_seen) {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity, "duplicate 'cache'");
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "duplicate 'cache'");
                 return false;
             }
             if (strcmp(cache_value, "on") == 0)
@@ -280,9 +295,8 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
             else if (strcmp(cache_value, "off") == 0)
                 out->cache_enabled = false;
             else {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity,
-                            "'cache' must be on or off, got '%s'", cache_value);
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "'cache' must be on or off, got '%s'", cache_value);
                 return false;
             }
             cache_seen = true;
@@ -294,32 +308,28 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
             char *root_value = equals + 1;
             size_t root_length = strlen(root_value);
             if (out->root_set) {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity, "duplicate 'root'");
+                magnus_strfmt_trunc(error, error_capacity, "duplicate 'root'");
                 return false;
             }
             if (root_length == 0 || root_length >= sizeof(out->root)) {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity,
-                            "'root' path too long or empty");
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "'root' path too long or empty");
                 return false;
             }
             if (root_value[0] != '/') {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity,
-                            "'root' must be an absolute path");
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "'root' must be an absolute path");
                 return false;
             }
             for (size_t i = 0; i < root_length; i++) {
                 unsigned char ch = (unsigned char) root_value[i];
                 if (ch < 0x20 || ch == 0x7f) {
-                    if (error != NULL && error_capacity > 0)
-                        snprintf(error, error_capacity,
-                                "'root' contains invalid control character");
+                    magnus_strfmt_trunc(error, error_capacity,
+                                        "'root' contains invalid control character");
                     return false;
                 }
             }
-            strcpy(out->root, root_value);
+            magnus_strcopy_trunc(out->root, sizeof(out->root), root_value);
             out->root_set = true;
             continue;
         }
@@ -328,31 +338,28 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
             && (size_t) (equals - cursor) == 4) {
             char *name_value = equals + 1;
             if (out->name_set) {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity, "duplicate 'name'");
+                magnus_strfmt_trunc(error, error_capacity, "duplicate 'name'");
                 return false;
             }
             /* Rejected, never silently truncated or sanitized: a route
              * whose identifier is not the one the operator wrote is worse
              * than a configuration that refuses to load. */
             if (!magnus_route_name_valid(name_value)) {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity,
-                            "'name' must be 1-%d chars of [A-Za-z0-9_.-] "
-                            "starting with a letter or digit, got '%s'",
-                            MAGNUS_ROUTE_NAME_MAX - 1, name_value);
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "'name' must be 1-%d chars of [A-Za-z0-9_.-] "
+                                    "starting with a letter or digit, got '%s'",
+                                    MAGNUS_ROUTE_NAME_MAX - 1, name_value);
                 return false;
             }
-            strcpy(out->name, name_value);
+            magnus_strcopy_trunc(out->name, sizeof(out->name), name_value);
             out->name_set = true;
             continue;
         }
 
-        if (out->condition_count == MAGNUS_ROUTE_MAX_CONDITIONS) {
-            if (error != NULL && error_capacity > 0)
-                snprintf(error, error_capacity,
-                        "too many conditions (max %d)",
-                        MAGNUS_ROUTE_MAX_CONDITIONS);
+        if (out->condition_count >= MAGNUS_ROUTE_MAX_CONDITIONS) {
+            magnus_strfmt_trunc(error, error_capacity,
+                                "too many conditions (max %d)",
+                                MAGNUS_ROUTE_MAX_CONDITIONS);
             return false;
         }
         {
@@ -360,13 +367,14 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
                 = &out->conditions[out->condition_count];
             char *key_end = colon != NULL ? colon : equals;
             size_t key_length = (size_t) (key_end - cursor);
+            if (key_length > (size_t) INT_MAX) return false;
             char *field_value = equals + 1;
             size_t value_length = strlen(field_value);
 
             if (colon != NULL) {
                 char *name = colon + 1;
                 size_t name_length = (size_t) (equals - name);
-                magnus_route_match_kind_t kind;
+                magnus_route_match_kind_t kind = MAGNUS_ROUTE_MATCH_HOST;
                 if (magnus_route_equal_ci(cursor, key_length, "header"))
                     kind = MAGNUS_ROUTE_MATCH_HEADER;
                 else if (magnus_route_equal_ci(cursor, key_length, "header_prefix"))
@@ -376,65 +384,68 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
                 else if (magnus_route_equal_ci(cursor, key_length, "query"))
                     kind = MAGNUS_ROUTE_MATCH_QUERY;
                 else {
-                    if (error != NULL && error_capacity > 0)
-                        snprintf(error, error_capacity,
-                                "unrecognized condition '%.*s'",
-                                (int) key_length, cursor);
+                    magnus_strfmt_trunc(error, error_capacity,
+                                        "unrecognized condition '%.*s'",
+                                        (int) key_length, cursor);
                     return false;
                 }
                 if (name_length == 0 || name_length >= sizeof(condition->key)
                     || value_length >= sizeof(condition->value)) {
-                    if (error != NULL && error_capacity > 0)
-                        snprintf(error, error_capacity,
-                                "'%.*s' name or value too long or empty",
-                                (int) key_length, cursor);
+                    magnus_strfmt_trunc(error, error_capacity,
+                                        "'%.*s' name or value too long or empty",
+                                        (int) key_length, cursor);
                     return false;
                 }
                 condition->kind = kind;
                 memcpy(condition->key, name, name_length);
                 condition->key[name_length] = '\0';
-                strcpy(condition->value, field_value);
+                magnus_strcopy_trunc(condition->value,
+                                     sizeof(condition->value),
+                                     field_value);
             } else if (magnus_route_equal_ci(cursor, key_length, "host")) {
                 if (value_length == 0 || value_length >= sizeof(condition->value)) {
-                    if (error != NULL && error_capacity > 0)
-                        snprintf(error, error_capacity, "'host' value too long or empty");
+                    magnus_strfmt_trunc(error, error_capacity,
+                                        "'host' value too long or empty");
                     return false;
                 }
                 condition->kind = MAGNUS_ROUTE_MATCH_HOST;
-                strcpy(condition->value, field_value);
+                magnus_strcopy_trunc(condition->value,
+                                     sizeof(condition->value),
+                                     field_value);
             } else if (magnus_route_equal_ci(cursor, key_length, "path_prefix")) {
                 if (value_length == 0 || field_value[0] != '/'
                     || value_length >= sizeof(condition->value)) {
-                    if (error != NULL && error_capacity > 0)
-                        snprintf(error, error_capacity,
-                                "'path_prefix' must start with '/'");
+                    magnus_strfmt_trunc(error, error_capacity,
+                                        "'path_prefix' must start with '/'");
                     return false;
                 }
                 condition->kind = MAGNUS_ROUTE_MATCH_PATH_PREFIX;
-                strcpy(condition->value, field_value);
+                magnus_strcopy_trunc(condition->value,
+                                     sizeof(condition->value),
+                                     field_value);
             } else if (magnus_route_equal_ci(cursor, key_length, "method")) {
                 if (value_length == 0 || value_length >= sizeof(condition->value)) {
-                    if (error != NULL && error_capacity > 0)
-                        snprintf(error, error_capacity, "'method' value too long or empty");
+                    magnus_strfmt_trunc(error, error_capacity,
+                                        "'method' value too long or empty");
                     return false;
                 }
                 condition->kind = MAGNUS_ROUTE_MATCH_METHOD;
-                strcpy(condition->value, field_value);
+                magnus_strcopy_trunc(condition->value,
+                                     sizeof(condition->value),
+                                     field_value);
             } else if (magnus_route_equal_ci(cursor, key_length, "source_cidr")) {
                 if (!magnus_route_parse_cidr(field_value, &condition->cidr)) {
-                    if (error != NULL && error_capacity > 0)
-                        snprintf(error, error_capacity,
-                                "'source_cidr' must be a.b.c.d/0-32 or "
-                                "<ipv6>/0-128, got '%s'",
-                                field_value);
+                    magnus_strfmt_trunc(error, error_capacity,
+                                        "'source_cidr' must be a.b.c.d/0-32 or "
+                                        "<ipv6>/0-128, got '%s'",
+                                        field_value);
                     return false;
                 }
                 condition->kind = MAGNUS_ROUTE_MATCH_SOURCE_CIDR;
             } else {
-                if (error != NULL && error_capacity > 0)
-                    snprintf(error, error_capacity,
-                            "unrecognized condition '%.*s'",
-                            (int) key_length, cursor);
+                magnus_strfmt_trunc(error, error_capacity,
+                                    "unrecognized condition '%.*s'",
+                                    (int) key_length, cursor);
                 return false;
             }
             out->condition_count++;
@@ -442,20 +453,18 @@ magnus_route_parse(const char *value, magnus_route_t *out, char *error,
     }
 
     if (!action_seen) {
-        if (error != NULL && error_capacity > 0)
-            snprintf(error, error_capacity, "route is missing 'action'");
+        magnus_strfmt_trunc(error, error_capacity,
+                            "route is missing 'action'");
         return false;
     }
     if (out->cache_enabled && out->action != MAGNUS_ROUTE_ACTION_PROXY) {
-        if (error != NULL && error_capacity > 0)
-            snprintf(error, error_capacity,
-                    "'cache=on' requires 'action=proxy'");
+        magnus_strfmt_trunc(error, error_capacity,
+                            "'cache=on' requires 'action=proxy'");
         return false;
     }
     if (out->root_set && out->action != MAGNUS_ROUTE_ACTION_STATIC) {
-        if (error != NULL && error_capacity > 0)
-            snprintf(error, error_capacity,
-                    "'root=' requires 'action=static'");
+        magnus_strfmt_trunc(error, error_capacity,
+                            "'root=' requires 'action=static'");
         return false;
     }
     return true;
@@ -477,9 +486,13 @@ static bool
 magnus_route_split_authority(const char *authority, size_t *host_length,
                              long *port_out)
 {
-    size_t host_end = strlen(authority);
+    size_t host_end = 0;
     const char *port_text = NULL;
 
+    if (authority == NULL || host_length == NULL || port_out == NULL)
+        return false;
+    host_end = strlen(authority);
+    *host_length = 0;
     *port_out = -1;
     if (host_end > 0 && authority[0] == '[') {
         const char *close_bracket = strchr(authority, ']');
@@ -508,9 +521,11 @@ magnus_route_split_authority(const char *authority, size_t *host_length,
         long port = 0;
         if (*port_text == '\0') return false;
         for (const char *scan = port_text; *scan != '\0'; scan++) {
+            long digit = 0;
             if (!isdigit((unsigned char) *scan)) return false;
-            port = port * 10 + (*scan - '0');
-            if (port > 65535) return false;
+            digit = (long) (*scan - '0');
+            if (port > (65535L - digit) / 10L) return false;
+            port = port * 10L + digit;
         }
         *port_out = port;
     }
@@ -529,8 +544,9 @@ static bool
 magnus_route_parse_ipv6_literal(const char *authority, size_t host_length,
                                 struct in6_addr *out)
 {
-    char text[46];
+    char text[46] = {0};
 
+    if (authority == NULL || out == NULL) return false;
     if (host_length < 3 || authority[0] != '['
         || authority[host_length - 1] != ']')
         return false;
@@ -543,13 +559,13 @@ magnus_route_parse_ipv6_literal(const char *authority, size_t host_length,
 static bool
 magnus_route_host_matches(const char *request_host, const char *pattern)
 {
-    size_t req_len;
-    size_t pat_len;
-    long req_port;
-    long pat_port;
-    struct in6_addr req_v6;
-    struct in6_addr pat_v6;
-    bool pat_is_v6;
+    size_t req_len = 0;
+    size_t pat_len = 0;
+    long req_port = -1;
+    long pat_port = -1;
+    struct in6_addr req_v6 = {0};
+    struct in6_addr pat_v6 = {0};
+    bool pat_is_v6 = false;
 
     if (request_host == NULL || pattern == NULL) return false;
     if (!magnus_route_split_authority(pattern, &pat_len, &pat_port))
@@ -609,6 +625,7 @@ static bool
 magnus_route_path_prefix_equal_ci(const char *subject, const char *prefix,
                                   size_t prefix_length)
 {
+    if (subject == NULL || prefix == NULL) return false;
     for (size_t i = 0; i < prefix_length; i++) {
         unsigned char a = (unsigned char) subject[i];
         unsigned char b = (unsigned char) prefix[i];
@@ -628,6 +645,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
                                magnus_client_ip_t client_ip,
                                bool fold_path_case)
 {
+    if (condition == NULL || request == NULL) return false;
     switch (condition->kind) {
     case MAGNUS_ROUTE_MATCH_HOST:
         return magnus_route_host_matches(request->host, condition->value);
@@ -653,8 +671,8 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
          * magnus_http_normalize_target() as an admission check first
          * and answers 400 on failure, so no un-normalizable target ever
          * reaches route matching at all. */
-        char normalized_target[MAGNUS_HTTP_NORMALIZED_MAX];
-        char normalized_prefix[MAGNUS_HTTP_NORMALIZED_MAX];
+        char normalized_target[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
+        char normalized_prefix[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
         const char *subject = request->target;
         const char *prefix = condition->value;
         if (magnus_http_normalize_target(request->target, normalized_target,
@@ -708,7 +726,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
      * past the rule. A condition holds if ANY occurrence satisfies it,
      * which is the only reading that cannot be bypassed by adding one. */
     case MAGNUS_ROUTE_MATCH_HEADER: {
-        const magnus_http_header_t *field;
+        const magnus_http_header_t *field = NULL;
         size_t cursor = 0;
         while ((field = magnus_http_header_next(request, condition->key,
                                                 &cursor)) != NULL) {
@@ -723,7 +741,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
         return false;
     }
     case MAGNUS_ROUTE_MATCH_HEADER_PREFIX: {
-        const magnus_http_header_t *field;
+        const magnus_http_header_t *field = NULL;
         size_t cursor = 0;
         while ((field = magnus_http_header_next(request, condition->key,
                                                 &cursor)) != NULL) {
@@ -743,7 +761,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
          * neither splitting cookies across fields -- which h2/h3 clients
          * do routinely -- nor pushing one past byte 191 of a long field
          * can hide a pair from a `cookie:` condition. */
-        char actual[192];
+        char actual[192] = {0};
         if (request->cookie[0] == '\0') return false;
         if (!magnus_route_find_pair(request->cookie, strlen(request->cookie),
                                     ';', condition->key, actual,
@@ -753,7 +771,7 @@ magnus_route_condition_matches(const magnus_route_condition_t *condition,
     }
     case MAGNUS_ROUTE_MATCH_QUERY: {
         const char *question = strchr(request->target, '?');
-        char actual[192];
+        char actual[192] = {0};
         if (question == NULL) return false;
         question++;
         if (!magnus_route_find_pair(question, strlen(question), '&',
@@ -782,9 +800,14 @@ magnus_route_matches(const magnus_route_t *route,
     /* The one place the deny-natured reading is decided, so every
      * protocol's dispatch inherits it from a single magnus_route_matches()
      * call (cycle1831 RT-124). */
-    const bool fold_path_case = route->action == MAGNUS_ROUTE_ACTION_DENY;
+    bool fold_path_case = false;
+    size_t condition_count = 0;
+    if (route == NULL || request == NULL) return false;
+    fold_path_case = route->action == MAGNUS_ROUTE_ACTION_DENY;
+    condition_count = route->condition_count > MAGNUS_ROUTE_MAX_CONDITIONS
+        ? MAGNUS_ROUTE_MAX_CONDITIONS : route->condition_count;
 
-    for (size_t i = 0; i < route->condition_count; i++)
+    for (size_t i = 0; i < condition_count; i++)
         if (!magnus_route_condition_matches(&route->conditions[i], request,
                                             client_ip, fold_path_case))
             return false;

@@ -6,6 +6,8 @@
  * origin only ever sees one cookie name. */
 #include "magnus_http.h"
 
+#include "magnus_strcopy.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -165,10 +167,11 @@ magnus_fastcgi_is_hop_by_hop(const char *name)
 }
 
 int
-magnus_fastcgi_translate_headers(const char *header_text,
+magnus_fastcgi_translate_headers_ex(const char *header_text,
                                  size_t header_text_length,
                                  size_t body_length, bool close_connection,
                                  const char *affinity_cookie_value,
+                                 bool affinity_cookie_secure,
                                  const char *via,
                                  char *out, size_t out_capacity,
                                  unsigned *out_status)
@@ -230,11 +233,15 @@ magnus_fastcgi_translate_headers(const char *header_text,
                     unsigned char c = (unsigned char) *scan;
                     if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
                 }
+                /* RT-154: strncpy() plus a hand-written terminator,
+                 * and a strcpy() of a literal, both replaced by
+                 * capacity-carrying copies. magnus_strcopy_trunc()
+                 * truncates at the same byte and terminates on its own,
+                 * so the resulting reason phrase is identical. */
                 if (*end != '\0') {
-                    strncpy(reason, end, sizeof(reason) - 1);
-                    reason[sizeof(reason) - 1] = '\0';
-                } else {
-                    strcpy(reason, "OK");
+                    magnus_strcopy_trunc(reason, sizeof(reason), end);
+                } else if (!magnus_strcopy(reason, sizeof(reason), "OK")) {
+                    return -1;
                 }
             }
         }
@@ -302,8 +309,9 @@ magnus_fastcgi_translate_headers(const char *header_text,
     if (affinity_cookie_value != NULL) {
         written = snprintf(out + total, out_capacity - total,
                            "Set-Cookie: " MAGNUS_AFFINITY_COOKIE_NAME
-                           "=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
-                           affinity_cookie_value);
+                           "=%s; Path=/; HttpOnly; SameSite=Lax%s\r\n",
+                           affinity_cookie_value,
+                           affinity_cookie_secure ? "; Secure" : "");
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
@@ -314,4 +322,24 @@ magnus_fastcgi_translate_headers(const char *header_text,
 
     if (out_status != NULL) *out_status = status;
     return (int) total;
+}
+
+/* Transport form: client_tls is the affinity cookie's Secure decision
+ * (a Secure cookie set over plain HTTP is dropped by browsers, and
+ * omitting it on a TLS leg would leak the cookie to plaintext). In
+ * magnus.c the judgment is `connection->tls != NULL`, the same
+ * client-facing TLS leg test that sets the HTTPS CGI variable. */
+int
+magnus_fastcgi_translate_headers(bool client_tls, const char *header_text,
+                                 size_t header_text_length,
+                                 size_t body_length, bool close_connection,
+                                 const char *affinity_cookie_value,
+                                 const char *via,
+                                 char *out, size_t out_capacity,
+                                 unsigned *out_status)
+{
+    return magnus_fastcgi_translate_headers_ex(
+        header_text, header_text_length, body_length, close_connection,
+        affinity_cookie_value, client_tls, via, out, out_capacity,
+        out_status);
 }

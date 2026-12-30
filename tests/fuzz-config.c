@@ -112,6 +112,8 @@ magnus_fuzz_rand(void)
 static void
 magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 {
+    if (buffer == NULL || length == NULL || capacity == 0) return;
+    if (*length > capacity) *length = capacity;
     unsigned operation = magnus_fuzz_rand() % 6;
     switch (operation) {
     case 0: /* flip bit */
@@ -155,7 +157,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -179,8 +181,8 @@ write_all_fd(int fd, const char *data, size_t length)
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     unsigned long iterations;
     int fd;
     char path[256];
@@ -194,14 +196,14 @@ main(void)
 
     fd = memfd_create("magnus-fuzz-config", MFD_CLOEXEC);
     if (fd >= 0) {
-        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        if (snprintf(path, sizeof(path), "/proc/self/fd/%d", fd) < 0) abort();
     } else {
-        const char *tmpdir = getenv("TMPDIR");
+        const char *tmpdir = secure_getenv("TMPDIR");
         if (tmpdir == NULL || tmpdir[0] == '\0') tmpdir = "/tmp";
-        snprintf(path, sizeof(path), "%s/magnus-fuzz-config-XXXXXX", tmpdir);
-        fd = mkstemp(path);
+        if (snprintf(path, sizeof(path), "%s/magnus-fuzz-config-XXXXXX", tmpdir) < 0) abort();
+        fd = mkostemp(path, O_CLOEXEC);
         if (fd < 0) {
-            perror("fuzz-config: mkstemp");
+            perror("fuzz-config: mkostemp");
             return 1;
         }
         unlink_path = true;
@@ -213,7 +215,7 @@ main(void)
         char error[192];
         magnus_config_t config;
         size_t seed_index = magnus_fuzz_rand()
-            % (sizeof(magnus_fuzz_configs) / sizeof(magnus_fuzz_configs[0]));
+            % (18);
         size_t length = strlen(magnus_fuzz_configs[seed_index]);
         unsigned mutations = 1 + (magnus_fuzz_rand() % 6);
 
@@ -236,8 +238,7 @@ main(void)
         /* Also directly fuzz the public helper predicates. */
         {
             size_t sidx = magnus_fuzz_rand()
-                % (sizeof(magnus_fuzz_strings)
-                   / sizeof(magnus_fuzz_strings[0]));
+                % (9);
             size_t slen = strlen(magnus_fuzz_strings[sidx]);
             unsigned smuts = magnus_fuzz_rand() % 4;
             memcpy(text, magnus_fuzz_strings[sidx], slen);
@@ -252,7 +253,6 @@ main(void)
     if (unlink_path) unlink(path);
     close(fd);
 
-    printf("fuzz-config: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-config: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

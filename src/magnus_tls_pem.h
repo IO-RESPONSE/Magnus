@@ -190,6 +190,29 @@ int magnus_tls_pem_use_private_key(SSL_CTX *context, const char *path,
 int magnus_tls_pem_load_verify_file(SSL_CTX *context, const char *path,
                                     char *reason, size_t reason_capacity);
 
+/* Configure a CLIENT context's server-certificate verification from
+ * `config`: verification is ON unless the operator explicitly set
+ * `upstream_tls_verify = off`. When on, SSL_VERIFY_PEER is armed and
+ * the trust store is `upstream_tls_ca_file` when named, the system
+ * default verify paths otherwise -- never an empty store silently
+ * paired with a verifying mode. When off (the explicit operator
+ * opt-out, and the only way to reach it), SSL_VERIFY_NONE is set.
+ * Returns MAGNUS_TLS_PEM_OK, or the loader's grade with `reason` set. */
+int magnus_tls_pem_configure_client_verify(SSL_CTX *context,
+                                           const magnus_config_t *config,
+                                           char *reason,
+                                           size_t reason_capacity);
+
+/* Arm per-connection hostname verification (and SNI) on a client SSL
+ * before SSL_connect(): SSL_set1_host() for a DNS name,
+ * X509_VERIFY_PARAM_set1_ip_asc() for an IP literal, both checked --
+ * an unchecked failure here would silently connect unverified even
+ * with SSL_VERIFY_PEER on the context. With `verify` false (the
+ * explicit `upstream_tls_verify = off` opt-out) only SNI is set.
+ * False means the caller must not connect. */
+bool magnus_tls_pem_arm_hostname_verify(SSL *ssl, const char *hostname,
+                                        bool verify);
+
 /* ---- the config-time verdict (cycle0231 RT-119) --------------------
  *
  * WHAT WAS WRONG. `magnusctl check` is the pre-deployment verdict --
@@ -392,6 +415,66 @@ typedef struct {
  * the overflow is visible rather than silently dropped. */
 #define MAGNUS_TLS_PEM_VALIDITY_MAX 16
 
+/* Trust-store anchor validity summary (RT-151).
+ *
+ * Evaluated over the trust store as a WHOLE rather than per anchor,
+ * preserving RT-120/RT-123's anti-noise guarantee for cross-signed
+ * bundles that intentionally keep retired expired roots beside live
+ * anchors:
+ *
+ *   OK            total == 0, or usable > 0 with at least one
+ *                 non-expiring anchor (cross-signing & rotation safe)
+ *   EXPIRING      usable > 0 and every usable anchor is inside
+ *                 MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS (under RT-120's
+ *                 span gate)
+ *   EXPIRED       total > 0, usable == 0, expired > 0 (and possibly
+ *                 not_yet_valid > 0 as well)
+ *   NOT_YET_VALID total > 0, usable == 0, expired == 0,
+ *                 not_yet_valid > 0
+ *   UNKNOWN       total > 0, usable == 0, all unreadable dates
+ *
+ * Embedded inside magnus_tls_pem_validity_report_t (for `magnusctl
+ * check`) and also filled standalone by magnus_tls_pem_report_anchors()
+ * (for the running worker), so both judges share one implementation. */
+typedef struct {
+    /* Total certificate anchors in the verify store (CRLs excluded).
+     * Zero when no explicit CA bundle was examined. */
+    size_t total;
+    /* Anchors currently in force (notBefore <= now <= notAfter). */
+    size_t usable;
+    /* Anchors past notAfter (now > notAfter). */
+    size_t expired;
+    /* Anchors ahead of notBefore (now < notBefore). */
+    size_t not_yet_valid;
+    /* Currently in-force anchors inside MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS
+     * whose whole lifetime exceeds that window (RT-120 span gate). */
+    size_t expiring;
+    /* Anchors whose notBefore/notAfter could not be parsed. */
+    size_t unknown;
+    /* Bundle-level verdict (see above). */
+    magnus_tls_pem_validity_state_t state;
+    /* Representative anchor for operator identification:
+     *   OK/EXPIRING   usable anchor with latest notAfter
+     *   EXPIRED       expired anchor with latest notAfter
+     *   NOT_YET_VALID not-yet-valid anchor with earliest notBefore
+     *   UNKNOWN       first unreadable anchor */
+    char subject[192];
+    char not_before[32];
+    char not_after[32];
+    /* Magnitude for the diagnostic wording (always >= 0): seconds
+     * since latest expired notAfter (EXPIRED), seconds until earliest
+     * notBefore (NOT_YET_VALID), or seconds until latest usable
+     * notAfter (EXPIRING). Zero under OK / UNKNOWN. */
+    long long seconds;
+    /* Latest notAfter across all anchors with a readable notAfter:
+     * positive while at least one anchor's notAfter is in the future,
+     * negative once every anchor is past notAfter. Derived from the
+     * single wall-clock reading in magnus_tls_pem_report_anchors(). */
+    bool remaining_known;
+    long long remaining_seconds;
+    long long not_after_epoch;
+} magnus_tls_pem_anchor_report_t;
+
 typedef struct {
     /* Certificates in the presented chain whose dates were examined.
      * Zero when `config` has no tls_cert, so a caller can tell "no
@@ -435,6 +518,12 @@ typedef struct {
      * at, never from a second one, so the two fields can never
      * disagree. Meaningless unless `remaining_known`. */
     long long not_after_epoch;
+    /* Trust-store anchor validity summary for upstream_tls_ca_file
+     * (RT-151). Zeroed on entry; filled by magnus_tls_pem_check_config()
+     * whenever magnus_tls_pem_config_loads_ca_bundle(config) succeeds
+     * (from the very SSL_CTX just loaded, so no second file read).
+     * `anchors.total == 0` when no explicit CA bundle was examined. */
+    magnus_tls_pem_anchor_report_t anchors;
 } magnus_tls_pem_validity_report_t;
 
 /* Loads exactly the TLS material a worker built from `config` would
@@ -586,6 +675,13 @@ void magnus_tls_pem_report_validity(SSL_CTX *context,
  * a certificate directory it would be a flat 0 about a store that
  * works. A partial count is worse than no count, so that context is
  * not published. Reads the wall clock once per call. */
+/* Re-judges the trust anchors in `context`'s verify store (RT-151),
+ * using the identical window classification as presented certificates.
+ * Reads the wall clock once per call; intended for `magnusctl check`
+ * and the worker's periodic scan, never a per-request path. */
+void magnus_tls_pem_report_anchors(SSL_CTX *context,
+                                   magnus_tls_pem_anchor_report_t *report);
+
 void magnus_tls_pem_count_anchors(SSL_CTX *context, size_t *out_total,
                                   size_t *out_expired);
 

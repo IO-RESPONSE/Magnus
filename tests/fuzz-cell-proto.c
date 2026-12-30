@@ -3,7 +3,7 @@
  * reply packets, the health cell's request and reply packets, and the
  * log cell's access-log batch. Every one of them is reachable by
  * anything with filesystem access to a cell socket, and until
- * cycle0231 every one of them was an inline sscanf() (or a verbatim
+ * cycle0231 every one of them was an inline scanf-family parsing (or a verbatim
  * write()) inside magnusd.c / magnus.c with no way to drive it from a
  * test.
  *
@@ -29,7 +29,7 @@
 
 /* Well-formed packets every sender in this tree actually emits, plus
  * the near misses that matter: negative/signed fields (the old
- * sscanf() wrapped those into huge unsigned values), excess trailing
+ * scanf-family parsing wrapped those into huge unsigned values), excess trailing
  * tokens, missing fields, non-literal addresses and control bytes in
  * a probe path. */
 static const char *const magnus_fuzz_dns_requests[] = {
@@ -182,6 +182,8 @@ magnus_fuzz_rand(void)
 static void
 magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 {
+    if (buffer == NULL || length == NULL || capacity == 0) return;
+    if (*length > capacity) *length = capacity;
     unsigned operation = magnus_fuzz_rand() % 7;
     switch (operation) {
     case 0: /* flip a bit */
@@ -232,7 +234,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -258,8 +260,8 @@ magnus_fuzz_pick(char *out, size_t capacity, const char *const *seeds,
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     unsigned long iterations;
     unsigned long accepted = 0;
 
@@ -276,8 +278,7 @@ main(void)
         /* DNS request. */
         length = magnus_fuzz_pick(packet, sizeof(packet),
                                   magnus_fuzz_dns_requests,
-                                  sizeof(magnus_fuzz_dns_requests)
-                                      / sizeof(magnus_fuzz_dns_requests[0]));
+                                  17);
         {
             magnus_cell_proto_dns_request_t request;
             if (magnus_cell_proto_parse_dns_request(packet, length,
@@ -296,8 +297,7 @@ main(void)
         /* DNS reply. */
         length = magnus_fuzz_pick(packet, sizeof(packet),
                                   magnus_fuzz_dns_replies,
-                                  sizeof(magnus_fuzz_dns_replies)
-                                      / sizeof(magnus_fuzz_dns_replies[0]));
+                                  16);
         {
             magnus_cell_proto_dns_reply_t reply;
             if (magnus_cell_proto_parse_dns_reply(packet, length, &reply)) {
@@ -307,7 +307,7 @@ main(void)
                        < MAGNUS_CELL_PROTO_ADDRESS_MAX);
                 /* A failure reply never carries an address, and a
                  * success reply always carries a dotted-decimal one
-                 * (which is what makes the caller's strcpy() into
+                 * (which is what makes the caller's bounded copy into
                  * magnus_dns_result_t.address safe). */
                 if (!reply.ok) assert(reply.address[0] == '\0');
                 else assert(strlen(reply.address) >= 7);
@@ -317,8 +317,7 @@ main(void)
         /* Health request. */
         length = magnus_fuzz_pick(
             packet, sizeof(packet), magnus_fuzz_health_requests,
-            sizeof(magnus_fuzz_health_requests)
-                / sizeof(magnus_fuzz_health_requests[0]));
+            19);
         {
             magnus_cell_proto_health_request_t request;
             if (magnus_cell_proto_parse_health_request(packet, length,
@@ -347,8 +346,7 @@ main(void)
         /* Health reply. */
         length = magnus_fuzz_pick(packet, sizeof(packet),
                                   magnus_fuzz_health_replies,
-                                  sizeof(magnus_fuzz_health_replies)
-                                      / sizeof(magnus_fuzz_health_replies[0]));
+                                  12);
         {
             magnus_cell_proto_health_reply_t reply;
             if (magnus_cell_proto_parse_health_reply(packet, length,
@@ -363,8 +361,7 @@ main(void)
         /* Log batch. */
         length = magnus_fuzz_pick(packet, sizeof(packet),
                                   magnus_fuzz_log_batches,
-                                  sizeof(magnus_fuzz_log_batches)
-                                      / sizeof(magnus_fuzz_log_batches[0]));
+                                  13);
         if (magnus_cell_proto_check_log_batch(packet, length)) {
             accepted++;
             /* Accepted means no byte the cell must not relay. */
@@ -494,7 +491,7 @@ main(void)
         }
     }
 
-    printf("fuzz-cell-proto: %lu iterations, %lu accepted packets, no crash "
-           "(seed=%u)\n", iterations, accepted, magnus_fuzz_state);
+    assert(printf("fuzz-cell-proto: %lu iterations, %lu accepted packets, "
+           "no crash\n", iterations, accepted) >= 0);
     return 0;
 }

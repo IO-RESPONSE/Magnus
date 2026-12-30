@@ -138,7 +138,7 @@ magnus_realip_valid_port(const char *port_scan)
 static bool
 magnus_realip_parse_v6_literal(const char *text, magnus_client_ip_t *out_ip)
 {
-    struct in6_addr v6;
+    struct in6_addr v6 = {0};
 
     if (strchr(text, '%') != NULL) return false;
     if (inet_pton(AF_INET6, text, &v6) != 1) return false;
@@ -150,7 +150,7 @@ static bool
 magnus_parse_ip_token(const char *token, size_t token_len,
                       magnus_client_ip_t *out_ip)
 {
-    char buf[64];
+    char buf[64] = {0};
     const char *start = token;
     const char *end = token + token_len;
 
@@ -249,7 +249,7 @@ magnus_realip_resolve_xff(const char *header_val,
 {
     size_t len = strlen(header_val);
     const char *cursor = header_val + len;
-    magnus_client_ip_t candidate;
+    magnus_client_ip_t candidate = {0};
     bool found_candidate = false;
 
     memset(&candidate, 0, sizeof(candidate));
@@ -260,7 +260,7 @@ magnus_realip_resolve_xff(const char *header_val,
         const char *token_start = cursor;
         size_t token_len = (size_t) (token_end - token_start);
 
-        magnus_client_ip_t parsed_ip;
+        magnus_client_ip_t parsed_ip = {0};
         if (!magnus_parse_ip_token(token_start, token_len, &parsed_ip)) {
             /* Fail closed at any unparseable hop ("unknown", a
              * zone-indexed literal, an empty trailing element):
@@ -298,12 +298,12 @@ magnus_realip_resolve_forwarded(const char *header_val,
     struct {
         const char *start;
         const char *end;
-    } elements[256];
+    } elements[256] = {0};
     size_t elem_count = 0;
     const char *p = header_val;
     const char *elem_start = header_val;
     bool in_quotes = false;
-    magnus_client_ip_t candidate;
+    magnus_client_ip_t candidate = {0};
     bool found_candidate = false;
 
     memset(&candidate, 0, sizeof(candidate));
@@ -326,7 +326,7 @@ magnus_realip_resolve_forwarded(const char *header_val,
             continue;
         }
         if (*p == ',') {
-            if (elem_count >= sizeof(elements) / sizeof(elements[0]))
+            if (elem_count >= 256)
                 return false;
             elements[elem_count].start = elem_start;
             elements[elem_count].end = p;
@@ -338,7 +338,7 @@ magnus_realip_resolve_forwarded(const char *header_val,
         p++;
     }
     if (in_quotes) return false; /* unterminated quoted-string fails closed */
-    if (elem_count >= sizeof(elements) / sizeof(elements[0]))
+    if (elem_count >= 256)
         return false;
     elements[elem_count].start = elem_start;
     elements[elem_count].end = p;
@@ -479,7 +479,7 @@ magnus_realip_resolve_forwarded(const char *header_val,
             break;
         }
 
-        magnus_client_ip_t parsed_ip;
+        magnus_client_ip_t parsed_ip = {0};
         if (!magnus_parse_ip_token(for_val, for_len, &parsed_ip)) {
             /* Stop walking left at any Forwarded element whose `for=`
              * does not parse into an address at all (obfuscated
@@ -615,8 +615,11 @@ magnus_realip_resolve_headers_observed(const magnus_http_request_t *request,
 static char *
 magnus_proxy_v1_field(char **cursor, bool last)
 {
-    char *start = *cursor;
-    char *scan = start;
+    char *start = NULL;
+    char *scan = NULL;
+    if (cursor == NULL || *cursor == NULL) return NULL;
+    start = *cursor;
+    scan = start;
     if (*start == '\0' || *start == ' ') return NULL;
     while (*scan != '\0' && *scan != ' ') scan++;
     if (last) {
@@ -677,8 +680,8 @@ magnus_proxy_v2_validate_tlvs(const unsigned char *tlvs, size_t len,
     size_t offset = 0;
 
     while (offset < len) {
-        uint8_t type;
-        uint16_t tlv_len;
+        uint8_t type = 0;
+        uint16_t tlv_len = 0;
 
         if (len - offset < 3) return false;
         type = tlvs[offset];
@@ -761,7 +764,11 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
 
         size_t body_len = (size_t) (crlf - buffer);
         size_t line_len = body_len + 2;
-        char line[108];
+        /* Zero-filled: every byte the field splitter and the
+         * UNKNOWN comparison can look at is initialized, not only
+         * the body_len bytes memcpy()ed below (Sparrow 27300:
+         * uninitialized value compared at the field/UNKNOWN tests). */
+        char line[108] = {0};
         /* Reject embedded NUL or bare CR/LF inside the PROXY v1 line body
          * before CRLF, and parse strictly on single SP separators (no
          * double/trailing SP, no leading-zero ports, validated TCP6). */
@@ -804,8 +811,8 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
         }
 
         if (is_tcp4) {
-            struct in_addr src_addr;
-            struct in_addr dst_addr;
+            struct in_addr src_addr = {0};
+            struct in_addr dst_addr = {0};
             if (inet_pton(AF_INET, token_src, &src_addr) != 1
                 || inet_pton(AF_INET, token_dst, &dst_addr) != 1) {
                 return MAGNUS_PROXY_PROTO_ERROR;
@@ -815,8 +822,8 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
             *out_peer = magnus_client_ip_from_v4(src_addr);
             return MAGNUS_PROXY_PROTO_OK;
         } else {
-            struct in6_addr src_addr6;
-            struct in6_addr dst_addr6;
+            struct in6_addr src_addr6 = {0};
+            struct in6_addr dst_addr6 = {0};
             /* inet_pton(AF_INET6) accepts neither a zone index
              * ("fe80::1%eth0") nor brackets, both of which HAProxy's own
              * v1 grammar forbids too, so a scoped or bracketed address
@@ -956,7 +963,7 @@ magnus_proxy_proto_parse(const char *buffer, size_t length,
      * overwritten with a projection of something it cannot represent --
      * for an IPv6 source just as it already was for LOCAL/UNKNOWN. */
     bool declared = false;
-    magnus_client_ip_t peer;
+    magnus_client_ip_t peer = {0};
     magnus_proxy_proto_result_t result
         = magnus_proxy_proto_parse_peer(buffer, length, out_consumed,
                                         &declared, &peer);
@@ -981,20 +988,22 @@ magnus_proxy_proto_build(magnus_proxy_protocol_mode_t mode,
      * client (from an inbound preamble, or -- since cycle0831 --
      * directly, on an IPv6 `listen_address` listener), do not emit
      * PROXY protocol. */
+    if (out == NULL || out_capacity == 0) return 0;
     if (mode == MAGNUS_PROXY_PROTOCOL_V1) {
         /* "PROXY TCP4 " (11) + up to 15 + " " + up to 15 + " " + up to 5
          * + " " + up to 5 + "\r\n" (2) = 56 bytes worst case, well under
          * MAGNUS_PROXY_PROTO_BUILD_MAX. Ports are printed as plain host-
          * order decimal, exactly what "%u" already expects. */
-        char src_text[INET_ADDRSTRLEN];
-        char dst_text[INET_ADDRSTRLEN];
-        int length;
+        char src_text[INET_ADDRSTRLEN] = {0};
+        char dst_text[INET_ADDRSTRLEN] = {0};
+        int length = 0;
         if (inet_ntop(AF_INET, &src_addr, src_text, sizeof(src_text)) == NULL
             || inet_ntop(AF_INET, &dst_addr, dst_text, sizeof(dst_text)) == NULL)
             return 0;
         length = snprintf((char *) out, out_capacity,
                           "PROXY TCP4 %s %s %u %u\r\n",
-                          src_text, dst_text, src_port, dst_port);
+                          src_text, dst_text, (unsigned) src_port,
+                          (unsigned) dst_port);
         if (length <= 0 || (size_t) length >= out_capacity) return 0;
         return (size_t) length;
     }

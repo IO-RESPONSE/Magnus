@@ -149,6 +149,33 @@ typedef struct {
      * memset(), so a config that never mentions `lb_policy` at all keeps
      * this codebase's original behavior unchanged. */
     magnus_lb_policy_t lb_policy;
+    /* Session affinity cookie integrity (cycle1231 RT-138): the file whose
+     * bytes are the server secret the MAGNUS_AFFINITY cookie's MAC is keyed
+     * with. Optional, and absent by default: a process with no
+     * `affinity_secret_file` draws a random secret at startup instead, which
+     * verifies its own cookies perfectly but no other process's.
+     *
+     * Set it whenever affinity has to survive anything -- `--workers N`
+     * (every worker is an independent process, and the kernel's SO_REUSEPORT
+     * hash decides which one a connection reaches, so without a shared
+     * secret a cookie minted by one worker is rejected by the rest), a
+     * rolling replacement, a plain restart, or several hosts behind an L4
+     * balancer. Every process that reads the same file derives the same
+     * key, so each accepts the others' cookies.
+     *
+     * A path rather than an inline literal, matching `tls_key`/
+     * `upstream_tls_ca_file`: key material belongs in a file whose
+     * permissions can be set independently of the config, and replacing that
+     * file plus a SIGHUP is then the whole rotation procedure. The file's
+     * bytes are hashed (SHA-256) into the key, so any length or encoding
+     * works and a trailing newline is immaterial; magnus.c's own
+     * magnus_affinity_secret_load() rejects fewer than 16 bytes of content,
+     * and magnus_decode_affinity_cookie()'s doc comment carries the full
+     * validity-scope and rotation story. Existence is checked here at load
+     * time, the content only when magnus_apply_config() reads it -- the same
+     * split `tls_cert`/`tls_key` already have. */
+    bool has_affinity_secret_file;
+    char affinity_secret_file[MAGNUS_CONFIG_PATH_MAX];
     /* TLS-upstream connection support (roadmap 1a-2), for the `upstream`
      * cluster above only. `upstream_tls_verify` defaults true (via
      * magnus_config_load()'s own memset() leaving it at 0/false --
@@ -355,6 +382,12 @@ typedef struct {
      * HTTP/2, HTTP/3 (QUIC), L4 stream, and UDP sessions to conclude
      * before forcing shutdown (cycle2031 F-4). Defaults to 30. */
     unsigned drain_timeout_seconds;
+    /* Maximum seconds a response writer (HTTP/1.1 connection, HTTP/2
+     * connection TCP buffer, or HTTP/2 stream blocked on peer flow control)
+     * may remain without meaningful write progress before the stalled
+     * connection or stream is terminated (RT-141, slow-read DoS defence).
+     * Defaults to 15; valid range 1-3600; hot-reloadable. */
+    unsigned write_timeout_seconds;
 } magnus_config_t;
 
 typedef enum {
@@ -365,7 +398,8 @@ typedef enum {
 /* Parses and strictly validates the config file at `path`:
  *   - unknown keys are rejected (no silently-ignored typos)
  *   - every value is range/format checked (port, ipv4:port[:weight],
- *     file existence for root/tls_cert/tls_key, tls_cert and tls_key must
+ *     file existence for root/tls_cert/tls_key/affinity_secret_file,
+ *     tls_cert and tls_key must
  *     be given together, rate_limit_burst requires rate_limit_rps,
  *     access_log is 'on'/'off', access_log_sample is a positive integer,
  *     route is a valid magnus_route_parse() spec -- see magnus_route.h,

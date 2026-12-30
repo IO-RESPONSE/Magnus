@@ -4,6 +4,29 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "magnus_http.h"
+
+/* How many upstream response trailer fields are captured and relayed
+ * (cycle0031 RT-146). Same bound, and the same reasoning, as the
+ * action=grpc path's own magnus_h2_stream::grpc_response_trailers: a
+ * trailer section is trailing metadata, not a second header block, and
+ * a response whose trailers outnumber this is not a gateway that has to
+ * grow -- it is a sender this gateway declines to mirror unboundedly
+ * into per-connection memory. Fields past the bound are dropped, which
+ * trailer_overflow records; the chunk de-framer's own 8KiB
+ * trailer_bytes ceiling still bounds the section's total size
+ * independently. */
+#define MAGNUS_PROXY_TRAILERS_MAX 8
+
+/* Worst-case byte cost of the HTTP/1.1 last-chunk plus a full relayed
+ * trailer section ("0\r\n", then each field as `name: value\r\n`, then
+ * the closing CRLF), which a chunk-reframing output buffer must reserve
+ * on top of its data capacity. Sized from magnus_http_header_t's own
+ * name/value capacities (64 and 192 including the NUL) rather than from
+ * a measured response, so it cannot be outgrown by one. */
+#define MAGNUS_PROXY_TRAILER_SECTION_MAX \
+    (8 + MAGNUS_PROXY_TRAILERS_MAX * (64 + 192 + 4))
+
 /* True if `name` (an HTTP header field name, case-insensitive) is a
  * hop-by-hop header per RFC 7230 6.1 and must not be relayed across a
  * proxy boundary unchanged. */
@@ -21,10 +44,14 @@ typedef struct {
      * same way. */
     bool keep_client_alive;
     /* Whether the *upstream* connection this response came in on may be
-     * pooled for reuse: has_content_length, and the upstream did not
-     * itself send Connection: close. Independent of keep_client_alive --
-     * the upstream leg and the client leg are pooled/kept-alive on their
-     * own separate merits. */
+     * pooled for reuse (RFC 9112 9.3, cycle1831 RT-145): has_content_length,
+     * the upstream did not send Connection: close, AND the response is
+     * persistent under its HTTP version -- HTTP/1.1 by default, or HTTP/1.0
+     * only when the upstream explicitly sent Connection: keep-alive.
+     * Pooling an HTTP/1.0 connection without explicit keep-alive hands the
+     * next request a socket the origin is already closing. Independent of
+     * keep_client_alive -- the upstream leg and the client leg are
+     * pooled/kept-alive on their own separate merits. */
     bool upstream_poolable;
     /* True if exactly one well-formed Content-Length was present and no
      * Transfer-Encoding was (chunked is length-unknown).
@@ -36,7 +63,32 @@ typedef struct {
     unsigned long content_length;
     /* Only a single HTTP/1.1 chunked coding without CL is decodable. */
     bool chunked;
-    bool drop_grpc_status;
+    /* The upstream `Connection:` header's own comma-separated option
+     * list, verbatim (cycle0031 RT-146, generalizing what used to be a
+     * single `drop_grpc_status` bool). RFC 9110 7.6.1: every field name
+     * a sender lists here is connection-specific and must not be
+     * relayed -- which applies to a *trailer* field of that name just as
+     * it does to a header field, and is why the de-framer needs the
+     * whole list rather than the one name that mattered before.
+     * `connection_options_overflow` is set when the value did not fit,
+     * and makes every trailer non-relayable: the names that could not
+     * be recorded are exactly the ones that would otherwise be relayed
+     * by mistake, so the truncation fails closed. */
+    char connection_options[192];
+    bool connection_options_overflow;
+    /* The upstream's own `Trailer:` field (RFC 9110 6.6.2), reduced to
+     * the names this gateway would actually relay -- "" when the
+     * upstream declared none, or when every name it declared is
+     * hop-by-hop/forbidden. HTTP/1.1's own chunked relay announces
+     * exactly this and nothing else: before the body streams, an
+     * upstream's declaration is the only knowledge of the coming
+     * trailer section that exists, so a gateway that invents the field
+     * is announcing a trailer it cannot know is there (the RT-146
+     * baseline injected a fixed `Trailer: grpc-status` onto every
+     * chunked response, trailers or not). The authoritative set is the
+     * trailer section itself, which is relayed whether or not it was
+     * declared. */
+    char trailer_declared[192];
     bool has_transfer_encoding;
     /* True if one or more Cache-Control or Vary headers exceeded the
      * fixed capture buffers below (cycle1031 M-4): callers must treat
@@ -67,6 +119,18 @@ typedef struct {
     char content_type[128];
     bool has_content_encoding;
 } magnus_proxy_response_info_t;
+
+/* RT-156: each interim head also obeys the normal per-head size limit.
+ * Never consume 101 here. Invalid framing and excess heads fall through
+ * to the existing rejection path, before body decoding or cache capture. */
+#define MAGNUS_INTERIM_LIMIT 16U
+static inline bool
+magnus_proxy_interim(const magnus_proxy_response_info_t *info, unsigned count)
+{
+    return info != NULL && info->status >= 100 && info->status < 200
+        && info->status != 101 && !info->has_content_length
+        && !info->has_transfer_encoding && count < MAGNUS_INTERIM_LIMIT;
+}
 
 /* Parses a raw upstream HTTP response header block (a status line followed
  * by header fields, ending with the blank line that terminates the header
@@ -153,7 +217,25 @@ typedef struct {
  * terminator) on success, or -1 if the status line is malformed, a
  * Content-Length was malformed or duplicated, or `out` is too small to
  * hold the sanitized block. */
-int magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
+/* Same as magnus_proxy_sanitize_response_headers(), plus an explicit
+ * `affinity_cookie_secure`: when true the affinity Set-Cookie carries
+ * the Secure attribute, so the cookie is never sent back over a
+ * plaintext connection. The client_tls form below is the transport
+ * judgment spelled as one flag -- it forwards client_tls as
+ * affinity_cookie_secure, because a Secure cookie set over plain HTTP
+ * is dropped by browsers and would silently disable affinity there,
+ * while omitting it on a TLS leg would leak the cookie to plaintext. */
+int magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
+                                           char *out, size_t out_capacity,
+                                           const char *affinity_cookie_value,
+                                           bool client_wants_close,
+                                           size_t compressed_content_length,
+                                           const char *compressed_content_encoding,
+                                           magnus_proxy_response_info_t *info,
+                                           size_t *out_cacheable_prefix_length,
+                                           bool affinity_cookie_secure);
+
+int magnus_proxy_sanitize_response_headers(bool client_tls, char *raw, size_t header_length,
                                            char *out, size_t out_capacity,
                                            const char *affinity_cookie_value,
                                            bool client_wants_close,
@@ -167,11 +249,52 @@ int magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
  * final empty trailer line completes a chunked response, never socket EOF. */
 typedef struct {
     enum { CH_SIZE, CH_DATA, CH_CR, CH_LF, CH_TRAILER, CH_DONE } phase;
-    bool active, cr, drop_grpc_status;
+    bool active, cr, connection_options_overflow;
     size_t remaining, used, trailer_bytes;
     char line[1024];
+    char connection_options[192];
+    /* The numeric gRPC result, kept separately from `trailers` below
+     * because it is also an *observability* input (the access log's own
+     * grpc_status= field and the magnus_grpc_status_total counter),
+     * not only something to relay. Still validated strictly -- a
+     * non-numeric or duplicated grpc-status fails the whole response
+     * closed rather than being relayed as an opaque string. */
     char grpc_status[11];
+    /* Every relayable trailer field the upstream actually sent, in wire
+     * order, grpc-status included (cycle0031 RT-146). Hop-by-hop,
+     * connection-option-named and RFC 9110 6.5.1-forbidden names never
+     * reach this array -- see magnus_proxy_trailer_relayable(). */
+    magnus_http_header_t trailers[MAGNUS_PROXY_TRAILERS_MAX];
+    size_t trailer_count;
+    bool trailer_overflow;
 } magnus_chunks_t;
+
+/* True if `name` (a trailer field name, case-insensitive) may be
+ * relayed across this proxy boundary at all (cycle0031 RT-146).
+ *
+ * False for every hop-by-hop field (magnus_proxy_is_hop_by_hop(), which
+ * covers `Trailer`/`Transfer-Encoding`/`Connection`/`TE`/`Upgrade` and
+ * the proxy-authentication pair), and for every field RFC 9110 6.5.1
+ * forbids a sender from putting in a trailer section in the first
+ * place: message framing (`Content-Length`), routing (`Host`), request
+ * modifiers (the conditionals, `Range`, `Expect`, `Max-Forwards`),
+ * authentication (`Authorization`, `WWW-Authenticate`), content
+ * metadata (`Content-Type`/`-Encoding`/`-Range`) and response control
+ * data (`Cache-Control`, `Expires`, `Date`, `Location`, `Retry-After`,
+ * `Vary`, `Warning`), plus the cookie fields RFC 6265 requires a
+ * recipient to ignore in a trailer (`Set-Cookie`, `Cookie`).
+ *
+ * The point is not tidiness. A trailer arrives *after* the header block
+ * and after a cache has already decided what this response is, so a
+ * relayed `Content-Length` is a response-splitting primitive against
+ * whatever parses the client leg next, a relayed `Cache-Control`/`Vary`
+ * is a cache-poisoning primitive aimed at a decision already taken, and
+ * a relayed `Set-Cookie` is session fixation an origin never asked for.
+ * Anything else -- gRPC's own `grpc-status`/`grpc-message` and whatever
+ * trailing metadata a service sets alongside them -- is relayed
+ * untouched, because trailing metadata is a first-class part of that
+ * model rather than an edge case. */
+bool magnus_proxy_trailer_relayable(const char *name);
 
 bool magnus_chunks_start(magnus_chunks_t *chunks,
                          magnus_proxy_response_info_t *info, bool head,

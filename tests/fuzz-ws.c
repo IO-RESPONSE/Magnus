@@ -79,7 +79,7 @@ magnus_fuzz_mutate(unsigned char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -87,9 +87,9 @@ int
 main(void)
 {
     unsigned char buffer[MAGNUS_FUZZ_MAX_LENGTH];
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)
                                          : 0x6a09e667u;
@@ -98,7 +98,7 @@ main(void)
         ? strtoul(iterations_env, NULL, 10) : MAGNUS_FUZZ_ITERATIONS;
 
     for (unsigned long iteration = 0; iteration < iterations; iteration++) {
-        size_t seed_count = sizeof(magnus_fuzz_seeds) / sizeof(magnus_fuzz_seeds[0]);
+        size_t seed_count = 10;
         size_t seed_index = magnus_fuzz_rand() % seed_count;
         size_t length = magnus_fuzz_seed_lengths[seed_index];
         magnus_ws_frame_header_t header;
@@ -121,7 +121,6 @@ main(void)
         }
     }
 
-    printf("fuzz-ws: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-ws: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

@@ -1,7 +1,9 @@
 /* See src/magnus_tls_pem.h for why this module exists at all. */
 #include "magnus_tls_pem.h"
 
+#include <arpa/inet.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,13 +18,18 @@
 #include <openssl/x509_vfy.h>
 
 #include "magnus_config.h"
+#include "magnus_strcopy.h"
 
 static void
 magnus_tls_pem_set_reason(char *reason, size_t reason_capacity,
                           const char *text)
 {
-    if (reason != NULL && reason_capacity > 0)
-        snprintf(reason, reason_capacity, "%s", text);
+    /* RT-154: was snprintf(..., "%s", text) with the return value
+     * dropped. A plain capacity-carrying copy says the same thing with
+     * no format string to parse at all, and tolerates a NULL/zero-
+     * capacity destination itself, so the guard that used to wrap this
+     * is gone. */
+    magnus_strcopy_trunc(reason, reason_capacity, text);
 }
 
 /* The one read every loader below shares: finite, regular-file-only,
@@ -433,6 +440,59 @@ done:
     return result;
 }
 
+int
+magnus_tls_pem_configure_client_verify(SSL_CTX *context,
+                                       const magnus_config_t *config,
+                                       char *reason, size_t reason_capacity)
+{
+    if (context == NULL || config == NULL) {
+        magnus_tls_pem_set_reason(reason, reason_capacity,
+                                  "no TLS context or config");
+        return MAGNUS_TLS_PEM_PARSE;
+    }
+    if (!config->upstream_tls_verify) {
+        /* The explicit operator opt-out (`upstream_tls_verify = off`)
+         * is the only path to an unverifying client context. */
+        SSL_CTX_set_verify(context, SSL_VERIFY_NONE, NULL);
+        return MAGNUS_TLS_PEM_OK;
+    }
+    SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
+    if (config->has_upstream_tls_ca_file)
+        return magnus_tls_pem_load_verify_file(
+            context, config->upstream_tls_ca_file, reason, reason_capacity);
+    if (SSL_CTX_set_default_verify_paths(context) != 1) {
+        magnus_tls_pem_set_reason(reason, reason_capacity,
+                                  "system default CA store could not be "
+                                  "loaded for upstream verification");
+        return MAGNUS_TLS_PEM_PARSE;
+    }
+    return MAGNUS_TLS_PEM_OK;
+}
+
+bool
+magnus_tls_pem_arm_hostname_verify(SSL *ssl, const char *hostname,
+                                   bool verify)
+{
+    unsigned char address[sizeof(struct in6_addr)];
+
+    if (ssl == NULL || hostname == NULL || hostname[0] == '\0')
+        return false;
+    if (inet_pton(AF_INET, hostname, address) == 1
+        || inet_pton(AF_INET6, hostname, address) == 1) {
+        /* IP literal: no SNI (RFC 6066 server_name is a DNS name);
+         * verification is against the IP SAN instead. */
+        if (!verify) return true;
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        if (param == NULL
+            || X509_VERIFY_PARAM_set1_ip_asc(param, hostname) != 1)
+            return false;
+        return true;
+    }
+    if (SSL_set_tlsext_host_name(ssl, hostname) != 1) return false;
+    if (!verify) return true;
+    return SSL_set1_host(ssl, hostname) == 1;
+}
+
 /* ---- the config-time verdict (cycle0231 RT-119) --------------------
  *
  * See src/magnus_tls_pem.h for the fifteen measured `magnusctl check`
@@ -484,8 +544,9 @@ magnus_tls_pem_config_loads_ca_bundle(const magnus_config_t *config)
 static bool
 magnus_tls_pem_render_time(const ASN1_TIME *when, char *out, size_t capacity)
 {
-    struct tm parts;
+    struct tm parts = {0};
     int year;
+    int written = 0;
 
     if (when == NULL || out == NULL || capacity == 0) return false;
     memset(&parts, 0, sizeof(parts));
@@ -503,9 +564,22 @@ magnus_tls_pem_render_time(const ASN1_TIME *when, char *out, size_t capacity)
     if (parts.tm_hour < 0 || parts.tm_hour > 23) return false;
     if (parts.tm_min < 0 || parts.tm_min > 59) return false;
     if (parts.tm_sec < 0 || parts.tm_sec > 60) return false;
-    snprintf(out, capacity, "%04d-%02d-%02d %02d:%02d:%02d UTC", year,
-             parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min,
-             parts.tm_sec);
+    /* RT-154: the snprintf() return value used to be dropped. It stays
+     * an snprintf() -- unlike the plain "%s" copies elsewhere in this
+     * file, this one has real conversions, so keeping it is what lets
+     * the compiler's own -Wformat-truncation analysis (an error in this
+     * tree) continue to see the 23-character bound the range checks
+     * above establish. The new arm is unreachable for every caller
+     * (all pass a 32-byte field) and fails closed into the function's
+     * existing "unreadable" contract rather than returning a truncated
+     * timestamp as if it were whole. */
+    written = snprintf(out, capacity, "%04d-%02d-%02d %02d:%02d:%02d UTC",
+                       year, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour,
+                       parts.tm_min, parts.tm_sec);
+    if (written < 0 || (size_t) written >= capacity) {
+        out[0] = '\0';
+        return false;
+    }
     return true;
 }
 
@@ -538,22 +612,104 @@ magnus_tls_pem_time_gap(const ASN1_TIME *from, const ASN1_TIME *to,
  * _CERT_NOT_YET_VALID, so what this reports is what a verifying peer
  * concludes about the very same bytes -- which is the whole point. The
  * day/second magnitudes are a separate, purely cosmetic pass. */
-/* X509_NAME_oneline() of the subject into a fixed buffer, or
- * "(unnamed)" when there is no subject at all (a certificate may carry
- * an empty subject and lean on subjectAltName). Identification only --
- * it is operator-facing text and nothing parses it. */
+/* The subject rendered into a fixed buffer, or "(unnamed)" when
+ * there is no subject at all (a certificate may carry an empty
+ * subject and lean on subjectAltName). Identification only -- it is
+ * operator-facing text and nothing parses it. Rendered through a
+ * memory BIO with X509_NAME_print_ex() (RFC 2253 order, comma
+ * separated) rather than the legacy one-line renderer. */
 static void
 magnus_tls_pem_describe_subject(X509 *certificate, char *out, size_t capacity)
 {
-    char *subject;
+    BIO *bio = NULL;
+    char *subject = NULL;
+    long subject_length = 0;
 
     if (out == NULL || capacity == 0) return;
-    snprintf(out, capacity, "%s", "(unnamed)");
+    /* RT-154: plain capacity-carrying copies for the fixed label and
+     * the rendered subject; truncation to the same byte, always
+     * terminated -- identification text nothing parses. The subject
+     * itself is rendered through the memory BIO below
+     * (X509_NAME_print_ex, RFC 2253), not the legacy one-line
+     * renderer. */
+    magnus_strcopy_trunc(out, capacity, "(unnamed)");
     if (certificate == NULL) return;
-    subject = X509_NAME_oneline(X509_get_subject_name(certificate), NULL, 0);
-    if (subject == NULL) return;
-    if (subject[0] != '\0') snprintf(out, capacity, "%s", subject);
-    OPENSSL_free(subject);
+    if (X509_get_subject_name(certificate) == NULL) return;
+    bio = BIO_new(BIO_s_mem());
+    if (bio == NULL) return;
+    if (X509_NAME_print_ex(bio, X509_get_subject_name(certificate), 0,
+                           XN_FLAG_RFC2253) < 0
+        || BIO_flush(bio) != 1) {
+        BIO_free(bio);
+        return;
+    }
+    subject_length = BIO_get_mem_data(bio, &subject);
+    if (subject != NULL && subject_length > 0)
+        magnus_strcopy_bounded(out, capacity, subject,
+                               (size_t) subject_length);
+    BIO_free(bio);
+}
+
+/* Classifies a single certificate's validity window against `now` /
+ * `reference` using OpenSSL's own X509_cmp_time() and RT-120's
+ * two-condition notice rule (inside MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS
+ * AND whole lifetime > that window). Shared by both presented-chain
+ * judgement (magnus_tls_pem_judge_certificate) and trust-store anchor
+ * judgement (magnus_tls_pem_report_anchors, RT-151) so the two cannot
+ * drift into different grading rules. */
+static void
+magnus_tls_pem_classify_window(const ASN1_TIME *not_before,
+                               const ASN1_TIME *not_after,
+                               const ASN1_TIME *reference, time_t now,
+                               magnus_tls_pem_validity_state_t *out_state,
+                               long long *out_seconds)
+{
+    int before_cmp;
+    int after_cmp;
+    long long gap = 0;
+    long long span = 0;
+
+    *out_state = MAGNUS_TLS_PEM_VALIDITY_OK;
+    *out_seconds = 0;
+
+    /* X509_cmp_time() returns 0 on a time it cannot parse, and it
+     * never returns 0 for a successful comparison (-1 or 1 only), so 0
+     * is unambiguously "unreadable" here. */
+    before_cmp = X509_cmp_time(not_before, &now);
+    after_cmp = X509_cmp_time(not_after, &now);
+    if (before_cmp == 0 || after_cmp == 0) {
+        *out_state = MAGNUS_TLS_PEM_VALIDITY_UNKNOWN;
+    } else if (after_cmp < 0) {
+        /* notAfter is in the past: every verifying peer answers
+         * X509_V_ERR_CERT_HAS_EXPIRED. */
+        *out_state = MAGNUS_TLS_PEM_VALIDITY_EXPIRED;
+        if (magnus_tls_pem_time_gap(not_after, reference, &gap) && gap > 0)
+            *out_seconds = gap;
+    } else if (before_cmp > 0) {
+        /* notBefore is in the future -- the same rejection from the
+         * other side (X509_V_ERR_CERT_NOT_YET_VALID), usually clock
+         * skew between the issuing host and this one. */
+        *out_state = MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID;
+        if (magnus_tls_pem_time_gap(reference, not_before, &gap) && gap > 0)
+            *out_seconds = gap;
+    } else {
+        /* In force. Two conditions, and BOTH are required before this
+         * says anything: notAfter has to be inside the notice window,
+         * and this certificate's whole lifetime has to be longer than
+         * that window. The second is what keeps the notice from being
+         * noise -- a certificate that lives for less than the notice
+         * period would warn from issuance to expiry, on every run,
+         * forever (see MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS). */
+        long long window =
+            (long long) MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS * 86400LL;
+        if (magnus_tls_pem_time_gap(reference, not_after, &gap)
+            && gap <= window
+            && magnus_tls_pem_time_gap(not_before, not_after, &span)
+            && span > window) {
+            *out_state = MAGNUS_TLS_PEM_VALIDITY_EXPIRING;
+            *out_seconds = gap > 0 ? gap : 0;
+        }
+    }
 }
 
 static void
@@ -564,10 +720,6 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
     const ASN1_TIME *not_after;
     ASN1_TIME *reference;
     magnus_tls_pem_validity_t record;
-    int before_cmp;
-    int after_cmp;
-    long long gap = 0;
-    long long span = 0;
     long long remaining = 0;
 
     if (certificate == NULL || report == NULL) return;
@@ -585,18 +737,19 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
     record.depth = depth;
     magnus_tls_pem_describe_subject(certificate, record.subject,
                                    sizeof(record.subject));
+    /* RT-154: the two "(unreadable)" fallbacks were
+     * snprintf(..., "%s", ...) with dropped return values; a plain
+     * capacity-carrying copy of a 12-byte literal into a 32-byte field
+     * is the same write with nothing left unchecked. */
     if (!magnus_tls_pem_render_time(not_before, record.not_before,
                                    sizeof(record.not_before)))
-        snprintf(record.not_before, sizeof(record.not_before), "%s",
-                 "(unreadable)");
+        magnus_strcopy_trunc(record.not_before, sizeof(record.not_before),
+                             "(unreadable)");
     if (!magnus_tls_pem_render_time(not_after, record.not_after,
                                    sizeof(record.not_after)))
-        snprintf(record.not_after, sizeof(record.not_after), "%s",
-                 "(unreadable)");
+        magnus_strcopy_trunc(record.not_after, sizeof(record.not_after),
+                             "(unreadable)");
 
-    /* X509_cmp_time() returns 0 on a time it cannot parse, and it
-     * never returns 0 for a successful comparison (-1 or 1 only), so 0
-     * is unambiguously "unreadable" here. */
     /* cycle1231 RT-123: the chain's effective countdown, tracked for
      * EVERY examined certificate and not just the flagged ones --
      * `report->certs` carries only what needs saying, but
@@ -614,41 +767,8 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
         report->not_after_epoch = (long long) now + remaining;
     }
 
-    before_cmp = X509_cmp_time(not_before, &now);
-    after_cmp = X509_cmp_time(not_after, &now);
-    if (before_cmp == 0 || after_cmp == 0) {
-        record.state = MAGNUS_TLS_PEM_VALIDITY_UNKNOWN;
-    } else if (after_cmp < 0) {
-        /* notAfter is in the past: every verifying peer answers
-         * X509_V_ERR_CERT_HAS_EXPIRED, and magnus serves it. */
-        record.state = MAGNUS_TLS_PEM_VALIDITY_EXPIRED;
-        if (magnus_tls_pem_time_gap(not_after, reference, &gap) && gap > 0)
-            record.seconds = gap;
-    } else if (before_cmp > 0) {
-        /* notBefore is in the future -- the same rejection from the
-         * other side (X509_V_ERR_CERT_NOT_YET_VALID), usually clock
-         * skew between the issuing host and this one. */
-        record.state = MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID;
-        if (magnus_tls_pem_time_gap(reference, not_before, &gap) && gap > 0)
-            record.seconds = gap;
-    } else {
-        /* In force. Two conditions, and BOTH are required before this
-         * says anything: notAfter has to be inside the notice window,
-         * and this certificate's whole lifetime has to be longer than
-         * that window. The second is what keeps the notice from being
-         * noise -- a certificate that lives for less than the notice
-         * period would warn from issuance to expiry, on every run,
-         * forever (see MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS). */
-        long long window =
-            (long long) MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS * 86400LL;
-        if (magnus_tls_pem_time_gap(reference, not_after, &gap)
-            && gap <= window
-            && magnus_tls_pem_time_gap(not_before, not_after, &span)
-            && span > window) {
-            record.state = MAGNUS_TLS_PEM_VALIDITY_EXPIRING;
-            record.seconds = gap > 0 ? gap : 0;
-        }
-    }
+    magnus_tls_pem_classify_window(not_before, not_after, reference, now,
+                                   &record.state, &record.seconds);
     ASN1_STRING_free(reference);
 
     /* The report carries only what needs saying. */
@@ -704,57 +824,187 @@ magnus_tls_pem_report_validity(SSL_CTX *context,
     }
 }
 
-/* The trust-store half of cycle1231 RT-123 -- a count, deliberately
- * never a warning line. See magnus_tls_pem_count_anchors()'s own
- * contract in src/magnus_tls_pem.h for why that asymmetry with the
- * presented chain is the design and not a shortcut.
+/* Copies identifying metadata of a representative trust anchor into
+ * `report` for operator-facing diagnostics. */
+static void
+magnus_tls_pem_describe_anchor(X509 *anchor, long long seconds,
+                               magnus_tls_pem_anchor_report_t *report)
+{
+    const ASN1_TIME *not_before = X509_get0_notBefore(anchor);
+    const ASN1_TIME *not_after = X509_get0_notAfter(anchor);
+
+    magnus_tls_pem_describe_subject(anchor, report->subject,
+                                    sizeof(report->subject));
+    /* RT-154: the two "(unreadable)" fallbacks were
+     * snprintf(..., "%s", ...) with dropped return values; a plain
+     * capacity-carrying copy of a 12-byte literal into a 32-byte field
+     * is the same write with nothing left unchecked. */
+    if (!magnus_tls_pem_render_time(not_before, report->not_before,
+                                    sizeof(report->not_before)))
+        magnus_strcopy_trunc(report->not_before, sizeof(report->not_before),
+                             "(unreadable)");
+    if (!magnus_tls_pem_render_time(not_after, report->not_after,
+                                    sizeof(report->not_after)))
+        magnus_strcopy_trunc(report->not_after, sizeof(report->not_after),
+                             "(unreadable)");
+    report->seconds = seconds > 0 ? seconds : 0;
+}
+
+/* Full trust-store anchor validity judgement (RT-151), shared by both
+ * `magnusctl check` (inside magnus_tls_pem_check_config) and the
+ * running worker's periodic TLS validity sweep.
  *
- * X509_STORE_get0_objects() hands back the store's own stack by
- * borrowed pointer; X509_OBJECT_get0_X509() returns NULL for any entry
- * that is not a certificate (a CRL, which RT-118 already established a
- * bundle may legitimately contain alongside anchors), and those are
- * counted in neither total. The comparison is X509_cmp_time() against
- * notAfter -- the same call the presented chain is graded with, and the
- * same one OpenSSL's own path validation uses, so "expired" means here
- * exactly what it means everywhere else in this file. notBefore is NOT
- * examined: a not-yet-valid anchor is a different and far rarer
- * condition, and adding a third number to a signal whose whole value is
- * being two numbers an operator can compare would dilute it. */
+ * A trust store is an OR of anchors rather than an AND of a chain: a
+ * cross-signed bundle carrying retired expired roots alongside live
+ * anchors is healthy and reports MAGNUS_TLS_PEM_VALIDITY_OK (silent).
+ * The bundle is flagged only when:
+ *   - ZERO anchors are currently in force (all expired, all not yet
+ *     valid, a mix of both, or all unreadable), in which case
+ *     SSL_VERIFY_PEER rejects every verified https:// upstream, OR
+ *   - EVERY currently in-force anchor is inside the notice window under
+ *     RT-120's span gate (EXPIRING), meaning no non-expiring anchor
+ *     remains to keep verification alive past that horizon.
+ *
+ * Effective countdown (`remaining_seconds` / `not_after_epoch`) is the
+ * MAXIMUM (latest) notAfter across anchors, because the trust store
+ * stays usable until the last anchor expires. */
 void
-magnus_tls_pem_count_anchors(SSL_CTX *context, size_t *out_total,
-                             size_t *out_expired)
+magnus_tls_pem_report_anchors(SSL_CTX *context,
+                              magnus_tls_pem_anchor_report_t *report)
 {
     STACK_OF(X509_OBJECT) *objects;
     X509_STORE *store;
-    size_t total = 0;
-    size_t expired = 0;
+    ASN1_TIME *reference;
     time_t now;
     int index;
+    X509 *best_usable = NULL;
+    long long best_usable_rem = 0;
+    bool have_usable_rem = false;
+    X509 *latest_expired = NULL;
+    long long latest_expired_age = 0;
+    bool have_expired_age = false;
+    X509 *earliest_nyv = NULL;
+    long long earliest_nyv_wait = 0;
+    bool have_nyv_wait = false;
+    X509 *first_unknown = NULL;
 
-    if (out_total != NULL) *out_total = 0;
-    if (out_expired != NULL) *out_expired = 0;
+    if (report == NULL) return;
+    memset(report, 0, sizeof(*report));
     if (context == NULL) return;
     store = SSL_CTX_get_cert_store(context);
     if (store == NULL) return;
     objects = X509_STORE_get0_objects(store);
     if (objects == NULL) return;
     now = time(NULL);
+    reference = ASN1_TIME_set(NULL, now);
+    if (reference == NULL) return;
+
     for (index = 0; index < sk_X509_OBJECT_num(objects); index++) {
         X509 *anchor = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objects,
                                                                   index));
+        const ASN1_TIME *not_before;
         const ASN1_TIME *not_after;
+        magnus_tls_pem_validity_state_t anchor_state;
+        long long anchor_seconds = 0;
+        long long remaining = 0;
 
         if (anchor == NULL) continue;
-        total++;
+        report->total++;
+        not_before = X509_get0_notBefore(anchor);
         not_after = X509_get0_notAfter(anchor);
-        /* 0 is X509_cmp_time()'s unreadable answer and never a
-         * successful comparison, so an anchor whose notAfter this build
-         * cannot parse counts toward `total` and not toward `expired`:
-         * "we could not tell" must not read as "it is dead". */
-        if (X509_cmp_time(not_after, &now) < 0) expired++;
+
+        /* Effective trust-store countdown: latest notAfter across all
+         * anchors with a readable notAfter. */
+        if (magnus_tls_pem_time_gap(reference, not_after, &remaining)
+            && (!report->remaining_known
+                || remaining > report->remaining_seconds)) {
+            report->remaining_known = true;
+            report->remaining_seconds = remaining;
+            report->not_after_epoch = (long long) now + remaining;
+        }
+
+        magnus_tls_pem_classify_window(not_before, not_after, reference, now,
+                                       &anchor_state, &anchor_seconds);
+        switch (anchor_state) {
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRED:
+            report->expired++;
+            if (!have_expired_age || anchor_seconds < latest_expired_age) {
+                have_expired_age = true;
+                latest_expired_age = anchor_seconds;
+                latest_expired = anchor;
+            }
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID:
+            report->not_yet_valid++;
+            if (!have_nyv_wait || anchor_seconds < earliest_nyv_wait) {
+                have_nyv_wait = true;
+                earliest_nyv_wait = anchor_seconds;
+                earliest_nyv = anchor;
+            }
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
+            report->unknown++;
+            if (first_unknown == NULL) first_unknown = anchor;
+            break;
+        case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
+            report->expiring++;
+            /* fall through -- still currently usable */
+        case MAGNUS_TLS_PEM_VALIDITY_OK:
+            report->usable++;
+            if (magnus_tls_pem_time_gap(reference, not_after, &remaining)
+                && (!have_usable_rem || remaining > best_usable_rem)) {
+                have_usable_rem = true;
+                best_usable_rem = remaining;
+                best_usable = anchor;
+            }
+            break;
+        }
     }
-    if (out_total != NULL) *out_total = total;
-    if (out_expired != NULL) *out_expired = expired;
+    ASN1_STRING_free(reference);
+
+    if (report->total == 0) {
+        report->state = MAGNUS_TLS_PEM_VALIDITY_OK;
+        return;
+    }
+    if (report->usable == 0) {
+        if (report->expired > 0) {
+            report->state = MAGNUS_TLS_PEM_VALIDITY_EXPIRED;
+            if (latest_expired != NULL)
+                magnus_tls_pem_describe_anchor(latest_expired,
+                                               latest_expired_age, report);
+        } else if (report->not_yet_valid > 0) {
+            report->state = MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID;
+            if (earliest_nyv != NULL)
+                magnus_tls_pem_describe_anchor(earliest_nyv,
+                                               earliest_nyv_wait, report);
+        } else {
+            report->state = MAGNUS_TLS_PEM_VALIDITY_UNKNOWN;
+            if (first_unknown != NULL)
+                magnus_tls_pem_describe_anchor(first_unknown, 0, report);
+        }
+    } else if (report->expiring == report->usable) {
+        report->state = MAGNUS_TLS_PEM_VALIDITY_EXPIRING;
+        if (best_usable != NULL)
+            magnus_tls_pem_describe_anchor(best_usable, best_usable_rem,
+                                           report);
+    } else {
+        report->state = MAGNUS_TLS_PEM_VALIDITY_OK;
+        if (best_usable != NULL)
+            magnus_tls_pem_describe_anchor(best_usable, 0, report);
+    }
+}
+
+/* Backwards-compatible two-number wrapper over
+ * magnus_tls_pem_report_anchors() (cycle1231 RT-123 / RT-151). */
+void
+magnus_tls_pem_count_anchors(SSL_CTX *context, size_t *out_total,
+                             size_t *out_expired)
+{
+    magnus_tls_pem_anchor_report_t report;
+
+    magnus_tls_pem_report_anchors(context, &report);
+    if (out_total != NULL) *out_total = report.total;
+    if (out_expired != NULL) *out_expired = report.expired;
 }
 
 /* See src/magnus_tls_pem.h. The body is cycle0431 RT-120's own
@@ -774,12 +1024,21 @@ magnus_tls_pem_render_duration(long long seconds, char *out, size_t capacity)
     days = seconds / 86400;
     hours = (seconds % 86400) / 3600;
     minutes = (seconds % 3600) / 60;
+    /* RT-154: three snprintf() calls with dropped return values. The
+     * destination capacity is a runtime parameter here, so there is no
+     * compile-time truncation analysis to preserve; this is purely
+     * cosmetic operator-facing text where a short buffer getting a
+     * prefix is the intended outcome, which is exactly
+     * magnus_strfmt_trunc()'s contract (it checks the vsnprintf()
+     * result itself). */
     if (days > 0)
-        snprintf(out, capacity, "%lldd %lldh %lldm", days, hours, minutes);
+        magnus_strfmt_trunc(out, capacity, "%lldd %lldh %lldm", days, hours,
+                            minutes);
     else if (hours > 0)
-        snprintf(out, capacity, "%lldh %lldm", hours, minutes);
+        magnus_strfmt_trunc(out, capacity, "%lldh %lldm", hours, minutes);
     else
-        snprintf(out, capacity, "%lldm %llds", minutes, seconds % 60);
+        magnus_strfmt_trunc(out, capacity, "%lldm %llds", minutes,
+                            seconds % 60);
 }
 
 /* Prefixes the loader's own cause with the config key it came from, so
@@ -788,8 +1047,11 @@ static void
 magnus_tls_pem_blame(char *reason, size_t reason_capacity, const char *key,
                      const char *cause)
 {
-    if (reason != NULL && reason_capacity > 0)
-        snprintf(reason, reason_capacity, "%s: %s", key, cause);
+    /* RT-154: as in magnus_tls_pem_format_remaining() -- a dropped
+     * snprintf() return on a caller-supplied buffer whose capacity is a
+     * runtime value, replaced by the checked, truncating formatter. The
+     * NULL/zero-capacity guard moved into the helper. */
+    magnus_strfmt_trunc(reason, reason_capacity, "%s: %s", key, cause);
 }
 
 int
@@ -819,6 +1081,8 @@ magnus_tls_pem_check_config(const magnus_config_t *config, char *reason,
          * satisfy with this material is itself a reason a worker would
          * refuse it. Thrown away afterwards: nothing here serves. */
         context = SSL_CTX_new(TLS_server_method());
+        if (context != NULL)
+            SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
         if (context == NULL
             || SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
             if (context != NULL) SSL_CTX_free(context);
@@ -872,6 +1136,8 @@ magnus_tls_pem_check_config(const magnus_config_t *config, char *reason,
 
     if (magnus_tls_pem_config_loads_ca_bundle(config)) {
         context = SSL_CTX_new(TLS_client_method());
+        if (context != NULL)
+            SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
         if (context == NULL
             || SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
             if (context != NULL) SSL_CTX_free(context);
@@ -885,6 +1151,12 @@ magnus_tls_pem_check_config(const magnus_config_t *config, char *reason,
         result = magnus_tls_pem_load_verify_file(context,
                                                 config->upstream_tls_ca_file,
                                                 cause, sizeof(cause));
+        if (result == MAGNUS_TLS_PEM_OK && report != NULL) {
+            /* RT-151: judge the trust store from the very SSL_CTX just
+             * loaded -- no second read of upstream_tls_ca_file -- using
+             * the identical implementation the running worker calls. */
+            magnus_tls_pem_report_anchors(context, &report->anchors);
+        }
         SSL_CTX_free(context);
         if (result != MAGNUS_TLS_PEM_OK) {
             magnus_tls_pem_blame(reason, reason_capacity,

@@ -74,14 +74,26 @@ const char *magnus_content_type(const char *path);
  *     answering.
  *
  *   - If-Range. RFC 9110 13.1.5 honours a Range only when the If-Range
- *     validator matches the selected representation. Magnus publishes no
- *     validator for a static file at all -- no ETag, no Last-Modified --
- *     so no If-Range value can ever match one, and the specified
- *     behaviour for a non-matching validator is to ignore the Range and
- *     send the whole representation. Answering 206 to a request whose
- *     If-Range we cannot evaluate would be the one genuinely unsafe
- *     reading: the client is saying "only send me a piece if it is still
- *     the same document", and we do not know whether it is.
+ *     validator matches the selected representation. Cycle1831 RT-143
+ *     made that an evaluation rather than a refusal: `validators` is the
+ *     file's own published ETag/Last-Modified pair (NULL from a caller
+ *     that publishes neither, which keeps the pre-RT-143 answer -- no
+ *     validator can match, so the Range is ignored), and the verdict
+ *     itself is magnus_if_range_matches() (src/magnus_http.h), which
+ *     owns the strong-comparison rules and the reason an entity-tag
+ *     If-Range against this server's own weak tag still cannot match.
+ *     Answering 206 to a request whose If-Range we cannot evaluate would
+ *     be the one genuinely unsafe reading: the client is saying "only
+ *     send me a piece if it is still the same document", and we do not
+ *     know whether it is.
+ *
+ *     Note what this decision is NOT: the four status-bearing
+ *     preconditions (If-Match, If-Unmodified-Since, If-None-Match,
+ *     If-Modified-Since) are decided by magnus_evaluate_preconditions()
+ *     BEFORE this function is reached, because 13.2.2 orders them ahead
+ *     of If-Range -- a failed If-Match is a 412 whatever the Range says,
+ *     and a satisfied If-None-Match is a 304 even when the Range is
+ *     unsatisfiable.
  *
  *   - Duplicate `Range` fields. Two Range fields on one request is an
  *     ambiguity, not a range-set, and resolving it by silently taking
@@ -96,6 +108,7 @@ const char *magnus_content_type(const char *path);
  * header, the other two protocols inline. */
 magnus_range_result_t magnus_static_range(const magnus_http_request_t *parsed,
                                           bool head_only, long long size,
+                                          const magnus_file_validators_t *validators,
                                           long long *first, long long *last);
 
 /* True once --admin-socket/admin_socket is configured -- /metrics is
@@ -282,9 +295,18 @@ extern int magnus_global_epoll_fd;
 /* Session affinity (roadmap 4h for HTTP/3): the MAGNUS_AFFINITY cookie
  * codec every protocol's own proxy dispatch shares -- decode a
  * returning client's cookie value into the cluster endpoint index it
- * names (false if absent/malformed, meaning "no sticky preference"),
- * or encode a fresh one naming the endpoint a request actually landed
- * on. `magnus_cluster_select_sticky()` (src/magnus_policy.h) and
+ * names (false if absent/malformed/UNVERIFIABLE, meaning "no sticky
+ * preference"), or encode a fresh one naming the endpoint a request
+ * actually landed on.
+ *
+ * Cycle1231 RT-138: the value is `<index:2hex>-<nonce:16hex><mac:16hex>`
+ * and the mac is keyed by a server secret, so a client can no longer pin
+ * itself to a backend of its choosing by inventing a prefix. A value that
+ * does not verify is ignored and the request load-balances normally --
+ * never an error response. magnus.c's own magnus_decode_affinity_cookie()
+ * doc comment carries the format, the threat it closes, the deliberate
+ * lack of old-format compatibility, and the secret's validity scope
+ * across restarts, rolling replacement and `--workers N`. `magnus_cluster_select_sticky()` (src/magnus_policy.h) and
  * `magnus_proxy_sanitize_response_headers()`'s own `affinity_key`
  * parameter (src/magnus_proxy.h, already the place every protocol's
  * proxy response emits the resulting Set-Cookie) are the other two
@@ -442,6 +464,31 @@ magnus_proxy_retry_permitted(bool request_written, bool pooled_connection,
 {
     if (!request_written) return true;
     return pooled_connection && request_replayable;
+}
+
+/* Cycle1831 RT-145: true when a failed proxy attempt is a retryable
+ * stale pooled keep-alive close -- a previously-used pooled socket
+ * that closed before a single response byte arrived (and not a read
+ * timeout). Because an origin closing an idle keep-alive socket at the
+ * moment magnus checks it out is a routine TCP race rather than proof
+ * that the endpoint is down, the caller defers charging passive health
+ * (magnus_cluster_result(..., false)) and retries on a fresh TCP
+ * connection instead of pulling another idle socket from the pool.
+ * Without this, health_check_failure_threshold = 1 trips the circuit
+ * breaker BEFORE the retry's magnus_cluster_select() runs, blackholing
+ * a healthy single-endpoint cluster for the full cooldown and turning
+ * a single keep-alive race into a burst of 502s. If the fresh retry
+ * itself fails (or no endpoint is selectable), that attempt runs with
+ * pooled_connection == false (or the fallback branch charges it) so a
+ * genuinely dead endpoint still pays exactly one passive-health
+ * failure. */
+static inline bool
+magnus_proxy_stale_pooled_retry(bool pooled_connection, bool is_timeout,
+                                size_t header_accum, bool retry_permitted,
+                                unsigned attempt, unsigned max_attempts)
+{
+    return pooled_connection && !is_timeout && header_accum == 0
+        && retry_permitted && attempt < max_attempts;
 }
 
 /* Upstream epoll event fatality predicate shared across every upstream

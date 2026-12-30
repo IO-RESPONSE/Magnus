@@ -1,5 +1,8 @@
 #include "magnus_policy.h"
 
+#include "magnus_strcopy.h"
+
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -16,9 +19,26 @@ static uint64_t
 magnus_hash_update(uint64_t hash, const void *data, size_t length)
 {
     const unsigned char *bytes = data;
+    if (bytes == NULL) return hash;
     for (size_t index = 0; index < length; index++) {
+        uint64_t product = 0;
         hash ^= bytes[index];
-        hash *= UINT64_C(1099511628211);
+        /* FNV-1a is defined modulo 2^64; compute the wrapped product
+         * from 32-bit limbs so no intermediate overflows. */
+        {
+            uint64_t a_lo = hash & UINT64_C(0xffffffff);
+            uint64_t a_hi = hash >> 32;
+            uint64_t b = UINT64_C(1099511628211);
+            uint64_t b_lo = b & UINT64_C(0xffffffff);
+            uint64_t b_hi = b >> 32;
+            uint64_t lo = a_lo * b_lo;
+            uint64_t cross = ((a_lo * b_hi) & UINT64_C(0xffffffff))
+                + ((a_hi * b_lo) & UINT64_C(0xffffffff));
+            uint64_t hi = (lo >> 32) + (cross & UINT64_C(0xffffffff));
+            product = ((hi & UINT64_C(0xffffffff)) << 32)
+                | (lo & UINT64_C(0xffffffff));
+        }
+        hash = product;
     }
     return hash;
 }
@@ -27,6 +47,7 @@ void
 magnus_cluster_init(magnus_cluster_t *cluster, unsigned failure_threshold,
                     uint64_t cooldown_ms, magnus_lb_policy_t policy)
 {
+    if (cluster == NULL) return;
     memset(cluster, 0, sizeof(*cluster));
     cluster->failure_threshold = failure_threshold == 0 ? 3 : failure_threshold;
     cluster->cooldown_ms = cooldown_ms == 0 ? 5000 : cooldown_ms;
@@ -37,12 +58,20 @@ int
 magnus_cluster_add(magnus_cluster_t *cluster, const char *address,
                    unsigned port, unsigned weight)
 {
-    magnus_endpoint_t *endpoint;
-    if (cluster->count == MAGNUS_MAX_UPSTREAMS || address == NULL
-        || strlen(address) >= sizeof(cluster->endpoints[0].address)
-        || port == 0 || port > 65535) return -1;
-    endpoint = &cluster->endpoints[cluster->count++];
-    strcpy(endpoint->address, address);
+    magnus_endpoint_t *endpoint = NULL;
+    if (cluster == NULL || cluster->count >= MAGNUS_MAX_UPSTREAMS
+        || port == 0 || port > 65535)
+        return -1;
+    /* RT-154: the address length check used to sit in the condition
+     * above with a strcpy() below it; magnus_strcopy() carries the
+     * destination capacity itself and rejects a NULL or over-long
+     * address the same way, so the two cannot drift apart. The slot is
+     * only claimed (count++) once the copy has succeeded, which keeps
+     * the "reject without changing the cluster" behaviour identical. */
+    endpoint = &cluster->endpoints[cluster->count];
+    if (!magnus_strcopy(endpoint->address, sizeof(endpoint->address),
+                        address)) return -1;
+    cluster->count++;
     endpoint->port = port;
     endpoint->weight = weight == 0 ? 1 : weight;
     endpoint->healthy = true;
@@ -53,23 +82,44 @@ static bool
 magnus_cluster_endpoint_available(const magnus_endpoint_t *endpoint,
                                   uint64_t now_ms)
 {
-    return endpoint->healthy || now_ms >= endpoint->retry_after_ms;
+    return endpoint != NULL
+        && (endpoint->healthy || now_ms >= endpoint->retry_after_ms);
 }
 
 static int
 magnus_cluster_select_round_robin(magnus_cluster_t *cluster, uint64_t now_ms)
 {
-    unsigned total = 0;
+    int64_t total = 0;
     int selected = -1;
-    for (size_t index = 0; index < cluster->count; index++) {
+    size_t count = 0;
+    if (cluster == NULL) return -1;
+    count = cluster->count > MAGNUS_MAX_UPSTREAMS
+        ? MAGNUS_MAX_UPSTREAMS : cluster->count;
+    for (size_t index = 0; index < count; index++) {
         magnus_endpoint_t *endpoint = &cluster->endpoints[index];
+        int64_t updated = 0;
         if (!magnus_cluster_endpoint_available(endpoint, now_ms)) continue;
-        endpoint->current_weight += (int) endpoint->weight;
-        total += endpoint->weight;
+        /* weight is unsigned and unbounded at this layer: add it in
+         * int64 and saturate current_weight instead of overflowing int
+         * (or downcasting a weight above INT_MAX). */
+        updated = (int64_t) endpoint->current_weight
+            + (int64_t) endpoint->weight;
+        endpoint->current_weight = updated > INT_MAX ? INT_MAX
+            : (updated < INT_MIN ? INT_MIN : (int) updated);
+        if (__builtin_add_overflow(total, (int64_t) endpoint->weight,
+                                   &total))
+            total = INT64_MAX;
         if (selected < 0 || endpoint->current_weight
-            > cluster->endpoints[selected].current_weight) selected = (int) index;
+            > cluster->endpoints[selected].current_weight)
+            selected = (int) index;
     }
-    if (selected >= 0) cluster->endpoints[selected].current_weight -= (int) total;
+    if (selected >= 0) {
+        int64_t updated = (int64_t)
+            cluster->endpoints[selected].current_weight - total;
+        cluster->endpoints[selected].current_weight =
+            updated > INT_MAX ? INT_MAX
+            : (updated < INT_MIN ? INT_MIN : (int) updated);
+    }
     return selected;
 }
 
@@ -81,7 +131,11 @@ static int
 magnus_cluster_select_least_conn(magnus_cluster_t *cluster, uint64_t now_ms)
 {
     int selected = -1;
-    for (size_t index = 0; index < cluster->count; index++) {
+    size_t count = 0;
+    if (cluster == NULL) return -1;
+    count = cluster->count > MAGNUS_MAX_UPSTREAMS
+        ? MAGNUS_MAX_UPSTREAMS : cluster->count;
+    for (size_t index = 0; index < count; index++) {
         magnus_endpoint_t *endpoint = &cluster->endpoints[index];
         if (!magnus_cluster_endpoint_available(endpoint, now_ms)) continue;
         if (selected < 0
@@ -112,11 +166,15 @@ magnus_cluster_select_rendezvous(magnus_cluster_t *cluster, uint64_t now_ms,
 {
     int selected = -1;
     uint64_t best_score = 0;
-    for (size_t index = 0; index < cluster->count; index++) {
+    size_t count = 0;
+    if (cluster == NULL || (key == NULL && key_length > 0)) return -1;
+    count = cluster->count > MAGNUS_MAX_UPSTREAMS
+        ? MAGNUS_MAX_UPSTREAMS : cluster->count;
+    for (size_t index = 0; index < count; index++) {
         magnus_endpoint_t *endpoint = &cluster->endpoints[index];
-        char identity[80];
-        int identity_length;
-        uint64_t score;
+        char identity[80] = {0};
+        int identity_length = 0;
+        uint64_t score = 0;
         if (!magnus_cluster_endpoint_available(endpoint, now_ms)) continue;
         identity_length = snprintf(identity, sizeof(identity), "%s:%u",
                                    endpoint->address, endpoint->port);
@@ -137,7 +195,7 @@ int
 magnus_cluster_select(magnus_cluster_t *cluster, uint64_t now_ms,
                       const char *affinity_key, magnus_client_ip_t client_ip)
 {
-    if (cluster->count == 0) return -1;
+    if (cluster == NULL || cluster->count == 0) return -1;
     if (affinity_key != NULL && *affinity_key != '\0') {
         return magnus_cluster_select_rendezvous(cluster, now_ms, affinity_key,
                                                 strlen(affinity_key));
@@ -169,8 +227,9 @@ magnus_cluster_select_sticky(magnus_cluster_t *cluster, uint64_t now_ms,
                              size_t preferred_index,
                              magnus_client_ip_t client_ip)
 {
-    if (cluster->count == 0) return -1;
-    if (preferred_index < cluster->count) {
+    if (cluster == NULL || cluster->count == 0) return -1;
+    if (preferred_index < cluster->count
+        && preferred_index < MAGNUS_MAX_UPSTREAMS) {
         magnus_endpoint_t *endpoint = &cluster->endpoints[preferred_index];
         if (magnus_cluster_endpoint_available(endpoint, now_ms))
             return (int) preferred_index;
@@ -186,30 +245,39 @@ void
 magnus_cluster_result(magnus_cluster_t *cluster, size_t endpoint_index,
                       bool success, uint64_t now_ms)
 {
-    magnus_endpoint_t *endpoint;
-    if (endpoint_index >= cluster->count) return;
+    magnus_endpoint_t *endpoint = NULL;
+    if (cluster == NULL || endpoint_index >= cluster->count
+        || endpoint_index >= MAGNUS_MAX_UPSTREAMS) return;
     endpoint = &cluster->endpoints[endpoint_index];
     if (success) {
         endpoint->failures = 0;
         endpoint->healthy = true;
         endpoint->retry_after_ms = 0;
-    } else if (++endpoint->failures >= cluster->failure_threshold) {
-        endpoint->healthy = false;
-        endpoint->retry_after_ms = now_ms + cluster->cooldown_ms;
+    } else {
+        if (endpoint->failures < UINT_MAX) endpoint->failures++;
+        if (endpoint->failures >= cluster->failure_threshold) {
+            endpoint->healthy = false;
+            endpoint->retry_after_ms =
+                cluster->cooldown_ms > UINT64_MAX - now_ms
+                ? UINT64_MAX : now_ms + cluster->cooldown_ms;
+        }
     }
 }
 
 void
 magnus_cluster_endpoint_begin(magnus_cluster_t *cluster, size_t endpoint_index)
 {
-    if (endpoint_index >= cluster->count) return;
-    cluster->endpoints[endpoint_index].active_requests++;
+    if (cluster == NULL || endpoint_index >= cluster->count
+        || endpoint_index >= MAGNUS_MAX_UPSTREAMS) return;
+    if (cluster->endpoints[endpoint_index].active_requests < UINT_MAX)
+        cluster->endpoints[endpoint_index].active_requests++;
 }
 
 void
 magnus_cluster_endpoint_end(magnus_cluster_t *cluster, size_t endpoint_index)
 {
-    if (endpoint_index >= cluster->count) return;
+    if (cluster == NULL || endpoint_index >= cluster->count
+        || endpoint_index >= MAGNUS_MAX_UPSTREAMS) return;
     if (cluster->endpoints[endpoint_index].active_requests > 0)
         cluster->endpoints[endpoint_index].active_requests--;
 }
@@ -218,6 +286,7 @@ void
 magnus_rate_init(magnus_rate_limit_t *limit, double rate, double burst,
                  uint64_t now_ms)
 {
+    if (limit == NULL) return;
     limit->rate = rate;
     limit->burst = burst;
     limit->tokens = burst;
@@ -236,7 +305,8 @@ magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms)
      * the floor stays here as a defence in depth even now that the only
      * caller is monotonic: a never-negative elapsed is a property this
      * function can enforce itself and should not have to trust. */
-    double elapsed;
+    double elapsed = 0.0;
+    if (limit == NULL) return false;
     if (now_ms <= limit->updated_ms) {
         /* No forward progress to credit, and -- just as important --
          * updated_ms is NOT moved backwards, so a stepped-back reading
@@ -254,4 +324,123 @@ magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms)
     if (limit->tokens < 1.0) return false;
     limit->tokens -= 1.0;
     return true;
+}
+
+void
+magnus_write_budget_reset(magnus_write_budget_t *budget,
+                          unsigned timeout_seconds)
+{
+    if (budget == NULL) return;
+    budget->budget_ms = (uint64_t) timeout_seconds * 1000ULL;
+    budget->blocked_since_ms = 0;
+    budget->credit_rem = 0;
+    budget->active = true;
+    budget->blocked = false;
+}
+
+void
+magnus_write_budget_clear(magnus_write_budget_t *budget)
+{
+    if (budget == NULL) return;
+    budget->budget_ms = 0;
+    budget->blocked_since_ms = 0;
+    budget->credit_rem = 0;
+    budget->active = false;
+    budget->blocked = false;
+}
+
+void
+magnus_write_budget_block(magnus_write_budget_t *budget, uint64_t now_ms,
+                          unsigned timeout_seconds)
+{
+    if (budget == NULL) return;
+    if (!budget->active) {
+        magnus_write_budget_reset(budget, timeout_seconds);
+    }
+    if (!budget->blocked) {
+        budget->blocked = true;
+        budget->blocked_since_ms = now_ms;
+    }
+}
+
+void
+magnus_write_budget_unblock(magnus_write_budget_t *budget, uint64_t now_ms)
+{
+    uint64_t elapsed = 0;
+    if (budget == NULL || !budget->active || !budget->blocked) return;
+    elapsed = now_ms > budget->blocked_since_ms
+        ? now_ms - budget->blocked_since_ms : 0;
+    budget->budget_ms = elapsed >= budget->budget_ms
+        ? 0 : budget->budget_ms - elapsed;
+    budget->blocked = false;
+}
+
+void
+magnus_write_budget_progress(magnus_write_budget_t *budget, size_t bytes,
+                             uint64_t now_ms, unsigned timeout_seconds,
+                             size_t min_rate_bps)
+{
+    uint64_t max_ms = (uint64_t) timeout_seconds * 1000ULL;
+    if (budget == NULL) return;
+    if (!budget->active) {
+        magnus_write_budget_reset(budget, timeout_seconds);
+    }
+    if (budget->blocked) {
+        uint64_t elapsed = now_ms > budget->blocked_since_ms
+            ? now_ms - budget->blocked_since_ms : 0;
+        budget->budget_ms = elapsed >= budget->budget_ms
+            ? 0 : budget->budget_ms - elapsed;
+        budget->blocked_since_ms = now_ms;
+    }
+    if (bytes == 0 || min_rate_bps == 0) {
+        if (budget->budget_ms > max_ms) budget->budget_ms = max_ms;
+        return;
+    }
+    {
+        uint64_t whole_sec = (uint64_t) (bytes / min_rate_bps);
+        uint64_t rem_bytes = (uint64_t) (bytes % min_rate_bps);
+        uint64_t rem_ms = 0;
+        uint64_t total_rem = 0;
+        uint64_t extra_ms = 0;
+        uint64_t earned = 0;
+        if (__builtin_mul_overflow(rem_bytes, UINT64_C(1000), &rem_ms)
+            || __builtin_add_overflow(budget->credit_rem, rem_ms,
+                                      &total_rem)) {
+            budget->budget_ms = max_ms;
+            budget->credit_rem = 0;
+            return;
+        }
+        extra_ms = total_rem / (uint64_t) min_rate_bps;
+        budget->credit_rem = total_rem % (uint64_t) min_rate_bps;
+        if (whole_sec > max_ms / 1000ULL + 1ULL) {
+            budget->budget_ms = max_ms;
+            return;
+        }
+        if (__builtin_mul_overflow(whole_sec, UINT64_C(1000), &earned)
+            || __builtin_add_overflow(earned, extra_ms, &earned)) {
+            budget->budget_ms = max_ms;
+            return;
+        }
+        if (earned >= max_ms || budget->budget_ms >= max_ms - earned) {
+            budget->budget_ms = max_ms;
+        } else {
+            budget->budget_ms += earned;
+        }
+    }
+}
+
+bool
+magnus_write_budget_expired(const magnus_write_budget_t *budget,
+                            uint64_t now_ms, unsigned timeout_seconds)
+{
+    uint64_t max_ms = 0;
+    uint64_t effective_budget = 0;
+    uint64_t elapsed = 0;
+    if (budget == NULL || !budget->active || !budget->blocked)
+        return false;
+    max_ms = (uint64_t) timeout_seconds * 1000ULL;
+    effective_budget = budget->budget_ms > max_ms ? max_ms : budget->budget_ms;
+    elapsed = now_ms > budget->blocked_since_ms
+        ? now_ms - budget->blocked_since_ms : 0;
+    return elapsed >= effective_budget;
 }

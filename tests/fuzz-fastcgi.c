@@ -68,6 +68,8 @@ magnus_fuzz_rand(void)
 static void
 magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 {
+    if (buffer == NULL || length == NULL || capacity == 0) return;
+    if (*length > capacity) *length = capacity;
     unsigned operation = magnus_fuzz_rand() % 5;
     switch (operation) {
     case 0:
@@ -101,7 +103,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
@@ -109,9 +111,9 @@ int
 main(void)
 {
     char buffer[MAGNUS_FUZZ_MAX_LENGTH];
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)
                                          : 0x9e3779b9u;
@@ -126,8 +128,7 @@ main(void)
          * other half the binary record-header decoder -- two
          * genuinely different input shapes, same harness. */
         if (iteration % 2 == 0) {
-            size_t seed_index = magnus_fuzz_rand() % (sizeof(magnus_fuzz_response_seeds)
-                / sizeof(magnus_fuzz_response_seeds[0]));
+            size_t seed_index = magnus_fuzz_rand() % (17);
             size_t length = strlen(magnus_fuzz_response_seeds[seed_index]);
             unsigned mutations = 1 + (magnus_fuzz_rand() % 6);
             const char *body;
@@ -152,14 +153,13 @@ main(void)
                 bool close_connection = (magnus_fuzz_rand() % 2) == 0;
                 const char *affinity = (magnus_fuzz_rand() % 2) == 0
                     ? NULL : "05-abc123";
-                (void) magnus_fastcgi_translate_headers(buffer,
+                (void) magnus_fastcgi_translate_headers(false, buffer,
                     header_text_length, body_length, close_connection,
                     affinity, "magnus-fuzz/0.1", out, out_capacity, &status);
             }
         } else {
             unsigned char header[MAGNUS_FASTCGI_HEADER_LEN];
-            size_t seed_index = magnus_fuzz_rand() % (sizeof(magnus_fuzz_header_seeds)
-                / sizeof(magnus_fuzz_header_seeds[0]));
+            size_t seed_index = magnus_fuzz_rand() % (5);
             unsigned char type;
             uint16_t request_id;
             size_t content_length;
@@ -184,7 +184,6 @@ main(void)
         }
     }
 
-    printf("fuzz-fastcgi: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-fastcgi: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

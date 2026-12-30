@@ -1,5 +1,7 @@
 #include "magnus_phase.h"
 
+#include "magnus_strcopy.h"
+
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
@@ -72,22 +74,20 @@ magnus_phase_run(magnus_phase_engine_t *engine, magnus_phase_t phase,
  * happened yet (unit tests, magnusd/magnusctl) must also mean. */
 magnus_phase_engine_t magnus_phase_engine;
 
-/* Bounded copy into a fixed destination, always NUL-terminated. Written
- * out rather than using strncpy() so there is no question of a
- * non-terminated result (and no -Wstringop-truncation to argue with on
- * this project's -Werror build). */
+/* Bounded copy into a fixed destination, always NUL-terminated. Never
+ * strncpy() so there is no question of a non-terminated result (and no
+ * -Wstringop-truncation to argue with on this project's -Werror build).
+ *
+ * RT-154: the byte-at-a-time loop this used to be was a second, local
+ * copy of what magnus_strcopy_trunc() (src/magnus_strcopy.h) now does
+ * for the whole tree -- same capacity argument, same truncation point,
+ * same unconditional terminator, and the same NULL handling (an absent
+ * source leaves the empty string). Kept as a named wrapper because the
+ * call sites below read as "copy this request field". */
 static void
 magnus_phase_copy_field(char *out, size_t capacity, const char *in)
 {
-    size_t index;
-
-    if (out == NULL || capacity == 0) return;
-    out[0] = '\0';
-    if (in == NULL) return;
-    for (index = 0; index + 1 < capacity && in[index] != '\0'; index++) {
-        out[index] = in[index];
-    }
-    out[index] = '\0';
+    magnus_strcopy_trunc(out, capacity, in);
 }
 
 void
@@ -194,7 +194,7 @@ magnus_phase_denial(const magnus_request_t *request,
     *out = magnus_phase_denials[0];
     if (request == NULL) return;
     for (index = 1;
-         index < sizeof(magnus_phase_denials) / sizeof(magnus_phase_denials[0]);
+         index < 6;
          index++) {
         if (magnus_phase_denials[index].status == request->status) {
             *out = magnus_phase_denials[index];
@@ -247,11 +247,8 @@ magnus_phase_profile_name(magnus_auth_profile_t profile)
     switch (profile) {
     case MAGNUS_AUTH_PROFILE_REQUIRED: return "required";
     case MAGNUS_AUTH_PROFILE_OFF:      return "off";
+    default:                          return "unknown";
     }
-    /* No default: in the switch above, so a new enumerator is a
-     * compiler diagnostic rather than a silent "unknown" here -- but an
-     * out-of-range cast still has to answer something. */
-    return "unknown";
 }
 
 size_t
@@ -286,22 +283,26 @@ magnus_phase_profile_check(magnus_auth_profile_t profile,
     if (profile != MAGNUS_AUTH_PROFILE_REQUIRED) {
         /* Fail closed on any unrecognized/out-of-range profile value
          * rather than silently treating it as OFF. */
-        if (error != NULL && error_capacity > 0) {
-            snprintf(error, error_capacity,
-                     "auth profile '%s' (%d): unrecognized profile, "
-                     "refusing to start",
-                     magnus_phase_profile_name(profile), (int) profile);
-        }
+        /* RT-154: was an snprintf() whose return value was dropped.
+         * The message is a refusal reason copied into a caller-supplied
+         * buffer; a short buffer gets a prefix, which is all any caller
+         * prints, so truncation is the contract rather than a failure
+         * -- magnus_strfmt_trunc() states that and checks the
+         * vsnprintf() result itself. */
+        magnus_strfmt_trunc(error, error_capacity,
+                            "auth profile '%s' (%d): unrecognized profile, "
+                            "refusing to start",
+                            magnus_phase_profile_name(profile),
+                            (int) profile);
         return false;
     }
     auth_hooks = magnus_phase_hook_count(engine, MAGNUS_PHASE_AUTH);
     if (auth_hooks == 0) {
-        if (error != NULL && error_capacity > 0) {
-            snprintf(error, error_capacity,
-                     "auth profile '%s': refusing to start with 0 "
-                     "MAGNUS_PHASE_AUTH hooks registered",
-                     magnus_phase_profile_name(profile));
-        }
+        /* RT-154: as above. */
+        magnus_strfmt_trunc(error, error_capacity,
+                            "auth profile '%s': refusing to start with 0 "
+                            "MAGNUS_PHASE_AUTH hooks registered",
+                            magnus_phase_profile_name(profile));
         return false;
     }
     return true;

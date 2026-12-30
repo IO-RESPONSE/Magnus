@@ -84,6 +84,8 @@ magnus_fuzz_rand(void)
 static void
 magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 {
+    if (buffer == NULL || length == NULL || capacity == 0) return;
+    if (*length > capacity) *length = capacity;
     unsigned operation = magnus_fuzz_rand() % 5;
     switch (operation) {
     case 0:
@@ -117,16 +119,16 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
         }
         break;
     default:
-        break;
+        abort();
     }
 }
 
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     /* cycle0631: an IPv6 prefix is in the list too, so a fuzzed IPv6 hop
      * can be judged *trusted* as well as untrusted -- without it the
      * walk's new "step past an IPv6 proxy" arm is unreachable. */
@@ -158,14 +160,14 @@ main(void)
             memset(&req, 0, sizeof(req));
 
             char xff_buf[MAGNUS_FUZZ_MAX_FIELD];
-            size_t xff_seed_idx = magnus_fuzz_rand() % (sizeof(magnus_fuzz_xff_seeds) / sizeof(magnus_fuzz_xff_seeds[0]));
+            size_t xff_seed_idx = magnus_fuzz_rand() % (18);
             size_t xff_len = strlen(magnus_fuzz_xff_seeds[xff_seed_idx]);
             memcpy(xff_buf, magnus_fuzz_xff_seeds[xff_seed_idx], xff_len);
             unsigned xff_mut = 1 + (magnus_fuzz_rand() % 4);
             for (unsigned m = 0; m < xff_mut; m++)
                 magnus_fuzz_mutate(xff_buf, &xff_len, sizeof(xff_buf));
             if (xff_len >= sizeof(req.headers[0].value)) xff_len = sizeof(req.headers[0].value) - 1;
-            strcpy(req.headers[0].name, "X-Forwarded-For");
+            memcpy(req.headers[0].name, "X-Forwarded-For", sizeof("X-Forwarded-For"));
             memcpy(req.headers[0].value, xff_buf, xff_len);
             req.headers[0].value[xff_len] = '\0';
             req.header_count = 1;
@@ -180,14 +182,14 @@ main(void)
 
             /* Also test Forwarded */
             char fwd_buf[MAGNUS_FUZZ_MAX_FIELD];
-            size_t fwd_seed_idx = magnus_fuzz_rand() % (sizeof(magnus_fuzz_fwd_seeds) / sizeof(magnus_fuzz_fwd_seeds[0]));
+            size_t fwd_seed_idx = magnus_fuzz_rand() % (15);
             size_t fwd_len = strlen(magnus_fuzz_fwd_seeds[fwd_seed_idx]);
             memcpy(fwd_buf, magnus_fuzz_fwd_seeds[fwd_seed_idx], fwd_len);
             unsigned fwd_mut = 1 + (magnus_fuzz_rand() % 4);
             for (unsigned m = 0; m < fwd_mut; m++)
                 magnus_fuzz_mutate(fwd_buf, &fwd_len, sizeof(fwd_buf));
             if (fwd_len >= sizeof(req.headers[1].value)) fwd_len = sizeof(req.headers[1].value) - 1;
-            strcpy(req.headers[1].name, "Forwarded");
+            memcpy(req.headers[1].name, "Forwarded", sizeof("Forwarded"));
             memcpy(req.headers[1].value, fwd_buf, fwd_len);
             req.headers[1].value[fwd_len] = '\0';
             req.header_count = 2;
@@ -214,7 +216,7 @@ main(void)
         /* Fuzz PROXY v1 */
         {
             char v1_buf[256];
-            size_t v1_seed_idx = magnus_fuzz_rand() % (sizeof(magnus_fuzz_proxy_v1_seeds) / sizeof(magnus_fuzz_proxy_v1_seeds[0]));
+            size_t v1_seed_idx = magnus_fuzz_rand() % (8);
             size_t v1_len = strlen(magnus_fuzz_proxy_v1_seeds[v1_seed_idx]);
             memcpy(v1_buf, magnus_fuzz_proxy_v1_seeds[v1_seed_idx], v1_len);
             unsigned v1_mut = 1 + (magnus_fuzz_rand() % 4);
@@ -241,7 +243,6 @@ main(void)
         }
     }
 
-    printf("fuzz-realip: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-realip: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

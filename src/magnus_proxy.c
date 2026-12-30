@@ -1,5 +1,6 @@
 #include "magnus_proxy.h"
 #include "magnus_http.h"
+#include "magnus_strcopy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -13,6 +14,34 @@ static const char *const magnus_proxy_hop_by_hop_headers[] = {
     "te", "trailer", "trailers", "transfer-encoding", "upgrade", NULL
 };
 
+/* RFC 9110 6.5.1's own enumeration of what a sender must never place in
+ * a trailer section, as field names -- see magnus_proxy_trailer_relayable()
+ * in magnus_proxy.h for why each category is here and what relaying one
+ * would actually buy an attacker. The hop-by-hop list above is checked
+ * separately and covers Trailer/Transfer-Encoding/Connection/TE/Upgrade/
+ * the proxy-authentication pair, so none of those is repeated here. */
+static const char *const magnus_proxy_forbidden_trailers[] = {
+    /* message framing */
+    "content-length",
+    /* routing */
+    "host",
+    /* request modifiers */
+    "expect", "if-match", "if-modified-since", "if-none-match", "if-range",
+    "if-unmodified-since", "max-forwards", "range",
+    /* authentication */
+    "authorization", "www-authenticate",
+    /* content metadata */
+    "content-encoding", "content-range", "content-type",
+    /* response control data */
+    "cache-control", "date", "expires", "location", "retry-after", "vary",
+    "warning",
+    /* cookie state (RFC 6265 3: a recipient ignores these in a trailer
+     * anyway, and a gateway that relays one is handing a client session
+     * state the response's own header block never offered) */
+    "cookie", "set-cookie", "set-cookie2",
+    NULL
+};
+
 bool
 magnus_proxy_is_hop_by_hop(const char *name)
 {
@@ -23,6 +52,25 @@ magnus_proxy_is_hop_by_hop(const char *name)
         }
     }
     return false;
+}
+
+bool
+magnus_proxy_trailer_relayable(const char *name)
+{
+    size_t index;
+    /* A pseudo-header never belongs in a trailer section on any
+     * protocol (RFC 9113 8.1, RFC 9114 4.3). HTTP/1.1's own de-framer
+     * rejects ':' in a field name before this is ever reached, but the
+     * HTTP/2 upstream path (action=grpc) takes its trailers from the
+     * peer's HPACK block instead, so the check belongs here, where both
+     * share it. */
+    if (name[0] == '\0' || name[0] == ':') return false;
+    if (magnus_proxy_is_hop_by_hop(name)) return false;
+    for (index = 0; magnus_proxy_forbidden_trailers[index] != NULL; index++) {
+        if (strcasecmp(name, magnus_proxy_forbidden_trailers[index]) == 0)
+            return false;
+    }
+    return true;
 }
 
 /* Appends an additional header field value onto a comma-separated
@@ -89,6 +137,99 @@ magnus_proxy_merge_header(char *dst, size_t dst_capacity, const char *value,
 }
 
 static bool
+magnus_proxy_header_has_token(const char *value, const char *token)
+{
+    size_t token_len = strlen(token);
+    const char *p = value;
+
+    while (*p != '\0') {
+        const char *start;
+        const char *end;
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        start = p;
+        while (*p != '\0' && *p != ',') p++;
+        end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t) (end - start) == token_len
+            && strncasecmp(start, token, token_len) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Reduces an upstream `Trailer:` field value (cycle0031 RT-146) to the
+ * comma-separated list of names this gateway would actually relay, for
+ * HTTP/1.1's own chunked response to announce verbatim. A name that is
+ * not a valid token, is hop-by-hop/forbidden
+ * (magnus_proxy_trailer_relayable()), or is listed as a connection
+ * option by this same response's `Connection:` header is left out --
+ * announcing a name the trailer relay will then drop is exactly the
+ * mismatch RT-146 is about, read from the other end.
+ *
+ * Writes "" (no announcement at all) when nothing survives, when the
+ * `Connection:` option list itself overflowed, or when the surviving
+ * list would not fit `out`: `Trailer` is advisory (RFC 9110 6.6.2), so
+ * omitting it costs a client nothing, while a truncated list is an
+ * assertion that is simply false. The trailer section itself is relayed
+ * either way. */
+static void
+magnus_proxy_filter_trailer_declaration(const char *raw,
+                                        const char *connection_options,
+                                        bool connection_options_overflow,
+                                        char *out, size_t out_capacity)
+{
+    const char *p = raw;
+    size_t total = 0;
+    size_t count = 0;
+
+    out[0] = '\0';
+    if (connection_options_overflow) return;
+    while (*p != '\0') {
+        char name[64];
+        const char *start;
+        const char *end;
+        size_t length;
+
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        start = p;
+        while (*p != '\0' && *p != ',') p++;
+        end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        length = (size_t) (end - start);
+        if (length == 0 || length >= sizeof(name)) continue;
+        memcpy(name, start, length);
+        name[length] = '\0';
+        for (size_t i = 0; i < length; i++) {
+            if (!magnus_http_token_char((unsigned char) name[i])) {
+                length = 0;
+                break;
+            }
+        }
+        if (length == 0) continue;
+        if (!magnus_proxy_trailer_relayable(name)) continue;
+        if (magnus_proxy_header_has_token(connection_options, name)) continue;
+        if (total + (total ? 2 : 0) + length >= out_capacity
+            || ++count > MAGNUS_PROXY_TRAILERS_MAX) {
+            /* More names than the relay can carry
+             * (MAGNUS_PROXY_TRAILERS_MAX) is the same situation as a
+             * list that does not fit: announcing names this gateway
+             * would then drop is the very mismatch RT-146 is about. */
+            out[0] = '\0';
+            return;
+        }
+        if (total) {
+            out[total++] = ',';
+            out[total++] = ' ';
+        }
+        memcpy(out + total, name, length);
+        total += length;
+        out[total] = '\0';
+    }
+}
+
+static bool
 magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
                                size_t reason_capacity)
 {
@@ -133,23 +274,25 @@ magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
         unsigned char c = (unsigned char) *scan;
         if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
     }
-    if (reason_capacity > 0) {
-        strncpy(reason, reason_start, reason_capacity - 1);
-        reason[reason_capacity - 1] = '\0';
-    }
+    /* RT-154: strncpy() plus a hand-written terminator, guarded by a
+     * separate capacity test. magnus_strcopy_trunc() takes the capacity
+     * as its argument, tolerates a zero capacity itself, truncates at
+     * the same byte and always terminates. */
+    magnus_strcopy_trunc(reason, reason_capacity, reason_start);
     *status = code;
     return true;
 }
 
 int
-magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
+magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
                                        char *out, size_t out_capacity,
                                        const char *affinity_cookie_value,
                                        bool client_wants_close,
                                        size_t compressed_content_length,
                                        const char *compressed_content_encoding,
                                        magnus_proxy_response_info_t *info,
-                                       size_t *out_cacheable_prefix_length)
+                                       size_t *out_cacheable_prefix_length,
+                                       bool affinity_cookie_secure)
 {
     magnus_http_header_lines_t lines;
     char *line;
@@ -160,8 +303,8 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     bool content_length_seen = false;
     bool content_length_valid = true;
     bool transfer_encoding_seen = false;
-    bool drop_grpc_status = false;
     bool upstream_wants_close = false;
+    bool upstream_wants_keep_alive = false;
     unsigned long content_length = 0;
     bool has_set_cookie = false;
     bool has_content_encoding = false;
@@ -201,8 +344,12 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     char last_modified[sizeof(info->last_modified)] = "";
     char vary[sizeof(info->vary)] = "";
     char content_type[sizeof(info->content_type)] = "";
+    char connection_options[sizeof(info->connection_options)] = "";
+    char trailer_declaration[sizeof(info->trailer_declared)] = "";
     bool cache_control_overflow = false;
     bool vary_overflow = false;
+    bool connection_options_overflow = false;
+    bool trailer_declaration_overflow = false;
 
     /* Cycle 2040, vulnerability 1-3: header_length is the real boundary
      * now (it used to be ignored outright), and the block is split on
@@ -220,7 +367,9 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         return -1;
     }
 
-    bool chunked = strncmp(line, "HTTP/1.1 ", 9) == 0;
+    bool upstream_http_11 = strncmp(line, "HTTP/1.1 ", 9) == 0;
+    bool upstream_http_10 = strncmp(line, "HTTP/1.0 ", 9) == 0;
+    bool chunked = upstream_http_11;
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
     if (written < 0 || (size_t) written >= out_capacity) return -1;
     total = (size_t) written;
@@ -261,8 +410,18 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
          * pool actually see is decided from these facts, not by passing
          * the upstream's own header through. */
         if (strcasecmp(name, "connection") == 0) {
-            if (strcasestr(value, "grpc-status")) drop_grpc_status = true;
-            if (strcasestr(value, "close") != NULL) upstream_wants_close = true;
+            /* cycle0031 RT-146: the whole option list is kept, not just
+             * the one name that used to matter -- every field named
+             * here is connection-specific (RFC 9110 7.6.1) and must be
+             * dropped from the trailer section too, not only from the
+             * header block. */
+            magnus_proxy_merge_header(connection_options,
+                                      sizeof(connection_options), value,
+                                      &connection_options_overflow);
+            if (magnus_proxy_header_has_token(value, "close"))
+                upstream_wants_close = true;
+            if (magnus_proxy_header_has_token(value, "keep-alive"))
+                upstream_wants_keep_alive = true;
         } else if (strcasecmp(name, "transfer-encoding") == 0) {
             if (transfer_encoding_seen || strncasecmp(value, "chunked", 7)
                 || value[7 + strspn(value + 7, " \t")] != 0)
@@ -302,20 +461,28 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
                                           value, &cache_control_overflow);
             }
         } else if (strcasecmp(name, "expires") == 0) {
-            strncpy(expires, value, sizeof(expires) - 1);
-            expires[sizeof(expires) - 1] = '\0';
+            magnus_strcopy_trunc(expires, sizeof(expires), value);
         } else if (strcasecmp(name, "etag") == 0) {
-            strncpy(etag, value, sizeof(etag) - 1);
-            etag[sizeof(etag) - 1] = '\0';
+            magnus_strcopy_trunc(etag, sizeof(etag), value);
         } else if (strcasecmp(name, "last-modified") == 0) {
-            strncpy(last_modified, value, sizeof(last_modified) - 1);
-            last_modified[sizeof(last_modified) - 1] = '\0';
+            magnus_strcopy_trunc(last_modified, sizeof(last_modified), value);
         } else if (strcasecmp(name, "vary") == 0) {
             magnus_proxy_merge_header(vary, sizeof(vary), value,
                                       &vary_overflow);
         } else if (strcasecmp(name, "content-type") == 0) {
-            strncpy(content_type, value, sizeof(content_type) - 1);
-            content_type[sizeof(content_type) - 1] = '\0';
+            magnus_strcopy_trunc(content_type, sizeof(content_type), value);
+        } else if (strcasecmp(name, "trailer") == 0) {
+            /* cycle0031 RT-146. `Trailer` is hop-by-hop, so the field
+             * itself is dropped from the relayed header block a few
+             * lines below like every other one; what is captured here
+             * is its *content*, which HTTP/1.1's own chunked relay
+             * re-announces after filtering (see
+             * magnus_proxy_filter_trailer_declaration()). Merged rather
+             * than overwritten so a response that split the list across
+             * two `Trailer` fields (RFC 9110 5.3) announces both. */
+            magnus_proxy_merge_header(trailer_declaration,
+                                      sizeof(trailer_declaration), value,
+                                      &trailer_declaration_overflow);
         } else if (strcasecmp(name, "content-encoding") == 0) {
             /* Presence alone matters (roadmap 2a-2) -- a response the
              * upstream already encoded itself is never eligible for a
@@ -388,23 +555,51 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     if (affinity_cookie_value != NULL) {
         written = snprintf(out + total, out_capacity - total,
                            "Set-Cookie: " MAGNUS_AFFINITY_COOKIE_NAME
-                           "=%s; Path=/; HttpOnly; SameSite=Lax\r\n",
-                           affinity_cookie_value);
+                           "=%s; Path=/; HttpOnly; SameSite=Lax%s\r\n",
+                           affinity_cookie_value,
+                           affinity_cookie_secure ? "; Secure" : "");
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     }
 
-    if (cache_control_overflow) strcpy(cache_control, "no-store");
-    if (vary_overflow) strcpy(vary, "*");
+    /* RT-154: these two overflow fallbacks were strcpy() of a literal
+     * into a 256-/128-byte local; the four header captures above were
+     * strncpy() plus a hand-written terminator. All of them are
+     * capacity-carrying copies now -- same truncation point, same
+     * terminator, same bytes. */
+    if (cache_control_overflow)
+        magnus_strcopy_trunc(cache_control, sizeof(cache_control), "no-store");
+    if (vary_overflow) magnus_strcopy_trunc(vary, sizeof(vary), "*");
 
     info->status = status;
-    info->drop_grpc_status = drop_grpc_status;
+    memcpy(info->connection_options, connection_options,
+           sizeof(info->connection_options));
+    info->connection_options_overflow = connection_options_overflow;
+    if (trailer_declaration_overflow) {
+        /* More declared names than this gateway records: announce
+         * nothing rather than a list that is missing some of them. */
+        info->trailer_declared[0] = '\0';
+    } else {
+        magnus_proxy_filter_trailer_declaration(
+            trailer_declaration, connection_options,
+            connection_options_overflow, info->trailer_declared,
+            sizeof(info->trailer_declared));
+    }
     info->chunked = transfer_encoding_seen && chunked && !content_length_seen;
     info->has_transfer_encoding = transfer_encoding_seen;
     info->cache_header_overflow = cache_control_overflow || vary_overflow;
     info->has_content_length = content_length_seen && !transfer_encoding_seen;
     info->content_length = info->has_content_length ? content_length : 0;
-    info->upstream_poolable = info->has_content_length && !upstream_wants_close;
+    /* RFC 9112 9.3 (cycle1831 RT-145): HTTP/1.1 persists by default unless
+     * Connection: close is present; HTTP/1.0 closes by default unless
+     * Connection: keep-alive is explicitly present (and Connection: close
+     * is absent). Pooling a non-persistent HTTP/1.0 socket hands the next
+     * request an fd the origin is already closing, racing
+     * magnus_pool_checkout()'s MSG_PEEK probe. */
+    info->upstream_poolable = info->has_content_length
+        && !upstream_wants_close
+        && (upstream_http_11
+            || (upstream_http_10 && upstream_wants_keep_alive));
     /* Roadmap 2a-14: streaming_chunked never needs has_content_length
      * (chunked framing has no use for the upstream's own declared
      * length at all) and is never forced false the way streaming_
@@ -416,12 +611,20 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
         : !client_wants_close && info->has_content_length
               && !streaming_compressed;
     info->has_set_cookie = has_set_cookie;
-    strcpy(info->cache_control, cache_control);
-    strcpy(info->expires, expires);
-    strcpy(info->etag, etag);
-    strcpy(info->last_modified, last_modified);
-    strcpy(info->vary, vary);
-    strcpy(info->content_type, content_type);
+    /* RT-154: six strcpy() calls whose safety rested on each local
+     * above being declared `char x[sizeof(info->x)]`. That equality
+     * still holds, so none of these can truncate -- but the capacity is
+     * now part of the call rather than something a reader (or a
+     * checker) has to go and verify at the declaration. */
+    magnus_strcopy_trunc(info->cache_control, sizeof(info->cache_control),
+                         cache_control);
+    magnus_strcopy_trunc(info->expires, sizeof(info->expires), expires);
+    magnus_strcopy_trunc(info->etag, sizeof(info->etag), etag);
+    magnus_strcopy_trunc(info->last_modified, sizeof(info->last_modified),
+                         last_modified);
+    magnus_strcopy_trunc(info->vary, sizeof(info->vary), vary);
+    magnus_strcopy_trunc(info->content_type, sizeof(info->content_type),
+                         content_type);
     info->has_content_encoding = has_content_encoding;
 
     written = snprintf(out + total, out_capacity - total,
@@ -431,6 +634,26 @@ magnus_proxy_sanitize_response_headers(char *raw, size_t header_length,
     total += (size_t) written;
 
     return (int) total;
+}
+
+int
+magnus_proxy_sanitize_response_headers(bool client_tls, char *raw, size_t header_length,
+                                       char *out, size_t out_capacity,
+                                       const char *affinity_cookie_value,
+                                       bool client_wants_close,
+                                       size_t compressed_content_length,
+                                       const char *compressed_content_encoding,
+                                       magnus_proxy_response_info_t *info,
+                                       size_t *out_cacheable_prefix_length)
+{
+    /* Transport form: client_tls is the affinity cookie's Secure
+     * decision (see the _ex declaration in magnus_proxy.h for why that
+     * is a transport decision, not a default either way). */
+    return magnus_proxy_sanitize_response_headers_ex(
+        raw, header_length, out, out_capacity, affinity_cookie_value,
+        client_wants_close, compressed_content_length,
+        compressed_content_encoding, info, out_cacheable_prefix_length,
+        client_tls);
 }
 
 /* Extensions are consumed locally. Validate token and quoted-string
@@ -480,18 +703,70 @@ chunk_line(magnus_chunks_t *c)
     } else if (!*p) {
         c->phase = CH_DONE;
     } else {
-        /* Allowlist only the numeric RPC result. Never merge arbitrary
-         * trailers into headers, cache metadata or downstream framing. */
+        /* A trailer field line. Never merged into headers, cache
+         * metadata or downstream framing -- a trailer arrives after
+         * both have already been decided, which is the whole reason
+         * magnus_proxy_trailer_relayable() refuses the names it does.
+         * What survives that filter is captured here, in wire order, and
+         * relayed as a trailer on the client leg by whichever protocol
+         * writer owns it (cycle0031 RT-146; before it, only grpc-status
+         * was kept and every other field -- grpc-message and any custom
+         * trailing metadata included -- was silently dropped). */
+        char *value;
+        size_t value_length;
         while (magnus_http_token_char((unsigned char) *p)) p++;
         if (p == c->line || *p != ':') return false;
         *p++ = 0;
-        if (!c->drop_grpc_status && !strcasecmp(c->line, "grpc-status")) {
-            p += strspn(p, " \t");
-            size_t n = strspn(p, "0123456789");
-            if (c->grpc_status[0] || !n || n >= sizeof(c->grpc_status)
-                || p[n + strspn(p + n, " \t")]) return false;
-            memcpy(c->grpc_status, p, n);
+        value = p + strspn(p, " \t");
+        value_length = strlen(value);
+        while (value_length > 0 && (value[value_length - 1] == ' '
+                                    || value[value_length - 1] == '\t'))
+            value_length--;
+        if (magnus_proxy_header_has_token(c->connection_options, c->line)
+            || c->connection_options_overflow)
+            return true;
+        if (!strcasecmp(c->line, "grpc-status")) {
+            /* Still validated strictly, and still fails the response
+             * closed on anything but a single bare decimal run: this
+             * value also feeds the access log and the per-code counter,
+             * so an upstream that spells it creatively is a response
+             * this gateway declines rather than one it reports
+             * approximately. */
+            if (c->grpc_status[0] || value_length == 0
+                || value_length >= sizeof(c->grpc_status)
+                || strspn(value, "0123456789") != value_length) return false;
+            memcpy(c->grpc_status, value, value_length);
+        } else if (!magnus_proxy_trailer_relayable(c->line)) {
+            return true;
         }
+        if (c->trailer_count >= MAGNUS_PROXY_TRAILERS_MAX) {
+            c->trailer_overflow = true;
+            return true;
+        }
+        magnus_http_header_t *stored = &c->trailers[c->trailer_count];
+        size_t name_length = strlen(c->line);
+        if (name_length >= sizeof(stored->name)
+            || value_length >= sizeof(stored->value)) {
+            /* Longer than a field this gateway mirrors. Dropped rather
+             * than truncated: half a trailing-metadata value is not a
+             * smaller version of it, and `trailer_overflow` records
+             * that the relayed section is not the whole one. */
+            c->trailer_overflow = true;
+            return true;
+        }
+        /* Lower-cased on the way in. HTTP/1.1 field names are
+         * case-insensitive (RFC 9110 5.1), but HTTP/2 and HTTP/3
+         * require lower case on the wire (RFC 9113 8.2.1), and the
+         * client leg this trailer is relayed onto may be either -- so
+         * normalizing once here is what lets one captured section serve
+         * all three writers. */
+        for (size_t i = 0; i < name_length; i++)
+            stored->name[i] = (char) tolower((unsigned char) c->line[i]);
+        stored->name[name_length] = '\0';
+        memcpy(stored->value, value, value_length);
+        stored->value[value_length] = '\0';
+        stored->value_truncated = false;
+        c->trailer_count++;
     }
     return true;
 }
@@ -553,7 +828,9 @@ magnus_chunks_start(magnus_chunks_t *c, magnus_proxy_response_info_t *info,
     }
     if (info->has_content_length && *length > info->content_length)
         info->upstream_poolable = false;
-    c->drop_grpc_status = info->drop_grpc_status;
+    memcpy(c->connection_options, info->connection_options,
+           sizeof(c->connection_options));
+    c->connection_options_overflow = info->connection_options_overflow;
     c->active = info->chunked;
     return magnus_chunks_read(c, data, length, eof);
 }

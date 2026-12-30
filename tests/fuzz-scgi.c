@@ -36,9 +36,9 @@ magnus_fuzz_rand(void)
 int
 main(void)
 {
-    const char *seed_env = getenv("MAGNUS_FUZZ_SEED");
+    const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
-    const char *iterations_env = getenv("MAGNUS_FUZZ_ITERATIONS");
+    const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)
                                          : 0x9e3779b9u;
@@ -74,7 +74,6 @@ main(void)
         }
     }
 
-    printf("fuzz-scgi: %lu iterations, no crash (seed=%u)\n", iterations,
-           magnus_fuzz_state);
+    if (printf("fuzz-scgi: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }
