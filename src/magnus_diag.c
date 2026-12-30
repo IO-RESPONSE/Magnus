@@ -1,4 +1,5 @@
 #include "magnus_diag.h"
+#include "magnus_format.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -528,41 +529,6 @@ diag_sanitize_message(char *message, size_t length)
     }
 }
 
-/* Format-string guard: every caller passes a string literal (enforced
- * by the printf format attribute), and this rejects the conversions
- * that make a format string exploitable if one ever stopped being a
- * literal -- %n (write), %* (caller-controlled width/precision) and
- * positional %N$ forms. Unknown conversions are refused outright. */
-static bool
-magnus_format_is_safe(const char *format)
-{
-    if (format == NULL) return false;
-    for (const char *p = format; *p != '\0'; p++) {
-        if (*p != '%') continue;
-        p++;
-        if (*p == '%') continue;
-        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#'
-               || *p == '0' || *p == '\'')
-            p++;
-        if (*p == '*') return false;
-        while (*p >= '0' && *p <= '9') p++;
-        if (*p == '$') return false;
-        if (*p == '.') {
-            p++;
-            if (*p == '*') return false;
-            while (*p >= '0' && *p <= '9') p++;
-        }
-        if (p[0] == 'h' && p[1] == 'h') p += 2;
-        else if (p[0] == 'l' && p[1] == 'l') p += 2;
-        else if (*p == 'h' || *p == 'l' || *p == 'j' || *p == 'z'
-                 || *p == 't' || *p == 'L')
-            p++;
-        if (*p == '\0' || *p == 'n') return false;
-        if (strchr("diouxXeEfFgGaAcsp", *p) == NULL) return false;
-    }
-    return true;
-}
-
 void
 magnus_diag_v(const char *format, va_list args)
 {
@@ -571,19 +537,21 @@ magnus_diag_v(const char *format, va_list args)
     int formatted = 0;
     int saved = errno;
 
-    if (!magnus_format_is_safe(format)) return;
     va_copy(copy, args);
-    formatted = vsnprintf(message, sizeof(message), format, copy);
+    /* magnus_format_bounded() parses the format itself and rejects
+     * %n, '*' width/precision, positional forms and unknown
+     * conversions; no non-literal format reaches stdio. */
+    formatted = magnus_format_bounded(message, sizeof(message), format,
+                                      copy);
     va_end(copy);
     if (formatted < 0) { errno = saved; return; }
     if ((size_t) formatted >= sizeof(message)) {
         /* Longer than any current caller produces (the usage string is
          * the widest at ~1 KiB against this PIPE_BUF buffer). Publish
          * the truncated record with an explicit marker instead of
-         * re-formatting through stdio: a vfprintf(stderr, format, ...)
-         * fallback would bypass both the bounded no-stall contract
-         * and the log-injection sanitizer below, and would keep a
-         * non-literal format string on a stdio sink. The marker makes
+         * re-formatting through stdio: a stdio fallback would bypass
+         * both the bounded no-stall contract and the log-injection
+         * sanitizer below. The marker makes
          * the cut visible rather than silent. */
         size_t length = sizeof(message) - 1;
         const char marker[] = "...\n";

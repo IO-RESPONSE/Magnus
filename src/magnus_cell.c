@@ -203,6 +203,19 @@ magnus_cell_client_send(magnus_cell_client_t *client,
     return true;
 }
 
+bool
+magnus_unix_socket_is_private(const char *path)
+{
+    struct stat st = {0};
+    if (path == NULL || lstat(path, &st) < 0) return false;
+    if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()
+        || (st.st_mode & 0777) != 0700) {
+        errno = EACCES;
+        return false;
+    }
+    return true;
+}
+
 int
 magnus_cell_listen(const char *path)
 {
@@ -227,8 +240,8 @@ magnus_cell_listen(const char *path)
     address.sun_family = AF_UNIX;
     memcpy(address.sun_path, path, strlen(path) + 1);
     /* Tighten umask around bind() so the socket inode is created 0700
-     * from birth (closing the bind->chmod exposure window), and still
-     * run chmod(0700) before listen() as defense in depth. A cell
+     * from birth, then verify owner and mode before listen() and
+     * fail closed on any mismatch. A cell
      * socket is a capability (the health cell connects/GETs caller-
      * named endpoints, DNS resolves caller-named hosts, log writes
      * caller bytes to the access log), so filesystem access must mean
@@ -259,10 +272,11 @@ magnus_cell_listen(const char *path)
      * considered and deliberately not taken here -- an abstract socket
      * has no filesystem permissions to enforce at all, and AF_UNIX
      * sockets cannot be rename()d into place while bound.
-     * The 0077 tightening is also not the only defence: chmod(0700)
-     * below runs before listen(), so the socket is unreachable until
-     * its mode is right regardless of what umask did, and every peer is
-     * additionally authenticated by SO_PEERCRED. */
+     * The 0077 tightening is also not the only defence: the
+     * magnus_unix_socket_is_private() check below runs before
+     * listen(), so the socket is unreachable until its owner and
+     * mode are verified right, and every peer is additionally
+     * authenticated by SO_PEERCRED. */
     {
         mode_t previous_umask = umask(0077);
         int bound = bind(listener, (struct sockaddr *) &address,
@@ -275,7 +289,8 @@ magnus_cell_listen(const char *path)
             return -1;
         }
     }
-    if (chmod(path, 0700) < 0 || listen(listener, 16) < 0) {
+    if (!magnus_unix_socket_is_private(path)
+        || listen(listener, 16) < 0) {
         int saved_errno = errno;
         close(listener);
         unlink(path);

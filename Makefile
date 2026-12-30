@@ -1134,7 +1134,8 @@ build/test-fdguard: tests/test-fdguard.c src/magnus_fdguard.c \
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-fdguard.c $(LDFLAGS) -o $@
 
-build/test-diag: tests/test-diag.c src/magnus_diag.c src/magnus_diag.h
+build/test-diag: tests/test-diag.c src/magnus_diag.c src/magnus_diag.h \
+		src/magnus_format.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-diag.c src/magnus_diag.c \
 		$(LDFLAGS) -lutil -o $@

@@ -27,6 +27,7 @@
  * saturates.) Progress output goes to stdout.
  */
 #include "magnus_diag.h"
+#include "magnus_format.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -52,8 +53,8 @@ restore(void)
 }
 
 /* Only ever called with the real stderr back in place. The format is
- * always a literal at the call site (printf attribute); %n, %* and
- * positional forms are rejected before formatting. */
+ * always a literal at the call site (printf attribute), and
+ * magnus_format_bounded() rejects %n, %* and positional forms. */
 static void
 check_fail(const char *file, int line, const char *format, ...)
     __attribute__((format(printf, 3, 4)));
@@ -61,13 +62,15 @@ static void
 check_fail(const char *file, int line, const char *format, ...)
 {
     va_list args = {0};
-    if (format == NULL || strstr(format, "%n") != NULL
-        || strstr(format, "%*") != NULL)
-        abort();
+    char rendered[512] = {0};
+    int rendered_length = 0;
     if (printf("FAIL %s:%d: ", file, line) < 0) abort();
     va_start(args, format);
-    if (vprintf(format, args) < 0) abort();
+    rendered_length = magnus_format_bounded(rendered, sizeof(rendered),
+                                            format, args);
     va_end(args);
+    if (rendered_length < 0) abort();
+    if (printf("%s", rendered) < 0) abort();
     if (printf("\n") < 0) abort();
     failures++;
 }

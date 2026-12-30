@@ -1,4 +1,5 @@
 #include "magnus_config.h"
+#include "magnus_format.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -14,42 +15,6 @@
 #include <unistd.h>
 
 
-/* Format-string guard: every caller passes a string literal (enforced
- * by the printf format attribute), and this rejects the conversions
- * that make a format string exploitable if one ever stopped being a
- * literal -- %n (write), %* (caller-controlled width/precision) and
- * positional %N$ forms. Unknown conversions are refused outright. */
-static bool
-magnus_config_format_is_safe(const char *format)
-{
-    if (format == NULL) return false;
-    for (const char *p = format; *p != '\0'; p++) {
-        if (*p != '%') continue;
-        p++;
-        if (*p == '%') continue;
-        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#'
-               || *p == '0' || *p == '\'')
-            p++;
-        if (*p == '*') return false;
-        while (*p >= '0' && *p <= '9') p++;
-        if (*p == '$') return false;
-        if (*p == '.') {
-            p++;
-            if (*p == '*') return false;
-            while (*p >= '0' && *p <= '9') p++;
-        }
-        if (*p == '\0') return false;
-        if (p[0] == 'h' && p[1] == 'h') p += 2;
-        else if (p[0] == 'l' && p[1] == 'l') p += 2;
-        else if (*p == 'h' || *p == 'l' || *p == 'j' || *p == 'z'
-                 || *p == 't' || *p == 'L')
-            p++;
-        if (*p == '\0' || *p == 'n') return false;
-        if (strchr("diouxXeEfFgGaAcsp", *p) == NULL) return false;
-    }
-    return true;
-}
-
 static void
 magnus_config_set_error(char *error, size_t error_capacity, int line_number,
                         const char *format, ...)
@@ -61,9 +26,11 @@ magnus_config_set_error(char *error, size_t error_capacity, int line_number,
     char detail[192] = {0};
     va_list args = {0};
     if (error == NULL || error_capacity == 0) return;
-    if (!magnus_config_format_is_safe(format)) { error[0] = 0; return; }
     va_start(args, format);
-    if (vsnprintf(detail, sizeof(detail), format, args) < 0) detail[0] = 0;
+    /* magnus_format_bounded() rejects %n, '*' width/precision,
+     * positional forms and unknown conversions. */
+    if (magnus_format_bounded(detail, sizeof(detail), format, args) < 0)
+        detail[0] = 0;
     va_end(args);
     if (line_number > 0) {
         if (snprintf(error, error_capacity, "line %d: %s", line_number, detail) < 0) error[0] = 0;

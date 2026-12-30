@@ -22288,8 +22288,8 @@ magnus_create_admin_listener(const char *path)
     address.sun_family = AF_UNIX;
     memcpy(address.sun_path, path, strlen(path) + 1);
     /* Tighten umask around bind() so the socket inode is created 0700
-     * from birth (no bind->chmod exposure window), then still enforce
-     * chmod(0700) before listen() as defense in depth.
+     * from birth, then verify owner and mode before listen() and
+     * fail closed on any mismatch.
      *
      * cycle0831 L-4: umask() is a *process-wide* attribute, not a
      * per-call or per-thread one, and this process is not guaranteed
@@ -22312,10 +22312,11 @@ magnus_create_admin_listener(const char *path)
      * considered and deliberately not taken here -- an abstract socket
      * has no filesystem permissions to enforce at all, and AF_UNIX
      * sockets cannot be rename()d into place while bound.
-     * The 0077 tightening is also not the only defence: chmod(0700)
-     * below runs before listen(), so the socket is unreachable until
-     * its mode is right regardless of what umask did, and every peer is
-     * additionally authenticated by SO_PEERCRED. */
+     * The 0077 tightening is also not the only defence: the
+     * magnus_unix_socket_is_private() check below runs before
+     * listen(), so the socket is unreachable until its owner and
+     * mode are verified right, and every peer is additionally
+     * authenticated by SO_PEERCRED. */
     {
         mode_t previous_umask = umask(0077);
         int bound = bind(listener, (struct sockaddr *) &address,
@@ -22328,7 +22329,8 @@ magnus_create_admin_listener(const char *path)
             return -1;
         }
     }
-    if (chmod(path, 0700) < 0 || listen(listener, SOMAXCONN) < 0) {
+    if (!magnus_unix_socket_is_private(path)
+        || listen(listener, SOMAXCONN) < 0) {
         int saved_errno = errno;
         close(listener);
         unlink(path);

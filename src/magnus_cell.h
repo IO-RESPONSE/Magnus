@@ -147,6 +147,16 @@ void magnus_cell_client_close(magnus_cell_client_t *client,
 bool magnus_cell_client_send(magnus_cell_client_t *client,
                              const void *packet, size_t length);
 
+/* True when the filesystem socket at `path` is owned by this
+ * effective UID and its permission bits are exactly 0700.  Callers
+ * bind under umask(0077) -- so the inode is created 0700 -- and then
+ * verify before listen(), failing closed instead of mutating the
+ * pathname afterwards: a post-bind permission change by name would
+ * race whoever can write the parent directory, and could just as
+ * easily land on a replacement file.  Verification only reads, and
+ * a replaced or mis-moded socket is refused before it can accept. */
+bool magnus_unix_socket_is_private(const char *path);
+
 /* Cell side: binds and listens (non-blocking, CLOEXEC) on `path`
  * (unlinking any stale socket file first, as a respawned cell must).
  * Returns the listener fd, or -1 with errno set (ENAMETOOLONG when
