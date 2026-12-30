@@ -127,6 +127,42 @@ magnusctl_now_ms(void)
     return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* The only command lines this client may put on the control socket,
+ * by exact match: the bare verbs, or UPGRADE plus one path argument
+ * from the same character allowlist magnusd applies to the execve()
+ * target it names (no shell metacharacters, no whitespace or control
+ * bytes -- the protocol is one space-separated line). Anything else
+ * is refused here rather than sent, so no caller-supplied string can
+ * become a command magnusd did not define. */
+static bool
+magnusctl_command_allowed(const char *command)
+{
+    static const char *const bare[] = {
+        MAGNUSD_CMD_STATUS, MAGNUSD_CMD_RELOAD, MAGNUSD_CMD_DRAIN,
+        MAGNUSD_CMD_UPGRADE, MAGNUSD_CMD_SHUTDOWN,
+    };
+    const char *path = NULL;
+    if (command == NULL || command[0] == '\0') return false;
+    for (size_t i = 0; i < sizeof(bare) / sizeof(bare[0]); i++) {
+        if (strcmp(command, bare[i]) == 0) return true;
+    }
+    if (strncmp(command, MAGNUSD_CMD_UPGRADE " ",
+                sizeof(MAGNUSD_CMD_UPGRADE)) != 0)
+        return false;
+    path = command + sizeof(MAGNUSD_CMD_UPGRADE);
+    if (path[0] != '/') return false;
+    for (const unsigned char *p = (const unsigned char *) path;
+         *p != '\0'; p++) {
+        bool ok = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
+            || (*p >= '0' && *p <= '9') || *p >= 0x80
+            || *p == '/' || *p == '.' || *p == '_' || *p == '-'
+            || *p == '+' || *p == '@' || *p == '%' || *p == ','
+            || *p == ':' || *p == '=' || *p == '~';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /* Sends `command` (without a trailing newline) to magnusd at
  * `socket_path`, reads one response line into `response`, and returns
  * true on success (connection + round trip completed; the response
@@ -136,7 +172,17 @@ static bool
 magnusctl_command(const char *socket_path, const char *command,
                   char *response, size_t response_capacity)
 {
-    int fd = magnusctl_connect(socket_path);
+    int fd = -1;
+    if (!magnusctl_command_allowed(command)
+        || socket_path == NULL || response == NULL
+        || response_capacity == 0) {
+        if (fprintf(stderr, "magnusctl: refusing to send a command "
+                    "outside the control protocol allowlist\n") < 0) {
+            clearerr(stderr);
+        }
+        return false;
+    }
+    fd = magnusctl_connect(socket_path);
     /* Large enough for UPGRADE's own optional "<command> <new-binary-
      * path>" shape (see magnusd_protocol.h's own MAGNUSD_CMD_UPGRADE
      * doc comment) -- every other command here is still a bare
@@ -250,13 +296,15 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report)
     if (report == NULL) return false;
     for (index = 0; index < report->stored; index++) {
         const magnus_tls_pem_validity_t *cert = &report->certs[index];
-        char position[64];
-        char duration[64];
+        char position[64] = {0};
+        char duration[64] = {0};
 
         if (cert->depth == 0) {
-            if (snprintf(position, sizeof(position), "leaf certificate") < 0) position[0] = 0;
+            int position_length = snprintf(position, sizeof(position), "leaf certificate");
+            if (position_length < 0 || (size_t) position_length >= sizeof(position)) position[0] = 0;
         } else {
-            if (snprintf(position, sizeof(position), "intermediate certificate %zu", cert->depth) < 0) position[0] = 0;
+            int position_length = snprintf(position, sizeof(position), "intermediate certificate %zu", cert->depth);
+            if (position_length < 0 || (size_t) position_length >= sizeof(position)) position[0] = 0;
         }
         /* cycle1231 RT-123: shared with the worker's own periodic
          * report, so one finding never renders two ways. */
@@ -765,7 +813,10 @@ magnusctl_status(int argc, char **argv)
             if (fprintf(stderr, "magnusctl: status: cannot compare '%s': %s\n", path, error) < 0) { clearerr(stderr); }
             return 1;
         }
-        if (snprintf(disk, sizeof(disk), "%016llx", (unsigned long long) magnus_config_hash(&config)) < 0) disk[0] = 0;
+        {
+            int disk_length = snprintf(disk, sizeof(disk), "%016llx", (unsigned long long) magnus_config_hash(&config));
+            if (disk_length < 0 || (size_t) disk_length >= sizeof(disk)) disk[0] = 0;
+        }
         bool match = memcmp(hash, disk, 16) == 0;
         if (printf("%s disk_hash=%s config_match=%s\n", response, disk, match ? "yes" : "no") < 0) { clearerr(stdout); return 1; }
         if (!match)
@@ -820,8 +871,26 @@ magnusctl_upgrade(int argc, char **argv)
         break;
     }
     if (binary_path != NULL) {
-        int command_length = snprintf(command, sizeof(command), "%s %s",
-                                      MAGNUSD_CMD_UPGRADE, binary_path);
+        /* Resolve against THIS process's cwd, not magnusd's: the path
+         * names the binary the operator means, and magnusd must
+         * receive the canonical absolute form its exec allowlist
+         * accepts. An unresolvable absolute path is still sent so
+         * magnusd itself answers REJECTED (its verdict, audited
+         * there); an unresolvable relative one cannot be named
+         * unambiguously and is refused here. */
+        char *resolved = canonicalize_file_name(binary_path);
+        const char *effective = resolved != NULL ? resolved : binary_path;
+        int command_length = 0;
+        if (resolved == NULL && binary_path[0] != '/') {
+            if (fprintf(stderr, "magnusctl: upgrade: cannot resolve "
+                        "binary path '%s'\n", binary_path) < 0) {
+                clearerr(stderr);
+            }
+            return 1;
+        }
+        command_length = snprintf(command, sizeof(command), "%s %s",
+                                  MAGNUSD_CMD_UPGRADE, effective);
+        free(resolved);
         if (command_length < 0 || command_length >= (int) sizeof(command)) {
             if (fprintf(stderr, "magnusctl: upgrade: binary path too long\n") < 0) { clearerr(stderr); }
             return 1;

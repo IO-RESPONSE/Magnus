@@ -54,6 +54,44 @@ magnus_config_trim(char *text)
     return text;
 }
 
+/* The one string copy this file makes into a fixed-size destination.
+ * The length proof lives at the copy site itself -- destination
+ * capacity is a parameter, the source length is measured once, and a
+ * source that does not fit WITH its NUL is refused rather than
+ * truncated -- so no caller has to be trusted to have checked the
+ * bound in a separate, earlier condition a reader (or a scanner) must
+ * connect to the memcpy() by hand. Callers keep their own earlier
+ * checks only where those checks carry the operator-facing error
+ * message or gate other validation; this is the bound that actually
+ * guards the write. */
+static bool
+magnus_config_copy_bounded(char *destination, size_t destination_capacity,
+                           const char *source)
+{
+    size_t length = 0;
+    if (destination == NULL || source == NULL || destination_capacity == 0)
+        return false;
+    length = strlen(source);
+    if (length >= destination_capacity) return false;
+    memcpy(destination, source, length + 1);
+    return true;
+}
+
+/* Same bound for a source span that is not NUL-terminated (a single
+ * path segment): `length` bytes plus the terminator must fit. */
+static bool
+magnus_config_copy_span_bounded(char *destination,
+                                size_t destination_capacity,
+                                const char *source, size_t length)
+{
+    if (destination == NULL || source == NULL || destination_capacity == 0)
+        return false;
+    if (length >= destination_capacity) return false;
+    memcpy(destination, source, length);
+    destination[length] = '\0';
+    return true;
+}
+
 bool
 magnus_config_parse_uint(const char *text, unsigned long minimum,
                          unsigned long maximum, unsigned long *out)
@@ -250,6 +288,13 @@ magnus_config_read_file_limited(const char *path, size_t limit,
     else
         capacity = (size_t) metadata.st_size + 1;
     if (capacity < MAGNUS_CONFIG_READ_BUFFER) capacity = MAGNUS_CONFIG_READ_BUFFER;
+    /* Never allocate past the probe size the ceiling needs (limit
+     * bytes, one probe byte, the NUL): with a small `limit` the 64 KiB
+     * floor above would otherwise let a file that grows after the
+     * fstat be read well past its ceiling before the grow branch
+     * below ever re-checks it. limit <= SIZE_MAX - 2 was checked at
+     * entry, so limit + 2 cannot wrap. */
+    if (capacity > limit + 2) capacity = limit + 2;
     buffer = malloc(capacity);
     if (buffer == NULL) {
         if (reason != NULL && reason_capacity > 0)
@@ -315,6 +360,18 @@ magnus_config_read_file_limited(const char *path, size_t limit,
         n = read(fd, buffer + used, capacity - 1 - used);
         if (n > 0) {
             used += (size_t) n;
+            /* The ceiling is on bytes read, enforced the moment it is
+             * crossed -- not only when the buffer next needs growing,
+             * which a file that grew after the fstat could otherwise
+             * stay under while already past `limit`. */
+            if (used > limit) {
+                if (reason != NULL && reason_capacity > 0)
+                    if (snprintf(reason, reason_capacity, "larger than %lu bytes", (unsigned long) limit) < 0) (reason)[0] = 0;
+                free(buffer);
+                buffer = NULL;
+                close(fd);
+                return NULL;
+            }
             continue;
         }
         if (n == 0) break;
@@ -464,8 +521,12 @@ magnus_config_open_root_dir(const char *path)
             errno = EINVAL;
             return -1;
         }
-        memcpy(segment, seg_start, seg_len);
-        segment[seg_len] = '\0';
+        if (!magnus_config_copy_span_bounded(segment, sizeof(segment),
+                                             seg_start, seg_len)) {
+            close(dir_fd);
+            errno = EINVAL;
+            return -1;
+        }
 
         after = cursor;
         while (*after == '/') after++;
@@ -565,8 +626,8 @@ magnus_config_parse_upstream(const char *value, magnus_config_upstream_t *out,
         if (!allow_tls) return false;
         value += 7;
     }
-    if (strlen(value) >= sizeof(spec)) return false;
-    memcpy(spec, value, strlen(value) + 1);
+    if (!magnus_config_copy_bounded(spec, sizeof(spec), value))
+        return false;
     /* Cycle0031 item 3: split into *exactly* two or three colon-separated
      * fields, every one of them non-empty -- never strtok_r(), which
      * both collapses runs of ':' into one separator and silently drops
@@ -604,8 +665,9 @@ magnus_config_parse_upstream(const char *value, magnus_config_upstream_t *out,
     if (weight_text != NULL
         && !magnus_config_parse_uint(weight_text, 1, 1000, &weight))
         return false;
-    if (strlen(address) >= sizeof(out->address)) return false;
-    memcpy(out->address, address, strlen(address) + 1);
+    if (!magnus_config_copy_bounded(out->address, sizeof(out->address),
+                                    address))
+        return false;
     out->is_hostname = is_hostname;
     out->port = (unsigned) port;
     out->weight = (unsigned) weight;
@@ -634,10 +696,12 @@ magnus_config_read_line(FILE *file, char *line, size_t capacity,
     while ((ch = fgetc(file)) != EOF) {
         if (ch == '\0') {
             *has_nul = true;
+            line[length] = '\0';
             return true;
         }
         if (length >= capacity - 1) {
             *too_long = true;
+            line[length] = '\0';
             return true;
         }
         line[length++] = (char) ch;
@@ -662,7 +726,10 @@ magnus_config_init_defaults(magnus_config_t *config)
     memset(config, 0, sizeof(*config));
     config->access_log_enabled = true;
     config->access_log_sample = 1;
-    memcpy(config->health_check_path, "/", sizeof("/"));
+    if (!magnus_config_copy_bounded(config->health_check_path,
+                                    sizeof(config->health_check_path),
+                                    "/"))
+        config->health_check_path[0] = '\0';
     config->health_check_expected_status = 200;
     config->health_check_interval_seconds = 5;
     config->health_check_timeout_seconds = 2;
@@ -778,7 +845,13 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "got '%s'", value);
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(config->listen_address, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->listen_address, sizeof(config->listen_address), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'listen_address' must be an IPv4 or "
+                                        "IPv6 literal (optionally bracketed), "
+                                        "got '%s'", value);
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_listen_address = true;
         } else if (strcmp(key, "listen_v6only") == 0) {
             if (strcmp(value, "on") == 0) {
@@ -804,7 +877,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "(not '/'): '%s'", value);
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(config->root, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->root, sizeof(config->root), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'root' path too long or empty");
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_root = true;
         } else if (strcmp(key, "tls_cert") == 0 || strcmp(key, "tls_key") == 0) {
             char *field = strcmp(key, "tls_cert") == 0 ? config->tls_cert
@@ -820,7 +897,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         value);
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(field, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(field, MAGNUS_CONFIG_PATH_MAX, value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'%s' path too long or empty", key);
+                return MAGNUS_CONFIG_ERROR;
+            }
         } else if (strcmp(key, "upstream_tls_verify") == 0) {
             if (strcmp(value, "on") == 0) {
                 config->upstream_tls_verify = true;
@@ -844,17 +925,20 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             if (*value == '\0'
                 || strlen(value) >= sizeof(config->affinity_secret_file)) {
                 magnus_config_set_error(error, error_capacity, line_number,
-                                        "'affinity_secret_file' path too "
-                                        "long or empty");
+                                        "'%s' path too long or empty", key);
                 return MAGNUS_CONFIG_ERROR;
             }
             if (!magnus_config_file_exists(value)) {
                 magnus_config_set_error(error, error_capacity, line_number,
-                                        "'affinity_secret_file' file not "
-                                        "found: '%s'", value);
+                                        "'%s' file not found: '%s'", key,
+                                        value);
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(config->affinity_secret_file, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->affinity_secret_file, sizeof(config->affinity_secret_file), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'%s' path too long or empty", key);
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_affinity_secret_file = true;
         } else if (strcmp(key, "upstream_tls_ca_file") == 0) {
             if (*value == '\0'
@@ -870,7 +954,12 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "found: '%s'", value);
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(config->upstream_tls_ca_file, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->upstream_tls_ca_file, sizeof(config->upstream_tls_ca_file), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'upstream_tls_ca_file' path too "
+                                        "long or empty");
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_upstream_tls_ca_file = true;
         } else if (strcmp(key, "upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
@@ -915,7 +1004,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         } else if (strcmp(key, "fastcgi_upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
             if (config->fastcgi_upstream_count
-                == MAGNUS_CONFIG_MAX_FASTCGI_UPSTREAMS) {
+                >= MAGNUS_CONFIG_MAX_FASTCGI_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'fastcgi_upstream' entries "
                                         "(max %d)",
@@ -973,12 +1062,17 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                     return MAGNUS_CONFIG_ERROR;
                 }
             }
-            memcpy(config->fastcgi_root, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->fastcgi_root, sizeof(config->fastcgi_root), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'fastcgi_root' path too long or "
+                                        "empty");
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_fastcgi_root = true;
         } else if (strcmp(key, "scgi_upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
             if (config->scgi_upstream_count
-                == MAGNUS_CONFIG_MAX_SCGI_UPSTREAMS) {
+                >= MAGNUS_CONFIG_MAX_SCGI_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'scgi_upstream' entries "
                                         "(max %d)",
@@ -1034,12 +1128,16 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                     return MAGNUS_CONFIG_ERROR;
                 }
             }
-            memcpy(config->scgi_root, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->scgi_root, sizeof(config->scgi_root), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'scgi_root' path too long or empty");
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_scgi_root = true;
         } else if (strcmp(key, "uwsgi_upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
             if (config->uwsgi_upstream_count
-                == MAGNUS_CONFIG_MAX_UWSGI_UPSTREAMS) {
+                >= MAGNUS_CONFIG_MAX_UWSGI_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "too many 'uwsgi_upstream' entries "
                                         "(max %d)",
@@ -1095,7 +1193,12 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                     return MAGNUS_CONFIG_ERROR;
                 }
             }
-            memcpy(config->uwsgi_root, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->uwsgi_root, sizeof(config->uwsgi_root), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'uwsgi_root' path too long or "
+                                        "empty");
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_uwsgi_root = true;
         } else if (strcmp(key, "stream_listen") == 0) {
             unsigned long stream_port = 0;
@@ -1174,7 +1277,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "'stream_sni_route' too long");
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(spec, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(spec, sizeof(spec), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'stream_sni_route' too long");
+                return MAGNUS_CONFIG_ERROR;
+            }
             pattern = strtok_r(spec, " \t", &saveptr);
             upstream_text = strtok_r(NULL, " \t", &saveptr);
             if (pattern == NULL || upstream_text == NULL
@@ -1226,7 +1333,15 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                     return MAGNUS_CONFIG_ERROR;
                 }
                 route = &config->sni_routes[config->sni_route_count++];
-                memcpy(route->pattern, pattern, strlen(pattern) + 1);
+                if (!magnus_config_copy_bounded(route->pattern,
+                                                sizeof(route->pattern),
+                                                pattern)) {
+                    magnus_config_set_error(error, error_capacity,
+                                            line_number,
+                                            "'stream_sni_route': invalid "
+                                            "pattern '%s'", pattern);
+                    return MAGNUS_CONFIG_ERROR;
+                }
             }
             if (route->upstream_count >= MAGNUS_CONFIG_MAX_UPSTREAMS) {
                 magnus_config_set_error(error, error_capacity, line_number,
@@ -1485,7 +1600,14 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "got '%s'", value);
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(config->health_check_path, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->health_check_path, sizeof(config->health_check_path), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'health_check_path' must start "
+                                        "with '/' and contain no whitespace "
+                                        "or control characters, "
+                                        "got '%s'", value);
+                return MAGNUS_CONFIG_ERROR;
+            }
         } else if (strcmp(key, "health_check_expected_status") == 0) {
             unsigned long status = 0;
             if (!magnus_config_parse_uint(value, 100, 599, &status)) {
@@ -1547,7 +1669,12 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "empty");
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(config->admin_socket, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(config->admin_socket, sizeof(config->admin_socket), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'admin_socket' path too long or "
+                                        "empty");
+                return MAGNUS_CONFIG_ERROR;
+            }
             config->has_admin_socket = true;
         } else if (strcmp(key, "route") == 0) {
             char route_error[128] = {0};
@@ -1617,7 +1744,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "'trusted_proxies' list too long");
                 return MAGNUS_CONFIG_ERROR;
             }
-            memcpy(spec, value, strlen(value) + 1);
+            if (!magnus_config_copy_bounded(spec, sizeof(spec), value)) {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'trusted_proxies' list too long");
+                return MAGNUS_CONFIG_ERROR;
+            }
             for (token = strtok_r(spec, ",", &saveptr); token != NULL;
                  token = strtok_r(NULL, ",", &saveptr)) {
                 char *cidr_text = magnus_config_trim(token);

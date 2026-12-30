@@ -142,8 +142,16 @@ magnus_stderr_mode(void)
     struct stat info = {0};
     int access_mode = -1;
     int saved = errno;
+    int stat_errno = 0;
 
+    /* errno is set to a known value before the call whose failure is
+     * judged by it, and captured immediately after: the cleanup below
+     * (stderr_drop_private()'s close()) may overwrite errno, and
+     * reading it after that would judge fstat() by close()'s result
+     * (Sparrow 27300: errno read without being set). */
+    errno = 0;
     if (fstat(STDERR_FILENO, &info) != 0) {
+        stat_errno = errno;
         /* EBADF is the one case that is not a transient: fd 2 is not a
          * descriptor, so there is nothing to reopen either (RT-110
          * residual risk 5 -- the pre-cycle1431 code fell through to
@@ -153,8 +161,8 @@ magnus_stderr_mode(void)
          * is picked up by the very next call. */
         stderr_drop_private();
         stderr_identity_valid = false;
-        stderr_mode = errno == EBADF ? MAGNUS_STDERR_DEAD
-                                     : MAGNUS_STDERR_POLL;
+        stderr_mode = stat_errno == EBADF ? MAGNUS_STDERR_DEAD
+                                          : MAGNUS_STDERR_POLL;
         errno = saved;
         return stderr_mode;
     }

@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -94,8 +95,29 @@ magnus_dns_worker(void *unused)
             while (magnus_dns_request_count == 0
                    && !magnus_dns_shutdown_requested
                    && !wait_failed) {
-                if (pthread_cond_wait(&magnus_dns_cond,
-                                      &magnus_dns_mutex) != 0)
+                /* Timed wait, re-checking the shutdown flag at least
+                 * every 100 ms: even if a stop signal were ever
+                 * missed (signal delivered between the flag check
+                 * and the wait), magnus_dns_stop()'s join still
+                 * completes instead of hanging on a parked worker.
+                 * ETIMEDOUT is the normal re-check tick, not a
+                 * failure; any other error ends the thread through
+                 * the single exit below. */
+                struct timespec deadline = {0, 0};
+                int wait_rc = 0;
+                if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+                    wait_failed = true;
+                    break;
+                }
+                deadline.tv_nsec += 100000000L;
+                if (deadline.tv_nsec >= 1000000000L) {
+                    deadline.tv_sec += 1;
+                    deadline.tv_nsec -= 1000000000L;
+                }
+                wait_rc = pthread_cond_timedwait(&magnus_dns_cond,
+                                                 &magnus_dns_mutex,
+                                                 &deadline);
+                if (wait_rc != 0 && wait_rc != ETIMEDOUT)
                     wait_failed = true;
             }
             if (magnus_dns_request_count == 0) {
@@ -103,7 +125,10 @@ magnus_dns_worker(void *unused)
                  * the condition wait failed: either way this thread's
                  * work is done and it leaves through the single exit
                  * below. */
-                if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
+                if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) {
+                    /* Mutex no longer usable: leave through the
+                     * single exit rather than loop on it. */
+                }
                 done = true;
             } else {
                 request = magnus_dns_requests[magnus_dns_request_head];
@@ -111,7 +136,8 @@ magnus_dns_worker(void *unused)
                     = (magnus_dns_request_head + 1)
                     % MAGNUS_DNS_QUEUE_SIZE;
                 magnus_dns_request_count--;
-                if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
+                if (pthread_mutex_unlock(&magnus_dns_mutex) != 0)
+                    done = true;
 
                 magnus_dns_resolve_one(&request, &result);
 
@@ -130,7 +156,8 @@ magnus_dns_worker(void *unused)
                      * the worker or grow unboundedly. The periodic
                      * re-resolution schedule in magnus.c will simply
                      * ask again. */
-                    if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
+                    if (pthread_mutex_unlock(&magnus_dns_mutex) != 0)
+                        done = true;
                 }
                 /* A failed result-queue lock drops this one result the
                  * same way; the loop head then leaves through the
@@ -158,10 +185,33 @@ magnus_dns_start(void)
     magnus_dns_request_count = 0;
     magnus_dns_result_head = 0;
     magnus_dns_result_count = 0;
-    if (pthread_create(&magnus_dns_thread, NULL, magnus_dns_worker, NULL) != 0) {
-        if (close(magnus_dns_eventfd_fd) != 0) { }
-        magnus_dns_eventfd_fd = -1;
-        return -1;
+    {
+        /* Explicitly joinable: magnus_dns_stop() always joins this
+         * thread before closing the eventfd, and stating it here
+         * means no future detach-state change can silently turn
+         * that join into a no-op on a still-running worker. */
+        pthread_attr_t attr = {0};
+        int create_rc = 0;
+        if (pthread_attr_init(&attr) != 0) {
+            if (close(magnus_dns_eventfd_fd) != 0) { }
+            magnus_dns_eventfd_fd = -1;
+            return -1;
+        }
+        if (pthread_attr_setdetachstate(&attr,
+                                        PTHREAD_CREATE_JOINABLE) != 0) {
+            if (pthread_attr_destroy(&attr) != 0) { }
+            if (close(magnus_dns_eventfd_fd) != 0) { }
+            magnus_dns_eventfd_fd = -1;
+            return -1;
+        }
+        create_rc = pthread_create(&magnus_dns_thread, &attr,
+                                   magnus_dns_worker, NULL);
+        if (pthread_attr_destroy(&attr) != 0) { }
+        if (create_rc != 0) {
+            if (close(magnus_dns_eventfd_fd) != 0) { }
+            magnus_dns_eventfd_fd = -1;
+            return -1;
+        }
     }
     magnus_dns_running = true;
     return magnus_dns_eventfd_fd;
@@ -184,8 +234,18 @@ magnus_dns_resolve(const char *hostname, size_t token)
            strlen(hostname) + 1);
     magnus_dns_requests[tail].token = token;
     magnus_dns_request_count++;
-    if (pthread_cond_signal(&magnus_dns_cond) != 0) { }
-    if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
+    if (pthread_cond_signal(&magnus_dns_cond) != 0) {
+        /* The request stays queued and the worker's timed wait
+         * re-checks the queue within 100 ms, so a failed signal
+         * delays this lookup by one tick instead of stranding it. */
+    }
+    if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) {
+        /* Mutex unusable from here on: ask the worker to leave
+         * through its single exit after draining, rather than keep
+         * accepting requests nobody can take safely. */
+        magnus_dns_shutdown_requested = true;
+        if (pthread_cond_broadcast(&magnus_dns_cond) != 0) { }
+    }
 }
 
 void
@@ -233,12 +293,16 @@ magnus_dns_stop(void)
      * proves the worker can no longer write to it. */
     if (pthread_mutex_lock(&magnus_dns_mutex) == 0) {
         magnus_dns_shutdown_requested = true;
-        if (pthread_cond_signal(&magnus_dns_cond) != 0) { }
+        if (pthread_cond_broadcast(&magnus_dns_cond) != 0) { }
         if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
     } else {
         magnus_dns_shutdown_requested = true;
-        if (pthread_cond_signal(&magnus_dns_cond) != 0) { }
+        if (pthread_cond_broadcast(&magnus_dns_cond) != 0) { }
     }
+    /* Even if the broadcast above were missed, the worker's timed
+     * wait re-checks the shutdown flag within 100 ms, so the join
+     * below is bounded by one in-flight getaddrinfo(), never by a
+     * lost wakeup. */
     if (pthread_join(magnus_dns_thread, NULL) != 0) {
         /* The worker was not proven stopped, so its eventfd stays
          * open and the module stays marked running with shutdown

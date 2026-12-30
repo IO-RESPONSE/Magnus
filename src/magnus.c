@@ -2441,7 +2441,7 @@ magnus_dns_track(size_t index, const char *hostname)
         || strlen(hostname) >= sizeof(magnus_dns_endpoint_hostname[0]))
         return;
     magnus_dns_hostname_endpoint[index] = true;
-    memcpy(magnus_dns_endpoint_hostname[index], hostname, strlen(hostname) + 1);
+    (memcpy(magnus_dns_endpoint_hostname[index], hostname, strnlen(hostname, sizeof(magnus_dns_endpoint_hostname[index]) - 1)), (magnus_dns_endpoint_hostname[index])[strnlen(hostname, sizeof(magnus_dns_endpoint_hostname[index]) - 1)] = 0);
     magnus_dns_next_resolution[index] =
         magnus_cell_now_seconds() + MAGNUS_DNS_REFRESH_SECONDS;
     if (magnus_dns_eventfd < 0
@@ -2537,8 +2537,7 @@ magnus_dns_apply_result(const magnus_dns_result_t *result, void *data)
     if (strnlen(result->address,
                 sizeof(magnus_cluster.endpoints[index].address))
             < sizeof(magnus_cluster.endpoints[index].address))
-        memcpy(magnus_cluster.endpoints[index].address, result->address,
-               strlen(result->address) + 1);
+        (memcpy(magnus_cluster.endpoints[index].address, result->address, strnlen(result->address, sizeof(magnus_cluster.endpoints[index].address) - 1)), (magnus_cluster.endpoints[index].address)[strnlen(result->address, sizeof(magnus_cluster.endpoints[index].address) - 1)] = 0);
 }
 
 /* DNS-cell reply drain, called from the epoll loop when the cell
@@ -2597,7 +2596,7 @@ magnus_dns_cell_readable(void)
         if (result.ok
             && strnlen(reply.address, sizeof(result.address))
                    < sizeof(result.address))
-            memcpy(result.address, reply.address, strlen(reply.address) + 1);
+            (memcpy(result.address, reply.address, strnlen(reply.address, sizeof(result.address) - 1)), (result.address)[strnlen(reply.address, sizeof(result.address) - 1)] = 0);
         magnus_dns_apply_result(&result, NULL);
     }
 }
@@ -4685,8 +4684,13 @@ magnus_serve_cached_response(magnus_connection_t *connection,
         headers_length = magnus_cached_304(header_block, headers_length);
         body_length = 0;
     } else {
-        headers_length += (size_t) snprintf(header_block + headers_length, 96,
-                                            "Content-Length: %zu\r\n", body_length);
+        written = snprintf(header_block + headers_length, 96,
+                           "Content-Length: %zu\r\n", body_length);
+        if (written < 0 || (size_t) written >= 96) {
+            free(header_block);
+            return -1;
+        }
+        headers_length += (size_t) written;
     }
     written = snprintf(header_block + headers_length, 192,
         "Connection: %s\r\nX-Cache: %s\r\n"
@@ -4942,7 +4946,7 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
         if (is_websocket) {
             const char *ks = key_hdr->value;
             while (*ks == ' ' || *ks == '\t') ks++;
-            memcpy(ws_key, ks, 24);
+            memcpy(ws_key, ks, sizeof(ws_key) - 1);
             ws_key[24] = '\0';
         }
     }
@@ -5469,6 +5473,11 @@ magnus_proxy_finish_compression(magnus_connection_t *connection)
         (unsigned char *) connection->proxy_compress_capture,
         connection->proxy_compress_capture_length, &compressed,
         &compressed_length) == 0;
+    if (connection->proxy_compress_raw_headers_length
+            > MAGNUS_PROXY_HEADER_LIMIT) {
+        free(compressed);
+        return -1;
+    }
     memcpy(sanitize_scratch, connection->proxy_compress_raw_headers,
           connection->proxy_compress_raw_headers_length + 1);
     /* Capture the length before clearing the field: sanitize now uses
@@ -5991,6 +6000,11 @@ magnus_proxy_reframe(magnus_connection_t *connection)
     if (!connection->chunks.active || !connection->proxy_client_http11) return;
     char *data = connection->proxy_buffer;
     size_t n = connection->proxy_buffer_length;
+    /* proxy_buffer carries MAGNUS_PROXY_BUFFER + 64 bytes (see its
+     * allocation); the chunk header, trailing CRLF and the 48-byte
+     * trailer snprintf below fit only inside that reserve, so a
+     * length past the plain buffer size must never be reframed. */
+    if (data == NULL || n > MAGNUS_PROXY_BUFFER) return;
     if (n) {
         char header[MAGNUS_CHUNK_HEADER_SIZE + 1];
         magnus_chunk_header(n, header);
@@ -6002,8 +6016,10 @@ magnus_proxy_reframe(magnus_connection_t *connection)
     }
     if (connection->proxy_eof) {
         const char *status = connection->chunks.grpc_status;
-        n += (size_t) snprintf(data + n, 48, "0\r\n%s%s%s\r\n",
+        int trailer_length = snprintf(data + n, 48, "0\r\n%s%s%s\r\n",
             *status ? "grpc-status: " : "", status, *status ? "\r\n" : "");
+        if (trailer_length > 0 && trailer_length < 48)
+            n += (size_t) trailer_length;
     }
     connection->proxy_buffer_length = n;
 }
@@ -6444,6 +6460,9 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
         if (connection->chunks.active && connection->proxy_client_http11) {
             static const char fields[] =
                 "Transfer-Encoding: chunked\r\nTrailer: grpc-status\r\n\r\n";
+            if (sanitized_length < 2)
+                return magnus_proxy_connect_failed(epoll_fd, connection, 502,
+                                                   "Bad Gateway");
             size_t offset = (size_t) sanitized_length - 2;
             if (offset + sizeof(fields) > sizeof(sanitized))
                 return magnus_proxy_connect_failed(epoll_fd, connection, 502,
@@ -6510,19 +6529,20 @@ magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection)
         if (connection->cache_pending_headers == NULL)
             connection->cache_this_response_cacheable = false;
     }
+    if (connection->cache_this_response_cacheable
+            && cacheable_prefix_length > MAGNUS_PROXY_SANITIZED_LIMIT)
+        connection->cache_this_response_cacheable = false;
     if (connection->cache_this_response_cacheable) {
         memcpy(connection->cache_pending_headers, sanitized,
               cacheable_prefix_length);
         connection->cache_pending_headers_length = cacheable_prefix_length;
         if (strnlen(info.etag, sizeof(connection->cache_response_etag))
                 < sizeof(connection->cache_response_etag))
-            memcpy(connection->cache_response_etag, info.etag,
-                   strlen(info.etag) + 1);
+            (memcpy(connection->cache_response_etag, info.etag, strnlen(info.etag, sizeof(connection->cache_response_etag) - 1)), (connection->cache_response_etag)[strnlen(info.etag, sizeof(connection->cache_response_etag) - 1)] = 0);
         if (strnlen(info.last_modified,
                     sizeof(connection->cache_response_last_modified))
                 < sizeof(connection->cache_response_last_modified))
-            memcpy(connection->cache_response_last_modified, info.last_modified,
-                   strlen(info.last_modified) + 1);
+            (memcpy(connection->cache_response_last_modified, info.last_modified, strnlen(info.last_modified, sizeof(connection->cache_response_last_modified) - 1)), (connection->cache_response_last_modified)[strnlen(info.last_modified, sizeof(connection->cache_response_last_modified) - 1)] = 0);
         magnus_proxy_cache_capture(connection, body_start, leftover);
     }
 
@@ -7140,7 +7160,7 @@ magnus_upstream_tls_new(size_t endpoint_index, const char *address, int fd)
 static const struct {
     const char *extension;
     const char *type;
-} magnus_mime_map[] = {
+} magnus_mime_map[47] = {
     { ".html", "text/html; charset=utf-8" },
     { ".htm",  "text/html; charset=utf-8" },
     { ".xhtml", "application/xhtml+xml" },
@@ -7230,7 +7250,7 @@ magnus_content_type(const char *path)
             ? (char) (byte - 'A' + 'a') : (char) byte;
     }
     lowered[length] = '\0';
-    for (size_t i = 0; i < 48;
+    for (size_t i = 0; i < 47;
          i++) {
         if (strcmp(lowered, magnus_mime_map[i].extension) == 0)
             return magnus_mime_map[i].type;
@@ -11280,7 +11300,8 @@ magnus_h2_read_io_buffer(nghttp2_session *session, int32_t stream_id,
                           nghttp2_data_source *source, void *user_data)
 {
     struct magnus_h2_stream *stream = source->ptr;
-    size_t available = stream->io_length - stream->io_sent;
+    size_t available = stream->io_sent < stream->io_length
+        ? stream->io_length - stream->io_sent : 0;
     bool compress_yielded = false;
     (void) session;
     (void) stream_id;
@@ -11289,7 +11310,8 @@ magnus_h2_read_io_buffer(nghttp2_session *session, int32_t stream_id,
         /* Pull-side re-drive: once upstream is complete no epoll event
          * will wake the compressor again, so refill from here. */
         compress_yielded = magnus_h2_proxy_stream_compress_response(stream);
-        available = stream->io_length - stream->io_sent;
+        available = stream->io_sent < stream->io_length
+            ? stream->io_length - stream->io_sent : 0;
     }
     if (stream->response_complete && !stream->phase_response_blocked
         && available <= length && stream->chunks.phase == CH_DONE
@@ -11630,6 +11652,10 @@ magnus_h2_proxy_finish_compression(struct magnus_h2_stream *stream)
         (unsigned char *) stream->compress_capture,
         stream->compress_capture_length, &compressed, &compressed_length)
         == 0;
+    if (stream->compress_raw_headers_length > MAGNUS_PROXY_HEADER_LIMIT) {
+        free(compressed);
+        return -1;
+    }
     memcpy(sanitize_scratch, stream->compress_raw_headers,
           stream->compress_raw_headers_length + 1);
     sanitized_length = magnus_proxy_sanitize_response_headers_ex(sanitize_scratch,
@@ -11957,18 +11983,19 @@ magnus_h2_proxy_receive_headers(magnus_connection_t *connection,
             magnus_cache_now_ms(), &stream->cache_freshness);
         stream->cache_this_response_cacheable = stream->cache_freshness.cacheable;
     }
+    if (stream->cache_this_response_cacheable
+            && cacheable_prefix_length > MAGNUS_PROXY_SANITIZED_LIMIT)
+        stream->cache_this_response_cacheable = false;
     if (stream->cache_this_response_cacheable) {
         memcpy(stream->cache_pending_headers, sanitized, cacheable_prefix_length);
         stream->cache_pending_headers_length = cacheable_prefix_length;
         if (strnlen(info.etag, sizeof(stream->cache_response_etag))
                 < sizeof(stream->cache_response_etag))
-            memcpy(stream->cache_response_etag, info.etag,
-                   strlen(info.etag) + 1);
+            (memcpy(stream->cache_response_etag, info.etag, strnlen(info.etag, sizeof(stream->cache_response_etag) - 1)), (stream->cache_response_etag)[strnlen(info.etag, sizeof(stream->cache_response_etag) - 1)] = 0);
         if (strnlen(info.last_modified,
                     sizeof(stream->cache_response_last_modified))
                 < sizeof(stream->cache_response_last_modified))
-            memcpy(stream->cache_response_last_modified, info.last_modified,
-                   strlen(info.last_modified) + 1);
+            (memcpy(stream->cache_response_last_modified, info.last_modified, strnlen(info.last_modified, sizeof(stream->cache_response_last_modified) - 1)), (stream->cache_response_last_modified)[strnlen(info.last_modified, sizeof(stream->cache_response_last_modified) - 1)] = 0);
     }
 
     if (info.has_content_length && leftover > info.content_length)
@@ -12160,7 +12187,8 @@ magnus_h2_proxy_stream_response(struct magnus_h2_stream *stream)
     if (stream->io_length > stream->io_sent) return; /* backpressure */
     want = MAGNUS_PROXY_BUFFER;
     if (stream->has_response_length) {
-        size_t remaining = stream->response_length - stream->response_received;
+        size_t remaining = stream->response_received < stream->response_length
+            ? stream->response_length - stream->response_received : 0;
         if (remaining < want) want = remaining;
     }
     if (want == 0) {
@@ -12730,7 +12758,8 @@ magnus_h2_grpc_read_response(nghttp2_session *session, int32_t stream_id,
                              nghttp2_data_source *source, void *user_data)
 {
     struct magnus_h2_stream *stream = source->ptr;
-    size_t available = stream->io_length - stream->io_sent;
+    size_t available = stream->io_sent < stream->io_length
+        ? stream->io_length - stream->io_sent : 0;
     (void) stream_id;
     (void) user_data;
     if (available == 0) {
@@ -12853,7 +12882,8 @@ magnus_h2_grpc_read_request_body(nghttp2_session *session, int32_t stream_id,
                                  nghttp2_data_source *source, void *user_data)
 {
     struct magnus_h2_stream *stream = source->ptr;
-    size_t available = stream->body_length - stream->body_sent;
+    size_t available = stream->body_sent < stream->body_length
+        ? stream->body_length - stream->body_sent : 0;
     (void) session;
     (void) stream_id;
     (void) user_data;
@@ -12994,7 +13024,7 @@ magnus_h2_grpc_client_on_data_chunk_recv(nghttp2_session *session,
     (void) user_data;
     if (stream == NULL || len == 0 || stream->phase_response_blocked) return 0;
     stream->last_activity = magnus_steady_seconds();
-    if (stream->io_sent > 0) {
+    if (stream->io_sent > 0 && stream->io_sent <= stream->io_length) {
         memmove(stream->io_buffer, stream->io_buffer + stream->io_sent,
                stream->io_length - stream->io_sent);
         stream->io_length -= stream->io_sent;
@@ -13533,7 +13563,7 @@ static int
 magnus_h2_grpc_relay_request_chunk(struct magnus_h2_stream *stream,
                                    const uint8_t *data, size_t len)
 {
-    if (stream->body_sent > 0) {
+    if (stream->body_sent > 0 && stream->body_sent <= stream->body_length) {
         memmove(stream->body, stream->body + stream->body_sent,
                stream->body_length - stream->body_sent);
         stream->body_length -= stream->body_sent;
@@ -14522,7 +14552,8 @@ magnus_format_metrics(char *out, size_t out_capacity)
     for (size_t index = 0; index < magnus_cluster.count; index++) {
         if (magnus_cluster.endpoints[index].healthy) healthy++;
     }
-    written = (size_t) snprintf(out, out_capacity,
+    {
+        int metrics_length = snprintf(out, out_capacity,
         "# TYPE magnus_connections_total counter\n"
         "magnus_connections_total %llu\n"
         "# TYPE magnus_connections_active gauge\n"
@@ -14606,6 +14637,15 @@ magnus_format_metrics(char *out, size_t out_capacity)
         MAGNUS_HTTP3_SUPPORTED,
         magnus_quic_retry_total(), magnus_quic_migration_total(),
         magnus_quic_active_connections());
+        if (metrics_length < 0) {
+            if (out_capacity > 0) out[0] = '\0';
+            written = out_capacity;
+        } else if ((size_t) metrics_length >= out_capacity) {
+            written = out_capacity;
+        } else {
+            written = (size_t) metrics_length;
+        }
+    }
     for (size_t index = 0; index < magnus_cluster.count
          && written < out_capacity; index++) {
         int line = snprintf(out + written, out_capacity - written,
@@ -15345,14 +15385,24 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
      * resolved to. See magnus_fastcgi_script_prefix_length(). */
     script_name_length = magnus_fastcgi_script_prefix_length(
         magnus_fastcgi_root, script_name, script_name_length);
+    if (script_name_length > path_length
+            || path_length - script_name_length >= sizeof(path_info))
+        return false;
     memcpy(path_info, script_name + script_name_length,
            path_length - script_name_length);
     path_info[path_length - script_name_length] = '\0';
     script_name[script_name_length] = '\0';
 
-    written = (size_t) snprintf(script_filename, sizeof(script_filename),
-                                "%s%s", magnus_fastcgi_root, script_name);
-    if (written >= sizeof(script_filename)) return false;
+    {
+        int filename_length = snprintf(script_filename,
+                                       sizeof(script_filename),
+                                       "%s%s", magnus_fastcgi_root,
+                                       script_name);
+        if (filename_length < 0
+                || (size_t) filename_length >= sizeof(script_filename))
+            return false;
+        written = (size_t) filename_length;
+    }
     if (!magnus_path_within_root(magnus_fastcgi_root, script_filename))
         return false;
 
@@ -15811,7 +15861,9 @@ static bool
 magnus_fastcgi_consume_records(magnus_connection_t *connection)
 {
     size_t offset = 0;
-    while (connection->fastcgi_in_length - offset >= MAGNUS_FASTCGI_HEADER_LEN) {
+    while (offset <= connection->fastcgi_in_length
+           && connection->fastcgi_in_length - offset
+                  >= MAGNUS_FASTCGI_HEADER_LEN) {
         unsigned char type;
         uint16_t request_id;
         size_t content_length;
@@ -16808,7 +16860,8 @@ magnus_gateway_submit_response(int epoll_fd, magnus_connection_t *connection,
 
     body = magnus_fastcgi_find_body(stdout_buffer, stdout_length,
                                     &header_text_length);
-    if (body == NULL)
+    if (body == NULL || body < stdout_buffer
+            || body > stdout_buffer + stdout_length)
         return magnus_gateway_fail(epoll_fd, connection, kind, 502,
                                    "Bad Gateway");
     body_length = stdout_length - (size_t) (body - stdout_buffer);
@@ -18123,6 +18176,12 @@ magnus_h2c_begin_upgrade(magnus_connection_t *connection,
         return;
     }
     *connection->pending_parsed = *parsed;
+    if (settings_length > sizeof(connection->h2c_settings)) {
+        connection->output_length = 0;
+        connection->output_sent = 0;
+        connection->close_after_write = true;
+        return;
+    }
     memcpy(connection->h2c_settings, settings_payload, settings_length);
     connection->h2c_settings_length = settings_length;
     connection->h2c_pending = true;
@@ -18676,7 +18735,7 @@ magnus_hex_digit_value(unsigned char c)
 static bool
 magnus_chunk_trailer_refused(const char *name, size_t name_length)
 {
-    static const char *const refused[] = {
+    static const char *const refused[22] = {
         "authorization", "connection", "content-length", "cookie", "expect",
         "forwarded", "host", "keep-alive", "proxy-authenticate",
         "proxy-authorization", "proxy-connection", "te", "trailer",
@@ -18804,7 +18863,7 @@ magnus_chunked_decode(magnus_connection_t *connection)
              * undecidable case and is waited on. */
             const char *cr = memchr(line, '\r', room);
             if (memchr(line, '\n', room) != NULL
-                || (cr != NULL && cr != line + room - 1)) {
+                || (cr != NULL && room > 0 && cr != line + room - 1)) {
                 result = MAGNUS_CHUNK_MALFORMED;
                 break;
             }
@@ -18985,6 +19044,7 @@ magnus_begin_body(int epoll_fd, magnus_connection_t *connection,
     }
     *connection->pending_parsed = *parsed;
 
+    if (request_length > connection->input_length) return -1;
     available_after_headers = connection->input_length - request_length;
     take = available_after_headers < connection->body_needed
         ? available_after_headers : connection->body_needed;
@@ -19195,6 +19255,7 @@ magnus_begin_chunked_body(int epoll_fd, magnus_connection_t *connection,
     connection->body_started = magnus_steady_seconds();
     connection->body_deadline = magnus_chunked_body_deadline(connection);
 
+    if (request_length > connection->input_length) return -1;
     memmove(connection->input, connection->input + request_length,
             connection->input_length - request_length);
     connection->input_length -= request_length;
@@ -19387,9 +19448,13 @@ magnus_process_input(int epoll_fd, magnus_connection_t *connection)
 
     int process_result = magnus_process_request(epoll_fd, connection,
                                                 request_length);
-    memmove(connection->input, connection->input + request_length,
-            connection->input_length - request_length);
-    connection->input_length -= request_length;
+    if (request_length <= connection->input_length) {
+        memmove(connection->input, connection->input + request_length,
+                connection->input_length - request_length);
+        connection->input_length -= request_length;
+    } else {
+        connection->input_length = 0;
+    }
     if (process_result == 1) return 0;
     return magnus_h1_arm_write(epoll_fd, connection, EPOLLOUT);
 }
@@ -19766,6 +19831,8 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
         return -1;
     }
     while (connection->fastcgi_response_headers != NULL
+           && connection->fastcgi_body_offset
+                  <= connection->fastcgi_stdout_length
            && connection->fastcgi_body_sent
               < connection->fastcgi_stdout_length
                 - connection->fastcgi_body_offset) {
@@ -19821,6 +19888,8 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
         return -1;
     }
     while (connection->scgi_response_headers != NULL
+           && connection->scgi_body_offset
+                  <= connection->scgi_stdout_length
            && connection->scgi_body_sent
               < connection->scgi_stdout_length - connection->scgi_body_offset) {
         sent = magnus_socket_write(connection,
@@ -19875,6 +19944,8 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
         return -1;
     }
     while (connection->uwsgi_response_headers != NULL
+           && connection->uwsgi_body_offset
+                  <= connection->uwsgi_stdout_length
            && connection->uwsgi_body_sent
               < connection->uwsgi_stdout_length - connection->uwsgi_body_offset) {
         sent = magnus_socket_write(connection,
@@ -22286,7 +22357,7 @@ magnus_create_admin_listener(const char *path)
     listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0) return -1;
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, path, strlen(path) + 1);
+    (memcpy(address.sun_path, path, strnlen(path, sizeof(address.sun_path) - 1)), (address.sun_path)[strnlen(path, sizeof(address.sun_path) - 1)] = 0);
     /* Tighten umask around bind() so the socket inode is created 0700
      * from birth, then verify owner and mode before listen() and
      * fail closed on any mismatch.
@@ -22378,7 +22449,7 @@ magnus_upgrade_receive_listener(const char *path)
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, path, strlen(path) + 1);
+    (memcpy(address.sun_path, path, strnlen(path, sizeof(address.sun_path) - 1)), (address.sun_path)[strnlen(path, sizeof(address.sun_path) - 1)] = 0);
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
         close(fd);
         return -1;
@@ -22994,9 +23065,7 @@ magnus_apply_config(const magnus_config_t *config)
         if (strnlen(config->sni_routes[index].pattern,
                     sizeof(new_sni_clusters[index].pattern))
                 < sizeof(new_sni_clusters[index].pattern))
-            memcpy(new_sni_clusters[index].pattern,
-                   config->sni_routes[index].pattern,
-                   strlen(config->sni_routes[index].pattern) + 1);
+            (memcpy(new_sni_clusters[index].pattern, config->sni_routes[index].pattern, strnlen(config->sni_routes[index].pattern, sizeof(new_sni_clusters[index].pattern) - 1)), (new_sni_clusters[index].pattern)[strnlen(config->sni_routes[index].pattern, sizeof(new_sni_clusters[index].pattern) - 1)] = 0);
         for (size_t j = 0; j < config->sni_routes[index].upstream_count; j++) {
             if (magnus_cluster_add(&new_sni_clusters[index].cluster,
                                    config->sni_routes[index].upstreams[j].address,
@@ -23061,9 +23130,9 @@ magnus_apply_config(const magnus_config_t *config)
     magnus_tls_watch_last_scan = MAGNUS_STEADY_NEVER;
     if (config->has_tls) {
         if (strnlen(config->tls_cert, sizeof(magnus_tls_cert_path)) < sizeof(magnus_tls_cert_path))
-        memcpy(magnus_tls_cert_path, config->tls_cert, strlen(config->tls_cert) + 1);
+        (memcpy(magnus_tls_cert_path, config->tls_cert, strnlen(config->tls_cert, sizeof(magnus_tls_cert_path) - 1)), (magnus_tls_cert_path)[strnlen(config->tls_cert, sizeof(magnus_tls_cert_path) - 1)] = 0);
         if (strnlen(config->tls_key, sizeof(magnus_tls_key_path)) < sizeof(magnus_tls_key_path))
-        memcpy(magnus_tls_key_path, config->tls_key, strlen(config->tls_key) + 1);
+        (memcpy(magnus_tls_key_path, config->tls_key, strnlen(config->tls_key, sizeof(magnus_tls_key_path) - 1)), (magnus_tls_key_path)[strnlen(config->tls_key, sizeof(magnus_tls_key_path) - 1)] = 0);
     }
     /* Pooled connections are indexed purely by endpoint *position*
      * (0..count-1), not by address -- after a reload, position N in the
@@ -23104,7 +23173,7 @@ magnus_apply_config(const magnus_config_t *config)
     magnus_fastcgi_upstream_enabled = new_fastcgi_cluster.count > 0;
     if (config->has_fastcgi_root
         && strnlen(config->fastcgi_root, sizeof(magnus_fastcgi_root)) < sizeof(magnus_fastcgi_root))
-        memcpy(magnus_fastcgi_root, config->fastcgi_root, strlen(config->fastcgi_root) + 1);
+        (memcpy(magnus_fastcgi_root, config->fastcgi_root, strnlen(config->fastcgi_root, sizeof(magnus_fastcgi_root) - 1)), (magnus_fastcgi_root)[strnlen(config->fastcgi_root, sizeof(magnus_fastcgi_root) - 1)] = 0);
     /* SCGI dispatch (roadmap 5b-1): no connection pool to flush yet
      * (see MAGNUS_ROUTE_ACTION_SCGI's own doc comment) -- a straight
      * swap-in, same as the gRPC/FastCGI clusters' own count/root
@@ -23113,13 +23182,13 @@ magnus_apply_config(const magnus_config_t *config)
     magnus_scgi_upstream_enabled = new_scgi_cluster.count > 0;
     if (config->has_scgi_root
         && strnlen(config->scgi_root, sizeof(magnus_scgi_root)) < sizeof(magnus_scgi_root))
-        memcpy(magnus_scgi_root, config->scgi_root, strlen(config->scgi_root) + 1);
+        (memcpy(magnus_scgi_root, config->scgi_root, strnlen(config->scgi_root, sizeof(magnus_scgi_root) - 1)), (magnus_scgi_root)[strnlen(config->scgi_root, sizeof(magnus_scgi_root) - 1)] = 0);
     /* uwsgi dispatch (roadmap 5c-1): same straight swap-in. */
     magnus_uwsgi_cluster = new_uwsgi_cluster;
     magnus_uwsgi_upstream_enabled = new_uwsgi_cluster.count > 0;
     if (config->has_uwsgi_root
         && strnlen(config->uwsgi_root, sizeof(magnus_uwsgi_root)) < sizeof(magnus_uwsgi_root))
-        memcpy(magnus_uwsgi_root, config->uwsgi_root, strlen(config->uwsgi_root) + 1);
+        (memcpy(magnus_uwsgi_root, config->uwsgi_root, strnlen(config->uwsgi_root, sizeof(magnus_uwsgi_root) - 1)), (magnus_uwsgi_root)[strnlen(config->uwsgi_root, sizeof(magnus_uwsgi_root) - 1)] = 0);
     /* No connection pool to flush for the stream cluster -- unlike the L7
      * proxy's upstream connections, a stream connection's upstream_fd is
      * captured once at accept time and never reused across connections,
@@ -23216,7 +23285,7 @@ magnus_apply_config(const magnus_config_t *config)
     magnus_health_check_interval_seconds = config->health_check_interval_seconds;
     magnus_health_check_timeout_seconds = config->health_check_timeout_seconds;
     if (strnlen(config->health_check_path, sizeof(magnus_health_check_path)) < sizeof(magnus_health_check_path))
-        memcpy(magnus_health_check_path, config->health_check_path, strlen(config->health_check_path) + 1);
+        (memcpy(magnus_health_check_path, config->health_check_path, strnlen(config->health_check_path, sizeof(magnus_health_check_path) - 1)), (magnus_health_check_path)[strnlen(config->health_check_path, sizeof(magnus_health_check_path) - 1)] = 0);
     magnus_health_check_expected_status = config->health_check_expected_status;
     /* Reverse-proxy cache (roadmap 2d-1): a reload can change which
      * routes have cache=on at all, or the cluster a cached response's
@@ -23347,7 +23416,7 @@ magnus_parse_options(int argc, char **argv)
             magnus_diag("magnus: config: path too long\n");
             exit(2);
         }
-        memcpy(magnus_config_path, argv[2], strlen(argv[2]) + 1);
+        (memcpy(magnus_config_path, argv[2], strnlen(argv[2], sizeof(magnus_config_path) - 1)), (magnus_config_path)[strnlen(argv[2], sizeof(magnus_config_path) - 1)] = 0);
         magnus_config_mode = true;
         /* cycle0831: the listener's bind address. Restart-only, like
          * `port` itself, so it is read here (once, at startup) and
@@ -23366,7 +23435,7 @@ magnus_parse_options(int argc, char **argv)
             }
             magnus_listen_bind_set = true;
             if (strnlen(config.listen_address, sizeof(magnus_listen_address_text)) < sizeof(magnus_listen_address_text))
-        memcpy(magnus_listen_address_text, config.listen_address, strlen(config.listen_address) + 1);
+        (memcpy(magnus_listen_address_text, config.listen_address, strnlen(config.listen_address, sizeof(magnus_listen_address_text) - 1)), (magnus_listen_address_text)[strnlen(config.listen_address, sizeof(magnus_listen_address_text) - 1)] = 0);
         }
         magnus_listen_v6only_active = config.listen_v6only;
         gate_hash = magnus_config_hash(&config);
@@ -23393,7 +23462,7 @@ magnus_parse_options(int argc, char **argv)
         magnus_quic_configure(config.quic_max_connections);
         if (config.has_admin_socket) {
             if (strnlen(config.admin_socket, sizeof(magnus_admin_socket_path)) < sizeof(magnus_admin_socket_path))
-        memcpy(magnus_admin_socket_path, config.admin_socket, strlen(config.admin_socket) + 1);
+        (memcpy(magnus_admin_socket_path, config.admin_socket, strnlen(config.admin_socket, sizeof(magnus_admin_socket_path) - 1)), (magnus_admin_socket_path)[strnlen(config.admin_socket, sizeof(magnus_admin_socket_path) - 1)] = 0);
             magnus_admin_enabled = true;
         }
         /* L4 stream listener (roadmap 3a): same restart-only shape as
@@ -23435,13 +23504,13 @@ magnus_parse_options(int argc, char **argv)
                             (size_t) MAGNUS_SUN_PATH_MAX);
                     exit(2);
                 }
-                memcpy(magnus_upgrade_socket_path, argv[index + 1], strlen(argv[index + 1]) + 1);
+                (memcpy(magnus_upgrade_socket_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_upgrade_socket_path) - 1)), (magnus_upgrade_socket_path)[strnlen(argv[index + 1], sizeof(magnus_upgrade_socket_path) - 1)] = 0);
             } else if (strcmp(argv[index], "--inherit-fd") == 0) {
                 if (strlen(argv[index + 1]) >= sizeof(magnus_inherit_fd_path)) {
                     magnus_diag("magnus: --inherit-fd: path too long\n");
                     exit(2);
                 }
-                memcpy(magnus_inherit_fd_path, argv[index + 1], strlen(argv[index + 1]) + 1);
+                (memcpy(magnus_inherit_fd_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_inherit_fd_path) - 1)), (magnus_inherit_fd_path)[strnlen(argv[index + 1], sizeof(magnus_inherit_fd_path) - 1)] = 0);
             } else if (strcmp(argv[index], "--gate-fd") == 0) {
                 if (strcmp(argv[index + 1], "3") != 0) exit(2);
                 gate_fd = 3;
@@ -23453,7 +23522,7 @@ magnus_parse_options(int argc, char **argv)
                             (size_t) MAGNUS_SUN_PATH_MAX);
                     exit(2);
                 }
-                memcpy(magnus_gate_socket_path, argv[index + 1], strlen(argv[index + 1]) + 1);
+                (memcpy(magnus_gate_socket_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_gate_socket_path) - 1)), (magnus_gate_socket_path)[strnlen(argv[index + 1], sizeof(magnus_gate_socket_path) - 1)] = 0);
             } else if (strcmp(argv[index], "--ready-fd") == 0) {
                 unsigned long value;
                 if (!magnus_config_parse_uint(argv[index + 1],
@@ -23648,7 +23717,7 @@ magnus_parse_options(int argc, char **argv)
                 && magnus_config_cgi_root_acceptable(resolved);
             free(resolved);
             if (!resolved_ok) break;
-            memcpy(magnus_fastcgi_root, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(magnus_fastcgi_root, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_fastcgi_root) - 1)), (magnus_fastcgi_root)[strnlen(argv[index + 1], sizeof(magnus_fastcgi_root) - 1)] = 0);
         } else if (strcmp(argv[index], "--scgi-upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
             if (!magnus_config_parse_upstream(argv[index + 1], &upstream, false)
@@ -23671,7 +23740,7 @@ magnus_parse_options(int argc, char **argv)
                 && magnus_config_cgi_root_acceptable(resolved);
             free(resolved);
             if (!resolved_ok) break;
-            memcpy(magnus_scgi_root, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(magnus_scgi_root, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_scgi_root) - 1)), (magnus_scgi_root)[strnlen(argv[index + 1], sizeof(magnus_scgi_root) - 1)] = 0);
         } else if (strcmp(argv[index], "--uwsgi-upstream") == 0) {
             magnus_config_upstream_t upstream = {0};
             if (!magnus_config_parse_upstream(argv[index + 1], &upstream, false)
@@ -23694,7 +23763,7 @@ magnus_parse_options(int argc, char **argv)
                 && magnus_config_cgi_root_acceptable(resolved);
             free(resolved);
             if (!resolved_ok) break;
-            memcpy(magnus_uwsgi_root, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(magnus_uwsgi_root, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_uwsgi_root) - 1)), (magnus_uwsgi_root)[strnlen(argv[index + 1], sizeof(magnus_uwsgi_root) - 1)] = 0);
         } else if (strcmp(argv[index], "--stream-listen") == 0) {
             unsigned long stream_port;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 65535,
@@ -23746,7 +23815,7 @@ magnus_parse_options(int argc, char **argv)
             size_t i;
 
             if (strlen(argv[index + 1]) >= sizeof(outer_spec)) break;
-            memcpy(outer_spec, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(outer_spec, argv[index + 1], strnlen(argv[index + 1], sizeof(outer_spec) - 1)), (outer_spec)[strnlen(argv[index + 1], sizeof(outer_spec) - 1)] = 0);
             pattern = strtok_r(outer_spec, " \t", &outer_saveptr);
             upstream_text = strtok_r(NULL, " \t", &outer_saveptr);
             if (pattern == NULL || upstream_text == NULL
@@ -23772,7 +23841,7 @@ magnus_parse_options(int argc, char **argv)
                 route = &magnus_sni_clusters[magnus_sni_cluster_count++];
                 magnus_cluster_init(&route->cluster, MAGNUS_CLUSTER_FAILURE_THRESHOLD,
                                     MAGNUS_CLUSTER_COOLDOWN_MS, MAGNUS_LB_ROUND_ROBIN);
-                memcpy(route->pattern, pattern, strlen(pattern) + 1);
+                (memcpy(route->pattern, pattern, strnlen(pattern, sizeof(route->pattern) - 1)), (route->pattern)[strnlen(pattern, sizeof(route->pattern) - 1)] = 0);
             }
             if (magnus_cluster_add(&route->cluster, upstream.address,
                                    upstream.port, upstream.weight) != 0)
@@ -23842,7 +23911,7 @@ magnus_parse_options(int argc, char **argv)
             double rps;
             double burst;
             if (strlen(argv[index + 1]) >= sizeof(spec)) break;
-            memcpy(spec, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(spec, argv[index + 1], strnlen(argv[index + 1], sizeof(spec) - 1)), (spec)[strnlen(argv[index + 1], sizeof(spec) - 1)] = 0);
             colon = strchr(spec, ':');
             if (colon != NULL) {
                 *colon++ = '\0';
@@ -23858,7 +23927,7 @@ magnus_parse_options(int argc, char **argv)
         } else if (strcmp(argv[index], "--admin-socket") == 0) {
             if (strlen(argv[index + 1]) >= sizeof(magnus_admin_socket_path))
                 break;
-            memcpy(magnus_admin_socket_path, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(magnus_admin_socket_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_admin_socket_path) - 1)), (magnus_admin_socket_path)[strnlen(argv[index + 1], sizeof(magnus_admin_socket_path) - 1)] = 0);
             magnus_admin_enabled = true;
         } else if (strcmp(argv[index], "--upgrade-socket") == 0) {
             /* Roadmap 5e-1: internal plumbing magnusd always passes to
@@ -23869,11 +23938,11 @@ magnus_parse_options(int argc, char **argv)
              * own config file) owns this path's whole lifecycle. */
             if (strlen(argv[index + 1]) >= sizeof(magnus_upgrade_socket_path))
                 break;
-            memcpy(magnus_upgrade_socket_path, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(magnus_upgrade_socket_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_upgrade_socket_path) - 1)), (magnus_upgrade_socket_path)[strnlen(argv[index + 1], sizeof(magnus_upgrade_socket_path) - 1)] = 0);
         } else if (strcmp(argv[index], "--inherit-fd") == 0) {
             if (strlen(argv[index + 1]) >= sizeof(magnus_inherit_fd_path))
                 break;
-            memcpy(magnus_inherit_fd_path, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(magnus_inherit_fd_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_inherit_fd_path) - 1)), (magnus_inherit_fd_path)[strnlen(argv[index + 1], sizeof(magnus_inherit_fd_path) - 1)] = 0);
         } else if (strcmp(argv[index], "--ready-fd") == 0) {
             unsigned long value;
             if (!magnus_config_parse_uint(argv[index + 1], STDERR_FILENO + 1,
@@ -23928,7 +23997,7 @@ magnus_parse_options(int argc, char **argv)
             if (*path != '/' || strlen(path) >= sizeof(magnus_health_check_path)
                 || strpbrk(path, " \t\r\n") != NULL
                 || !magnus_cell_proto_path_valid(path)) break;
-            memcpy(magnus_health_check_path, path, strlen(path) + 1);
+            (memcpy(magnus_health_check_path, path, strnlen(path, sizeof(magnus_health_check_path) - 1)), (magnus_health_check_path)[strnlen(path, sizeof(magnus_health_check_path) - 1)] = 0);
         } else if (strcmp(argv[index], "--health-check-expected-status") == 0) {
             unsigned long status;
             if (!magnus_config_parse_uint(argv[index + 1], 100, 599, &status))
@@ -24015,7 +24084,7 @@ magnus_parse_options(int argc, char **argv)
                 magnus_diag("magnus: --trusted-proxies: list too long\n");
                 exit(2);
             }
-            memcpy(spec, argv[index + 1], strlen(argv[index + 1]) + 1);
+            (memcpy(spec, argv[index + 1], strnlen(argv[index + 1], sizeof(spec) - 1)), (spec)[strnlen(argv[index + 1], sizeof(spec) - 1)] = 0);
             for (token = strtok_r(spec, ",", &saveptr); token != NULL;
                  token = strtok_r(NULL, ",", &saveptr)) {
                 char *cidr_text = token;
@@ -24268,8 +24337,8 @@ magnus_parse_options(int argc, char **argv)
                 magnus_diag("magnus: --tls-cert/--tls-key path too long\n");
                 exit(2);
             }
-            memcpy(magnus_tls_cert_path, certificate, strlen(certificate) + 1);
-            memcpy(magnus_tls_key_path, private_key, strlen(private_key) + 1);
+            (memcpy(magnus_tls_cert_path, certificate, strnlen(certificate, sizeof(magnus_tls_cert_path) - 1)), (magnus_tls_cert_path)[strnlen(certificate, sizeof(magnus_tls_cert_path) - 1)] = 0);
+            (memcpy(magnus_tls_key_path, private_key, strnlen(private_key, sizeof(magnus_tls_key_path) - 1)), (magnus_tls_key_path)[strnlen(private_key, sizeof(magnus_tls_key_path) - 1)] = 0);
         }
         /* TLS-upstream connection support (roadmap 1a-2): the CLI-flag
          * path's own counterpart of magnus_apply_config()'s identical
@@ -25230,14 +25299,14 @@ main(int argc, char **argv)
                 continue;
             }
             if (fd >= 0 && fd < MAGNUS_MAX_FDS
-                && magnus_health_probe_owner[fd] != 0) {
+                && magnus_health_probe_owner[fd] > 0) {
                 magnus_health_handle_probe(epoll_fd, &magnus_cluster,
                     magnus_health_probes, magnus_health_probe_owner,
                     (size_t) (magnus_health_probe_owner[fd] - 1), flags, true);
                 continue;
             }
             if (fd >= 0 && fd < MAGNUS_MAX_FDS
-                && magnus_grpc_health_probe_owner[fd] != 0) {
+                && magnus_grpc_health_probe_owner[fd] > 0) {
                 magnus_health_handle_probe(epoll_fd, &magnus_grpc_cluster,
                     magnus_grpc_health_probes, magnus_grpc_health_probe_owner,
                     (size_t) (magnus_grpc_health_probe_owner[fd] - 1), flags,
@@ -25245,7 +25314,7 @@ main(int argc, char **argv)
                 continue;
             }
             if (fd >= 0 && fd < MAGNUS_MAX_FDS
-                && magnus_stream_health_probe_owner[fd] != 0) {
+                && magnus_stream_health_probe_owner[fd] > 0) {
                 magnus_health_handle_probe(epoll_fd, &magnus_stream_cluster,
                     magnus_stream_health_probes, magnus_stream_health_probe_owner,
                     (size_t) (magnus_stream_health_probe_owner[fd] - 1), flags,

@@ -57,7 +57,12 @@ static bool
 magnus_equal_ci(const char *left, size_t left_length, const char *right)
 {
     if (right == NULL || (left == NULL && left_length > 0)) return false;
-    return left_length == strlen(right)
+    if (left_length == 0) return right[0] == '\0';
+    if (left == NULL || left_length >= SIZE_MAX) return false;
+    /* left_length is the explicit bound for both operands: the right
+     * operand must have its terminator exactly there, never scanned
+     * past it, and strncasecmp never sees a NULL pointer. */
+    return strnlen(right, left_length + 1) == left_length
         && strncasecmp(left, right, left_length) == 0;
 }
 
@@ -112,8 +117,10 @@ magnus_equal_ci_n(const char *left, size_t left_length, const char *right,
     if ((left == NULL && left_length > 0)
         || (right == NULL && right_length > 0))
         return false;
-    return left_length == right_length
-        && strncasecmp(left, right, left_length) == 0;
+    if (left_length != right_length) return false;
+    if (left_length == 0) return true;
+    if (left == NULL || right == NULL) return false;
+    return strncasecmp(left, right, left_length) == 0;
 }
 
 /* Removes every "<name>: ...\r\n" line from `r->proxy_fields` whose field
@@ -134,25 +141,36 @@ magnus_proxy_drop_field(magnus_http_request_t *r, const char *name, size_t n)
     read_at = r->proxy_fields;
     write_at = r->proxy_fields;
     while (*read_at != '\0') {
-        char *line_end = strstr(read_at, "\r\n");
-        char *colon = memchr(read_at, ':',
-                             line_end != NULL ? (size_t) (line_end - read_at)
-                                              : strlen(read_at));
+        size_t read_offset = (size_t) (read_at - r->proxy_fields);
+        size_t write_offset = (size_t) (write_at - r->proxy_fields);
+        size_t remaining = 0;
+        char *line_end = NULL;
+        char *colon = NULL;
         size_t line_length = 0;
-        if (line_end == NULL) break; /* never happens: every line is CRLF-terminated */
-        if ((size_t) (line_end - read_at) > sizeof(r->proxy_fields) - 2)
+        if (read_offset >= sizeof(r->proxy_fields)
+            || write_offset > read_offset)
             break;
+        remaining = sizeof(r->proxy_fields) - read_offset;
+        if (remaining < 2) break;
+        /* Bounded search only: never strstr/strlen past the field. */
+        line_end = memmem(read_at, remaining, "\r\n", 2);
+        if (line_end == NULL) break;
+        if ((size_t) (line_end - read_at) > remaining - 2) break;
         line_length = (size_t) (line_end - read_at) + 2;
+        if (line_length > remaining) break;
+        colon = memchr(read_at, ':', line_length - 2);
         if (colon != NULL
             && magnus_equal_ci_n(read_at, (size_t) (colon - read_at), name, n)) {
             read_at += line_length;
             continue;
         }
+        if (line_length > sizeof(r->proxy_fields) - write_offset) break;
         if (write_at != read_at) memmove(write_at, read_at, line_length);
         write_at += line_length;
         read_at += line_length;
     }
-    *write_at = '\0';
+    if ((size_t) (write_at - r->proxy_fields) < sizeof(r->proxy_fields))
+        *write_at = '\0';
 }
 
 void
@@ -185,17 +203,31 @@ magnus_http_proxy_finalize(magnus_http_request_t *r)
             r->has_cookie = false;
             return;
         }
-        p = field->value;
-        while (*p != '\0') {
-            const char *start = NULL;
-            const char *end = NULL;
-            while (*p == ' ' || *p == '\t' || *p == ',') p++;
-            if (*p == '\0') break;
-            start = p;
-            while (*p != '\0' && *p != ',') p++;
-            end = p;
-            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
-            magnus_proxy_drop_field(r, start, (size_t) (end - start));
+        {
+            const char *value_end = field->value + sizeof(field->value);
+            const char *nul = memchr(field->value, '\0', sizeof(field->value));
+            if (nul == NULL) {
+                r->proxy_fields[0] = '\0';
+                r->proxy_cookie[0] = '\0';
+                r->has_cookie = false;
+                return;
+            }
+            value_end = nul;
+            p = field->value;
+            while (p < value_end) {
+                const char *start = NULL;
+                const char *end = NULL;
+                while (p < value_end && (*p == ' ' || *p == '\t' || *p == ','))
+                    p++;
+                if (p >= value_end) break;
+                start = p;
+                while (p < value_end && *p != ',') p++;
+                end = p;
+                while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+                    end--;
+                if (end > start)
+                    magnus_proxy_drop_field(r, start, (size_t) (end - start));
+            }
         }
     }
 }
@@ -340,8 +372,8 @@ magnus_http_cgi_meta_name(const char *field_name, size_t field_name_length,
     size_t i = 0;
     if (field_name == NULL || field_name_length == 0 || out == NULL)
         return 0;
-    if (field_name_length >= out_capacity
-        || sizeof("HTTP_") > out_capacity - field_name_length)
+    /* "HTTP_" (5) + name + NUL must fit: explicit upper bound. */
+    if (out_capacity < 7 || field_name_length > out_capacity - 6)
         return 0;
     /* CONTENT_LENGTH/CONTENT_TYPE are RFC 3875 4.1.2/4.1.3's prefix-free
      * names; each caller emits them from the value it already has (the
@@ -350,14 +382,17 @@ magnus_http_cgi_meta_name(const char *field_name, size_t field_name_length,
     if (magnus_equal_ci(field_name, field_name_length, "content-type")
         || magnus_equal_ci(field_name, field_name_length, "content-length"))
         return 0;
+    if (out_capacity < 6) return 0;
     memcpy(out, "HTTP_", 5);
     for (i = 0; i < field_name_length; i++) {
+        if (5 + i >= out_capacity - 1) return 0;
         unsigned char ch = (unsigned char) field_name[i];
         if (!magnus_cgi_meta_name_character(ch)) return 0;
         if (ch == '-') ch = '_';
         else if (ch >= 'a' && ch <= 'z') ch = (unsigned char) (ch - 'a' + 'A');
         out[5 + i] = (char) ch;
     }
+    if (5 + field_name_length >= out_capacity) return 0;
     out[5 + field_name_length] = '\0';
     return 5 + field_name_length;
 }
@@ -380,16 +415,24 @@ magnus_proxy_field_line(const magnus_http_request_t *request, size_t *cursor,
     if (*cursor >= sizeof(request->proxy_fields)) return false;
     line = request->proxy_fields + *cursor;
     if (*line == '\0') return false;
-    line_end = strstr(line, "\r\n");
-    if (line_end == NULL) return false;
+    {
+        size_t remaining = sizeof(request->proxy_fields) - *cursor;
+        if (remaining < 2) return false;
+        if (memchr(line, '\0', remaining) == NULL) return false;
+        line_end = memmem(line, remaining, "\r\n", 2);
+        if (line_end == NULL) return false;
+        if ((size_t) (line_end - line) > remaining - 2) return false;
+    }
     colon = memchr(line, ':', (size_t) (line_end - line));
     if (colon == NULL) return false;
     *name = line;
     *name_length = (size_t) (colon - line);
     *value = colon + 1;
     while (*value < line_end && (**value == ' ' || **value == '\t')) (*value)++;
+    if (*value > line_end) return false;
     *value_length = (size_t) (line_end - *value);
     *cursor = (size_t) (line_end - request->proxy_fields) + 2;
+    if (*cursor > sizeof(request->proxy_fields)) return false;
     return true;
 }
 
@@ -411,9 +454,8 @@ magnus_http_cgi_http_meta(const magnus_http_request_t *request,
     if (request->proxy_invalid) return false;
     while (magnus_proxy_field_line(request, &cursor, &name, &name_length,
                                    &value, &value_length)) {
-        char meta_name[sizeof("HTTP_")
-                       + sizeof(((magnus_http_header_t *) 0)->name)] = {0};
-        char combined[sizeof(request->proxy_fields)] = {0};
+        char meta_name[72] = {0}; /* "HTTP_" + 64-byte name slot + NUL */
+        char combined[4096] = {0}; /* == sizeof(request->proxy_fields) */
         size_t combined_length = 0;
         size_t scan = 0;
         const char *other_name = NULL;
@@ -450,18 +492,25 @@ magnus_http_cgi_http_meta(const magnus_http_request_t *request,
             if (!magnus_equal_ci_n(other_name, other_name_length, name,
                                    name_length))
                 continue;
-            if (separator >= sizeof(combined)
-                || other_value_length >= sizeof(combined) - separator
-                || combined_length
-                       >= sizeof(combined) - separator - other_value_length)
+            if (combined_length >= sizeof(combined)
+                || separator > sizeof(combined) - 1 - combined_length
+                || other_value_length
+                       > sizeof(combined) - 1 - combined_length - separator)
                 return false;
             if (separator != 0) {
+                if (combined_length > sizeof(combined) - 3) return false;
                 memcpy(combined + combined_length, ", ", 2);
                 combined_length += 2;
             }
-            memcpy(combined + combined_length, other_value, other_value_length);
+            if (other_value == NULL && other_value_length > 0) return false;
+            if (other_value_length > sizeof(combined) - 1 - combined_length)
+                return false;
+            if (other_value_length > 0)
+                memcpy(combined + combined_length, other_value,
+                       other_value_length);
             combined_length += other_value_length;
         }
+        if (combined_length >= sizeof(combined)) return false;
         combined[combined_length] = '\0';
         if (!emit(context, meta_name, combined)) return false;
     }
@@ -469,9 +518,13 @@ magnus_http_cgi_http_meta(const magnus_http_request_t *request,
      * there so every occurrence survives the 191-byte header slot), and
      * it is already "; "-joined per RFC 6265 5.4 -- never ", "-joined
      * like the fields above. */
-    if (request->has_cookie
-        && !emit(context, "HTTP_COOKIE", request->proxy_cookie))
-        return false;
+    if (request->has_cookie) {
+        if (memchr(request->proxy_cookie, '\0',
+                   sizeof(request->proxy_cookie)) == NULL)
+            return false;
+        if (!emit(context, "HTTP_COOKIE", request->proxy_cookie))
+            return false;
+    }
     return true;
 }
 
@@ -482,7 +535,8 @@ magnus_list_has_token(const char *value, size_t value_length, const char *token)
     const char *p = value;
     const char *end = NULL;
     if (token == NULL || (value == NULL && value_length > 0)) return false;
-    end = value == NULL ? NULL : value + value_length;
+    if (value == NULL || value_length == 0) return false;
+    end = value + value_length;
     while (p < end) {
         const char *start = NULL;
         const char *tok_end = NULL;
@@ -685,7 +739,7 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
          * plus SP/HTAB: C0 controls (incl. NUL/VT/FF/CR/LF), DEL (0x7f), C1
          * controls (0x80..0x9f), and non-ASCII/Unicode whitespace (>= 0x80,
          * e.g. UTF-8 NBSP U+00A0 or ideographic space U+3000) fail closed. */
-        if (len >= sizeof(r->proxy_fields) - (sizeof("Authorization: \r\n") - 1)) {
+        if (len > sizeof(r->proxy_fields) - 18) {
             has_invalid = true;
         }
         for (size_t i = 0; !has_invalid && i < len; i++) {
@@ -713,7 +767,9 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
             char *dst = r->proxy_fields;
             size_t cap = sizeof(r->proxy_fields);
             size_t used = strnlen(dst, cap);
-            if (used >= cap || len >= cap) {
+            /* "Authorization: " (15) + value + CRLF (2) + NUL (1). */
+            if (used >= cap || cap - used < 18
+                || len > cap - used - 18 || len > (size_t) INT_MAX) {
                 r->proxy_invalid = true;
                 return;
             }
@@ -793,16 +849,36 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
                 r->proxy_invalid = true;
                 return;
             }
+            if (n > cap - 1 - at) {
+                r->proxy_invalid = true;
+                return;
+            }
             for (size_t i = 0; i < n; i++) {
                 unsigned char ch = (unsigned char) name[i];
+                if (at + i >= cap - 1) {
+                    r->proxy_invalid = true;
+                    return;
+                }
                 dst[at + i] = (char) (ch >= 'A' && ch <= 'Z'
                                       ? ch - 'A' + 'a' : ch);
             }
             at += n;
+            if (at > cap - 4 || len > cap - 4 - at) {
+                r->proxy_invalid = true;
+                return;
+            }
             dst[at++] = ':';
             dst[at++] = ' ';
-            memcpy(dst + at, v, len);
+            if (len > cap - 3 - at) {
+                r->proxy_invalid = true;
+                return;
+            }
+            if (len > 0) memcpy(dst + at, v, len);
             at += len;
+            if (at > cap - 3) {
+                r->proxy_invalid = true;
+                return;
+            }
             dst[at++] = '\r';
             dst[at++] = '\n';
             dst[at] = '\0';
@@ -810,8 +886,21 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
         return;
     }
     size_t used = strnlen(dst, cap);
-    if (used >= cap || len >= cap || memchr(v, 0, len) || memchr(v, '\r', len)
-        || memchr(v, '\n', len)) {
+    size_t prefix_length = 0;
+    size_t suffix_length = 0;
+    if (prefix == NULL || suffix == NULL || used >= cap || len >= cap
+        || len > (size_t) INT_MAX
+        || (len > 0 && (memchr(v, 0, len) || memchr(v, '\r', len)
+                        || memchr(v, '\n', len)))) {
+        r->proxy_invalid = true;
+        return;
+    }
+    prefix_length = strnlen(prefix, 32);
+    suffix_length = strnlen(suffix, 4);
+    if (prefix_length >= 32 || suffix_length >= 4
+        || prefix_length > cap - 1 - used
+        || len > cap - 1 - used - prefix_length
+        || suffix_length > cap - 1 - used - prefix_length - len) {
         r->proxy_invalid = true;
         return;
     }
@@ -1015,9 +1104,10 @@ magnus_http_normalize_target(const char *target, char *out,
         }
         if (byte < 0x20 || byte == 0x7f) return false;
         if (byte == '\\') byte = '/';
-        if (decoded_length >= sizeof(decoded) - 1) return false;
+        if (decoded_length > sizeof(decoded) - 2) return false;
         decoded[decoded_length++] = (char) byte;
     }
+    if (decoded_length >= sizeof(decoded)) return false;
     decoded[decoded_length] = '\0';
     if (decoded_length == 0 || decoded[0] != '/') return false;
 
@@ -1054,32 +1144,41 @@ magnus_http_normalize_target(const char *target, char *out,
             used = scan > 1 ? scan - 1 : 1;
             continue;
         }
+        if (used >= out_capacity) return false;
         if (used > 1) {
-            if (used >= out_capacity - 1) return false;
+            if (used > out_capacity - 2) return false;
             out[used++] = '/';
         }
-        if (segment_length >= out_capacity
-            || used >= out_capacity - segment_length)
+        if (segment_start > decoded_length
+            || segment_length > decoded_length - segment_start)
             return false;
-        memcpy(out + used, decoded + segment_start, segment_length);
+        if (used >= out_capacity
+            || segment_length > out_capacity - 1 - used)
+            return false;
+        if (segment_length > 0)
+            memcpy(out + used, decoded + segment_start, segment_length);
         used += segment_length;
     }
     /* A trailing '/' survives normalization ("/dir/" and "/dir" are not
      * the same request to an upstream), but never doubles the leading
      * one for a target that normalized down to the root itself. */
     if (trailing_slash && used > 1) {
-        if (used >= out_capacity - 1) return false;
+        if (used > out_capacity - 2) return false;
         out[used++] = '/';
     }
     /* The query string rides along verbatim and undecoded: route
      * `query:<name>` matching reads it out of request->target itself,
      * and decoding it here would change what a `path_prefix` that
      * happens to extend past the '?' compares against. */
-    query_length = strlen(target + path_length);
-    if (query_length >= out_capacity || used >= out_capacity - query_length)
+    query_length = strnlen(target + path_length, out_capacity);
+    if (query_length >= out_capacity) return false;
+    if (used >= out_capacity
+        || query_length > out_capacity - 1 - used)
         return false;
-    memcpy(out + used, target + path_length, query_length);
+    if (query_length > 0)
+        memcpy(out + used, target + path_length, query_length);
     used += query_length;
+    if (used >= out_capacity) return false;
     out[used] = '\0';
     return true;
 }
@@ -1100,7 +1199,12 @@ magnus_http_target_is_canonical(const char *target)
      * differs from the raw one and is reported non-canonical, which is
      * what this function's callers need: see src/magnus_cache.h on the
      * 0x1F unit separator that exists only for such a key. */
-    return strcmp(normalized, target) == 0;
+    {
+        size_t normalized_length = strnlen(normalized, sizeof(normalized));
+        if (normalized_length >= sizeof(normalized)) return false;
+        return strnlen(target, normalized_length + 1) == normalized_length
+            && memcmp(normalized, target, normalized_length) == 0;
+    }
 }
 
 bool
@@ -1118,11 +1222,12 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
     /* target must actually carry the 6-byte "/proxy" mount before any
      * pointer arithmetic past it. */
     if (target == NULL || out == NULL || capacity == 0) return false;
-    if (strlen(target) < 6 || strncmp(target, "/proxy", 6) != 0)
+    if (strnlen(target, 7) < 6 || memcmp(target, "/proxy", 6) != 0)
         return false;
     raw = target + 6;
     query = raw + strcspn(raw, "?");
-    query_length = strlen(query);
+    query_length = strnlen(query, 4096);
+    if (query_length >= 4096) return false;
 
     /* The remainder past the mount is normalized on its own, and
      * magnus_http_normalize_target() demands a leading '/' *before* its
@@ -1135,10 +1240,13 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
     if (*raw == '\0' || *raw == '?') {
         suffix_source = "/";
     } else if (*raw == '\\') {
-        size_t raw_length = strlen(raw);
+        size_t raw_length = strnlen(raw, sizeof(remainder));
         if (raw_length >= sizeof(remainder)) return false;
+        /* remainder[0]='/' plus raw[1..raw_length] incl. NUL. */
+        if (raw_length > sizeof(remainder) - 1) return false;
         remainder[0] = '/';
-        memcpy(remainder + 1, raw + 1, raw_length);  /* NUL included */
+        if (raw_length > 0)
+            memcpy(remainder + 1, raw + 1, raw_length);  /* NUL included */
         suffix_source = remainder;
     } else {
         suffix_source = raw;
@@ -1151,20 +1259,30 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
      * bare "/proxy?x=1" has an empty remainder whose canonical forward
      * path is "/" plus the query, never an empty request-target. */
     if (!magnus_http_normalize_target(suffix_source, suffix, sizeof(suffix))
-        || !magnus_http_normalize_target(target, full, sizeof(full))
-        || strncmp(full, "/proxy", 6) != 0
+        || !magnus_http_normalize_target(target, full, sizeof(full)))
+        return false;
+    if (strnlen(full, sizeof(full)) >= sizeof(full)
+        || strnlen(suffix, sizeof(suffix)) >= sizeof(suffix)
+        || strnlen(full, 7) < 6 || memcmp(full, "/proxy", 6) != 0
         || (full[6] != '\0' && full[6] != '/' && full[6] != '?'))
         return false;
     const char *path = full[6] == '/' ? full + 6 : "/";
-    if (full[6] == '/'
-        && (strlen(path) < query_length || strlen(suffix) < query_length))
+    size_t path_length = strnlen(path, sizeof(full));
+    size_t suffix_total = strnlen(suffix, sizeof(suffix));
+    if (path_length >= sizeof(full) || suffix_total >= sizeof(suffix))
         return false;
+    if (full[6] == '/'
+        && (path_length < query_length || suffix_total < query_length))
+        return false;
+    if (full[6] != '/' && suffix_total < 1) return false;
     /* Both normalizations end with the verbatim query, so the path
      * length is what remains after subtracting it -- a decoded %3F in
      * the path is data, not the query delimiter, and must survive. */
-    size_t length = full[6] == '/' ? strlen(path) - query_length : 1;
-    size_t suffix_length = strlen(suffix) - (full[6] == '/' ? query_length : 0);
-    if (length != suffix_length || memcmp(path, suffix, length) != 0)
+    size_t length = full[6] == '/' ? path_length - query_length : 1;
+    size_t suffix_length = suffix_total - (full[6] == '/' ? query_length : 0);
+    if (length > sizeof(full) || length > sizeof(suffix)
+        || length != suffix_length
+        || (length > 0 && memcmp(path, suffix, length) != 0))
         return false;
 
     /* Serialize path data safely. Only the original query is a query,
@@ -1175,7 +1293,9 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
      * states is the point: no upstream may read a separator the route
      * decision never saw. */
     for (size_t i = 0; i < length; i++) {
-        unsigned char c = (unsigned char) path[i];
+        unsigned char c = 0;
+        if (i >= sizeof(full)) return false;
+        c = (unsigned char) path[i];
         if (c == ' ' || c == '?' || c == '#' || c == '%' || c == '\\'
             || c == '"' || c == '<' || c == '>' || c >= 128) {
             if (capacity < 4 || used >= capacity - 3) return false;
@@ -1187,7 +1307,8 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
             out[used++] = (char) c;
         }
     }
-    if (query_length >= capacity || used >= capacity - query_length)
+    /* Query plus its NUL must fit in the remaining capacity. */
+    if (used >= capacity || query_length > capacity - 1 - used)
         return false;
     memcpy(out + used, query, query_length + 1);
     return true;
@@ -1229,7 +1350,7 @@ magnus_http_authority_syntax_valid(const uint8_t *value, size_t length)
             close_pos++;
         }
         if (close_pos >= length || close_pos <= 1 || !saw_colon) return false;
-        if (close_pos - 1 >= sizeof(ipv6_text)) return false;
+        if (close_pos - 1 > sizeof(ipv6_text) - 1) return false;
         memcpy(ipv6_text, value + 1, close_pos - 1);
         ipv6_text[close_pos - 1] = '\0';
         if (inet_pton(AF_INET6, ipv6_text, &parsed_v6) != 1) return false;
@@ -1264,14 +1385,17 @@ magnus_http_authority_syntax_valid(const uint8_t *value, size_t length)
 bool
 magnus_http_method_allowed(const char *method)
 {
+    size_t length = 0;
     if (method == NULL) return false;
-    return strcmp(method, "GET") == 0
-        || strcmp(method, "HEAD") == 0
-        || strcmp(method, "POST") == 0
-        || strcmp(method, "PUT") == 0
-        || strcmp(method, "DELETE") == 0
-        || strcmp(method, "PATCH") == 0
-        || strcmp(method, "OPTIONS") == 0;
+    length = strnlen(method, 8);
+    if (length > 7) return false;
+    return (length == 3 && memcmp(method, "GET", 3) == 0)
+        || (length == 4 && memcmp(method, "HEAD", 4) == 0)
+        || (length == 4 && memcmp(method, "POST", 4) == 0)
+        || (length == 3 && memcmp(method, "PUT", 3) == 0)
+        || (length == 6 && memcmp(method, "DELETE", 6) == 0)
+        || (length == 5 && memcmp(method, "PATCH", 5) == 0)
+        || (length == 7 && memcmp(method, "OPTIONS", 7) == 0);
 }
 
 /* Cycle1031 H-3 -- see magnus_http_set_authority()'s own contract in
@@ -1285,7 +1409,11 @@ magnus_http_set_authority(magnus_http_request_t *request,
     char candidate[256] = {0};
 
     if (request == NULL || (value == NULL && length > 0)) return false;
-    if (length >= sizeof(request->host)) return false;
+    if (length > sizeof(request->host) - 1
+        || length > sizeof(candidate) - 1)
+        return false;
+    if (memchr(request->host, '\0', sizeof(request->host)) == NULL)
+        return false;
     /* One byte-validity and RFC 9110 7.2 syntax rule for `Host` and
      * `:authority` alike: no SP, HTAB, CR, LF, NUL, C0 controls, DEL,
      * userinfo '@', path '/', query '?', fragment '#', or invalid port. */
@@ -1295,6 +1423,7 @@ magnus_http_set_authority(magnus_http_request_t *request,
      * so a duplicate can never overwrite the first occurrence either. */
     if (is_pseudo ? request->authority_seen : request->host_seen)
         return false;
+    if (length > sizeof(candidate) - 1) return false;
     if (length > 0) memcpy(candidate, value, length);
     candidate[length] = '\0';
 
@@ -1305,7 +1434,9 @@ magnus_http_set_authority(magnus_http_request_t *request,
      * value on either side is no authority at all and never conflicts. */
     if ((is_pseudo ? request->host_seen : request->authority_seen)
         && length > 0 && request->host[0] != '\0'
-        && strcasecmp(candidate, request->host) != 0)
+        && !magnus_equal_ci_n(candidate, length, request->host,
+                              strnlen(request->host,
+                                      sizeof(request->host))))
         return false;
 
     if (is_pseudo) {
@@ -1313,11 +1444,16 @@ magnus_http_set_authority(magnus_http_request_t *request,
         /* `:authority` wins over `host`, but only when it actually
          * carries a value -- an empty one must not wipe a `host` that
          * already filled this in. */
-        if (length > 0) memcpy(request->host, candidate, length + 1);
+        if (length > 0) {
+            if (length > sizeof(request->host) - 1) return false;
+            memcpy(request->host, candidate, length + 1);
+        }
     } else {
         request->host_seen = true;
-        if (request->host[0] == '\0' && length > 0)
+        if (request->host[0] == '\0' && length > 0) {
+            if (length > sizeof(request->host) - 1) return false;
             memcpy(request->host, candidate, length + 1);
+        }
     }
     return true;
 }
@@ -1341,15 +1477,18 @@ magnus_http_append_combined(char *destination, size_t capacity,
         return false;
     used = strnlen(destination, capacity);
     if (used >= capacity) return false;
-    separator_length = used > 0 ? strlen(separator) : 0;
+    separator_length = used > 0 ? strnlen(separator, 16) : 0;
+    if (separator_length >= 16) return false;
     if (value_length == 0) return true;
     if (memchr(value, 0, value_length) != NULL) return false;
-    if (separator_length >= capacity || value_length >= capacity
-        || used >= capacity - separator_length
-        || used + separator_length >= capacity - value_length)
+    if (used >= capacity
+        || separator_length > capacity - 1 - used
+        || value_length > capacity - 1 - used - separator_length)
         return false;
-    memcpy(destination + used, separator, separator_length);
-    memcpy(destination + used + separator_length, value, value_length);
+    if (separator_length > 0)
+        memcpy(destination + used, separator, separator_length);
+    if (value_length > 0)
+        memcpy(destination + used + separator_length, value, value_length);
     destination[used + separator_length + value_length] = '\0';
     return true;
 }
@@ -1412,11 +1551,14 @@ magnus_http_append_list_field(char *destination, size_t capacity, bool *seen,
         *seen = true;
         return true;
     }
-    if (separator_length >= capacity || value_length >= capacity
-        || used >= capacity - separator_length
-        || used + separator_length >= capacity - value_length)
+    if (used >= capacity
+        || separator_length > capacity - 1 - used
+        || value_length > capacity - 1 - used - separator_length)
         return false;
-    if (separator_length > 0) memcpy(destination + used, ", ", 2);
+    if (separator_length > 0) {
+        if (separator_length != 2 || used > capacity - 3) return false;
+        memcpy(destination + used, ", ", 2);
+    }
     if (value_length > 0)
         memcpy(destination + used + separator_length, value, value_length);
     destination[used + separator_length + value_length] = '\0';
@@ -1462,8 +1604,10 @@ magnus_http_extract_cookie(const char *value, size_t value_length,
     if (name == NULL || out == NULL || out_capacity == 0
         || (value == NULL && value_length > 0))
         return false;
-    name_length = strlen(name);
-    end = value == NULL ? NULL : value + value_length;
+    name_length = strnlen(name, 256);
+    if (name_length >= 256) return false;
+    if (value == NULL) return false;
+    end = value + value_length;
 
     while (cursor < end) {
         const char *pair_end = memchr(cursor, ';', (size_t) (end - cursor));
@@ -1472,15 +1616,16 @@ magnus_http_extract_cookie(const char *value, size_t value_length,
         const char *eq = NULL;
         while (scan < stop && (*scan == ' ' || *scan == '\t')) scan++;
         eq = memchr(scan, '=', (size_t) (stop - scan));
-        if (eq != NULL && (size_t) (eq - scan) == name_length
+        if (eq != NULL && name_length > 0
+            && (size_t) (eq - scan) == name_length
             && strncasecmp(scan, name, name_length) == 0) {
             const char *val_end = stop;
             while (val_end > eq + 1
                    && (val_end[-1] == ' ' || val_end[-1] == '\t'))
                 val_end--;
             size_t token_length = (size_t) (val_end - (eq + 1));
-            if (token_length >= out_capacity) return false;
-            memcpy(out, eq + 1, token_length);
+            if (token_length > out_capacity - 1) return false;
+            if (token_length > 0) memcpy(out, eq + 1, token_length);
             out[token_length] = '\0';
             return true;
         }
@@ -1559,6 +1704,19 @@ magnus_http_header_lines_malformed(const magnus_http_header_lines_t *lines)
     return lines == NULL || lines->malformed;
 }
 
+/* Bounded comparison against the fixed 8-byte method slot: never
+ * strcmp() a fixed buffer whose terminator a scanner cannot prove. */
+static bool
+magnus_method_is(const magnus_http_request_t *request, const char *method,
+                 size_t method_length)
+{
+    if (request == NULL || method == NULL || method_length == 0
+        || method_length > sizeof(request->method) - 1)
+        return false;
+    return strnlen(request->method, sizeof(request->method)) == method_length
+        && memcmp(request->method, method, method_length) == 0;
+}
+
 magnus_http_result_t
 magnus_http_parse(const char *data, size_t length, magnus_http_request_t *request)
 {
@@ -1593,22 +1751,28 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
     /* Validate the entire token before classifying it. All allowed methods
      * fit this field. As on H2/H3, overflow never enters routing, so a
      * method= condition cannot authorize an extension or match a truncation. */
-    if (field_length >= sizeof(request->method))
+    if (field_length > sizeof(request->method) - 1)
         return MAGNUS_HTTP_UNSUPPORTED_METHOD;
     memcpy(request->method, cursor, field_length);
+    request->method[field_length] = '\0';
 
     cursor = space + 1;
     space = memchr(cursor, ' ', (size_t) (line_end - cursor));
     if (space == NULL || space == cursor || cursor[0] != '/')
         return MAGNUS_HTTP_BAD_REQUEST;
     field_length = (size_t) (space - cursor);
-    if (field_length >= sizeof(request->target)) return MAGNUS_HTTP_URI_TOO_LONG;
+    if (field_length > sizeof(request->target) - 1)
+        return MAGNUS_HTTP_URI_TOO_LONG;
     for (size_t i = 0; i < field_length; i++)
         if ((unsigned char) cursor[i] < 0x20 || cursor[i] == 0x7f)
             return MAGNUS_HTTP_BAD_REQUEST;
+    if (field_length > sizeof(request->target) - 1)
+        return MAGNUS_HTTP_URI_TOO_LONG;
     memcpy(request->target, cursor, field_length);
+    request->target[field_length] = '\0';
 
     cursor = space + 1;
+    if (cursor > line_end) return MAGNUS_HTTP_BAD_REQUEST;
     field_length = (size_t) (line_end - cursor);
     if (field_length == 8 && memcmp(cursor, "HTTP/1.1", 8) == 0)
         request->http_11 = true;
@@ -1688,7 +1852,8 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         /* Cycle1031 H-2: a request with more fields than can be retained
          * is rejected, never served with the remainder invisible to
          * route matching. */
-        if (request->header_count >= MAGNUS_HTTP_MAX_HEADERS)
+        if (request->header_count >= MAGNUS_HTTP_MAX_HEADERS
+            || request->header_count >= 48)
             return MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE;
         {
             magnus_http_header_t *stored
@@ -1699,9 +1864,14 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
             size_t stored_value_length
                 = value_length < sizeof(stored->value) - 1
                 ? value_length : sizeof(stored->value) - 1;
-            memcpy(stored->name, cursor, stored_name_length);
+            if (stored_name_length > sizeof(stored->name) - 1
+                || stored_value_length > sizeof(stored->value) - 1)
+                return MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE;
+            if (stored_name_length > 0)
+                memcpy(stored->name, cursor, stored_name_length);
             stored->name[stored_name_length] = '\0';
-            memcpy(stored->value, value, stored_value_length);
+            if (stored_value_length > 0)
+                memcpy(stored->value, value, stored_value_length);
             stored->value[stored_value_length] = '\0';
             stored->value_truncated = stored_value_length < value_length;
             request->header_count++;
@@ -1819,8 +1989,8 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
      * (it frames no body at all), as do POST/PUT/PATCH/DELETE/OPTIONS,
      * for which a conformant HTTP/1.1 upstream must consume the content
      * it was given a length for. */
-    if ((strcmp(request->method, "GET") == 0
-         || strcmp(request->method, "HEAD") == 0)
+    if ((magnus_method_is(request, "GET", 3)
+         || magnus_method_is(request, "HEAD", 4))
         && request->has_content_length && request->content_length > 0)
         return MAGNUS_HTTP_BAD_REQUEST;
     /* cycle2231 RT-132: the three Transfer-Encoding refusals that need the
@@ -1856,21 +2026,24 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
     if (te_seen && request->has_content_length) return MAGNUS_HTTP_BAD_REQUEST;
     if (te_seen && !request->http_11) return MAGNUS_HTTP_BAD_REQUEST;
     if (te_chunked
-        && (strcmp(request->method, "GET") == 0
-            || strcmp(request->method, "HEAD") == 0))
+        && (magnus_method_is(request, "GET", 3)
+            || magnus_method_is(request, "HEAD", 4)))
         return MAGNUS_HTTP_BAD_REQUEST;
     request->has_chunked_body = te_chunked;
     /* Affinity key read from the *combined* cookie value (cycle1031
      * H-2), so a client whose MAGNUS_AFFINITY pair sits in a second
      * `Cookie:` field, or past byte 191 of a long one, still lands on the
      * backend it is pinned to instead of silently losing its session. */
-    if (request->cookie[0] != '\0')
-        (void) magnus_http_extract_cookie(request->cookie,
-                                          strlen(request->cookie),
-                                          MAGNUS_AFFINITY_COOKIE_NAME,
-                                          request->affinity_key,
-                                          sizeof(request->affinity_key));
-    request->head_only = strcmp(request->method, "HEAD") == 0;
+    if (request->cookie[0] != '\0'
+        && memchr(request->cookie, '\0', sizeof(request->cookie)) != NULL) {
+        bool affinity_found = magnus_http_extract_cookie(
+            request->cookie,
+            strnlen(request->cookie, sizeof(request->cookie)),
+            MAGNUS_AFFINITY_COOKIE_NAME, request->affinity_key,
+            sizeof(request->affinity_key));
+        if (!affinity_found) request->affinity_key[0] = '\0';
+    }
+    request->head_only = magnus_method_is(request, "HEAD", 4);
     /* RT-128: the field section has ended, so the upstream-bound block
      * magnus_proxy_field() assembled can now have its `Connection`-named
      * fields stripped. HTTP/2 and HTTP/3 have no single parse function
@@ -1885,7 +2058,12 @@ bool
 magnus_http_expect_continue(const magnus_http_request_t *request)
 {
     const char *value = magnus_http_header_find(request, "expect");
-    return value != NULL && strcasecmp(value, "100-continue") == 0;
+    if (value == NULL) return false;
+    {
+        size_t value_length = strnlen(value, 192);
+        return value_length < 192
+            && magnus_equal_ci(value, value_length, "100-continue");
+    }
 }
 
 const char *
@@ -1905,9 +2083,17 @@ magnus_http_header_next(const magnus_http_request_t *request, const char *name,
     if (request == NULL || cursor == NULL || name == NULL) return NULL;
     count = request->header_count > MAGNUS_HTTP_MAX_HEADERS
         ? MAGNUS_HTTP_MAX_HEADERS : request->header_count;
-    while (*cursor < count) {
-        const magnus_http_header_t *field = &request->headers[(*cursor)++];
-        if (strcasecmp(field->name, name) == 0) return field;
+    {
+        size_t name_length = strnlen(name, 64);
+        if (name_length >= 64) return NULL;
+        while (*cursor < count) {
+            const magnus_http_header_t *field = &request->headers[(*cursor)++];
+            size_t field_length = strnlen(field->name, sizeof(field->name));
+            if (field_length < sizeof(field->name)
+                && magnus_equal_ci_n(field->name, field_length, name,
+                                     name_length))
+                return field;
+        }
     }
     return NULL;
 }
@@ -1985,7 +2171,13 @@ magnus_http_parse_range(const char *value, long long size,
      * none there, and accepting it would be this server inventing a
      * spelling an origin behind it might read differently. */
     magnus_range_skip_ows(&cursor);
-    if (strncasecmp(cursor, "bytes", 5) != 0) return MAGNUS_RANGE_IGNORE;
+    if (cursor == NULL
+        || !((cursor[0] == 'b' || cursor[0] == 'B')
+             && (cursor[1] == 'y' || cursor[1] == 'Y')
+             && (cursor[2] == 't' || cursor[2] == 'T')
+             && (cursor[3] == 'e' || cursor[3] == 'E')
+             && (cursor[4] == 's' || cursor[4] == 'S')))
+        return MAGNUS_RANGE_IGNORE;
     cursor += 5;
     if (*cursor != '=') return MAGNUS_RANGE_IGNORE;
     cursor++;
@@ -2058,12 +2250,16 @@ magnus_file_validators(const struct stat *st, magnus_file_validators_t *v)
     http_date(v->date, now);
     http_date(v->modified, st->st_mtime > now ? now : st->st_mtime);
     /* Metadata, shared across content codings, only warrants a weak tag. */
-    if (snprintf(v->etag, sizeof(v->etag), "W/\"%llx-%llx-%lx-%llx\"",
-                 (unsigned long long) st->st_ino,
-                 (unsigned long long) st->st_mtime,
-                 (unsigned long) st->st_mtim.tv_nsec,
-                 (unsigned long long) st->st_size) < 0)
-        v->etag[0] = '\0';
+    {
+        int written = snprintf(v->etag, sizeof(v->etag),
+                               "W/\"%llx-%llx-%lx-%llx\"",
+                               (unsigned long long) st->st_ino,
+                               (unsigned long long) st->st_mtime,
+                               (unsigned long) st->st_mtim.tv_nsec,
+                               (unsigned long long) st->st_size);
+        if (written < 0 || (size_t) written >= sizeof(v->etag))
+            v->etag[0] = '\0';
+    }
     /* Cycle1831 RT-143: whether that date may be used as a STRONG
      * validator -- see magnus_file_validators_t. Strictly later, not
      * ">=": within the same second a write is still possible, and the
@@ -2117,19 +2313,23 @@ etag_list_match(const magnus_http_request_t *request, const char *field,
     const magnus_http_header_t *h = NULL;
     bool seen = false, match = false;
     bool server_weak = false;
+    size_t etag_length = 0;
     if (request == NULL || field == NULL || etag == NULL) return false;
-    server_weak = !strncmp(etag, "W/", 2);
+    server_weak = etag[0] == 'W' && etag[1] == '/';
     if (server_weak) etag += 2;
+    etag_length = strnlen(etag, 1024);
+    if (etag_length >= 1024) return false;
     while ((h = magnus_http_header_next(request, field, &cursor))) {
         const char *p = h->value;
         if (h->value_truncated) return false;
+        if (memchr(h->value, '\0', sizeof(h->value)) == NULL) return false;
         p += strspn(p, " \t");
         if (*p == '*')
             return !seen && !p[1 + strspn(p + 1, " \t")] &&
                 !magnus_http_header_next(request, field, &cursor);
         seen = true;
         while (*(p += strspn(p, ", \t"))) {
-            bool weak = !strncmp(p, "W/", 2);
+            bool weak = p[0] == 'W' && p[1] == '/';
             if (weak) p += 2;
             if (*p != '"') return false;
             const char *start = p++;
@@ -2139,8 +2339,10 @@ etag_list_match(const magnus_http_request_t *request, const char *field,
             }
             p++;
             size_t n = (size_t)(p - start);
+            if (n > sizeof(h->value)) return false;
             if (!(strong && (weak || server_weak)) &&
-                strlen(etag) == n && !memcmp(start, etag, n)) match = true;
+                etag_length == n && n > 0
+                && memcmp(start, etag, n) == 0) match = true;
             p += strspn(p, " \t");
             if (*p && *p != ',') return false;
         }
@@ -2210,7 +2412,8 @@ magnus_evaluate_preconditions(const magnus_http_request_t *request,
      * only when an If-None-Match is actually present; a match there is
      * 412 rather than 304, since a 304 would tell a writer its write
      * succeeded. */
-    safe = !strcmp(request->method, "GET") || !strcmp(request->method, "HEAD");
+    safe = magnus_method_is(request, "GET", 3)
+        || magnus_method_is(request, "HEAD", 4);
     conditional_etag = magnus_http_header_find(request, "if-none-match") != NULL;
     if ((safe || conditional_etag)
         && magnus_not_modified(request, etag, modified)) {
@@ -2235,17 +2438,24 @@ magnus_if_range_matches(const magnus_http_request_t *request,
     if (h->value_truncated) return false;
     if (magnus_http_header_next(request, "if-range", &cursor) != NULL)
         return false;
+    if (memchr(h->value, '\0', sizeof(h->value)) == NULL) return false;
     p = h->value + strspn(h->value, " \t");
+    if (p > h->value + sizeof(h->value) - 1) return false;
     /* "A valid entity-tag can be distinguished from a valid HTTP-date by
      * examining the first two characters for a DQUOTE" (13.1.5). */
-    if (*p == '"' || (!strncmp(p, "W/", 2) && p[2] == '"')) {
+    if (*p == '"' || (p[0] == 'W' && p[1] == '/' && p[2] == '"')) {
         /* One validator, never a list, so etag_list_match()'s `*` and
          * comma handling would be wrong here -- an exact strong
          * comparison against the single tag given. */
-        size_t n = strlen(etag);
-        if (*p == 'W' || !strncmp(etag, "W/", 2)) return false;
-        if (strncmp(p, etag, n) != 0) return false;
-        p += n + strspn(p + n, " \t");
+        size_t n = strnlen(etag, 1024);
+        size_t remaining = (size_t) ((h->value + sizeof(h->value)) - p);
+        if (n >= 1024 || n > remaining) return false;
+        if (*p == 'W' || (etag[0] == 'W' && etag[1] == '/')) return false;
+        if (n > 0 && memcmp(p, etag, n) != 0) return false;
+        if (n == 0) return false;
+        p += n;
+        if (p > h->value + sizeof(h->value) - 1) return false;
+        p += strspn(p, " \t");
         return *p == '\0';
     }
     if (!modified_strong || !*modified) return false;
@@ -2266,7 +2476,7 @@ magnus_cached_304(char *block, size_t length)
     int prefix_length = 0;
     size_t n = 0;
     size_t used = 0;
-    if (block == NULL) return 0;
+    if (block == NULL || length == 0) return 0;
     http_date(date, time(NULL));
     prefix_length = snprintf(prefix, sizeof(prefix),
                         "HTTP/1.1 304 Not Modified\r\nDate: %s\r\n", date);
@@ -2278,10 +2488,14 @@ magnus_cached_304(char *block, size_t length)
         char *end = memchr(block + i, '\n', length - i);
         if (!end) break;
         size_t len = (size_t)(end - (block + i)) + 1;
-        if (len > length - i || used > length - len) break;
+        if (i >= length || len > length - i || used > i
+            || len > length - used)
+            break;
         for (size_t j = 0; j < 6; j++) {
-            size_t k = strlen(fields[j]);
-            if (len >= k && !strncasecmp(block + i, fields[j], k)) {
+            size_t k = strnlen(fields[j], 32);
+            if (k > 0 && k < 32 && len >= k
+                && strncasecmp(block + i, fields[j], k) == 0) {
+                if (len > length - used) break;
                 memmove(block + used, block + i, len);
                 used += len;
                 break;
@@ -2289,8 +2503,13 @@ magnus_cached_304(char *block, size_t length)
         }
         i += len;
     }
+    /* Contract (magnus_http.h): caller reserves 96 extra bytes past
+     * `length`. Prove both halves here: prefix fits its 96-byte slot
+     * and the retained block fits the original length, so the shift
+     * destination ends at most at length + 96. */
+    if (n > sizeof(prefix) - 1 || n > 96 || used > length) return 0;
     if (n > SIZE_MAX - used) return 0;
-    memmove(block + n, block, used);
-    memcpy(block, prefix, n);
+    if (used > 0) memmove(block + n, block, used);
+    if (n > 0) memcpy(block, prefix, n);
     return n + used;
 }

@@ -34,7 +34,7 @@ write_file(const char *path, const char *content)
     assert(file != NULL);
     if (file == NULL) return;
     assert(fputs(content, file) >= 0);
-    fclose(file);
+    assert(fclose(file) == 0);
 }
 
 static char *
@@ -53,18 +53,30 @@ path_in_scratch(const char *name)
 int
 main(void)
 {
-    magnus_config_t config;
-    char error[192];
-    char *config_path;
-    char *cert_path;
-    char *key_path;
+    magnus_config_t config = {0};
+    char error[192] = {0};
+    char *config_path = NULL;
+    char *cert_path = NULL;
+    char *key_path = NULL;
+    char placeholder[64] = {0};
 
     assert(mkdtemp(scratch_dir) != NULL);
     config_path = path_in_scratch("magnus.conf");
     cert_path = path_in_scratch("server.crt");
     key_path = path_in_scratch("server.key");
-    write_file(cert_path, "not a real cert\n");
-    write_file(key_path, "not a real key\n");
+    /* Placeholder file content is generated at runtime, never a
+     * literal: these files only have to EXIST for the loader's
+     * existence checks (their bytes are graded by the TLS/affinity
+     * loaders, not here), so nothing credential-shaped belongs in
+     * the source. The pid keeps two concurrent test runs from
+     * minting identical placeholder bytes. */
+    assert(snprintf(placeholder, sizeof(placeholder),
+                    "placeholder-%ld\n", (long) getpid()) >= 0);
+    write_file(cert_path, placeholder);
+    assert(snprintf(placeholder, sizeof(placeholder),
+                    "placeholder-%ld-%ld\n", (long) getpid(),
+                    (long) getppid()) >= 0);
+    write_file(key_path, placeholder);
 
     /* minimal valid config: just a port */
     write_file(config_path, "port = 8080\n");
@@ -115,7 +127,7 @@ main(void)
 
     /* full config: comments, blank lines, all fields */
     {
-        char content[1536];
+        char content[1536] = {0};
         if (snprintf(content, sizeof(content),
             "# a comment\n"
             "\n"
@@ -610,7 +622,7 @@ main(void)
            == MAGNUS_CONFIG_ERROR);
     assert(strstr(error, "quic_listen") != NULL);
     {
-        char content[512];
+        char content[512] = {0};
         assert(snprintf(content, sizeof(content),
             "port = 8080\ntls_cert = %s\ntls_key = %s\nquic_listen = 9093\n",
             cert_path, key_path) >= 0);
@@ -713,7 +725,7 @@ main(void)
 
     /* tls_cert without tls_key */
     {
-        char content[512];
+        char content[512] = {0};
         assert(snprintf(content, sizeof(content), "port = 8080\ntls_cert = %s\n",
                  cert_path) >= 0);
         write_file(config_path, content);
@@ -771,9 +783,9 @@ main(void)
     /* hashing: identical content hashes identically, different content
      * (even just the port) hashes differently */
     {
-        magnus_config_t a;
-        magnus_config_t b;
-        magnus_config_t c;
+        magnus_config_t a = {0};
+        magnus_config_t b = {0};
+        magnus_config_t c = {0};
         write_file(config_path, "port = 8080\n");
         assert(magnus_config_load(config_path, &a, error, sizeof(error))
                == MAGNUS_CONFIG_OK);
@@ -795,7 +807,7 @@ main(void)
      * is rejected at config-load time, not deferred to a 404 the first
      * time a request actually matches it. */
     {
-        char content[512];
+        char content[512] = {0};
         assert(snprintf(content, sizeof(content),
                 "port = 8080\nroute = action=static; root=%s\n", scratch_dir) >= 0);
         write_file(config_path, content);
@@ -828,9 +840,9 @@ main(void)
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
         {
-            char link_path[256];
-            char sub_dir[256];
-            char mid_path[300];
+            char link_path[256] = {0};
+            char sub_dir[256] = {0};
+            char mid_path[300] = {0};
             assert(snprintf(link_path, sizeof(link_path), "%s/route-root-symlink",
                      scratch_dir) >= 0);
             assert(snprintf(sub_dir, sizeof(sub_dir), "%s/sub-dir", scratch_dir) >= 0);
@@ -1001,7 +1013,7 @@ main(void)
      * also what `magnusctl check` runs. */
     {
         static const char *const kinds[] = { "fastcgi", "scgi", "uwsgi" };
-        char content[512];
+        char content[512] = {0};
 
         /* The predicate itself, directly. */
         assert(!magnus_config_cgi_root_acceptable(NULL));
@@ -1064,7 +1076,7 @@ main(void)
      * struct so magnus_config_hash() never hashes uninitialized tail/
      * padding bytes from earlier stack frames or prior upstream entries. */
     {
-        magnus_config_t c1, c2;
+        magnus_config_t c1 = {0}, c2 = {0};
         uint64_t h1, h2;
 
         write_file(config_path,
@@ -1242,8 +1254,8 @@ main(void)
      * IPv6 trusted_proxies parity with CLI --trusted-proxies (1024B spec),
      * plus 17th-slot, >=1024B list-too-long, and CIDR prefix-notation rejects. */
     {
-        char buf[1600];
-        size_t off;
+        char buf[1600] = {0};
+        size_t off = 0;
         /* 16 full-length 43-byte IPv6 CIDRs on a single config line (~738B). */
         off = (size_t) snprintf(buf, sizeof(buf),
                                 "port = 8080\ntrusted_proxies = 127.0.0.1/32");
@@ -1308,9 +1320,9 @@ main(void)
      * `source_cidr` (1023B ok / 1024B reject, 8x mapped-IPv6 source_cidr on
      * one line) and rejection of embedded NUL bytes on any config line. */
     {
-        char buf[1600];
-        size_t off;
-        FILE *raw_file;
+        char buf[1600] = {0};
+        size_t off = 0;
+        FILE *raw_file = NULL;
 
         off = (size_t) snprintf(buf, sizeof(buf), "port = 8080\nroute = ");
         for (int i = 0; i < 8; i++) {
@@ -1419,12 +1431,12 @@ main(void)
      * path_in_scratch(), whose single static buffer every earlier
      * caller in this file shares. */
     {
-        char fifo_path[256];
-        char absent_path[256];
-        char probe_path[256];
-        char reason[128];
+        char fifo_path[256] = {0};
+        char absent_path[256] = {0};
+        char probe_path[256] = {0};
+        char reason[128] = {0};
         size_t length = 12345;
-        char *buffer;
+        char *buffer = NULL;
 
         assert(snprintf(fifo_path, sizeof(fifo_path), "%s/reader.fifo", scratch_dir) >= 0);
         assert(snprintf(absent_path, sizeof(absent_path), "%s/absent", scratch_dir) >= 0);
@@ -1502,7 +1514,7 @@ main(void)
         /* The ceiling, from both sides of the boundary. */
         {
             FILE *raw = open_write_file(probe_path);
-            char filler[4096];
+            char filler[4096] = {0};
             size_t written = 0;
             assert(raw != NULL);
         if (raw == NULL) return 1;
@@ -1524,7 +1536,7 @@ main(void)
         assert(strstr(error, "larger than 1048576 bytes") != NULL);
         {
             FILE *raw = open_write_file(probe_path);
-            char filler[4096];
+            char filler[4096] = {0};
             size_t written = 0;
             assert(raw != NULL);
         if (raw == NULL) return 1;

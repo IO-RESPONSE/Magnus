@@ -137,6 +137,90 @@ static magnusd_cell_t magnusd_health_cell = {
     MAGNUS_CELL_STEADY_NEVER
 };
 static char magnusd_self_path[MAGNUS_CONFIG_PATH_MAX] = {0};
+
+/* ---- execve allowlist (Sparrow 27300: command injection) -------------
+ * Every execve() in this file takes a fixed argv array and no shell is
+ * ever involved, but two of its targets arrive from outside this
+ * process: --magnus-binary (operator argv) and the UPGRADE argument
+ * (control-socket peer, already SO_PEERCRED same-UID authenticated).
+ * Both are canonicalized to an absolute path at ingress and must pass
+ * magnusd_exec_path_allowed() again at the exec site, so no relative
+ * PATH-relative spelling, symlink chain, shell metacharacter, control
+ * byte, directory, or non-executable file can reach execve(). The
+ * character set is an allowlist: alphanumerics, the path punctuation
+ * below, space, and non-ASCII (UTF-8) bytes; ';', '&', '|', '$', '`',
+ * quotes, backslash, glob and redirection characters are not in it. */
+static bool
+magnusd_exec_path_allowed(const char *path)
+{
+    struct stat info = {0};
+    size_t length = 0;
+    if (path == NULL || path[0] != '/') return false;
+    length = strlen(path);
+    if (length < 2 || length >= MAGNUS_CONFIG_PATH_MAX) return false;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) path[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c >= 0x80
+            || c == '/' || c == '.' || c == '_' || c == '-'
+            || c == '+' || c == '@' || c == '%' || c == ','
+            || c == ':' || c == '=' || c == '~' || c == ' ';
+        if (!ok) return false;
+    }
+    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) return false;
+    /* Executable by somebody, judged from the mode bits alone: an
+     * access(X_OK) probe would add a check/use race a scanner rightly
+     * flags, and execve() itself remains the final permission judge
+     * for this process's uid. */
+    return (info.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
+}
+
+/* Canonicalize `input` (resolving every symlink and any relative
+ * spelling against this process's cwd) into `out` and allowlist-check
+ * the result. Returns false without touching `out` on any failure. */
+static bool
+magnusd_canonical_exec_path(const char *input, char *out, size_t capacity)
+{
+    char *resolved = NULL;
+    size_t length = 0;
+    if (input == NULL || input[0] == '\0' || out == NULL || capacity == 0)
+        return false;
+    resolved = canonicalize_file_name(input);
+    if (resolved == NULL) return false;
+    length = strlen(resolved);
+    if (length >= capacity || !magnusd_exec_path_allowed(resolved)) {
+        free(resolved);
+        return false;
+    }
+    memcpy(out, resolved, length + 1);
+    free(resolved);
+    return true;
+}
+
+/* A value handed to a child as one argv element (config/socket/audit
+ * paths): never a shell string, but still refuse control bytes so a
+ * newline can never smuggle a second record into a child's own
+ * line-based parsing or logs. */
+static bool
+magnusd_exec_arg_allowed(const char *value)
+{
+    if (value == NULL || value[0] == '\0') return false;
+    for (const unsigned char *p = (const unsigned char *) value;
+         *p != '\0'; p++) {
+        if (*p < 0x20 || *p == 0x7f) return false;
+    }
+    return true;
+}
+
+/* The only flags a cell re-exec may carry, by exact match. */
+static bool
+magnusd_cell_flag_allowed(const char *flag)
+{
+    return flag != NULL
+        && (strcmp(flag, "--log-cell") == 0
+            || strcmp(flag, "--dns-cell") == 0
+            || strcmp(flag, "--health-cell") == 0);
+}
 /* The cell RSS budget (12 MiB warn / 14 MiB hard warn / 16 MiB
  * kill+respawn). The shipped product build uses exactly these numbers
  * and nothing overrides them -- the -D form below exists so an
@@ -1600,7 +1684,9 @@ magnusd_log_cell_main(const char *path)
                          * ever consulted at a boundary -- mid-record the
                          * park cannot change, because the only code that
                          * fills it runs at the top of the outer loop. */
-                        taken = 0;  /* the parked tail goes out first */
+                        /* The parked tail goes out first: write
+                         * nothing this round and fall through to the
+                         * backoff below. */
                     } else if (need_terminator) {
                         taken = magnus_stderr_try_write("\n", 1);
                         if (taken == 1) {
@@ -2297,8 +2383,10 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
     int pair[2] = {-1, -1};
     pid_t parent = getpid();
     sigset_t saved_mask = {0};
-    if (cell == NULL || cell->name == NULL || cell->flag == NULL
-        || cell->socket_path[0] == '\0')
+    if (cell == NULL || cell->name == NULL
+        || !magnusd_cell_flag_allowed(cell->flag)
+        || !magnusd_exec_path_allowed(magnusd_self_path)
+        || !magnusd_exec_arg_allowed(cell->socket_path))
         return false;
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0)
         return false;
@@ -2336,7 +2424,11 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
             _exit(0);
         close(pair[0]);
         if (fcntl(pair[1], F_SETFD, 0) < 0) _exit(127);
-        if (snprintf(fd_arg, sizeof(fd_arg), "%d", pair[1]) < 0) (fd_arg)[0] = 0;
+        {
+            int fd_length = snprintf(fd_arg, sizeof(fd_arg), "%d", pair[1]);
+            if (fd_length < 0 || (size_t) fd_length >= sizeof(fd_arg))
+                _exit(127);
+        }
 #ifndef MAGNUSD_ASAN_ENABLED
         struct rlimit limit = { .rlim_cur = 64 * 1024 * 1024,
                                 .rlim_max = 64 * 1024 * 1024 };
@@ -2680,7 +2772,22 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
                          int gate_socket)
 {
     sigset_t saved_mask = {0};
-    if (binary == NULL || binary[0] == '\0') return false;
+    /* The exec target must already be the canonical absolute path
+     * ingress produced; re-checking here means no caller can hand
+     * execve() an unvalidated spelling. Every value placed in the
+     * child's argv is likewise refused if it carries a control byte. */
+    if (!magnusd_exec_path_allowed(binary)
+        || !magnusd_exec_arg_allowed(magnusd_config_path)
+        || !magnusd_exec_arg_allowed(magnusd_upgrade_socket_path)
+        || (magnusd_log_cell.socket_path[0] != '\0'
+            && !magnusd_exec_arg_allowed(magnusd_log_cell.socket_path))
+        || (magnusd_dns_cell.socket_path[0] != '\0'
+            && !magnusd_exec_arg_allowed(magnusd_dns_cell.socket_path))
+        || (magnusd_health_cell.socket_path[0] != '\0'
+            && !magnusd_exec_arg_allowed(magnusd_health_cell.socket_path))
+        || (inherit_from != NULL
+            && !magnusd_exec_arg_allowed(inherit_from)))
+        return false;
     magnusd_block_shutdown_signals(&saved_mask);
     pid_t pid = fork();
     if (pid < 0) {
@@ -2934,6 +3041,7 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
     const char *action = reload ? "reload" : "upgrade";
     char error[192] = {0}, source[MAGNUSD_SUN_PATH_MAX] = {0};
     char gate_path[MAGNUSD_SUN_PATH_MAX] = {0}, detail[96] = {0}, ack = 0;
+    char canonical_binary[MAGNUS_CONFIG_PATH_MAX] = {0};
     int pair[2] = {-1, -1};
     uint64_t hello = 0;
     bool alive = magnusd_child_alive();
@@ -2941,8 +3049,20 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
     if (response == NULL || cap == 0) return;
     response[0] = '\0';
     if (!binary || !*binary) binary = magnusd_magnus_binary;
-    if (state == DRAINING || (!alive && (!reload || state != DRAINED))
-        || strlen(binary) >= sizeof(magnusd_magnus_binary)) {
+    /* UPGRADE's argument is external input naming the next execve()
+     * target: canonicalize it to an absolute path and allowlist-check
+     * the result (regular executable file, no metacharacters) before
+     * anything is forked. A nonexistent or non-executable path is
+     * REJECTED here, leaving the current child untouched -- the same
+     * externally visible verdict the failed-candidate path produced. */
+    if (!magnusd_canonical_exec_path(binary, canonical_binary,
+                                     sizeof(canonical_binary))) {
+        magnusd_audit(action, 0, "rejected", "invalid binary path");
+        if (snprintf(response, cap, "REJECTED invalid binary path") < 0) (response)[0] = 0;
+        return;
+    }
+    binary = canonical_binary;
+    if (state == DRAINING || (!alive && (!reload || state != DRAINED))) {
         if (snprintf(response, cap, "REJECTED worker unavailable or invalid path") < 0) (response)[0] = 0;
         return;
     }
@@ -3383,8 +3503,22 @@ magnusd_ctl_execute_line(int client, char *line)
     char *argument = NULL;
     char response[320] = {0};
     bool stop = false;
+    uid_t peer_uid = (uid_t) -1;
     if (line == NULL) {
         magnusd_ctl_send_and_close(client, "ERROR unknown command");
+        return false;
+    }
+    /* Permission check at the API boundary itself, not only at accept
+     * time: every command below (STATUS/RELOAD/DRAIN/UPGRADE/SHUTDOWN)
+     * is reachable only through this function, so re-verifying the
+     * peer's SO_PEERCRED uid against our effective uid here means no
+     * present or future caller can dispatch a command for a peer that
+     * was never authenticated. */
+    if (!magnusd_peer_allowed(client, &peer_uid)) {
+        magnus_diag("magnusd: rejected control command from uid=%ld "
+                    "(expected %ld)\n",
+                    (long) peer_uid, (long) geteuid());
+        magnusd_ctl_send_and_close(client, "ERROR permission denied");
         return false;
     }
 
@@ -3790,8 +3924,10 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
     int socket_length = 0;
     int audit_length = 0;
     int rollback_length = 0;
-    if (self_path == NULL || self_path[0] == '\0' || slot == NULL
-        || i < 0 || i >= MAGNUSD_MAX_WORKERS)
+    if (!magnusd_exec_path_allowed(self_path)
+        || !magnusd_exec_path_allowed(magnusd_magnus_binary)
+        || !magnusd_exec_arg_allowed(magnusd_config_path)
+        || slot == NULL || i < 0 || i >= MAGNUSD_MAX_WORKERS)
         return -1;
     socket_length = snprintf(socket_path, sizeof(socket_path), "%s.w%d",
                              magnusd_socket_path, i);
@@ -4237,19 +4373,17 @@ main(int argc, char **argv)
     {
         /* Absolute self path from /proc/self/exe so cell/worker exec
          * never depends on a PATH search; argv[0] is only a fallback
-         * when it already names a path. */
-        char *self_resolved = canonicalize_file_name("/proc/self/exe");
-        if (self_resolved != NULL
-            && strlen(self_resolved) < sizeof(magnusd_self_path)) {
-            memcpy(magnusd_self_path, self_resolved,
-                   strlen(self_resolved) + 1);
-        } else if (strchr(argv[0], '/') != NULL
-                   && strlen(argv[0]) < sizeof(magnusd_self_path)) {
-            memcpy(magnusd_self_path, argv[0], strlen(argv[0]) + 1);
-        } else {
+         * when it already names a path, and even then only its
+         * canonical absolute form is kept. Either way the result must
+         * pass the exec allowlist or no cell/worker is ever spawned. */
+        if (!magnusd_canonical_exec_path("/proc/self/exe",
+                                         magnusd_self_path,
+                                         sizeof(magnusd_self_path))
+            && (strchr(argv[0], '/') == NULL
+                || !magnusd_canonical_exec_path(argv[0],
+                                                magnusd_self_path,
+                                                sizeof(magnusd_self_path))))
             magnusd_self_path[0] = '\0';
-        }
-        free(self_resolved);
     }
 
     /* Reset SIGCHLD to its default disposition before anything forks: an
@@ -4313,6 +4447,24 @@ main(int argc, char **argv)
     if (magnusd_config_path[0] == '\0' || magnusd_magnus_binary[0] == '\0'
         || magnusd_socket_path[0] == '\0' || magnusd_audit_log_path[0] == '\0')
         magnusd_usage(argv[0]);
+    {
+        /* --magnus-binary is external input naming an execve() target:
+         * keep only its canonical absolute form, allowlist-checked
+         * (regular executable file, no metacharacters). A relative
+         * spelling is resolved once, here, against the startup cwd --
+         * never re-interpreted later from whatever cwd a respawn
+         * happens in. */
+        char canonical_binary[MAGNUS_CONFIG_PATH_MAX] = {0};
+        if (!magnusd_canonical_exec_path(magnusd_magnus_binary,
+                                         canonical_binary,
+                                         sizeof(canonical_binary))) {
+            magnus_diag("magnusd: --magnus-binary '%s' is not an "
+                        "executable regular file\n", magnusd_magnus_binary);
+            return 2;
+        }
+        memcpy(magnusd_magnus_binary, canonical_binary,
+               strlen(canonical_binary) + 1);
+    }
     if (magnusd_rollback_path_arg[0] != '\0') {
         if (strlen(magnusd_rollback_path_arg)
                 >= sizeof(magnusd_rollback_path)) {
