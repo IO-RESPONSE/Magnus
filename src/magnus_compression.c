@@ -33,20 +33,131 @@
  * (the window still covers the whole input). */
 #define MAGNUS_BROTLI_WINDOW 18
 
-/* Shared token-scan core magnus_negotiate_encoding() below calls once
- * per candidate encoding -- the exact same comma-separated-list walk
- * (trim whitespace, strip a trailing `;q=...` parameter, ignore its
- * value) magnus_accepts_gzip() used to do inline before roadmap 2a-5
- * added a second candidate encoding worth checking for. */
+/* How one content-coding token is listed in an Accept-Encoding field
+ * value. The distinction that matters is between "not listed at all"
+ * (the wildcard, if any, still gets a say) and "listed with q=0" (an
+ * explicit refusal no wildcard can override) -- cycle1231 RT-139. */
+typedef enum {
+    MAGNUS_CODING_ABSENT = 0, /* the field value never names this coding */
+    MAGNUS_CODING_ACCEPTED,   /* named with no weight, or with a weight > 0 */
+    MAGNUS_CODING_REFUSED     /* named with q=0: an explicit refusal */
+} magnus_coding_listing_t;
+
+/* Parses one `q=` parameter value, [value, end).
+ *
+ * Returns false for a value this function will not read as a weight at
+ * all (the "malformed q" fallback documented on
+ * magnus_negotiate_encoding() in magnus_compression.h: the caller then
+ * treats the element as carrying no weight, i.e. acceptable). Returns
+ * true with *is_zero set otherwise.
+ *
+ * Deliberately more permissive than RFC 9110 12.4.2's own qvalue ABNF
+ * (`( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3"0" ] )`), in exactly one
+ * direction: any run of decimal digits with at most one "." is read as
+ * the number it plainly is, so "0.0000", "00" and "1.5" are weights
+ * rather than syntax errors. The only question this function's callers
+ * ever ask of a weight is whether it is zero, and refusing to honour an
+ * unambiguous "q=0.0000" purely because it has a fourth decimal digit
+ * would reintroduce the very defect RT-139 is about. Anything else --
+ * an empty value, a sign, a second ".", trailing junk, a non-digit
+ * anywhere ("q=abc", "q=", "q=-1", "q=0.5x") -- is malformed. */
 static bool
-has_token(const char *accept_encoding, const char *token, size_t token_len)
+magnus_parse_qvalue(const char *value, const char *end, bool *is_zero)
+{
+    bool seen_digit = false;
+    bool seen_dot = false;
+    bool nonzero = false;
+    const char *cursor;
+    for (cursor = value; cursor < end; cursor++) {
+        if (*cursor >= '0' && *cursor <= '9') {
+            seen_digit = true;
+            if (*cursor != '0') nonzero = true;
+        } else if (*cursor == '.' && !seen_dot) {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    if (!seen_digit) return false;
+    *is_zero = !nonzero;
+    return true;
+}
+
+/* True when this element's parameter list carries an explicit weight of
+ * zero. `parameters` points at the element's first ';' (NULL when it has
+ * none) and `end` one past the element's last byte.
+ *
+ * The parameter list is walked rather than assumed to be `;q=<v>` alone:
+ * "gzip;foo=bar;q=0" really is a refusal of gzip, and the baseline
+ * measured for RT-139 compressed it. The FIRST `q` parameter decides --
+ * a second one ("gzip;q=0;q=1") is off-spec (RFC 9110 allows one weight
+ * per element) and is ignored rather than being allowed to reverse the
+ * first. OWS is tolerated around the ';', around the parameter name and
+ * around the '=' (the field value "gzip ; q=0" is the shape this
+ * codebase's own tests have used since 2a-5), which is laxer than the
+ * weight ABNF's own `OWS ";" OWS "q=" qvalue` -- a refusal written with
+ * a stray space is still a refusal. */
+static bool
+magnus_element_weight_is_zero(const char *parameters, const char *end)
+{
+    const char *cursor = parameters;
+    if (cursor == NULL) return false;
+    while (cursor < end) {
+        const char *parameter_end;
+        const char *name_end;
+        const char *value;
+        const char *value_end;
+        bool is_zero;
+        cursor++; /* step over the ';' this parameter starts at */
+        parameter_end = memchr(cursor, ';', (size_t) (end - cursor));
+        if (parameter_end == NULL) parameter_end = end;
+        value = memchr(cursor, '=', (size_t) (parameter_end - cursor));
+        /* A parameter with no '=' at all cannot be a weight; skip it. */
+        if (value == NULL) {
+            cursor = parameter_end;
+            continue;
+        }
+        name_end = value;
+        value++;
+        while (cursor < name_end && isspace((unsigned char) *cursor)) cursor++;
+        while (name_end > cursor && isspace((unsigned char) name_end[-1]))
+            name_end--;
+        value_end = parameter_end;
+        while (value < value_end && isspace((unsigned char) *value)) value++;
+        while (value_end > value && isspace((unsigned char) value_end[-1]))
+            value_end--;
+        if (name_end - cursor == 1 && (*cursor == 'q' || *cursor == 'Q'))
+            return magnus_parse_qvalue(value, value_end, &is_zero) && is_zero;
+        cursor = parameter_end;
+    }
+    return false;
+}
+
+/* Shared token-scan core magnus_encoding_acceptable() below calls once
+ * per candidate encoding (and once more for "*") -- the same
+ * comma-separated-list walk (trim whitespace, split the element's token
+ * from its parameters) magnus_accepts_gzip() used to do inline before
+ * roadmap 2a-5 added a second candidate encoding worth checking for,
+ * except that since cycle1231 RT-139 the parameters are parsed instead
+ * of discarded.
+ *
+ * An explicit q=0 anywhere in the field value wins outright, even over a
+ * later element that names the same coding with a positive weight
+ * ("gzip;q=0, gzip"): a repeated coding is undefined in RFC 9110 and
+ * honouring the refusal is the reading that cannot send a body the
+ * client said it did not want. */
+static magnus_coding_listing_t
+magnus_accept_encoding_lookup(const char *accept_encoding, const char *token,
+                              size_t token_len)
 {
     const char *cursor = accept_encoding;
-    if (cursor == NULL) return false;
+    magnus_coding_listing_t listing = MAGNUS_CODING_ABSENT;
+    if (cursor == NULL) return MAGNUS_CODING_ABSENT;
     while (*cursor != '\0') {
         const char *end = strchr(cursor, ',');
-        const char *token_end = end != NULL ? end : cursor + strlen(cursor);
+        const char *element_end = end != NULL ? end : cursor + strlen(cursor);
         const char *parameters;
+        const char *token_end = element_end;
         while (cursor < token_end && isspace((unsigned char) *cursor)) cursor++;
         while (token_end > cursor && isspace((unsigned char) token_end[-1]))
             token_end--;
@@ -57,19 +168,45 @@ has_token(const char *accept_encoding, const char *token, size_t token_len)
                 token_end--;
         }
         if ((size_t) (token_end - cursor) == token_len
-            && strncasecmp(cursor, token, token_len) == 0) return true;
+            && strncasecmp(cursor, token, token_len) == 0) {
+            if (magnus_element_weight_is_zero(parameters, element_end))
+                return MAGNUS_CODING_REFUSED;
+            listing = MAGNUS_CODING_ACCEPTED;
+        }
         if (end == NULL) break;
         cursor = end + 1;
     }
-    return false;
+    return listing;
+}
+
+/* Whether `token` is a content coding this Accept-Encoding field value
+ * allows Magnus to apply (cycle1231 RT-139). The three-way precedence is
+ * RFC 9110 12.5.3's own: an explicitly listed coding decides for itself,
+ * and only a coding the field never names falls through to the wildcard.
+ * So "gzip, *;q=0" still permits gzip, "*;q=0, gzip" does too, and
+ * "gzip;q=0, *" refuses gzip despite the wildcard. */
+static bool
+magnus_encoding_acceptable(const char *accept_encoding, const char *token,
+                           size_t token_len)
+{
+    magnus_coding_listing_t listing =
+        magnus_accept_encoding_lookup(accept_encoding, token, token_len);
+    if (listing == MAGNUS_CODING_ACCEPTED) return true;
+    if (listing == MAGNUS_CODING_REFUSED) return false;
+    /* MAGNUS_CODING_ABSENT: only the wildcard gets a say. */
+    return magnus_accept_encoding_lookup(accept_encoding, "*", 1)
+        == MAGNUS_CODING_ACCEPTED;
 }
 
 magnus_encoding_t
 magnus_negotiate_encoding(const char *accept_encoding)
 {
-    if (has_token(accept_encoding, "zstd", 4)) return MAGNUS_ENCODING_ZSTD;
-    if (has_token(accept_encoding, "br", 2)) return MAGNUS_ENCODING_BROTLI;
-    if (has_token(accept_encoding, "gzip", 4)) return MAGNUS_ENCODING_GZIP;
+    if (magnus_encoding_acceptable(accept_encoding, "zstd", 4))
+        return MAGNUS_ENCODING_ZSTD;
+    if (magnus_encoding_acceptable(accept_encoding, "br", 2))
+        return MAGNUS_ENCODING_BROTLI;
+    if (magnus_encoding_acceptable(accept_encoding, "gzip", 4))
+        return MAGNUS_ENCODING_GZIP;
     return MAGNUS_ENCODING_NONE;
 }
 
@@ -80,9 +217,9 @@ magnus_encoding_name(magnus_encoding_t encoding)
     case MAGNUS_ENCODING_ZSTD: return "zstd";
     case MAGNUS_ENCODING_BROTLI: return "br";
     case MAGNUS_ENCODING_GZIP: return "gzip";
-    case MAGNUS_ENCODING_NONE: break;
+    case MAGNUS_ENCODING_NONE:
+    default: return "";
     }
-    return "";
 }
 
 bool
@@ -209,9 +346,10 @@ magnus_compress(magnus_encoding_t encoding, const unsigned char *input,
                                       output_length);
     case MAGNUS_ENCODING_GZIP:
     case MAGNUS_ENCODING_NONE:
-        break;
+    default:
+        return magnus_gzip_compress(input, input_length, output,
+                                    output_length);
     }
-    return magnus_gzip_compress(input, input_length, output, output_length);
 }
 
 /* Roadmap 2a-7: named fields, not a union, even though only one is ever
@@ -238,8 +376,9 @@ magnus_stream_compress_begin(magnus_encoding_t encoding)
     case MAGNUS_ENCODING_ZSTD:
         compressor->zstd = ZSTD_createCStream();
         if (compressor->zstd == NULL
-            || ZSTD_isError(ZSTD_initCStream(compressor->zstd,
-                                             ZSTD_CLEVEL_DEFAULT))) {
+            || ZSTD_isError(ZSTD_CCtx_setParameter(
+                   compressor->zstd, ZSTD_c_compressionLevel,
+                   ZSTD_CLEVEL_DEFAULT))) {
             if (compressor->zstd != NULL) ZSTD_freeCStream(compressor->zstd);
             free(compressor);
             return NULL;
@@ -254,10 +393,14 @@ magnus_stream_compress_begin(magnus_encoding_t encoding)
         /* Same MAGNUS_BROTLI_QUALITY as the one-shot magnus_brotli_
          * compress() -- this is the streaming analogue of that same
          * function, not an independent choice. */
-        (void) BrotliEncoderSetParameter(compressor->brotli,
-            BROTLI_PARAM_QUALITY, MAGNUS_BROTLI_QUALITY);
-        (void) BrotliEncoderSetParameter(compressor->brotli,
-            BROTLI_PARAM_LGWIN, MAGNUS_BROTLI_WINDOW);
+        if (!BrotliEncoderSetParameter(compressor->brotli,
+                BROTLI_PARAM_QUALITY, MAGNUS_BROTLI_QUALITY)
+            || !BrotliEncoderSetParameter(compressor->brotli,
+                BROTLI_PARAM_LGWIN, MAGNUS_BROTLI_WINDOW)) {
+            BrotliEncoderDestroyInstance(compressor->brotli);
+            free(compressor);
+            return NULL;
+        }
         break;
     case MAGNUS_ENCODING_GZIP:
     case MAGNUS_ENCODING_NONE:

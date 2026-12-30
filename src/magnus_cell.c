@@ -3,8 +3,10 @@
 #include "magnus_epoll.h"
 #include "magnus_cell.h"
 #include "magnus_diag.h"
+#include "magnus_strcopy.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -24,15 +26,21 @@ int64_t
 magnus_cell_now_ms(void)
 {
     struct timespec now = { 0, 0 };
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    int64_t result = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
+    if (now.tv_sec < 0) return 0;
+    if (__builtin_mul_overflow((int64_t) now.tv_sec, INT64_C(1000), &result)
+        || __builtin_add_overflow(result,
+                                  (int64_t) (now.tv_nsec / 1000000), &result))
+        return INT64_MAX;
+    return result;
 }
 
 int64_t
 magnus_cell_now_seconds(void)
 {
     struct timespec now = { 0, 0 };
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
     return (int64_t) now.tv_sec;
 }
 
@@ -51,15 +59,21 @@ bool
 magnus_cell_client_set_path(magnus_cell_client_t *client,
                             const char *path)
 {
-    if (strlen(path) >= sizeof(client->path)) return false;
-    strcpy(client->path, path);
-    return true;
+    if (client == NULL) return false;
+    /* RT-154: was a strlen() guard followed by strcpy(). magnus_strcopy()
+     * performs the identical bound check against the destination
+     * capacity it is handed and returns false on the same inputs (an
+     * over-long path, and now a NULL one too), leaving client->path an
+     * empty string -- which magnus_cell_client_enabled() already reads
+     * as "no cell configured", the same state a rejected path left
+     * behind before. */
+    return magnus_strcopy(client->path, sizeof(client->path), path);
 }
 
 bool
 magnus_cell_client_enabled(const magnus_cell_client_t *client)
 {
-    return client->path[0] != '\0';
+    return client != NULL && client->path[0] != '\0';
 }
 
 bool
@@ -86,7 +100,8 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
 {
     struct sockaddr_un address = {0};
     int64_t now = magnus_cell_now_ms();
-    int fd;
+    int fd = -1;
+    if (client == NULL) { errno = EINVAL; return false; }
     if (client->fd >= 0) {
         if (magnus_cell_peer_matches_uid(client->fd, expected_uid))
             return true;
@@ -127,7 +142,17 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, client->path);
+    /* RT-154: the ENAMETOOLONG guard above still rejects an over-long
+     * path before the socket is created, so this copy cannot truncate;
+     * it carries sun_path's capacity itself instead of relying on that
+     * earlier check for its safety. */
+    if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path),
+                        client->path)) {
+        int saved_errno = ENAMETOOLONG;
+        close(fd);
+        errno = saved_errno;
+        return false;
+    }
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
         int saved_errno = errno;
         close(fd);
@@ -163,7 +188,7 @@ magnus_cell_client_connect(magnus_cell_client_t *client, int epoll_fd)
 void
 magnus_cell_client_close(magnus_cell_client_t *client, int epoll_fd)
 {
-    if (client->fd < 0) return;
+    if (client == NULL || client->fd < 0) return;
     if (epoll_fd >= 0)
         magnus_ep_detach(epoll_fd, client->fd);
     magnus_ep_close_detached(&client->fd);
@@ -183,10 +208,25 @@ magnus_cell_client_send(magnus_cell_client_t *client,
      * MSG_DONTWAIT instead of setting a flag on it. A refused send is
      * already a counted failure and each cell's own drop/freeze policy
      * runs on it. */
-    if (client->fd < 0
+    if (client == NULL) return false;
+    if (client->fd < 0 || (packet == NULL && length > 0)
+        || length > (size_t) SSIZE_MAX
         || send(client->fd, packet, length, MSG_DONTWAIT | MSG_NOSIGNAL)
                != (ssize_t) length) {
-        client->failures++;
+        if (client->failures < UINT64_MAX) client->failures++;
+        return false;
+    }
+    return true;
+}
+
+bool
+magnus_unix_socket_is_private(const char *path)
+{
+    struct stat st = {0};
+    if (path == NULL || lstat(path, &st) < 0) return false;
+    if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()
+        || (st.st_mode & 0777) != 0700) {
+        errno = EACCES;
         return false;
     }
     return true;
@@ -196,7 +236,8 @@ int
 magnus_cell_listen(const char *path)
 {
     struct sockaddr_un address = {0};
-    int listener;
+    int listener = -1;
+    if (path == NULL) { errno = EINVAL; return -1; }
     if (strlen(path) >= sizeof(address.sun_path)) {
         errno = ENAMETOOLONG;
         return -1;
@@ -205,7 +246,7 @@ magnus_cell_listen(const char *path)
      * whatever happens to sit at a misconfigured path could delete a
      * regular file or another user's socket. */
     {
-        struct stat existing;
+        struct stat existing = {0};
         if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode)
             && existing.st_uid == geteuid())
             unlink(path);
@@ -213,10 +254,17 @@ magnus_cell_listen(const char *path)
     listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0) return -1;
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, path);
+    /* RT-154: as in magnus_cell_client_connect(), the ENAMETOOLONG
+     * guard at the top of this function already rejects a path this
+     * copy could not hold; the copy now states that bound itself. */
+    if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path), path)) {
+        close(listener);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     /* Tighten umask around bind() so the socket inode is created 0700
-     * from birth (closing the bind->chmod exposure window), and still
-     * run chmod(0700) before listen() as defense in depth. A cell
+     * from birth, then verify owner and mode before listen() and
+     * fail closed on any mismatch. A cell
      * socket is a capability (the health cell connects/GETs caller-
      * named endpoints, DNS resolves caller-named hosts, log writes
      * caller bytes to the access log), so filesystem access must mean
@@ -247,10 +295,11 @@ magnus_cell_listen(const char *path)
      * considered and deliberately not taken here -- an abstract socket
      * has no filesystem permissions to enforce at all, and AF_UNIX
      * sockets cannot be rename()d into place while bound.
-     * The 0077 tightening is also not the only defence: chmod(0700)
-     * below runs before listen(), so the socket is unreachable until
-     * its mode is right regardless of what umask did, and every peer is
-     * additionally authenticated by SO_PEERCRED. */
+     * The 0077 tightening is also not the only defence: the
+     * magnus_unix_socket_is_private() check below runs before
+     * listen(), so the socket is unreachable until its owner and
+     * mode are verified right, and every peer is additionally
+     * authenticated by SO_PEERCRED. */
     {
         mode_t previous_umask = umask(0077);
         int bound = bind(listener, (struct sockaddr *) &address,
@@ -263,7 +312,8 @@ magnus_cell_listen(const char *path)
             return -1;
         }
     }
-    if (chmod(path, 0700) < 0 || listen(listener, 16) < 0) {
+    if (!magnus_unix_socket_is_private(path)
+        || listen(listener, 16) < 0) {
         int saved_errno = errno;
         close(listener);
         unlink(path);
@@ -285,7 +335,9 @@ int
 magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
                        bool nonblocking, uid_t expected_uid)
 {
-    int client = accept4(listener, NULL, NULL,
+    int client = -1;
+    if (clients == NULL && max_clients > 0) return MAGNUS_CELL_ACCEPT_NONE;
+    client = accept4(listener, NULL, NULL,
                          SOCK_CLOEXEC
                              | (nonblocking ? SOCK_NONBLOCK : 0));
     /* cycle0831 L-7: each of the three "nothing placed" exits now
@@ -328,10 +380,10 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
      * been printed yet; the totals are what the line reports, so a
      * burst suppressed by the throttle is never lost -- it is folded
      * into the next line the same second-granularity throttle allows. */
-    static unsigned long long rejected_total;
-    static unsigned long long full_total;
-    static unsigned long long pending_rejected;
-    static unsigned long long pending_full;
+    static unsigned long long rejected_total = 0;
+    static unsigned long long full_total = 0;
+    static unsigned long long pending_rejected = 0;
+    static unsigned long long pending_full = 0;
     /* Monotonic, like every other interval here: on the wall clock a
      * backward step silenced this diagnostic for the length of the
      * step (now == last_report compares equal only by accident, but
@@ -339,7 +391,7 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
      * let one burst print twice. MAGNUS_CELL_STEADY_NEVER so the very
      * first turned-away peer always reports, whatever the uptime. */
     static int64_t last_report_ms = MAGNUS_CELL_STEADY_NEVER;
-    unsigned rounds;
+    unsigned rounds = 0;
     int placed = 0;
 
     for (rounds = 0; rounds < MAGNUS_CELL_ACCEPT_ROUND_MAX; rounds++) {
@@ -350,13 +402,13 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
             continue;
         }
         if (result == MAGNUS_CELL_ACCEPT_REJECTED) {
-            rejected_total++;
-            pending_rejected++;
+            if (rejected_total < ULLONG_MAX) rejected_total++;
+            if (pending_rejected < ULLONG_MAX) pending_rejected++;
             continue;
         }
         if (result == MAGNUS_CELL_ACCEPT_FULL) {
-            full_total++;
-            pending_full++;
+            if (full_total < ULLONG_MAX) full_total++;
+            if (pending_full < ULLONG_MAX) pending_full++;
             continue;
         }
         break; /* MAGNUS_CELL_ACCEPT_NONE: backlog drained. */

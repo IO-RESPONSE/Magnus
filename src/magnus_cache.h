@@ -179,6 +179,15 @@ bool magnus_cache_normalize_key(const char *host, const char *target,
                                 char *out_host, size_t out_host_capacity,
                                 char *out_target, size_t out_target_capacity);
 
+/* RT-153, RFC 9111 §4.4. Keep the unsafe request's key across the
+ * asynchronous fetch, even for routes or credentials bypassing GET
+ * lookup. Only invalidate the target URI. Location and Content-Location
+ * are optional candidates and never authorize eviction here. */
+bool magnus_cache_prepare_invalidation(const char *method, const char *host,
+    const char *target, char out_host[256], char out_target[256]);
+void magnus_cache_invalidate_normalized(const char *host, const char *target,
+    unsigned status);
+
 /* Looks up a stored entry for an ALREADY-normalized (host, target) key
  * produced by magnus_cache_normalize_key() -- exact byte match, never
  * re-normalizes or re-decodes (preserving the single-pass double-encoding
