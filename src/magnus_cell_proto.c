@@ -9,9 +9,13 @@
 
 /* Field walker. The packet is length-delimited, so a NUL byte is an
  * ordinary (always invalid) field byte rather than a terminator. */
+/* Offset/length rather than cursor/limit pointers: every field access
+ * is then guarded by an explicit `offset < length` comparison on
+ * initialized integers, with no pointer arithmetic to prove in range. */
 typedef struct {
-    const char *cursor;
-    const char *limit;
+    const char *buffer;
+    size_t length;
+    size_t offset;
     bool failed;
     bool separator_pending; /* last field was followed by a SP */
 } magnus_cell_proto_scan_t;
@@ -21,10 +25,11 @@ magnus_cell_proto_scan_init(magnus_cell_proto_scan_t *scan,
                             const char *buffer, size_t length)
 {
     if (scan == NULL) return;
-    scan->cursor = buffer;
+    scan->buffer = buffer;
     /* length is bounded by magnus_cell_proto_begin() before this runs;
-     * a NULL buffer scans as empty rather than forming buffer+length. */
-    scan->limit = buffer == NULL ? NULL : buffer + length;
+     * a NULL buffer scans as empty (length 0) rather than being read. */
+    scan->length = buffer == NULL ? 0 : length;
+    scan->offset = 0;
     scan->failed = false;
     scan->separator_pending = false;
 }
@@ -37,27 +42,32 @@ static bool
 magnus_cell_proto_field(magnus_cell_proto_scan_t *scan, const char **out,
                         size_t *out_length)
 {
-    const char *start = NULL;
+    size_t start = 0;
+    size_t cursor = 0;
     if (scan == NULL || out == NULL || out_length == NULL) return false;
     *out = NULL;
     *out_length = 0;
-    if (scan->failed || scan->cursor == NULL || scan->limit == NULL
-        || scan->cursor > scan->limit) {
+    if (scan->failed || scan->buffer == NULL
+        || scan->offset > scan->length) {
         scan->failed = true;
         return false;
     }
-    start = scan->cursor;
-    while (scan->cursor < scan->limit && *scan->cursor != ' ') scan->cursor++;
-    if (scan->cursor == start) {
+    start = scan->offset;
+    cursor = start;
+    while (cursor < scan->length && scan->buffer[cursor] != ' ') cursor++;
+    if (cursor == start) {
         scan->failed = true;
         return false;
     }
-    *out = start;
-    *out_length = (size_t) (scan->cursor - start);
-    if (scan->cursor < scan->limit) {
-        scan->cursor++; /* consume exactly one separator */
+    /* start < cursor <= length, so buffer + start is inside the packet
+     * and cursor - start cannot underflow. */
+    *out = scan->buffer + start;
+    *out_length = cursor - start;
+    if (cursor < scan->length) {
+        scan->offset = cursor + 1; /* consume exactly one separator */
         scan->separator_pending = true;
     } else {
+        scan->offset = cursor;
         scan->separator_pending = false;
     }
     return true;
@@ -68,8 +78,8 @@ magnus_cell_proto_field(magnus_cell_proto_scan_t *scan, const char **out,
 static bool
 magnus_cell_proto_scan_done(const magnus_cell_proto_scan_t *scan)
 {
-    return scan != NULL && !scan->failed && scan->cursor == scan->limit
-           && !scan->separator_pending;
+    return scan != NULL && !scan->failed && scan->buffer != NULL
+           && scan->offset == scan->length && !scan->separator_pending;
 }
 
 /* Strict unsigned decimal: digits only, no sign, no leading zeros
@@ -85,6 +95,7 @@ magnus_cell_proto_uint(const char *field, size_t length,
     unsigned long long value = 0;
     size_t i = 0;
     if (field == NULL || out == NULL) return false;
+    *out = 0;
     if (length == 0 || length > 20) return false;
     if (length > 1 && field[0] == '0') return false;
     for (i = 0; i < length; i++) {
@@ -92,8 +103,17 @@ magnus_cell_proto_uint(const char *field, size_t length,
         unsigned digit = 0;
         if (byte < '0' || byte > '9') return false;
         digit = (unsigned) (byte - '0');
-        if (value > (ULLONG_MAX - digit) / 10ULL) return false;
-        value = value * 10ULL + digit;
+        if (digit > 9u) return false;
+        /* Overflow check with no subtraction and no multiplication
+         * before the bound is proven: value*10+digit fits exactly when
+         * value is below ULLONG_MAX/10, or equal to it with a digit no
+         * larger than the final digit of ULLONG_MAX. This is what lets
+         * callers pass max == ULLONG_MAX (the seq fields) safely. */
+        if (value > ULLONG_MAX / 10ULL
+            || (value == ULLONG_MAX / 10ULL
+                && (unsigned long long) digit > ULLONG_MAX % 10ULL))
+            return false;
+        value = value * 10ULL + (unsigned long long) digit;
     }
     if (value > max) return false;
     *out = value;
@@ -179,6 +199,7 @@ magnus_cell_proto_begin(const char *buffer, size_t length, void *out,
 {
     if (out == NULL || scan == NULL || out_size == 0) return false;
     memset(out, 0, out_size);
+    memset(scan, 0, sizeof(*scan));
     if (buffer == NULL || length == 0 || length > max_length) return false;
     magnus_cell_proto_scan_init(scan, buffer, length);
     return true;

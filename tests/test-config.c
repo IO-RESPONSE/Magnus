@@ -2,7 +2,6 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,17 +10,14 @@
 
 static char scratch_dir[] = "/tmp/magnus-config-test-XXXXXX";
 
-/* open(2)+fdopen(3), not fopen(3): the fd is O_CLOEXEC from birth
- * and the creation mode is explicit at the call that creates it. */
+/* fopen(3) with the glibc "e" flag: O_CLOEXEC from birth, and no
+ * separate fd whose ownership fdopen() would take over -- so there is
+ * exactly one owner (the FILE) and exactly one close (fclose). */
 static FILE *
 open_write_file(const char *path)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-    FILE *file = NULL;
-    if (fd < 0) return NULL;
-    file = fdopen(fd, "wb");
-    if (file == NULL) close(fd);
-    return file;
+    if (path == NULL) return NULL;
+    return fopen(path, "wbe");
 }
 
 static void

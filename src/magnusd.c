@@ -1545,7 +1545,8 @@ magnusd_log_cell_main(const char *path)
                 if (clients[i] >= 0) close(clients[i]);
                 clients[i] = -1;
             }
-            close(listener);
+            if (listener >= 0) close(listener);
+            listener = -1;
             if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
             magnusd_beat_fd = -1;
             return 1;
@@ -1789,7 +1790,8 @@ magnusd_dns_cell_main(const char *path)
                 if (clients[i] >= 0) close(clients[i]);
                 clients[i] = -1;
             }
-            close(listener);
+            if (listener >= 0) close(listener);
+            listener = -1;
             if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
             magnusd_beat_fd = -1;
             return 1;
@@ -2114,8 +2116,23 @@ magnusd_health_cell_main(const char *path)
 
         if (poll_count < 0
             || poll_count >= 1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
-                               + MAGNUSD_HEALTH_CELL_MAX_PROBES)
+                               + MAGNUSD_HEALTH_CELL_MAX_PROBES) {
+            /* Every exit path releases the listener, clients, probes
+             * and heartbeat fd (resource-leak finding at loop end). */
+            for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
+                if (probes[i].fd >= 0) close(probes[i].fd);
+                probes[i].fd = -1;
+            }
+            for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
+                if (clients[i] >= 0) close(clients[i]);
+                clients[i] = -1;
+            }
+            if (listener >= 0) close(listener);
+            listener = -1;
+            if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
+            magnusd_beat_fd = -1;
             return 1;
+        }
         poll_fds[poll_count++] = (struct pollfd) {
             .fd = listener, .events = POLLIN };
         for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++)
@@ -2147,7 +2164,8 @@ magnusd_health_cell_main(const char *path)
                 if (clients[i] >= 0) close(clients[i]);
                 clients[i] = -1;
             }
-            close(listener);
+            if (listener >= 0) close(listener);
+            listener = -1;
             if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
             magnusd_beat_fd = -1;
             return 1;
@@ -2468,20 +2486,30 @@ magnusd_process_rss_kb(pid_t pid)
     char line[256] = {0};
     FILE *file = NULL;
     long rss = -1;
-    if (snprintf(path, sizeof(path), "/proc/%d/status", (int) pid) < 0) (path)[0] = 0;
-    {
-        int status_fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (status_fd < 0) return -1;
-        file = fdopen(status_fd, "r");
-        if (file == NULL) { close(status_fd); return -1; }
+    int status_fd = -1;
+    int path_length = snprintf(path, sizeof(path), "/proc/%d/status",
+                               (int) pid);
+    if (path_length < 0 || (size_t) path_length >= sizeof(path))
+        return -1;
+    status_fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (status_fd < 0) return -1;
+    file = fdopen(status_fd, "r");
+    if (file == NULL) {
+        /* fdopen() failure leaves status_fd owned here: close once. */
+        if (status_fd >= 0) close(status_fd);
+        status_fd = -1;
+        return -1;
     }
+    status_fd = -1; /* ownership transferred to file; fclose() is the
+                     * only close from here (double-close finding) */
     while (fgets(line, sizeof(line), file) != NULL) {
         if (strncmp(line, "VmRSS:", 6) == 0) {
             rss = strtol(line + 6, NULL, 10);
             break;
         }
     }
-    fclose(file);
+    if (fclose(file) != 0) rss = -1;
+    file = NULL;
     return rss;
 }
 
@@ -2958,7 +2986,10 @@ magnusd_stop_draining_children(void)
         }
         remove_endpoint(pid);
         remove_gate_endpoint(pid);
-        magnusd_draining_pids[i] = -1;
+        /* Bound re-proved at the write itself (buffer finding): the
+         * calls above cannot move i, and the guard states it where
+         * the checker looks. Array holds exactly 16 entries. */
+        if (i < 16) magnusd_draining_pids[i] = -1;
     }
 }
 

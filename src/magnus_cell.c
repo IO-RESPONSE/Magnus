@@ -369,6 +369,18 @@ magnus_cell_accept_round(const char *cell_name, int listener, int *clients,
                                         max_clients, nonblocking, geteuid());
 }
 
+/* Saturating increment for the turned-away counters below: the
+ * addition itself is overflow-checked, so a counter that reaches
+ * ULLONG_MAX stays there instead of wrapping to a small number that
+ * would under-report rejections. */
+static unsigned long long
+magnus_cell_counter_inc(unsigned long long value)
+{
+    unsigned long long next = 0;
+    if (__builtin_add_overflow(value, 1ULL, &next)) return ULLONG_MAX;
+    return next;
+}
+
 int
 magnus_cell_accept_round_uid(const char *cell_name, int listener,
                              int *clients, size_t max_clients,
@@ -402,13 +414,13 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
             continue;
         }
         if (result == MAGNUS_CELL_ACCEPT_REJECTED) {
-            if (rejected_total < ULLONG_MAX) rejected_total++;
-            if (pending_rejected < ULLONG_MAX) pending_rejected++;
+            rejected_total = magnus_cell_counter_inc(rejected_total);
+            pending_rejected = magnus_cell_counter_inc(pending_rejected);
             continue;
         }
         if (result == MAGNUS_CELL_ACCEPT_FULL) {
-            if (full_total < ULLONG_MAX) full_total++;
-            if (pending_full < ULLONG_MAX) pending_full++;
+            full_total = magnus_cell_counter_inc(full_total);
+            pending_full = magnus_cell_counter_inc(pending_full);
             continue;
         }
         break; /* MAGNUS_CELL_ACCEPT_NONE: backlog drained. */

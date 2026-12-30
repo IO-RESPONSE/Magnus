@@ -79,7 +79,8 @@ place_at(int wanted)
     assert(fd >= 0);
     if (fd == wanted) return fd;
     assert(dup2(fd, wanted) == wanted);
-    assert(close(fd) == 0);
+    int close_result = close(fd);
+    assert(close_result == 0);
     return wanted;
 }
 
@@ -105,13 +106,21 @@ test_keep_set_normalization(void)
     /* The sweep above is what closed the strays; this cleanup loop is
      * the explicit release path for any descriptor it left behind, so
      * ownership does not rest on the sweep alone. */
-    for (size_t index = 0; index < 32; index++)
-        if (strays[index] >= 0 && fd_open(strays[index]))
-            assert(close(strays[index]) == 0);
+    for (size_t index = 0; index < 32; index++) {
+        if (strays[index] >= 0 && fd_open(strays[index])) {
+            int close_result = close(strays[index]);
+            assert(close_result == 0);
+        }
+        strays[index] = -1;
+    }
     /* stdio is never swept, whatever the keep set says. */
     assert(fd_open(0) && fd_open(1) && fd_open(2));
-    assert(close(low) == 0);
-    assert(close(high) == 0);
+    int low_close = close(low);
+    assert(low_close == 0);
+    low = -1;
+    int high_close = close(high);
+    assert(high_close == 0);
+    high = -1;
     assert(printf("fdguard: keep-set normalization (duplicates, order, stdio) ok\n") >= 0);
 }
 
@@ -190,9 +199,11 @@ test_limit_fallback_reaches_above_the_soft_limit(void)
                "fd %d)\n", (unsigned long long) original.rlim_cur, KEEP_FD) >= 0);
         return;
     }
-    assert(place_at(STRAY_FD) == STRAY_FD);
-    assert(place_at(KEEP_FD) == KEEP_FD);
-    keep[0] = KEEP_FD;
+    int stray = place_at(STRAY_FD);
+    assert(stray == STRAY_FD);
+    int kept = place_at(KEEP_FD);
+    assert(kept == KEEP_FD);
+    keep[0] = kept;
 
     /* Exactly what a parent that opened the descriptor and then lowered
      * its own soft limit hands down: both stay open and stay numbered
@@ -207,8 +218,19 @@ test_limit_fallback_reaches_above_the_soft_limit(void)
     assert(setrlimit(RLIMIT_NOFILE, &original) == 0);
     assert(fd_open(KEEP_FD));
     assert(!fd_open(STRAY_FD));
+    /* Explicit release path for the stray if the sweep left it, as in
+     * the normalization case; then release the kept descriptor. Both
+     * closes run outside assert() so NDEBUG cannot leak them. */
+    if (stray >= 0 && fd_open(stray)) {
+        int stray_close = close(stray);
+        assert(stray_close == 0);
+    }
+    stray = -1;
     assert(fd_open(0) && fd_open(1) && fd_open(2));
-    assert(close(KEEP_FD) == 0);
+    int kept_close = close(kept);
+    assert(kept_close == 0);
+    kept = -1;
+    keep[0] = -1;
     assert(printf("fdguard: bounded close() fallback reached fd %d above a soft "
            "limit of %llu ok\n", STRAY_FD,
            (unsigned long long) lowered.rlim_cur) >= 0);

@@ -729,7 +729,11 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
                               size_t *out_consumed, bool *out_declared,
                               magnus_client_ip_t *out_peer)
 {
+    if (buffer == NULL || out_consumed == NULL || out_declared == NULL
+        || out_peer == NULL)
+        return MAGNUS_PROXY_PROTO_ERROR;
     *out_declared = false;
+    *out_consumed = 0;
     if (length == 0) return MAGNUS_PROXY_PROTO_INCOMPLETE;
 
     bool could_be_v1 = (length < 6)
@@ -750,10 +754,23 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
         /* Max PROXY v1 line length is 107 bytes including \r\n */
         size_t scan_limit = length < 107 ? length : 107;
         const char *crlf = NULL;
-        for (size_t i = 0; i + 1 < scan_limit; i++) {
-            if (buffer[i] == '\r' && buffer[i + 1] == '\n') {
-                crlf = buffer + i;
-                break;
+        /* memchr() scan instead of direct buffer[i] comparison: the
+         * bytes are peer-supplied and only `length` of them were
+         * received, so no element past the received prefix is ever
+         * compared (uninitialized-value finding at the old test).
+         * A CR not followed by LF resumes the scan after it. */
+        if (scan_limit >= 2) {
+            const char *scan = buffer;
+            size_t remaining = scan_limit - 1;
+            while (remaining > 0) {
+                const char *cr = memchr(scan, '\r', remaining);
+                if (cr == NULL) break;
+                if (cr[1] == '\n') {
+                    crlf = cr;
+                    break;
+                }
+                remaining -= (size_t) (cr - scan) + 1;
+                scan = cr + 1;
             }
         }
 
@@ -967,7 +984,8 @@ magnus_proxy_proto_parse(const char *buffer, size_t length,
     magnus_proxy_proto_result_t result
         = magnus_proxy_proto_parse_peer(buffer, length, out_consumed,
                                         &declared, &peer);
-    if (result == MAGNUS_PROXY_PROTO_OK && declared && !peer.is_ipv6)
+    if (result == MAGNUS_PROXY_PROTO_OK && declared && !peer.is_ipv6
+        && out_src_ip != NULL)
         *out_src_ip = peer.v4;
     return result;
 }

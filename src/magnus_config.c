@@ -336,7 +336,6 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                                     "larger than %lu bytes",
                                     (unsigned long) limit);
                 free(buffer);
-                buffer = NULL;
                 close(fd);
                 return NULL;
             }
@@ -344,10 +343,10 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                 || wanted > limit + 2)
                 wanted = limit + 2;
             if (wanted <= capacity) {
-                if (reason != NULL && reason_capacity > 0)
-                    if (snprintf(reason, reason_capacity, "larger than %lu bytes", (unsigned long) limit) < 0) (reason)[0] = 0;
+                magnus_strfmt_trunc(reason, reason_capacity,
+                                    "larger than %lu bytes",
+                                    (unsigned long) limit);
                 free(buffer);
-                buffer = NULL;
                 close(fd);
                 return NULL;
             }
@@ -356,7 +355,6 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                 magnus_strcopy_trunc(reason, reason_capacity,
                                      "out of memory");
                 free(buffer);
-                buffer = NULL;
                 close(fd);
                 return NULL;
             }
@@ -365,7 +363,6 @@ magnus_config_read_file_limited(const char *path, size_t limit,
         }
         if (used >= capacity - 1) {
             free(buffer);
-            buffer = NULL;
             close(fd);
             return NULL;
         }
@@ -377,10 +374,10 @@ magnus_config_read_file_limited(const char *path, size_t limit,
              * which a file that grew after the fstat could otherwise
              * stay under while already past `limit`. */
             if (used > limit) {
-                if (reason != NULL && reason_capacity > 0)
-                    if (snprintf(reason, reason_capacity, "larger than %lu bytes", (unsigned long) limit) < 0) (reason)[0] = 0;
+                magnus_strfmt_trunc(reason, reason_capacity,
+                                    "larger than %lu bytes",
+                                    (unsigned long) limit);
                 free(buffer);
-                buffer = NULL;
                 close(fd);
                 return NULL;
             }
@@ -390,11 +387,19 @@ magnus_config_read_file_limited(const char *path, size_t limit,
         if (errno == EINTR) continue;
         magnus_strcopy_trunc(reason, reason_capacity, strerror(errno));
         free(buffer);
-        buffer = NULL;
         close(fd);
         return NULL;
     }
-    close(fd);
+    if (fd >= 0) close(fd);
+    fd = -1;
+    /* NULL proved impossible here, at the dereference itself
+     * (null-dereference finding): every allocation failure above
+     * returns, and no path assigns buffer = NULL after freeing. */
+    if (buffer == NULL) return NULL;
+    if (used >= capacity) {
+        free(buffer);
+        return NULL;
+    }
     buffer[used] = '\0';
     if (out_length != NULL) *out_length = used;
     return buffer;

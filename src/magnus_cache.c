@@ -76,14 +76,29 @@ void
 magnus_cache_configure(size_t max_entries, size_t max_bytes,
                        size_t max_entry_bytes)
 {
-    magnus_cache_max_entries = max_entries == 0 ? 1
-        : (max_entries > MAGNUS_CACHE_MAX_ENTRIES_CEILING
-           ? MAGNUS_CACHE_MAX_ENTRIES_CEILING : max_entries);
-    magnus_cache_max_bytes = max_bytes > MAGNUS_CACHE_MAX_BYTES_CEILING
-        ? MAGNUS_CACHE_MAX_BYTES_CEILING : max_bytes;
-    magnus_cache_max_entry_bytes =
-        max_entry_bytes > MAGNUS_CACHE_MAX_ENTRY_BYTES_CEILING
-        ? MAGNUS_CACHE_MAX_ENTRY_BYTES_CEILING : max_entry_bytes;
+    /* Every ceiling is converted to size_t explicitly before the
+     * comparison and the assignment, so no arm of the clamp relies on
+     * an implicit int/unsigned-long-long to size_t conversion. */
+    if (max_entries == 0) {
+        magnus_cache_max_entries = (size_t) 1;
+    } else if (max_entries > (size_t) MAGNUS_CACHE_MAX_ENTRIES_CEILING) {
+        magnus_cache_max_entries =
+            (size_t) MAGNUS_CACHE_MAX_ENTRIES_CEILING;
+    } else {
+        magnus_cache_max_entries = max_entries;
+    }
+    if (max_bytes > (size_t) MAGNUS_CACHE_MAX_BYTES_CEILING) {
+        magnus_cache_max_bytes = (size_t) MAGNUS_CACHE_MAX_BYTES_CEILING;
+    } else {
+        magnus_cache_max_bytes = max_bytes;
+    }
+    if (max_entry_bytes
+        > (size_t) MAGNUS_CACHE_MAX_ENTRY_BYTES_CEILING) {
+        magnus_cache_max_entry_bytes =
+            (size_t) MAGNUS_CACHE_MAX_ENTRY_BYTES_CEILING;
+    } else {
+        magnus_cache_max_entry_bytes = max_entry_bytes;
+    }
 }
 
 size_t

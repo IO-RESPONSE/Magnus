@@ -9,8 +9,8 @@ static void check_limit(uint8_t type, unsigned limit)
 {
     static magnus_connection_t c;
     nghttp2_frame_hd hd = {0};
-    const uint8_t *data;
-    nghttp2_ssize n;
+    const uint8_t *data = NULL;
+    nghttp2_ssize n = 0;
     int calm = 0;
     for (;;) {
         memset(&c, 0, sizeof(c));
@@ -29,6 +29,8 @@ static void check_limit(uint8_t type, unsigned limit)
     }
     assert(c.h2_read_eof);
     while ((n = nghttp2_session_mem_send2(c.h2_session, &data)) > 0) {
+        assert(data != NULL);
+        if (data == NULL) break;
         if (n >= 17 && data[3] == NGHTTP2_GOAWAY) {
             assert(memcmp(data + 13, "\0\0\0\013", 4) == 0);
             calm++;
@@ -48,8 +50,8 @@ static void check_preface(unsigned prior)
     static magnus_connection_t c;
     static const uint8_t input[] = MAGNUS_H2C_PREFACE
         "\0\0\0\004\0\0\0\0\0";
-    const uint8_t *data;
-    nghttp2_ssize n;
+    const uint8_t *data = NULL;
+    nghttp2_ssize n = 0;
     int ack = 0, calm = 0;
     for (;;) {
         memset(&c, 0, sizeof(c));
@@ -62,6 +64,8 @@ static void check_preface(unsigned prior)
         nghttp2_session_del(c.h2_session);
     }
     while ((n = nghttp2_session_mem_send2(c.h2_session, &data)) > 0) {
+        assert(data != NULL);
+        if (data == NULL) break;
         if (n >= 9 && data[3] == NGHTTP2_SETTINGS && data[4] == NGHTTP2_FLAG_ACK)
             ack++;
         if (n >= 17 && data[3] == NGHTTP2_GOAWAY && data[16] == NGHTTP2_ENHANCE_YOUR_CALM)

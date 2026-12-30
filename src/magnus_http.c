@@ -2236,9 +2236,10 @@ magnus_http_parse_range(const char *value, long long size,
              && (cursor[4] == 's' || cursor[4] == 'S')))
         return MAGNUS_RANGE_IGNORE;
     cursor += 5;
-    if (*cursor != '=') return MAGNUS_RANGE_IGNORE;
+    if (cursor == NULL || *cursor != '=') return MAGNUS_RANGE_IGNORE;
     cursor++;
     magnus_range_skip_ows(&cursor);
+    if (cursor == NULL) return MAGNUS_RANGE_IGNORE;
 
     if (*cursor == '-') {
         /* suffix-range: "-" suffix-length -- the LAST n bytes. */
@@ -2253,7 +2254,9 @@ magnus_http_parse_range(const char *value, long long size,
         cursor++;
         has_last = magnus_range_digits(&cursor, &last, &last_saturated);
     }
+    if (cursor == NULL) return MAGNUS_RANGE_IGNORE;
     magnus_range_skip_ows(&cursor);
+    if (cursor == NULL) return MAGNUS_RANGE_IGNORE;
     /* A comma here means a well-formed multi-range set. Magnus answers
      * it with the whole representation rather than multipart/byteranges
      * -- see MAGNUS_RANGE_MULTI's own comment in src/magnus_http.h. The
@@ -2283,8 +2286,14 @@ magnus_http_parse_range(const char *value, long long size,
             return MAGNUS_RANGE_IGNORE;
         if (!has_last || last_saturated || last >= size) last = size - 1;
     }
-    if (out_first != NULL) *out_first = first;
-    if (out_last != NULL) *out_last = last;
+    /* Out-pointers checked at each dereference (null finding);
+     * either may be NULL when the caller only wants the verdict. */
+    if (out_first != NULL) {
+        *out_first = first;
+    }
+    if (out_last != NULL) {
+        *out_last = last;
+    }
     return MAGNUS_RANGE_SINGLE;
 }
 

@@ -28,7 +28,9 @@ int magnus_ep_live_fd(uint64_t tag)
 
 int magnus_ep_ctl(int ep, int op, int fd, const struct epoll_event *ev)
 {
-    if ((unsigned)fd >= MAGNUS_MAX_FDS) { errno = ERANGE; return -1; }
+    /* Explicit signed bounds, checked before any state[fd] access:
+     * a negative fd must never index below state[]. */
+    if (fd < 0 || fd >= MAGNUS_MAX_FDS) { errno = ERANGE; return -1; }
     uint64_t s = state[fd], g = s & GEN_MAX;
     if (op == EPOLL_CTL_DEL) {
         int rc = epoll_ctl(ep, op, fd, NULL);
@@ -37,7 +39,7 @@ int magnus_ep_ctl(int ep, int op, int fd, const struct epoll_event *ev)
     }
     if (!ev) { errno = EINVAL; return -1; }
     if (op == EPOLL_CTL_ADD) {
-        if (g == GEN_MAX) {
+        if (g >= GEN_MAX) {
             if (!exhausted)
                 magnus_diag("magnus: epoll generation exhausted on fd %d, replacing worker\n", fd);
             exhausted = true;
@@ -58,27 +60,31 @@ int magnus_ep_ctl(int ep, int op, int fd, const struct epoll_event *ev)
 int magnus_ep_detach(int ep, int fd)
 {
     int rc = magnus_ep_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
-    if ((unsigned)fd < MAGNUS_MAX_FDS) state[fd] &= GEN_MAX;
+    if (fd >= 0 && fd < MAGNUS_MAX_FDS) state[fd] &= GEN_MAX;
     return rc;
 }
 
 void magnus_ep_close_detached(int *owner_fd)
 {
-    int fd = *owner_fd;
+    int fd = -1;
+    if (owner_fd == NULL) return;
+    fd = *owner_fd;
     *owner_fd = -1;
-    if ((unsigned)fd < MAGNUS_MAX_FDS) state[fd] &= GEN_MAX;
+    if (fd >= 0 && fd < MAGNUS_MAX_FDS) state[fd] &= GEN_MAX;
     if (fd >= 0) close(fd);
 }
 
 #ifdef MAGNUS_EP_TEST
 uint64_t magnus_ep_test_activate(int fd)
 {
+    if (fd < 0 || fd >= MAGNUS_MAX_FDS) return 0;
     state[fd] = ACTIVE | GEN_MAX;
     return (GEN_MAX << FD_BITS) | (unsigned)fd;
 }
 
 void magnus_ep_test_last_generation(int fd)
 {
+    if (fd < 0 || fd >= MAGNUS_MAX_FDS) return;
     state[fd] = GEN_MAX - 1;
 }
 #endif

@@ -239,21 +239,42 @@ magnus_dns_worker(void *unused)
 int
 magnus_dns_start(void)
 {
-    if (magnus_dns_running) return -1;
+    int start_result = -1;
+    /* The whole check-and-initialise-and-create sequence runs under
+     * the queue mutex (thread-safety finding at this entry point):
+     * magnus_dns_running / shutdown / queue indices are shared with
+     * the worker, resolve(), drain() and stop(), so testing
+     * `running`, resetting the rings and publishing the new thread
+     * must be one atomic step against them, not a series of
+     * unsynchronised accesses a concurrent start/stop can interleave
+     * with. The worker's first lock attempt simply waits until the
+     * state below is fully published. */
+    if (!magnus_dns_lock()) return -1;
+    if (magnus_dns_running) {
+        if (!magnus_dns_unlock()) { /* mutex unusable; nothing started */ }
+        return -1;
+    }
     {
         /* Monotonic cond clock: the 100 ms wait tick is a duration,
          * never a wall-clock deadline. */
         pthread_condattr_t cattr = {0};
-        if (pthread_condattr_init(&cattr) != 0) return -1;
+        if (pthread_condattr_init(&cattr) != 0) {
+            if (!magnus_dns_unlock()) { }
+            return -1;
+        }
         if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) != 0
                 || pthread_cond_init(&magnus_dns_cond, &cattr) != 0) {
             if (pthread_condattr_destroy(&cattr) != 0) { }
+            if (!magnus_dns_unlock()) { }
             return -1;
         }
         if (pthread_condattr_destroy(&cattr) != 0) { }
     }
     magnus_dns_eventfd_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (magnus_dns_eventfd_fd < 0) return -1;
+    if (magnus_dns_eventfd_fd < 0) {
+        if (!magnus_dns_unlock()) { }
+        return -1;
+    }
     magnus_dns_shutdown_requested = false;
     magnus_dns_request_head = 0;
     magnus_dns_request_count = 0;
@@ -269,6 +290,7 @@ magnus_dns_start(void)
         if (pthread_attr_init(&attr) != 0) {
             if (close(magnus_dns_eventfd_fd) != 0) { }
             magnus_dns_eventfd_fd = -1;
+            if (!magnus_dns_unlock()) { }
             return -1;
         }
         if (pthread_attr_setdetachstate(&attr,
@@ -276,6 +298,7 @@ magnus_dns_start(void)
             if (pthread_attr_destroy(&attr) != 0) { }
             if (close(magnus_dns_eventfd_fd) != 0) { }
             magnus_dns_eventfd_fd = -1;
+            if (!magnus_dns_unlock()) { }
             return -1;
         }
         create_rc = pthread_create(&magnus_dns_thread, &attr,
@@ -284,11 +307,18 @@ magnus_dns_start(void)
         if (create_rc != 0) {
             if (close(magnus_dns_eventfd_fd) != 0) { }
             magnus_dns_eventfd_fd = -1;
+            if (!magnus_dns_unlock()) { }
             return -1;
         }
     }
     magnus_dns_running = true;
-    return magnus_dns_eventfd_fd;
+    start_result = magnus_dns_eventfd_fd;
+    if (!magnus_dns_unlock()) {
+        /* The worker is created and will block on the mutex; a failed
+         * unlock of a mutex this thread holds is unreachable for a
+         * default mutex, and stop() remains the join path. */
+    }
+    return start_result;
 }
 
 void

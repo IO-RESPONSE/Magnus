@@ -2953,7 +2953,7 @@ static magnus_rate_entry_t magnus_rate_table[MAGNUS_RATE_TABLE_SIZE];
 static bool magnus_config_mode;
 static char magnus_config_path[MAGNUS_CONFIG_PATH_MAX];
 static unsigned magnus_listen_port;
-static volatile sig_atomic_t magnus_reload_requested;
+static volatile sig_atomic_t magnus_reload_requested = 0;
 /* Roadmap 5d-1 (Runtime API expansion): set by SIGUSR1 (magnusd_drain()
  * in src/magnusd.c sends it, driven by magnusctl's own new `drain`
  * subcommand) and never cleared -- draining is one-directional for the
@@ -2970,7 +2970,7 @@ static volatile sig_atomic_t magnus_reload_requested;
  * and a new magnus_draining gauge in /metrics -- so an external load
  * balancer's own readiness probe, not just this process's own listener
  * backlog, stops routing new traffic here. */
-static volatile sig_atomic_t magnus_draining;
+static volatile sig_atomic_t magnus_draining = 0;
 #define MAGNUS_DRAIN_TIMEOUT_SECONDS_DEFAULT 30
 static unsigned magnus_drain_timeout_seconds =
     MAGNUS_DRAIN_TIMEOUT_SECONDS_DEFAULT;
@@ -3199,9 +3199,9 @@ magnus_random_bytes(unsigned char *out, size_t length)
 static void
 magnus_generate_token(char *out)
 {
-    unsigned char random_bytes[16];
+    unsigned char random_bytes[16] = {0};
     static const char hex[] = "0123456789abcdef";
-    size_t index;
+    size_t index = 0;
 
     if (out == NULL) return;
     if (!magnus_random_bytes(random_bytes, sizeof(random_bytes))) {
@@ -4468,17 +4468,17 @@ magnus_affinity_hex_digit(char c, unsigned *out)
 bool
 magnus_decode_affinity_cookie(const char *cookie, size_t *out_index)
 {
-    char expected[MAGNUS_AFFINITY_MAC_BYTES * 2];
+    char expected[MAGNUS_AFFINITY_MAC_BYTES * 2] = {0};
     const size_t prefix_length = 2 + 1 + MAGNUS_AFFINITY_NONCE_BYTES * 2;
     const size_t value_length = prefix_length + MAGNUS_AFFINITY_MAC_BYTES * 2;
     unsigned high = 0, low = 0;
-    size_t index;
+    size_t index = 0;
 
-    if (cookie == NULL) return false;
+    if (cookie == NULL || out_index == NULL) return false;
     if (strlen(cookie) != value_length) return false;
     if (cookie[2] != '-') return false;
     for (index = 0; index < value_length; index++) {
-        unsigned digit;
+        unsigned digit = 0;
         if (index == 2) continue;
         if (!magnus_affinity_hex_digit(cookie[index], &digit)) return false;
         if (index == 0) high = digit;
@@ -4965,6 +4965,15 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
     connection->cache_revalidating = false;
     connection->cache_this_response_cacheable = false;
     connection->cache_capture_overflowed = false;
+    /* Drop any previous response's captured bytes/validators: the
+     * capture buffer survives a pooled-upstream keep-alive turn, so
+     * without this a later response could append to (and a coincidental
+     * length match could then store) the previous response's body
+     * under this request's cache key. */
+    connection->cache_capture_length = 0;
+    connection->cache_pending_headers_length = 0;
+    connection->cache_response_etag[0] = '\0';
+    connection->cache_response_last_modified[0] = '\0';
     connection->proxy_client_http11 = parsed->http_11;
     connection->proxy_head_only = strcmp(request->method, "HEAD") == 0;
     connection->proxy_accept_encoding = MAGNUS_ENCODING_NONE;
@@ -5125,6 +5134,10 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
     connection->cache_revalidating = false;
     connection->cache_this_response_cacheable = false;
     connection->cache_capture_overflowed = false;
+    connection->cache_capture_length = 0;
+    connection->cache_pending_headers_length = 0;
+    connection->cache_response_etag[0] = '\0';
+    connection->cache_response_last_modified[0] = '\0';
 
     /* Proxy dispatch response compression, HTTP/1.1 (roadmap 2a-2):
      * decided once, here, from the client's own original request --
@@ -6009,6 +6022,9 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
          * that). */
         if (connection->cache_this_response_cacheable
             && complete_by_length
+            && connection->cache_pending_headers != NULL
+            && (connection->cache_capture_length == 0
+                || connection->cache_capture != NULL)
             && connection->cache_capture_length == connection->proxy_response_length
             && !connection->cache_capture_overflowed) {
             magnus_cache_store_normalized(connection->cache_host,
@@ -6018,6 +6034,11 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
                 connection->cache_capture_length, connection->cache_response_etag,
                 connection->cache_response_last_modified,
                 &connection->cache_freshness);
+            /* Consumed: never let these bytes be re-stored or appended
+             * to by the next response on this connection. */
+            connection->cache_this_response_cacheable = false;
+            connection->cache_capture_length = 0;
+            connection->cache_pending_headers_length = 0;
         }
 
         /* Response complete. The upstream leg either goes back into the
@@ -6092,6 +6113,7 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
 static void
 magnus_proxy_reframe(magnus_connection_t *connection)
 {
+    if (connection == NULL) return;
     if (!connection->chunks.active || !connection->proxy_client_http11) return;
     char *data = connection->proxy_buffer;
     size_t n = connection->proxy_buffer_length;
@@ -6101,7 +6123,7 @@ magnus_proxy_reframe(magnus_connection_t *connection)
      * length past the plain buffer size must never be reframed. */
     if (data == NULL || n > MAGNUS_PROXY_BUFFER) return;
     if (n) {
-        char header[MAGNUS_CHUNK_HEADER_SIZE + 1];
+        char header[MAGNUS_CHUNK_HEADER_SIZE + 1] = {0};
         magnus_chunk_header(n, header);
         memmove(data + MAGNUS_CHUNK_HEADER_SIZE, data, n);
         memcpy(data, header, MAGNUS_CHUNK_HEADER_SIZE);
@@ -6114,7 +6136,12 @@ magnus_proxy_reframe(magnus_connection_t *connection)
         size_t used = 3;
         memcpy(data + n, "0\r\n", 3);
         for (size_t i = 0; i < connection->chunks.trailer_count; i++) {
-            int written = snprintf(data + n + used, room - used - 2,
+            /* Guard before subtracting: used can reach room, and
+             * room - used - 2 in size_t would underflow to a huge
+             * snprintf bound past the trailer reserve. */
+            if (used + 2 >= room) break;
+            size_t avail = room - used - 2;
+            int written = snprintf(data + n + used, avail,
                                    "%s: %s\r\n",
                                    connection->chunks.trailers[i].name,
                                    connection->chunks.trailers[i].value);
@@ -6126,7 +6153,7 @@ magnus_proxy_reframe(magnus_connection_t *connection)
              * `break` rather than a bail-out because `data` has already
              * been reframed in place above: there is no un-framed state
              * left to return to. */
-            if (written < 0 || (size_t) written >= room - used - 2) break;
+            if (written < 0 || (size_t) written >= avail) break;
             used += (size_t) written;
         }
         memcpy(data + n + used, "\r\n", 2);
@@ -9626,7 +9653,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
             return;
         }
         {
-            char normalized[MAGNUS_HTTP_NORMALIZED_MAX];
+            char normalized[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
             if (!magnus_http_normalize_target(stream->parsed.target,
                                               normalized, sizeof(normalized))
                 || !magnus_route_decide(&stream->parsed,
@@ -9752,7 +9779,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
      * for-non-gRPC deferral below -- a target this broken never needs its
      * body waited for. */
     {
-        char normalized[MAGNUS_HTTP_NORMALIZED_MAX];
+        char normalized[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
         if (!magnus_http_normalize_target(stream->parsed.target, normalized,
                                           sizeof(normalized))) {
             magnus_h2_reject_early(connection, stream, "400");
@@ -10044,7 +10071,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
         return;
     }
     if (is_metrics_path && !magnus_admin_enabled) {
-        char metrics[MAGNUS_METRICS_BUFFER];
+        char metrics[MAGNUS_METRICS_BUFFER] = {0};
         magnus_build_metrics(metrics, sizeof(metrics));
         magnus_h2_submit_text(connection, stream, "200",
                               "text/plain; version=0.0.4", metrics, head_only);
@@ -17852,9 +17879,10 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
                         const magnus_http_request_t *parsed, bool preflight)
 {
     magnus_request_t request = {0};
+    if (connection == NULL || parsed == NULL) return -1;
     bool close_connection = preflight || parsed->close_connection;
     bool head_only = parsed->head_only;
-    magnus_route_decision_t decision;
+    magnus_route_decision_t decision = {0};
 
     /* Reconstruct borrowed forward paths from the stable body-reader
      * copy of parsed. Retaining pointers into the header peek would dangle. */
@@ -18008,7 +18036,7 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      * rate limiting, request/4xx counters, latency, MAGNUS_PHASE_LOG,
      * and access logging. */
     {
-        char normalized[MAGNUS_HTTP_NORMALIZED_MAX];
+        char normalized[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
         if (!magnus_http_normalize_target(parsed->target, normalized,
                                           sizeof(normalized))) {
             magnus_prepare_response(connection, 400, "Bad Request",
@@ -18092,10 +18120,12 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
     if (magnus_phase_engine.needs_context) {
         magnus_phase_request_context(&request, parsed->host,
                                      connection->client_address,
-                                     decision.route_index, decision.route_name);
+                                     decision.route_index,
+                                     decision.route_name != NULL
+                                         ? decision.route_name : "");
     }
     if (!magnus_phase_admit(MAGNUS_PHASE_AUTH, &request)) {
-        magnus_phase_denial_t denial;
+        magnus_phase_denial_t denial = {0};
         magnus_phase_denial(&request, &denial);
         magnus_prepare_response(connection, denial.status, denial.reason,
                                 "text/plain", denial.body, head_only, true,
@@ -18223,7 +18253,7 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
         }
     } else if (strcmp(request.path, "/metrics") == 0
                && (connection->admin_only || !magnus_admin_enabled)) {
-        char metrics[MAGNUS_METRICS_BUFFER];
+        char metrics[MAGNUS_METRICS_BUFFER] = {0};
         magnus_build_metrics(metrics, sizeof(metrics));
         magnus_prepare_response(connection, 200, "OK",
                                 "text/plain; version=0.0.4", metrics,
@@ -20762,7 +20792,7 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
 static bool
 magnus_unix_peer_allowed(int client)
 {
-    struct ucred cred;
+    struct ucred cred = {0};
     socklen_t cred_len = sizeof(cred);
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
         || cred_len != sizeof(cred) || cred.pid <= 0) {
@@ -20790,7 +20820,7 @@ magnus_unix_peer_allowed(int client)
 static bool
 magnus_gate_peer_allowed(int client)
 {
-    struct ucred cred;
+    struct ucred cred = {0};
     socklen_t cred_len = sizeof(cred);
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
         || cred_len != sizeof(cred)) {
@@ -20840,12 +20870,10 @@ magnus_accept_connections(int epoll_fd, int listener, magnus_accept_mode_t mode)
         /* Admin and replacement-gate listeners are Unix domain sockets:
          * they have no IP peer address, and access is enforced by both
          * 0700 socket permissions and SO_PEERCRED verification below. */
-        int client = unix_socket
-            ? accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)
-            : accept4(listener, (struct sockaddr *) &peer_address,
-                      &peer_length, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        magnus_connection_t *connection;
-        struct epoll_event event;
+        int client = accept4(listener, (struct sockaddr *) &peer_address,
+                             &peer_length, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        magnus_connection_t *connection = NULL;
+        struct epoll_event event = {0};
 
         if (client < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -22522,6 +22550,11 @@ magnus_udp_find_session(struct in_addr client_addr, in_port_t client_port)
 static void
 magnus_udp_close_session(int epoll_fd, magnus_udp_session_t *session)
 {
+    /* Idempotent: a session already closed (in_use cleared, fd set to
+     * -1 by magnus_ep_close_detached) must never be detached/closed or
+     * counted down a second time. */
+    if (session == NULL || !session->in_use) return;
+    session->in_use = false;
     magnus_ep_detach(epoll_fd, session->upstream_fd);
     if (session->upstream_fd >= 0 && session->upstream_fd < MAGNUS_MAX_FDS) magnus_udp_upstream_owner[session->upstream_fd] = NULL;
     magnus_ep_close_detached(&session->upstream_fd);
@@ -22529,7 +22562,6 @@ magnus_udp_close_session(int epoll_fd, magnus_udp_session_t *session)
         magnus_cluster_endpoint_end(&magnus_udp_cluster, session->endpoint_index);
         session->endpoint_counted = false;
     }
-    session->in_use = false;
     if (magnus_udp_session_count > 0) magnus_udp_session_count--;
 }
 
@@ -22548,10 +22580,10 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
                           in_port_t client_port)
 {
     struct sockaddr_in upstream_address = {0};
-    int upstream_fd;
-    int selected;
+    int upstream_fd = -1;
+    int selected = -1;
     magnus_udp_session_t *session = NULL;
-    struct epoll_event event;
+    struct epoll_event event = {0};
 
     if (magnus_udp_session_count >= magnus_udp_max_sessions) return NULL;
     /* Same for the UDP listener: AF_INET, recvfrom() into a
@@ -22563,10 +22595,7 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
                                              (size_t) selected, &upstream_address))
         return NULL;
     upstream_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (upstream_fd < 0 || upstream_fd >= MAGNUS_MAX_FDS) {
-        if (upstream_fd >= 0) close(upstream_fd);
-        return NULL;
-    }
+    if (upstream_fd < 0 || upstream_fd >= MAGNUS_MAX_FDS) goto fail;
     /* connect() on a UDP socket never handshakes -- it only fixes the
      * default peer address locally, letting send()/recv() stand in for
      * sendto()/recvfrom() and (the real reason it matters here) giving
@@ -22575,10 +22604,8 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
      * exists -- see magnus_udp_session_t's own comment on why this
      * cluster tracks no health signal at all. */
     if (connect(upstream_fd, (struct sockaddr *) &upstream_address,
-               sizeof(upstream_address)) < 0) {
-        close(upstream_fd);
-        return NULL;
-    }
+               sizeof(upstream_address)) < 0)
+        goto fail;
     for (size_t index = 0; index < magnus_udp_max_sessions; index++) {
         if (!magnus_udp_sessions[index].in_use) {
             session = &magnus_udp_sessions[index];
@@ -22587,14 +22614,11 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
     }
     if (session == NULL) {
         /* Should not happen given the count check above; defensive only. */
-        close(upstream_fd);
-        return NULL;
+        goto fail;
     }
     event = (struct epoll_event) { .events = EPOLLIN };
-    if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, upstream_fd, &event) < 0) {
-        close(upstream_fd);
-        return NULL;
-    }
+    if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, upstream_fd, &event) < 0)
+        goto fail;
     session->in_use = true;
     session->client_addr = client_addr;
     session->client_port = client_port;
@@ -22606,7 +22630,19 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
     if (upstream_fd >= 0 && upstream_fd < MAGNUS_MAX_FDS) magnus_udp_upstream_owner[upstream_fd] = session;
     magnus_udp_session_count++;
     magnus_udp_sessions_total++;
+    upstream_fd = -1; /* ownership moved to the session */
     return session;
+
+fail:
+    /* The single close site for every failure path above: the fd is
+     * closed exactly once, and only while this function still owns it. */
+    if (upstream_fd >= 0) {
+        if (close(upstream_fd) != 0)
+            magnus_diag("magnus: udp session socket close: %s\n",
+                        strerror(errno));
+        upstream_fd = -1;
+    }
+    return NULL;
 }
 
 /* The single shared UDP listener becoming readable: one arriving
@@ -22623,11 +22659,11 @@ static void
 magnus_udp_listener_service(int epoll_fd)
 {
     for (;;) {
-        char buffer[MAGNUS_UDP_DATAGRAM_MAX];
+        char buffer[MAGNUS_UDP_DATAGRAM_MAX] = {0};
         struct sockaddr_in client_address = {0};
         socklen_t address_length = sizeof(client_address);
-        ssize_t received;
-        magnus_udp_session_t *session;
+        ssize_t received = -1;
+        magnus_udp_session_t *session = NULL;
 
         received = recvfrom(magnus_udp_listener, buffer, sizeof(buffer), 0,
                             (struct sockaddr *) &client_address, &address_length);
@@ -24397,10 +24433,10 @@ magnus_parse_options(int argc, char **argv)
             magnus_udp_max_sessions = (unsigned) sessions;
         } else if (strcmp(argv[index], "--rate-limit") == 0) {
             /* requests-per-second, or requests-per-second:burst */
-            char spec[64];
-            char *colon;
-            double rps;
-            double burst;
+            char spec[64] = {0};
+            char *colon = NULL;
+            double rps = 0;
+            double burst = 0;
             if (strlen(argv[index + 1]) >= sizeof(spec)) break;
             (memcpy(spec, argv[index + 1], strnlen(argv[index + 1], sizeof(spec) - 1)), (spec)[strnlen(argv[index + 1], sizeof(spec) - 1)] = 0);
             colon = strchr(spec, ':');
@@ -24912,13 +24948,30 @@ magnus_ensure_standard_fds(void)
     int placeholder = open("/dev/null", O_RDWR);
     if (placeholder < 0) return;
     if (placeholder != 0) {
-        dup2(placeholder, 0);
-        close(placeholder);
+        if (dup2(placeholder, 0) != 0)
+            magnus_diag("magnus: pin fd 0 to /dev/null: %s\n",
+                        strerror(errno));
+        if (close(placeholder) != 0)
+            magnus_diag("magnus: close /dev/null placeholder: %s\n",
+                        strerror(errno));
+        placeholder = -1;
     }
+    /* placeholder == 0 is the pinned stdin itself, retained for the
+     * life of the process by design, not a leaked descriptor. */
     for (int fd = 1; fd <= 2; fd++) {
         if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) {
             int opened = open("/dev/null", O_RDWR);
-            if (opened >= 0 && opened != fd) close(opened);
+            if (opened >= 0 && opened != fd) {
+                /* The gap was filled by a different number (only
+                 * possible if it was filled between fcntl and open);
+                 * this extra descriptor has no owner, so close it
+                 * here instead of leaking it. opened == fd is the
+                 * filled stdout/stderr itself and stays open. */
+                if (close(opened) != 0)
+                    magnus_diag("magnus: close /dev/null gap filler: %s\n",
+                                strerror(errno));
+                opened = -1;
+            }
         }
     }
 }
