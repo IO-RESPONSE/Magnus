@@ -68,66 +68,80 @@ magnus_dns_resolve_one(const magnus_dns_request_t *request,
     }
 }
 
-/* The worker has exactly one exit: the break out of the loop below,
- * reached when shutdown was requested and the request queue has
- * drained, or when the queue mutex/condition can no longer be used
- * (in which case no queued work can be taken safely either). There
- * is no early return from inside the loop, so the thread always
- * leaves through the same point magnus_dns_stop() joins it at --
- * and magnus_dns_stop() closes the eventfd only after that join, so
- * the write below can never land on a closed or recycled fd. */
+/* The worker has exactly one exit: the single return below, reached
+ * when shutdown was requested and the request queue has drained, or
+ * when the queue mutex/condition can no longer be used (in which case
+ * no queued work can be taken safely either). There is no early
+ * return and no break out of the loop: `done` is the only way out, so
+ * the thread always leaves through the same point magnus_dns_stop()
+ * joins it at -- and magnus_dns_stop() closes the eventfd only after
+ * that join, so the write below can never land on a closed or
+ * recycled fd. */
 static void *
 magnus_dns_worker(void *unused)
 {
+    bool done = false;
     (void) unused;
-    for (;;) {
+    while (!done) {
         magnus_dns_request_t request = {0};
         magnus_dns_result_t result = {0};
         uint64_t one = 1;
+        bool wait_failed = false;
 
-        if (pthread_mutex_lock(&magnus_dns_mutex) != 0) break;
-        while (magnus_dns_request_count == 0
-               && !magnus_dns_shutdown_requested) {
-            if (pthread_cond_wait(&magnus_dns_cond, &magnus_dns_mutex) != 0)
-                break;
-        }
-        if (magnus_dns_request_count == 0) {
-            /* Shutdown requested with nothing left to resolve, or the
-             * condition wait failed: either way this thread's work is
-             * done and it leaves through the single exit below. */
-            if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
-            break;
-        }
-        request = magnus_dns_requests[magnus_dns_request_head];
-        magnus_dns_request_head
-            = (magnus_dns_request_head + 1) % MAGNUS_DNS_QUEUE_SIZE;
-        magnus_dns_request_count--;
-        if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
-
-        magnus_dns_resolve_one(&request, &result);
-
-        if (pthread_mutex_lock(&magnus_dns_mutex) == 0) {
-            if (magnus_dns_result_count < MAGNUS_DNS_QUEUE_SIZE) {
-                size_t tail = (magnus_dns_result_head
-                               + magnus_dns_result_count)
-                    % MAGNUS_DNS_QUEUE_SIZE;
-                magnus_dns_results[tail] = result;
-                magnus_dns_result_count++;
+        if (pthread_mutex_lock(&magnus_dns_mutex) != 0) {
+            done = true;
+        } else {
+            while (magnus_dns_request_count == 0
+                   && !magnus_dns_shutdown_requested
+                   && !wait_failed) {
+                if (pthread_cond_wait(&magnus_dns_cond,
+                                      &magnus_dns_mutex) != 0)
+                    wait_failed = true;
             }
-            /* else: the main thread has not drained in a very long
-             * time (its own queue-size worth of outstanding lookups)
-             * -- drop rather than block the worker or grow
-             * unboundedly. The periodic re-resolution schedule in
-             * magnus.c will simply ask again. */
-            if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
-        }
-        /* A failed result-queue lock drops this one result the same
-         * way; the loop head then leaves through the single exit if
-         * the mutex stays unusable. */
-        if (write(magnus_dns_eventfd_fd, &one, sizeof(one)) < 0) {
-            /* Counter already pending/full: the eventfd is already
-             * readable, and the result itself rides in the queue for
-             * magnus_dns_drain_results() either way. */
+            if (magnus_dns_request_count == 0) {
+                /* Shutdown requested with nothing left to resolve, or
+                 * the condition wait failed: either way this thread's
+                 * work is done and it leaves through the single exit
+                 * below. */
+                if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
+                done = true;
+            } else {
+                request = magnus_dns_requests[magnus_dns_request_head];
+                magnus_dns_request_head
+                    = (magnus_dns_request_head + 1)
+                    % MAGNUS_DNS_QUEUE_SIZE;
+                magnus_dns_request_count--;
+                if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
+
+                magnus_dns_resolve_one(&request, &result);
+
+                if (pthread_mutex_lock(&magnus_dns_mutex) == 0) {
+                    if (magnus_dns_result_count
+                        < MAGNUS_DNS_QUEUE_SIZE) {
+                        size_t tail = (magnus_dns_result_head
+                                       + magnus_dns_result_count)
+                            % MAGNUS_DNS_QUEUE_SIZE;
+                        magnus_dns_results[tail] = result;
+                        magnus_dns_result_count++;
+                    }
+                    /* else: the main thread has not drained in a very
+                     * long time (its own queue-size worth of
+                     * outstanding lookups) -- drop rather than block
+                     * the worker or grow unboundedly. The periodic
+                     * re-resolution schedule in magnus.c will simply
+                     * ask again. */
+                    if (pthread_mutex_unlock(&magnus_dns_mutex) != 0) { }
+                }
+                /* A failed result-queue lock drops this one result the
+                 * same way; the loop head then leaves through the
+                 * single exit if the mutex stays unusable. */
+                if (write(magnus_dns_eventfd_fd, &one, sizeof(one)) < 0) {
+                    /* Counter already pending/full: the eventfd is
+                     * already readable, and the result itself rides in
+                     * the queue for magnus_dns_drain_results() either
+                     * way. */
+                }
+            }
         }
     }
     return NULL;

@@ -201,9 +201,9 @@ main(void)
         const char *tmpdir = secure_getenv("TMPDIR");
         if (tmpdir == NULL || tmpdir[0] == '\0') tmpdir = "/tmp";
         if (snprintf(path, sizeof(path), "%s/magnus-fuzz-config-XXXXXX", tmpdir) < 0) abort();
-        fd = mkstemp(path);
+        fd = mkostemp(path, O_CLOEXEC);
         if (fd < 0) {
-            perror("fuzz-config: mkstemp");
+            perror("fuzz-config: mkostemp");
             return 1;
         }
         unlink_path = true;

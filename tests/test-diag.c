@@ -169,7 +169,7 @@ test_kinds(void)
     if (close(seqpacket[0]) != 0) abort();
     if (close(seqpacket[1]) != 0) abort();
 
-    tmp = mkstemp(path);
+    tmp = mkostemp(path, O_CLOEXEC);
     if (tmp < 0) abort();
     install(tmp);
     regular_mode = magnus_stderr_mode();

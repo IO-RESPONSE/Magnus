@@ -76,6 +76,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -99,17 +100,44 @@ static char scratch_dir[] = "/tmp/magnus-tls-pem-XXXXXX";
 static char *
 path_in_scratch(const char *name)
 {
-    char *path = malloc(512);
+    char *path = NULL;
+    int length = 0;
+    assert(name != NULL);
+    if (name == NULL) abort();
+    if (name == NULL) name = "";
+    path = malloc(512);
     assert(path != NULL);
-    assert(snprintf(path, 512, "%s/%s", scratch_dir, name) >= 0);
+    if (path == NULL) abort();
+    if (path == NULL) abort();
+    length = snprintf(path, 512, "%s/%s", scratch_dir, name);
+    assert(length >= 0 && length < 512);
+    if (length < 0 || length >= 512) path[0] = '\0';
     return path;
+}
+
+/* open(2)+fdopen(3), not fopen(3): the fd is O_CLOEXEC from birth
+ * and the creation mode is explicit at the call that creates it. */
+static FILE *
+open_write_file(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    FILE *file = NULL;
+    if (fd < 0) return NULL;
+    file = fdopen(fd, "wb");
+    if (file == NULL) close(fd);
+    return file;
 }
 
 static void
 write_bytes(const char *path, const void *data, size_t length)
 {
-    FILE *file = fopen(path, "wb");
+    FILE *file = NULL;
+    assert(path != NULL && (data != NULL || length == 0));
+    if (path == NULL || (data == NULL && length > 0)) return;
+    file = open_write_file(path);
     assert(file != NULL);
+    if (file == NULL) abort();
+    if (file == NULL) return;
     if (length > 0) assert(fwrite(data, 1, length, file) == length);
     assert(fclose(file) == 0);
 }
@@ -117,6 +145,8 @@ write_bytes(const char *path, const void *data, size_t length)
 static void
 write_text(const char *path, const char *text)
 {
+    assert(path != NULL && text != NULL);
+    if (path == NULL || text == NULL) return;
     write_bytes(path, text, strlen(text));
 }
 
@@ -129,6 +159,8 @@ make_key(void)
 {
     EVP_PKEY *key = EVP_EC_gen("prime256v1");
     assert(key != NULL);
+    if (key == NULL) abort();
+    if (key == NULL) abort();
     return key;
 }
 
@@ -141,7 +173,12 @@ make_cert(const char *common_name, EVP_PKEY *subject_key, X509 *issuer_cert,
     X509_NAME *subject = X509_NAME_new();
     X509_EXTENSION *extension;
 
+    assert(common_name != NULL && subject_key != NULL
+           && issuer_key != NULL);
+    if (common_name == NULL || subject_key == NULL || issuer_key == NULL)
+        abort();
     assert(cert != NULL && subject != NULL);
+    if (cert == NULL || subject == NULL) abort();
     assert(X509_set_version(cert, 2) == 1);
     assert(ASN1_INTEGER_set(X509_get_serialNumber(cert), next_serial++) == 1);
     assert(X509_gmtime_adj(X509_getm_notBefore(cert), 0) != NULL);
@@ -158,6 +195,8 @@ make_cert(const char *common_name, EVP_PKEY *subject_key, X509 *issuer_cert,
                                     is_ca ? "critical,CA:TRUE"
                                           : "critical,CA:FALSE");
     assert(extension != NULL);
+    if (extension == NULL) abort();
+    if (extension == NULL) abort();
     assert(X509_add_ext(cert, extension, -1) == 1);
     X509_EXTENSION_free(extension);
     assert(X509_sign(cert, issuer_key, EVP_sha256()) > 0);
@@ -177,7 +216,12 @@ make_cert_window(const char *common_name, EVP_PKEY *subject_key,
     X509_NAME *subject = X509_NAME_new();
     X509_EXTENSION *extension;
 
+    assert(common_name != NULL && subject_key != NULL
+           && issuer_key != NULL);
+    if (common_name == NULL || subject_key == NULL || issuer_key == NULL)
+        abort();
     assert(cert != NULL && subject != NULL);
+    if (cert == NULL || subject == NULL) abort();
     assert(X509_set_version(cert, 2) == 1);
     assert(ASN1_INTEGER_set(X509_get_serialNumber(cert), next_serial++) == 1);
     assert(X509_gmtime_adj(X509_getm_notBefore(cert), before_offset) != NULL);
@@ -194,6 +238,8 @@ make_cert_window(const char *common_name, EVP_PKEY *subject_key,
                                     is_ca ? "critical,CA:TRUE"
                                           : "critical,CA:FALSE");
     assert(extension != NULL);
+    if (extension == NULL) abort();
+    if (extension == NULL) abort();
     assert(X509_add_ext(cert, extension, -1) == 1);
     X509_EXTENSION_free(extension);
     assert(X509_sign(cert, issuer_key, EVP_sha256()) > 0);
@@ -204,17 +250,25 @@ make_cert_window(const char *common_name, EVP_PKEY *subject_key,
 static char *
 pem_of_cert(X509 *cert)
 {
+    assert(cert != NULL);
+    if (cert == NULL) abort();
+    if (cert == NULL) abort();
     BIO *bio = BIO_new(BIO_s_mem());
     char *data = NULL;
     long length;
     char *out;
 
     assert(bio != NULL);
+    if (bio == NULL) abort();
+    if (bio == NULL) abort();
     assert(PEM_write_bio_X509(bio, cert) == 1);
     length = BIO_get_mem_data(bio, &data);
-    assert(length > 0);
+    assert(length > 0 && data != NULL);
+    if (length <= 0 || data == NULL) abort();
     out = malloc((size_t) length + 1);
     assert(out != NULL);
+    if (out == NULL) abort();
+    if (out == NULL) abort();
     memcpy(out, data, (size_t) length);
     out[length] = '\0';
     BIO_free(bio);
@@ -224,17 +278,25 @@ pem_of_cert(X509 *cert)
 static char *
 pem_of_key(EVP_PKEY *key)
 {
+    assert(key != NULL);
+    if (key == NULL) abort();
+    if (key == NULL) abort();
     BIO *bio = BIO_new(BIO_s_mem());
     char *data = NULL;
     long length;
     char *out;
 
     assert(bio != NULL);
+    if (bio == NULL) abort();
+    if (bio == NULL) abort();
     assert(PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL) == 1);
     length = BIO_get_mem_data(bio, &data);
-    assert(length > 0);
+    assert(length > 0 && data != NULL);
+    if (length <= 0 || data == NULL) abort();
     out = malloc((size_t) length + 1);
     assert(out != NULL);
+    if (out == NULL) abort();
+    if (out == NULL) abort();
     memcpy(out, data, (size_t) length);
     out[length] = '\0';
     BIO_free(bio);
@@ -257,6 +319,8 @@ pem_of_key(EVP_PKEY *key)
 static char *
 pem_of_key_encrypted(EVP_PKEY *key, const char *passphrase, bool traditional)
 {
+    assert(key != NULL && passphrase != NULL);
+    if (key == NULL || passphrase == NULL) abort();
     BIO *bio = BIO_new(BIO_s_mem());
     char *data = NULL;
     long length;
@@ -264,6 +328,8 @@ pem_of_key_encrypted(EVP_PKEY *key, const char *passphrase, bool traditional)
     int written;
 
     assert(bio != NULL);
+    if (bio == NULL) abort();
+    if (bio == NULL) abort();
     if (traditional)
         written = PEM_write_bio_PrivateKey_traditional(
             bio, key, EVP_aes_256_cbc(), NULL, 0, NULL,
@@ -274,9 +340,12 @@ pem_of_key_encrypted(EVP_PKEY *key, const char *passphrase, bool traditional)
             (void *) (uintptr_t) passphrase);
     assert(written == 1);
     length = BIO_get_mem_data(bio, &data);
-    assert(length > 0);
+    assert(length > 0 && data != NULL);
+    if (length <= 0 || data == NULL) abort();
     out = malloc((size_t) length + 1);
     assert(out != NULL);
+    if (out == NULL) abort();
+    if (out == NULL) abort();
     memcpy(out, data, (size_t) length);
     out[length] = '\0';
     BIO_free(bio);
@@ -288,11 +357,14 @@ pem_of_key_encrypted(EVP_PKEY *key, const char *passphrase, bool traditional)
 static X509_CRL *
 make_crl(X509 *issuer_cert, EVP_PKEY *issuer_key)
 {
+    assert(issuer_cert != NULL && issuer_key != NULL);
+    if (issuer_cert == NULL || issuer_key == NULL) abort();
     X509_CRL *crl = X509_CRL_new();
     ASN1_TIME *now = ASN1_TIME_set(NULL, time(NULL));
     ASN1_TIME *later = ASN1_TIME_adj(NULL, time(NULL), 1, 0);
 
     assert(crl != NULL && now != NULL && later != NULL);
+    if (crl == NULL || now == NULL || later == NULL) abort();
     assert(X509_CRL_set_version(crl, 1) == 1);
     assert(X509_CRL_set_issuer_name(crl, X509_get_subject_name(issuer_cert))
            == 1);
@@ -307,17 +379,25 @@ make_crl(X509 *issuer_cert, EVP_PKEY *issuer_key)
 static char *
 pem_of_crl(X509_CRL *crl)
 {
+    assert(crl != NULL);
+    if (crl == NULL) abort();
+    if (crl == NULL) abort();
     BIO *bio = BIO_new(BIO_s_mem());
     char *data = NULL;
     long length;
     char *out;
 
     assert(bio != NULL);
+    if (bio == NULL) abort();
+    if (bio == NULL) abort();
     assert(PEM_write_bio_X509_CRL(bio, crl) == 1);
     length = BIO_get_mem_data(bio, &data);
-    assert(length > 0);
+    assert(length > 0 && data != NULL);
+    if (length <= 0 || data == NULL) abort();
     out = malloc((size_t) length + 1);
     assert(out != NULL);
+    if (out == NULL) abort();
+    if (out == NULL) abort();
     memcpy(out, data, (size_t) length);
     out[length] = '\0';
     BIO_free(bio);
@@ -333,11 +413,16 @@ static int
 supply_passphrase(char *buffer, int size, int rwflag, void *userdata)
 {
     const char *passphrase = (const char *) userdata;
-    int length = (int) strlen(passphrase);
+    size_t passphrase_length = 0;
+    int length = 0;
 
     (void) rwflag;
-    assert(size >= length);
-    memcpy(buffer, passphrase, (size_t) length);
+    if (buffer == NULL || passphrase == NULL || size <= 0) return 0;
+    passphrase_length = strlen(passphrase);
+    assert(passphrase_length <= (size_t) size);
+    if (passphrase_length > (size_t) size) return 0;
+    length = (int) passphrase_length;
+    memcpy(buffer, passphrase, passphrase_length);
     return length;
 }
 
@@ -353,6 +438,8 @@ new_server_context(void)
 {
     SSL_CTX *context = SSL_CTX_new(TLS_server_method());
     assert(context != NULL);
+    if (context == NULL) abort();
+    if (context == NULL) abort();
     return context;
 }
 
@@ -469,6 +556,7 @@ main(void)
         SSL_CTX *client = SSL_CTX_new(TLS_client_method());
         SSL *ssl;
         assert(client != NULL);
+        if (client == NULL) abort();
         verify_config.upstream_tls_verify = true;
         reason[0] = '\0';
         assert(magnus_tls_pem_configure_client_verify(
@@ -477,6 +565,7 @@ main(void)
         assert(SSL_CTX_get_verify_mode(client) == SSL_VERIFY_PEER);
         ssl = SSL_new(client);
         assert(ssl != NULL);
+        if (ssl == NULL) abort();
         assert(magnus_tls_pem_arm_hostname_verify(ssl, "localhost", true));
         assert(magnus_tls_pem_arm_hostname_verify(ssl, "127.0.0.1", true));
         assert(!magnus_tls_pem_arm_hostname_verify(ssl, "", true));
@@ -491,8 +580,10 @@ main(void)
     write_text(crl_only_path, crl_pem);
     {
         size_t total = strlen(root_pem) + strlen(crl_pem);
+        assert(total < (size_t) -1);
         char *both = malloc(total + 1);
         assert(both != NULL);
+        if (both == NULL) abort();
         assert(snprintf(both, total + 1, "%s%s", root_pem, crl_pem) >= 0);
         write_text(cert_and_crl_path, both);
         free(both);
@@ -503,8 +594,10 @@ main(void)
          * is written in and the order the handshake must present. */
         size_t total = strlen(leaf_pem) + strlen(intermediate_pem)
                        + strlen(root_pem);
+        assert(total < (size_t) -1);
         char *chain = malloc(total + 1);
         assert(chain != NULL);
+        if (chain == NULL) abort();
         assert(snprintf(chain, total + 1, "%s%s%s", leaf_pem, intermediate_pem,
                  root_pem) >= 0);
         write_text(chain_path, chain);
@@ -516,8 +609,10 @@ main(void)
     write_text(root_path, root_pem);
     {
         size_t total = strlen(root_pem) + strlen(intermediate_pem);
+        assert(total < (size_t) -1);
         char *bundle = malloc(total + 1);
         assert(bundle != NULL);
+        if (bundle == NULL) abort();
         assert(snprintf(bundle, total + 1, "%s%s", root_pem, intermediate_pem) >= 0);
         write_text(bundle_path, bundle);
         free(bundle);
@@ -530,8 +625,10 @@ main(void)
          * which OpenSSL's own loader also treats as a failure rather
          * than as a chain that simply ended early. */
         size_t total = strlen(leaf_pem) + 64;
+        assert(total < (size_t) -1);
         char *trailing = malloc(total + 1);
         assert(trailing != NULL);
+        if (trailing == NULL) abort();
         assert(snprintf(trailing, total + 1,
                  "%s-----BEGIN CERTIFICATE-----\nnot base64\n", leaf_pem) >= 0);
         write_text(trailing_path, trailing);
@@ -548,6 +645,7 @@ main(void)
         size_t length = (size_t) MAGNUS_TLS_PEM_BUNDLE_MAX + 1;
         char *filler = malloc(length);
         assert(filler != NULL);
+        if (filler == NULL) abort();
         memset(filler, 'x', length);
         write_bytes(huge_path, filler, (size_t) MAGNUS_TLS_PEM_MATERIAL_MAX
                                        + 1);
@@ -585,6 +683,7 @@ main(void)
         assert(SSL_CTX_get0_chain_certs(memory_context, &memory_chain) == 1);
         assert(SSL_CTX_get0_chain_certs(file_context, &file_chain) == 1);
         assert(memory_chain != NULL && file_chain != NULL);
+        if (memory_chain == NULL || file_chain == NULL) abort();
         /* Two CAs behind the leaf, in file order, same as OpenSSL's. */
         assert(sk_X509_num(memory_chain) == 2);
         assert(sk_X509_num(file_chain) == sk_X509_num(memory_chain));
@@ -722,6 +821,7 @@ main(void)
         int file_certs = 0;
 
         assert(memory_context != NULL && file_context != NULL);
+        if (memory_context == NULL || file_context == NULL) abort();
         reason[0] = '\0';
         assert(magnus_tls_pem_load_verify_file(memory_context, bundle_path,
                                                reason, sizeof(reason))
@@ -760,6 +860,7 @@ main(void)
         STACK_OF(X509) *untrusted = sk_X509_new_null();
 
         assert(context != NULL && verify != NULL && untrusted != NULL);
+        if (context == NULL || verify == NULL || untrusted == NULL) abort();
         assert(magnus_tls_pem_load_verify_file(context, root_path, reason,
                                                sizeof(reason))
                == MAGNUS_TLS_PEM_OK);
@@ -793,6 +894,7 @@ main(void)
             SSL_CTX *client = SSL_CTX_new(TLS_client_method());
 
             assert(client != NULL);
+            if (client == NULL) abort();
             ERR_clear_error();
             reason[0] = '\0';
             assert(magnus_tls_pem_use_certificate_chain(context, path, reason,
@@ -905,6 +1007,7 @@ main(void)
         {
             SSL_CTX *client = SSL_CTX_new(TLS_client_method());
             assert(client != NULL);
+            if (client == NULL) abort();
             ERR_clear_error();
             reason[0] = '\0';
             assert(magnus_tls_pem_load_verify_file(client, empty_path, reason,
@@ -1017,9 +1120,11 @@ main(void)
             SSL_CTX *context = new_server_context();
             char *combined_path = path_in_scratch("combined.pem");
             size_t total = strlen(leaf_pem) + strlen(enc_pkcs8_pem);
+            assert(total < (size_t) -1);
             char *combined = malloc(total + 1);
 
             assert(combined != NULL);
+            if (combined == NULL) abort();
             assert(snprintf(combined, total + 1, "%s%s", leaf_pem, enc_pkcs8_pem) >= 0);
             write_text(combined_path, combined);
             ERR_clear_error();
@@ -1052,6 +1157,7 @@ main(void)
         int crls = 0;
 
         assert(client != NULL);
+        if (client == NULL) abort();
         ERR_clear_error();
         reason[0] = '\0';
         assert(magnus_tls_pem_load_verify_file(client, crl_only_path, reason,
@@ -1068,6 +1174,7 @@ main(void)
          * of object. */
         client = SSL_CTX_new(TLS_client_method());
         assert(client != NULL);
+        if (client == NULL) abort();
         reason[0] = '\0';
         assert(magnus_tls_pem_load_verify_file(client, cert_and_crl_path,
                                                reason, sizeof(reason))
@@ -1087,6 +1194,7 @@ main(void)
             STACK_OF(X509) *untrusted = sk_X509_new_null();
 
             assert(verify != NULL && untrusted != NULL);
+            if (verify == NULL || untrusted == NULL) abort();
             assert(sk_X509_push(untrusted, intermediate_cert) > 0);
             assert(X509_STORE_CTX_init(verify,
                                        SSL_CTX_get_cert_store(client),
@@ -1113,7 +1221,10 @@ main(void)
             size_t total = (size_t) MAGNUS_TLS_PEM_MATERIAL_MAX;
             char *blob = malloc(total);
 
-            assert(blob != NULL && leaf_length < total);
+            assert(blob != NULL);
+            if (blob == NULL) abort();
+            assert(leaf_length < total);
+            if (leaf_length >= total) abort();
             memset(blob, '\n', total - leaf_length);
             memcpy(blob + (total - leaf_length), leaf_pem, leaf_length);
             write_bytes(padded_path, blob, total);
@@ -1170,8 +1281,12 @@ main(void)
             char *blob = malloc(total);
 
             assert(client != NULL);
-            assert(blob != NULL
+            if (client == NULL) abort();
+            assert(blob != NULL);
+            if (blob == NULL) abort();
+            assert(root_length < total
                    && total < (size_t) MAGNUS_TLS_PEM_BUNDLE_MAX);
+            if (root_length >= total) abort();
             memset(blob, '\n', total - root_length);
             memcpy(blob + (total - root_length), root_pem, root_length);
             write_bytes(big_bundle_path, blob, total);
@@ -1204,6 +1319,7 @@ main(void)
             char expected[64];
 
             assert(client != NULL);
+            if (client == NULL) abort();
             assert(snprintf(expected, sizeof(expected), "larger than %lu bytes",
                      (unsigned long) MAGNUS_TLS_PEM_BUNDLE_MAX) >= 0);
             ERR_clear_error();
@@ -1233,6 +1349,7 @@ main(void)
             buffer = magnus_config_read_file(huge_path, &length, reason,
                                              sizeof(reason));
             assert(buffer != NULL);
+            if (buffer == NULL) abort();
             assert(length == (size_t) MAGNUS_TLS_PEM_MATERIAL_MAX + 1);
             free(buffer);
             /* ...while bundle_huge_path is BUNDLE_MAX+1 == the config
@@ -1920,15 +2037,18 @@ main(void)
             char *live_pem = pem_of_cert(live_anchor);
             char *dead_pem = pem_of_cert(dead_anchor);
             size_t total_length = strlen(live_pem) + strlen(dead_pem);
+            assert(total_length < (size_t) -1);
             char *blob = malloc(total_length + 1);
             size_t anchors = 99;
             size_t expired_anchors = 99;
 
             assert(blob != NULL);
+            if (blob == NULL) abort();
             assert(snprintf(blob, total_length + 1, "%s%s", live_pem, dead_pem) >= 0);
             write_text(k_bundle_path, blob);
             context = SSL_CTX_new(TLS_client_method());
             assert(context != NULL);
+            if (context == NULL) abort();
             assert(magnus_tls_pem_load_verify_file(context, k_bundle_path,
                                                    NULL, 0)
                    == MAGNUS_TLS_PEM_OK);
@@ -1978,6 +2098,7 @@ main(void)
             size_t expired_anchors = 99;
             context = SSL_CTX_new(TLS_client_method());
             assert(context != NULL);
+            if (context == NULL) abort();
             (void) SSL_CTX_set_default_verify_paths(context);
             magnus_tls_pem_count_anchors(context, &anchors, &expired_anchors);
             assert(anchors != 99 && expired_anchors != 99);

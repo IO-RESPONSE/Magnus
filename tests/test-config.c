@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,11 +11,28 @@
 
 static char scratch_dir[] = "/tmp/magnus-config-test-XXXXXX";
 
+/* open(2)+fdopen(3), not fopen(3): the fd is O_CLOEXEC from birth
+ * and the creation mode is explicit at the call that creates it. */
+static FILE *
+open_write_file(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    FILE *file = NULL;
+    if (fd < 0) return NULL;
+    file = fdopen(fd, "wb");
+    if (file == NULL) close(fd);
+    return file;
+}
+
 static void
 write_file(const char *path, const char *content)
 {
-    FILE *file = fopen(path, "w");
+    FILE *file = NULL;
+    assert(path != NULL && content != NULL);
+    if (path == NULL || content == NULL) return;
+    file = open_write_file(path);
     assert(file != NULL);
+    if (file == NULL) return;
     assert(fputs(content, file) >= 0);
     fclose(file);
 }
@@ -23,7 +41,12 @@ static char *
 path_in_scratch(const char *name)
 {
     static char buffer[256];
-    assert(snprintf(buffer, sizeof(buffer), "%s/%s", scratch_dir, name) >= 0);
+    int length = 0;
+    assert(name != NULL);
+    if (name == NULL) name = "";
+    length = snprintf(buffer, sizeof(buffer), "%s/%s", scratch_dir, name);
+    assert(length >= 0 && length < (int) sizeof(buffer));
+    if (length < 0 || length >= (int) sizeof(buffer)) buffer[0] = '\0';
     return buffer;
 }
 
@@ -1225,6 +1248,7 @@ main(void)
         off = (size_t) snprintf(buf, sizeof(buf),
                                 "port = 8080\ntrusted_proxies = 127.0.0.1/32");
         for (int i = 1; i < 16; i++) {
+            assert(off < sizeof(buf));
             off += (size_t) snprintf(buf + off, sizeof(buf) - off,
                                      ", 2001:0db8:%04x:0000:0000:0000:0000:0000/64",
                                      i);
@@ -1242,6 +1266,7 @@ main(void)
         off = (size_t) snprintf(buf, sizeof(buf),
                                 "port = 8080\ntrusted_proxies = 127.0.0.1/32");
         for (int i = 1; i < 16; i++) {
+            assert(off < sizeof(buf));
             off += (size_t) snprintf(buf + off, sizeof(buf) - off,
                                      ", 0000:0000:0000:0000:0000:ffff:198.51.100.%d/128",
                                      100 + i);
@@ -1258,6 +1283,7 @@ main(void)
         off = (size_t) snprintf(buf, sizeof(buf),
                                 "port = 8080\ntrusted_proxies = 127.0.0.1/32");
         for (int i = 1; i <= 16; i++) {
+            assert(off < sizeof(buf));
             off += (size_t) snprintf(buf + off, sizeof(buf) - off,
                                      ", 10.0.0.%d/32", i);
         }
@@ -1269,6 +1295,7 @@ main(void)
         /* >= 1024B trusted_proxies value on single line -> list too long. */
         off = (size_t) snprintf(buf, sizeof(buf),
                                 "port = 8080\ntrusted_proxies = 127.0.0.1/32");
+        assert(off < sizeof(buf));
         memset(buf + off, ',', 1020);
         off += 1020;
         assert(snprintf(buf + off, sizeof(buf) - off, "10.0.0.1/32\n") >= 0);
@@ -1302,6 +1329,7 @@ main(void)
 
         /* Exact 1023B route value accepted; 1024B rejected as route spec too long. */
         off = (size_t) snprintf(buf, sizeof(buf), "port = 8080\nroute = ");
+        assert(off < sizeof(buf));
         memset(buf + off, ' ', 1023);
         memcpy(buf + off, "path_prefix=/a;", 15);
         memcpy(buf + off + 1023 - 11, "action=deny", 11);
@@ -1312,6 +1340,7 @@ main(void)
                == MAGNUS_CONFIG_OK);
 
         off = (size_t) snprintf(buf, sizeof(buf), "port = 8080\nroute = ");
+        assert(off < sizeof(buf));
         memset(buf + off, ' ', 1024);
         memcpy(buf + off, "path_prefix=/a;", 15);
         memcpy(buf + off + 1024 - 11, "action=deny", 11);
@@ -1324,8 +1353,9 @@ main(void)
 
         /* Embedded NUL byte must be rejected rather than truncating trailing
          * tokens or bypassing the 1280B line-length check. */
-        raw_file = fopen(config_path, "wb");
+        raw_file = open_write_file(config_path);
         assert(raw_file != NULL);
+        if (raw_file == NULL) return 1;
         {
             static const char nul_tp[] =
                 "port = 8080\ntrusted_proxies = 127.0.0.1/32\0, BAD_CIDR\n";
@@ -1337,8 +1367,9 @@ main(void)
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "NUL") != NULL);
 
-        raw_file = fopen(config_path, "wb");
+        raw_file = open_write_file(config_path);
         assert(raw_file != NULL);
+        if (raw_file == NULL) return 1;
         {
             static const char nul_rt[] =
                 "port = 8080\nroute = path_prefix=/a; action=deny\0; bogus\n";
@@ -1352,6 +1383,7 @@ main(void)
 
         /* Exact 1278B + '\n' (1279B) comment line ok; 1279B + '\n' (1280B) rejected. */
         buf[0] = '#';
+        assert(sizeof(buf) > 1292);
         memset(buf + 1, 'x', 1277);
         buf[1278] = '\n';
         memcpy(buf + 1279, "port = 8080\n", sizeof("port = 8080\n"));
@@ -1360,6 +1392,7 @@ main(void)
                == MAGNUS_CONFIG_OK);
 
         buf[0] = '#';
+        assert(sizeof(buf) > 1292);
         memset(buf + 1, 'x', 1278);
         buf[1279] = '\n';
         memcpy(buf + 1280, "port = 8080\n", sizeof("port = 8080\n"));
@@ -1437,14 +1470,16 @@ main(void)
 
         /* Byte-exact, embedded NUL included. */
         {
-            FILE *raw = fopen(probe_path, "wb");
+            FILE *raw = open_write_file(probe_path);
             assert(raw != NULL);
+        if (raw == NULL) return 1;
             assert(fwrite("ab\0cd", 1, 5, raw) == 5);
             fclose(raw);
         }
         buffer = magnus_config_read_file(probe_path, &length, reason,
                                          sizeof(reason));
         assert(buffer != NULL);
+        if (buffer == NULL) return 1;
         assert(length == 5);
         assert(memcmp(buffer, "ab\0cd", 5) == 0);
         assert(buffer[5] == '\0');
@@ -1456,7 +1491,9 @@ main(void)
         write_file(probe_path, "");
         buffer = magnus_config_read_file(probe_path, &length, reason,
                                          sizeof(reason));
-        assert(buffer != NULL && length == 0 && buffer[0] == '\0');
+        assert(buffer != NULL);
+        if (buffer == NULL) return 1;
+        assert(length == 0 && buffer[0] == '\0');
         free(buffer);
         assert(magnus_config_load(probe_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
@@ -1464,10 +1501,11 @@ main(void)
 
         /* The ceiling, from both sides of the boundary. */
         {
-            FILE *raw = fopen(probe_path, "wb");
+            FILE *raw = open_write_file(probe_path);
             char filler[4096];
             size_t written = 0;
             assert(raw != NULL);
+        if (raw == NULL) return 1;
             memset(filler, 'x', sizeof(filler));
             while (written < (size_t) MAGNUS_CONFIG_FILE_MAX + 4096) {
                 assert(fwrite(filler, 1, sizeof(filler), raw)
@@ -1485,10 +1523,11 @@ main(void)
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "larger than 1048576 bytes") != NULL);
         {
-            FILE *raw = fopen(probe_path, "wb");
+            FILE *raw = open_write_file(probe_path);
             char filler[4096];
             size_t written = 0;
             assert(raw != NULL);
+        if (raw == NULL) return 1;
             memset(filler, 'x', sizeof(filler));
             while (written + sizeof(filler) <= (size_t) MAGNUS_CONFIG_FILE_MAX) {
                 assert(fwrite(filler, 1, sizeof(filler), raw)
@@ -1501,6 +1540,7 @@ main(void)
         buffer = magnus_config_read_file(probe_path, &length, reason,
                                          sizeof(reason));
         assert(buffer != NULL);
+        if (buffer == NULL) return 1;
         assert(length == (size_t) MAGNUS_CONFIG_FILE_MAX);
         free(buffer);
 

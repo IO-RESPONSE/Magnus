@@ -113,7 +113,8 @@ size_t magnus_stderr_try_write(const void *data, size_t length);
  * errno` stays valid -- fprintf() never promised that. */
 void magnus_diag(const char *format, ...)
     __attribute__((format(printf, 1, 2)));
-void magnus_diag_v(const char *format, va_list args);
+void magnus_diag_v(const char *format, va_list args)
+    __attribute__((format(printf, 1, 0)));
 
 /* perror() replacement: "<context>: <strerror(errno)>\n", errno intact. */
 void magnus_diag_errno(const char *context);

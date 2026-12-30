@@ -43,8 +43,10 @@ int magnus_quic_init(const char *cert, const char *key)
     (void) key;
     if (fprintf(stderr, "magnus: QUIC/HTTP3 is not compiled into this build "
                         "(HTTP3=off); magnus_quic_init() refused\n") < 0) {
-        /* Diagnostic output failed; the ENOTSUP return below is the
-         * authoritative error report. */
+        /* Diagnostic output failed; reset the stream error indicator
+         * so later diagnostics are not suppressed. The ENOTSUP return
+         * below remains the authoritative error report. */
+        clearerr(stderr);
     }
     errno = ENOTSUP;
     return -1;
@@ -56,8 +58,10 @@ int magnus_quic_create_listener(unsigned port, const magnus_bind_addr_t *addr)
     if (fprintf(stderr, "magnus: QUIC/HTTP3 is not compiled into this build "
                         "(HTTP3=off); refusing to create a QUIC listener on "
                         "port %u\n", port) < 0) {
-        /* Diagnostic output failed; the ENOTSUP return below is the
-         * authoritative error report. */
+        /* Diagnostic output failed; reset the stream error indicator
+         * so later diagnostics are not suppressed. The ENOTSUP return
+         * below remains the authoritative error report. */
+        clearerr(stderr);
     }
     errno = ENOTSUP;
     return -1;

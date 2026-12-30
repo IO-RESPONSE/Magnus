@@ -189,14 +189,11 @@ static bool
 magnus_encoding_acceptable(const char *accept_encoding, const char *token,
                            size_t token_len)
 {
-    switch (magnus_accept_encoding_lookup(accept_encoding, token, token_len)) {
-    case MAGNUS_CODING_ACCEPTED:
-        return true;
-    case MAGNUS_CODING_REFUSED:
-        return false;
-    case MAGNUS_CODING_ABSENT:
-        break;
-    }
+    magnus_coding_listing_t listing =
+        magnus_accept_encoding_lookup(accept_encoding, token, token_len);
+    if (listing == MAGNUS_CODING_ACCEPTED) return true;
+    if (listing == MAGNUS_CODING_REFUSED) return false;
+    /* MAGNUS_CODING_ABSENT: only the wildcard gets a say. */
     return magnus_accept_encoding_lookup(accept_encoding, "*", 1)
         == MAGNUS_CODING_ACCEPTED;
 }
@@ -220,10 +217,9 @@ magnus_encoding_name(magnus_encoding_t encoding)
     case MAGNUS_ENCODING_ZSTD: return "zstd";
     case MAGNUS_ENCODING_BROTLI: return "br";
     case MAGNUS_ENCODING_GZIP: return "gzip";
-    case MAGNUS_ENCODING_NONE: break;
-    default: break;
+    case MAGNUS_ENCODING_NONE:
+    default: return "";
     }
-    return "";
 }
 
 bool
@@ -351,9 +347,9 @@ magnus_compress(magnus_encoding_t encoding, const unsigned char *input,
     case MAGNUS_ENCODING_GZIP:
     case MAGNUS_ENCODING_NONE:
     default:
-        break;
+        return magnus_gzip_compress(input, input_length, output,
+                                    output_length);
     }
-    return magnus_gzip_compress(input, input_length, output, output_length);
 }
 
 /* Roadmap 2a-7: named fields, not a union, even though only one is ever
@@ -380,8 +376,9 @@ magnus_stream_compress_begin(magnus_encoding_t encoding)
     case MAGNUS_ENCODING_ZSTD:
         compressor->zstd = ZSTD_createCStream();
         if (compressor->zstd == NULL
-            || ZSTD_isError(ZSTD_initCStream(compressor->zstd,
-                                             ZSTD_CLEVEL_DEFAULT))) {
+            || ZSTD_isError(ZSTD_CCtx_setParameter(
+                   compressor->zstd, ZSTD_c_compressionLevel,
+                   ZSTD_CLEVEL_DEFAULT))) {
             if (compressor->zstd != NULL) ZSTD_freeCStream(compressor->zstd);
             free(compressor);
             return NULL;
@@ -396,10 +393,14 @@ magnus_stream_compress_begin(magnus_encoding_t encoding)
         /* Same MAGNUS_BROTLI_QUALITY as the one-shot magnus_brotli_
          * compress() -- this is the streaming analogue of that same
          * function, not an independent choice. */
-        (void) BrotliEncoderSetParameter(compressor->brotli,
-            BROTLI_PARAM_QUALITY, MAGNUS_BROTLI_QUALITY);
-        (void) BrotliEncoderSetParameter(compressor->brotli,
-            BROTLI_PARAM_LGWIN, MAGNUS_BROTLI_WINDOW);
+        if (!BrotliEncoderSetParameter(compressor->brotli,
+                BROTLI_PARAM_QUALITY, MAGNUS_BROTLI_QUALITY)
+            || !BrotliEncoderSetParameter(compressor->brotli,
+                BROTLI_PARAM_LGWIN, MAGNUS_BROTLI_WINDOW)) {
+            BrotliEncoderDestroyInstance(compressor->brotli);
+            free(compressor);
+            return NULL;
+        }
         break;
     case MAGNUS_ENCODING_GZIP:
     case MAGNUS_ENCODING_NONE:

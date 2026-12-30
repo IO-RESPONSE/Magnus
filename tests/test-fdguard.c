@@ -56,6 +56,8 @@
 static void
 open_strays(int *out, size_t count)
 {
+    assert(out != NULL);
+    if (out == NULL) return;
     for (size_t index = 0; index < count; index++) {
         out[index] = open("/dev/null", O_RDONLY);
         assert(out[index] >= 0);

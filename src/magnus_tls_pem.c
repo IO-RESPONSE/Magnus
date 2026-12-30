@@ -591,22 +591,38 @@ magnus_tls_pem_time_gap(const ASN1_TIME *from, const ASN1_TIME *to,
  * _CERT_NOT_YET_VALID, so what this reports is what a verifying peer
  * concludes about the very same bytes -- which is the whole point. The
  * day/second magnitudes are a separate, purely cosmetic pass. */
-/* X509_NAME_oneline() of the subject into a fixed buffer, or
- * "(unnamed)" when there is no subject at all (a certificate may carry
- * an empty subject and lean on subjectAltName). Identification only --
- * it is operator-facing text and nothing parses it. */
+/* The subject rendered into a fixed buffer, or "(unnamed)" when
+ * there is no subject at all (a certificate may carry an empty
+ * subject and lean on subjectAltName). Identification only -- it is
+ * operator-facing text and nothing parses it. Rendered through a
+ * memory BIO with X509_NAME_print_ex() (RFC 2253 order, comma
+ * separated) rather than the legacy one-line renderer. */
 static void
 magnus_tls_pem_describe_subject(X509 *certificate, char *out, size_t capacity)
 {
-    char *subject;
+    BIO *bio = NULL;
+    char *subject = NULL;
+    long subject_length = 0;
 
     if (out == NULL || capacity == 0) return;
     if (snprintf(out, capacity, "%s", "(unnamed)") < 0) (out)[0] = 0;
     if (certificate == NULL) return;
-    subject = X509_NAME_oneline(X509_get_subject_name(certificate), NULL, 0);
-    if (subject == NULL) return;
-    if (subject[0] != '\0') snprintf(out, capacity, "%s", subject);
-    OPENSSL_free(subject);
+    bio = BIO_new(BIO_s_mem());
+    if (bio == NULL) return;
+    if (X509_NAME_print_ex(bio, X509_get_subject_name(certificate), 0,
+                           XN_FLAG_RFC2253) < 0
+        || BIO_flush(bio) != 1) {
+        BIO_free(bio);
+        return;
+    }
+    subject_length = BIO_get_mem_data(bio, &subject);
+    if (subject != NULL && subject_length > 0) {
+        size_t copy_length = (size_t) subject_length;
+        if (copy_length >= capacity) copy_length = capacity - 1;
+        memcpy(out, subject, copy_length);
+        out[copy_length] = '\0';
+    }
+    BIO_free(bio);
 }
 
 static void

@@ -53,6 +53,10 @@ magnus_config_format_is_safe(const char *format)
 static void
 magnus_config_set_error(char *error, size_t error_capacity, int line_number,
                         const char *format, ...)
+    __attribute__((format(printf, 4, 5)));
+static void
+magnus_config_set_error(char *error, size_t error_capacity, int line_number,
+                        const char *format, ...)
 {
     char detail[192] = {0};
     va_list args = {0};

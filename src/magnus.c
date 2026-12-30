@@ -3070,11 +3070,36 @@ static int magnus_proxy_pick_and_start(int epoll_fd,
                                        bool client_wants_close,
                                        bool cache_route_enabled);
 
+/* One handler per signal, deliberately not one handler registered
+ * for several signals: each disposition then names exactly the flag
+ * it sets, and no handler has to re-derive which signal arrived. */
 static void
-magnus_signal_handler(int signal_number)
+magnus_sigint_handler(int signal_number)
 {
     (void) signal_number;
     magnus_running = 0;
+}
+
+static void
+magnus_sigterm_handler(int signal_number)
+{
+    (void) signal_number;
+    magnus_running = 0;
+}
+
+/* sigaction(2), not signal(3): disposition, mask and restart
+ * behaviour are explicit instead of depending on which signal()
+ * semantics the C library chose. SA_RESTART keeps the BSD signal()
+ * behaviour the event loop was written against. Returns 0 on
+ * success, -1 with errno set, like sigaction() itself. */
+static int
+magnus_install_signal(int signal_number, void (*handler)(int))
+{
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    if (sigemptyset(&action.sa_mask) != 0) return -1;
+    action.sa_flags = SA_RESTART;
+    return sigaction(signal_number, &action, NULL);
 }
 
 static void
@@ -3269,7 +3294,8 @@ magnus_phase_block_test_auth(magnus_request_t *request, void *data)
              * window between a permission check and a later use. */
             int deny_fd = open(deny_file, O_RDONLY | O_CLOEXEC);
             if (deny_fd >= 0) {
-                if (close(deny_fd) != 0) { }
+                if (close(deny_fd) != 0)
+                    magnus_diag("magnus: close deny file: %s\n", strerror(errno));
                 request->status = 403;
                 return -1;
             }
@@ -3423,11 +3449,10 @@ magnus_close_connection(int epoll_fd, magnus_connection_t *connection)
      * read that would have exposed this), so none had tripped over it
      * before. */
     if (connection->tls != NULL) {
-        SSL_shutdown(connection->tls);
         /* Its failure (peer already gone) must not seed the error queue
          * for the next connection's SSL_get_error() -- see
          * magnus_socket_read(). */
-        ERR_clear_error();
+        if (SSL_shutdown(connection->tls) < 0) ERR_clear_error();
     }
     if (fd >= 0 && fd < MAGNUS_MAX_FDS) magnus_connections[fd] = NULL;
     magnus_ep_close_detached(&connection->fd);
@@ -3527,7 +3552,14 @@ static uint64_t
 magnus_now_ms(void)
 {
     struct timespec now = {0, 0};
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
+    static bool clock_warned = false;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        if (!clock_warned) {
+            clock_warned = true;
+            magnus_diag("magnus: clock_gettime: %s\n", strerror(errno));
+        }
+        return 0;
+    }
     return (uint64_t) now.tv_sec * 1000 + (uint64_t) now.tv_nsec / 1000000;
 }
 
@@ -4280,10 +4312,13 @@ magnus_affinity_secret_load(const char *path,
     unsigned char digest[MAGNUS_AFFINITY_SECRET_BYTES];
     unsigned int digest_length = 0;
     size_t length = 0;
-    FILE *file = fopen(path, "rb");
+    int secret_fd = open(path, O_RDONLY | O_CLOEXEC);
+    FILE *file = secret_fd >= 0 ? fdopen(secret_fd, "rb") : NULL;
 
     if (file == NULL) {
-        if (snprintf(error, error_capacity, "cannot open it: %s", strerror(errno)) < 0) (error)[0] = 0;
+        int saved_errno = errno;
+        if (secret_fd >= 0) close(secret_fd);
+        if (snprintf(error, error_capacity, "cannot open it: %s", strerror(saved_errno)) < 0) (error)[0] = 0;
         return -1;
     }
     length = fread(buffer, 1, sizeof(buffer), file);
@@ -7441,7 +7476,13 @@ magnus_chunk_header(size_t data_length, char out[MAGNUS_CHUNK_HEADER_SIZE + 1])
      * the meaningful 7 bytes this function actually promises are always
      * exactly what gets copied into `out`. */
     char scratch[32];
-    (void) snprintf(scratch, sizeof(scratch), "%05zx\r\n", data_length);
+    int header_length = snprintf(scratch, sizeof(scratch), "%05zx\r\n",
+                                 data_length);
+    if (header_length != (int) MAGNUS_CHUNK_HEADER_SIZE) {
+        magnus_diag("magnus: chunk header format failed for %zu byte(s)\n",
+                    data_length);
+        memcpy(scratch, "00000\r\n", MAGNUS_CHUNK_HEADER_SIZE);
+    }
     memcpy(out, scratch, MAGNUS_CHUNK_HEADER_SIZE);
 }
 
@@ -19414,8 +19455,8 @@ magnus_h1_begin_lingering_close(int epoll_fd, magnus_connection_t *connection)
      * is what keeps the alert ahead of the shutdown() below, which would
      * otherwise make that later write fail with EPIPE. */
     if (connection->tls != NULL) {
-        SSL_shutdown(connection->tls);
-        ERR_clear_error();           /* see magnus_socket_read() */
+        if (SSL_shutdown(connection->tls) < 0)
+            ERR_clear_error();       /* see magnus_socket_read() */
     }
     /* A client that has already gone away makes shutdown() fail with
      * ENOTCONN; there is then nothing left to linger for. */
@@ -20331,8 +20372,8 @@ magnus_accept_connections(int epoll_fd, int listener, magnus_accept_mode_t mode)
              * has nothing left to wait for), which is what made it easy
              * to miss until a keep-alive benchmark surfaced it. */
             int one = 1;
-            (void) setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one,
-                              sizeof(one));
+            if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0)
+                magnus_diag("magnus: TCP_NODELAY: %s\n", strerror(errno));
         }
         connection = calloc(1, sizeof(*connection));
         if (connection == NULL) {
@@ -21533,7 +21574,8 @@ magnus_stream_connect(int epoll_fd, magnus_stream_conn_t *conn,
         close(upstream_fd);
         return false;
     }
-    (void) setsockopt(upstream_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (setsockopt(upstream_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0)
+        magnus_diag("magnus: TCP_NODELAY: %s\n", strerror(errno));
     event = (struct epoll_event) {
         .events = (uint32_t) (connect_result != 0 ? EPOLLOUT : EPOLLIN)
                   | EPOLLRDHUP
@@ -21833,7 +21875,8 @@ magnus_stream_accept(int epoll_fd)
         conn->peer_port = peer_address.sin_port;
         conn->last_active = magnus_steady_seconds();
         conn->peek_started = conn->last_active;
-        (void) setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0)
+            magnus_diag("magnus: TCP_NODELAY: %s\n", strerror(errno));
         event = (struct epoll_event) { .events = EPOLLIN | EPOLLRDHUP };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, client, &event) < 0) {
             close(client);
@@ -22343,8 +22386,13 @@ magnus_upgrade_receive_listener(const char *path)
         errno = EACCES;
         return -1;
     }
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0
+        || setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+        int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+        return -1;
+    }
 
     if (send(fd, &request, 1, MSG_NOSIGNAL) != 1) {
         close(fd);
@@ -23265,7 +23313,10 @@ magnus_parse_options(int argc, char **argv)
     unsigned port = 0;
     int index;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-        if (printf("Magnus Web Engine %s (native C17/epoll)\n", MAGNUS_VERSION) < 0) { }
+        if (printf("Magnus Web Engine %s (native C17/epoll)\n", MAGNUS_VERSION) < 0) {
+            clearerr(stdout);
+            exit(1);
+        }
         exit(0);
     }
     if (argc >= 3 && strcmp(argv[1], "--config") == 0) {
@@ -24808,11 +24859,16 @@ main(int argc, char **argv)
         }
     }
 
-    signal(SIGINT, magnus_signal_handler);
-    signal(SIGTERM, magnus_signal_handler);
-    signal(SIGHUP, magnus_reload_signal_handler);
-    signal(SIGUSR1, magnus_drain_signal_handler);
-    signal(SIGPIPE, SIG_IGN);
+    if (magnus_install_signal(SIGINT, magnus_sigint_handler) != 0)
+        magnus_diag("magnus: sigaction %d: %s\n", SIGINT, strerror(errno));
+    if (magnus_install_signal(SIGTERM, magnus_sigterm_handler) != 0)
+        magnus_diag("magnus: sigaction %d: %s\n", SIGTERM, strerror(errno));
+    if (magnus_install_signal(SIGHUP, magnus_reload_signal_handler) != 0)
+        magnus_diag("magnus: sigaction %d: %s\n", SIGHUP, strerror(errno));
+    if (magnus_install_signal(SIGUSR1, magnus_drain_signal_handler) != 0)
+        magnus_diag("magnus: sigaction %d: %s\n", SIGUSR1, strerror(errno));
+    if (magnus_install_signal(SIGPIPE, SIG_IGN) != 0)
+        magnus_diag("magnus: sigaction %d: %s\n", SIGPIPE, strerror(errno));
     /* Active-health probe fd slots were already reset to -1 before
      * magnus_parse_options() -- see that call site's own comment. */
     /* cycle0831: the banner reports the address actually bound, not a
