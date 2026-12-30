@@ -181,8 +181,16 @@ class H2Conn:
         raw = socket.create_connection(("127.0.0.1", port), timeout=5)
         if use_tls:
             ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+            # TLS verification ON by default: fixture CA via
+            # MAGNUS_TEST_CA_FILE; unverified only on explicit
+            # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+            if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+                ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+            else:
+                ctx.load_default_certs()
             ctx.set_alpn_protocols(["h2"])
             self.sock = ctx.wrap_socket(raw, server_hostname="localhost")
             assert self.sock.selected_alpn_protocol() == "h2"

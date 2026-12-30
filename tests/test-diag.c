@@ -27,10 +27,13 @@
  * saturates.) Progress output goes to stdout.
  */
 #include "magnus_diag.h"
+#include "magnus_format.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdarg.h>
+#include <stdbool.h>
 #include <pty.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +44,7 @@
 #include <unistd.h>
 
 static int saved_stderr = -1;
-static int failures;
+static int failures = 0;
 
 static void
 restore(void)
@@ -49,15 +52,31 @@ restore(void)
     if (saved_stderr >= 0 && dup2(saved_stderr, STDERR_FILENO) < 0) abort();
 }
 
-/* Only ever called with the real stderr back in place. */
+/* Only ever called with the real stderr back in place. The format is
+ * always a literal at the call site (printf attribute), and
+ * magnus_format_bounded() rejects %n, %* and positional forms. */
+static void
+check_fail(const char *file, int line, const char *format, ...)
+    __attribute__((format(printf, 3, 4)));
+static void
+check_fail(const char *file, int line, const char *format, ...)
+{
+    va_list args = {0};
+    char rendered[512] = {0};
+    int rendered_length = 0;
+    if (printf("FAIL %s:%d: ", file, line) < 0) abort();
+    va_start(args, format);
+    rendered_length = magnus_format_bounded(rendered, sizeof(rendered),
+                                            format, args);
+    va_end(args);
+    if (rendered_length < 0) abort();
+    if (printf("%s", rendered) < 0) abort();
+    if (printf("\n") < 0) abort();
+    failures++;
+}
 #define CHECK(cond, ...)                                                   \
     do {                                                                   \
-        if (!(cond)) {                                                     \
-            printf("FAIL %s:%d: ", __FILE__, __LINE__);                    \
-            printf(__VA_ARGS__);                                           \
-            printf("\n");                                                  \
-            failures++;                                                    \
-        }                                                                  \
+        if (!(cond)) check_fail(__FILE__, __LINE__, __VA_ARGS__);           \
     } while (0)
 
 static void
@@ -97,8 +116,8 @@ stall_pipe(int write_end)
     size_t total = 0;
     nonblock(write_end);
     for (;;) {
-        char block[4096];
-        ssize_t n;
+        char block[4096] = {0};
+        ssize_t n = 0;
         memset(block, 'X', sizeof(block));
         n = write(write_end, block, sizeof(block));
         if (n <= 0) break;
@@ -119,43 +138,54 @@ stall_pipe(int write_end)
 static void
 test_kinds(void)
 {
-    int fds[2], stream[2], seqpacket[2], tmp, master, slave, event;
+    int fds[2] = {-1, -1}, stream[2] = {-1, -1};
+    int seqpacket[2] = {-1, -1}, tmp = -1, master = -1, slave = -1;
+    int event = -1;
     char path[] = "/tmp/magnus-diag-regularXXXXXX";
-    magnus_stderr_mode_t pipe_mode, stream_mode, seq_mode, regular_mode;
-    magnus_stderr_mode_t tty_mode, event_mode;
-    bool pipe_dead;
+    magnus_stderr_mode_t pipe_mode = MAGNUS_STDERR_DEAD;
+    magnus_stderr_mode_t stream_mode = MAGNUS_STDERR_DEAD;
+    magnus_stderr_mode_t seq_mode = MAGNUS_STDERR_DEAD;
+    magnus_stderr_mode_t regular_mode = MAGNUS_STDERR_DEAD;
+    magnus_stderr_mode_t tty_mode = MAGNUS_STDERR_DEAD;
+    magnus_stderr_mode_t event_mode = MAGNUS_STDERR_DEAD;
+    bool pipe_dead = false;
 
     if (pipe(fds) != 0) abort();
     install(fds[1]);
     pipe_mode = magnus_stderr_mode();
     pipe_dead = magnus_stderr_dead();
     restore();
-    close(fds[0]); close(fds[1]);
+    if (close(fds[0]) != 0) abort();
+    if (close(fds[1]) != 0) abort();
 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, stream) != 0) abort();
     install(stream[1]);
     stream_mode = magnus_stderr_mode();
     restore();
-    close(stream[0]); close(stream[1]);
+    if (close(stream[0]) != 0) abort();
+    if (close(stream[1]) != 0) abort();
 
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, seqpacket) != 0) abort();
     install(seqpacket[1]);
     seq_mode = magnus_stderr_mode();
     restore();
-    close(seqpacket[0]); close(seqpacket[1]);
+    if (close(seqpacket[0]) != 0) abort();
+    if (close(seqpacket[1]) != 0) abort();
 
-    tmp = mkstemp(path);
+    tmp = mkostemp(path, O_CLOEXEC);
     if (tmp < 0) abort();
     install(tmp);
     regular_mode = magnus_stderr_mode();
     restore();
-    close(tmp); unlink(path);
+    if (close(tmp) != 0) abort();
+    if (unlink(path) != 0) abort();
 
     if (openpty(&master, &slave, NULL, NULL, NULL) != 0) abort();
     install(slave);
     tty_mode = magnus_stderr_mode();
     restore();
-    close(master); close(slave);
+    if (close(master) != 0) abort();
+    if (close(slave) != 0) abort();
 
     /* The reopen-failure fallback, exercised for the first time: an
      * anon-inode fd is none of socket/regular/fifo, so the PRIVATE
@@ -167,7 +197,7 @@ test_kinds(void)
     install(event);
     event_mode = magnus_stderr_mode();
     restore();
-    close(event);
+    if (close(event) != 0) abort();
 
     CHECK(pipe_mode == MAGNUS_STDERR_POLL, "pipe -> %d", (int) pipe_mode);
     CHECK(!pipe_dead, "a live pipe reported DEAD");
@@ -184,8 +214,8 @@ test_kinds(void)
     CHECK(event_mode == MAGNUS_STDERR_POLL,
           "unreopenable fd -> %d (expected the poll fallback)",
           (int) event_mode);
-    printf("RT-111 unit: 6 stderr kinds adjudicated (pipe/stream/seqpacket/"
-           "regular/tty), reopen failure falls back to poll\n");
+    if (printf("RT-111 unit: 6 stderr kinds adjudicated (pipe/stream/seqpacket/"
+           "regular/tty), reopen failure falls back to poll\n") < 0) abort();
 }
 
 /* ---- risk 5: fd 2 closed -------------------------------------------- */
@@ -193,16 +223,17 @@ test_kinds(void)
 static void
 test_dead(void)
 {
-    int fds[2];
-    unsigned long long before, after;
-    magnus_stderr_mode_t closed_mode, recovered_mode;
-    bool dead, recovered_dead;
-    size_t wrote;
+    int fds[2] = {-1, -1};
+    unsigned long long before = 0, after = 0;
+    magnus_stderr_mode_t closed_mode = MAGNUS_STDERR_DEAD;
+    magnus_stderr_mode_t recovered_mode = MAGNUS_STDERR_DEAD;
+    bool dead = false, recovered_dead = false;
+    size_t wrote = 0;
 
     if (pipe(fds) != 0) abort();
     install(fds[1]);
     (void) magnus_stderr_mode();
-    close(STDERR_FILENO);
+    if (close(STDERR_FILENO) != 0) abort();
     /* Not "a stalled consumer" -- the permanent absence of one. Before
      * cycle1431 this landed on the poll path, poll() answered POLLNVAL
      * forever, every write accepted zero bytes, and every caller that
@@ -222,7 +253,8 @@ test_dead(void)
     recovered_mode = magnus_stderr_mode();
     recovered_dead = magnus_stderr_dead();
     restore();
-    close(fds[0]); close(fds[1]);
+    if (close(fds[0]) != 0) abort();
+    if (close(fds[1]) != 0) abort();
 
     CHECK(closed_mode == MAGNUS_STDERR_DEAD,
           "closed fd 2 -> %d (expected DEAD)", (int) closed_mode);
@@ -234,8 +266,8 @@ test_dead(void)
     CHECK(recovered_mode == MAGNUS_STDERR_POLL,
           "after dup2 recovery -> %d", (int) recovered_mode);
     CHECK(!recovered_dead, "still DEAD after fd 2 came back");
-    printf("RT-111 unit: closed fd 2 -> DEAD (dropped and counted, never "
-           "parked), recovers on dup2\n");
+    if (printf("RT-111 unit: closed fd 2 -> DEAD (dropped and counted, never "
+           "parked), recovers on dup2\n") < 0) abort();
 }
 
 /* ---- risk 4: re-adjudication ---------------------------------------- */
@@ -243,10 +275,13 @@ test_dead(void)
 static void
 test_remode(void)
 {
-    int a[2], b[2], c[2], seqpacket[2], master, slave;
-    char first[4096], stale[4096], second[4096], third[4096];
-    char fourth[4096], fifth[4096], leaked[4096];
-    magnus_stderr_mode_t socket_mode, tty_mode;
+    int a[2] = {-1, -1}, b[2] = {-1, -1}, c[2] = {-1, -1};
+    int seqpacket[2] = {-1, -1}, master = -1, slave = -1;
+    char first[4096] = {0}, stale[4096] = {0};
+    char second[4096] = {0}, third[4096] = {0};
+    char fourth[4096] = {0}, fifth[4096] = {0}, leaked[4096] = {0};
+    magnus_stderr_mode_t socket_mode = MAGNUS_STDERR_DEAD;
+    magnus_stderr_mode_t tty_mode = MAGNUS_STDERR_DEAD;
 
     /* Same kind, different description: a swap no kind-only check can
      * see, which is why the cached identity is st_dev/st_ino/st_rdev
@@ -296,9 +331,16 @@ test_remode(void)
 
     magnus_diag_set_bounded(false);
     restore();
-    close(a[0]); close(a[1]); close(b[0]); close(b[1]);
-    close(seqpacket[0]); close(seqpacket[1]);
-    close(master); close(slave); close(c[0]); close(c[1]);
+    if (close(a[0]) != 0) abort();
+    if (close(a[1]) != 0) abort();
+    if (close(b[0]) != 0) abort();
+    if (close(b[1]) != 0) abort();
+    if (close(seqpacket[0]) != 0) abort();
+    if (close(seqpacket[1]) != 0) abort();
+    if (close(master) != 0) abort();
+    if (close(slave) != 0) abort();
+    if (close(c[0]) != 0) abort();
+    if (close(c[1]) != 0) abort();
 
     CHECK(strstr(first, "first pipe") != NULL,
           "nothing reached the first pipe: %.80s", first);
@@ -320,8 +362,8 @@ test_remode(void)
           "replaced terminal: %.80s", leaked);
     CHECK(strstr(fifth, "off the terminal") != NULL,
           "the pipe that replaced the terminal got nothing: %.80s", fifth);
-    printf("RT-111 unit: fd 2 re-adjudicated across a same-kind swap, a kind "
-           "change, and a tty -> pipe swap off the private description\n");
+    if (printf("RT-111 unit: fd 2 re-adjudicated across a same-kind swap, a kind "
+           "change, and a tty -> pipe swap off the private description\n") < 0) abort();
 }
 
 /* ---- the no-stall contract itself ----------------------------------- */
@@ -329,15 +371,15 @@ test_remode(void)
 static void
 test_no_stall(void)
 {
-    int fds[2];
-    static char buffer[1 << 18];
-    static char recovered[1 << 16];
-    static char pumped[1 << 16];
-    unsigned long long dropped_before, dropped_after;
-    unsigned long long bytes_before, bytes_after;
-    size_t queued, seen;
+    int fds[2] = {-1, -1};
+    static char buffer[1 << 18] = {0};
+    static char recovered[1 << 16] = {0};
+    static char pumped[1 << 16] = {0};
+    unsigned long long dropped_before = 0, dropped_after = 0;
+    unsigned long long bytes_before = 0, bytes_after = 0;
+    size_t queued = 0, seen = 0;
     int fragments = 0;
-    const char *cursor;
+    const char *cursor = NULL;
 
     if (pipe(fds) != 0) abort();
     nonblock(fds[0]);
@@ -374,7 +416,8 @@ test_no_stall(void)
     (void) slurp(fds[0], recovered, sizeof(recovered));
     magnus_diag_set_bounded(false);
     restore();
-    close(fds[0]); close(fds[1]);
+    if (close(fds[0]) != 0) abort();
+    if (close(fds[1]) != 0) abort();
 
     CHECK(queued > 0, "the test's own pipe never filled");
     CHECK(dropped_after == dropped_before + 100,
@@ -390,8 +433,8 @@ test_no_stall(void)
           "drained: %.120s", pumped);
     CHECK(strstr(recovered, "back in business") != NULL,
           "the post-recovery message never arrived: %.120s", recovered);
-    printf("RT-111 unit: 100 whole messages dropped and counted on a stalled "
-           "pipe, 0 fragments, catch-up line on recovery\n");
+    if (printf("RT-111 unit: 100 whole messages dropped and counted on a stalled "
+           "pipe, 0 fragments, catch-up line on recovery\n") < 0) abort();
 }
 
 /* ---- the pre-loop contract ------------------------------------------ */
@@ -399,9 +442,9 @@ test_no_stall(void)
 static void
 test_unbounded_is_complete(void)
 {
-    int fds[2];
-    char buffer[4096];
-    bool bounded;
+    int fds[2] = {-1, -1};
+    char buffer[4096] = {0};
+    bool bounded = false;
 
     if (pipe(fds) != 0) abort();
     nonblock(fds[0]);
@@ -415,7 +458,8 @@ test_unbounded_is_complete(void)
     magnus_diag_errno("magnus: context");
     (void) slurp(fds[0], buffer, sizeof(buffer));
     restore();
-    close(fds[0]); close(fds[1]);
+    if (close(fds[0]) != 0) abort();
+    if (close(fds[1]) != 0) abort();
 
     CHECK(!bounded, "the no-stall contract was armed before any loop");
     CHECK(strstr(buffer, "usage: magnus --port <1-65535>\n") != NULL,
@@ -423,16 +467,16 @@ test_unbounded_is_complete(void)
     CHECK(strstr(buffer, "magnus: context: ") != NULL
               && strstr(buffer, strerror(EACCES)) != NULL,
           "magnus_diag_errno() is not perror-shaped: %.120s", buffer);
-    printf("RT-111 unit: pre-loop diagnostics still delivered whole, "
-           "perror-shaped errno line intact\n");
+    if (printf("RT-111 unit: pre-loop diagnostics still delivered whole, "
+           "perror-shaped errno line intact\n") < 0) abort();
 }
 
 static void
 test_errno_preserved(void)
 {
-    int fds[2];
-    char buffer[4096];
-    int after_write, after_errno_line, after_drop;
+    int fds[2] = {-1, -1};
+    char buffer[4096] = {0};
+    int after_write = 0, after_errno_line = 0, after_drop = 0;
 
     if (pipe(fds) != 0) abort();
     nonblock(fds[0]);
@@ -452,7 +496,8 @@ test_errno_preserved(void)
     after_drop = errno;
     magnus_diag_set_bounded(false);
     restore();
-    close(fds[0]); close(fds[1]);
+    if (close(fds[0]) != 0) abort();
+    if (close(fds[1]) != 0) abort();
 
     CHECK(after_write == EACCES, "errno clobbered to %d by a delivered "
           "diagnostic", after_write);
@@ -462,8 +507,8 @@ test_errno_preserved(void)
           "errno clobbered to %d by a dropped diagnostic", after_drop);
     CHECK(strstr(buffer, strerror(EACCES)) != NULL,
           "magnus_diag_errno lost the error text: %.120s", buffer);
-    printf("RT-111 unit: errno preserved across magnus_diag and "
-           "magnus_diag_errno, delivered and dropped\n");
+    if (printf("RT-111 unit: errno preserved across magnus_diag and "
+           "magnus_diag_errno, delivered and dropped\n") < 0) abort();
 }
 
 /* ---- the parked-tail flag the log cell's relay reads --------------- */
@@ -492,10 +537,11 @@ test_errno_preserved(void)
 static void
 test_parked(void)
 {
-    int fds[2];
-    char buffer[4096];
-    bool fresh, after_delivered, after_dropped, after_pump;
-    size_t queued;
+    int fds[2] = {-1, -1};
+    char buffer[4096] = {0};
+    bool fresh = false, after_delivered = false;
+    bool after_dropped = false, after_pump = false;
+    size_t queued = 0;
 
     if (pipe(fds) != 0) abort();
     nonblock(fds[0]);
@@ -515,8 +561,8 @@ test_parked(void)
 
     magnus_diag_set_bounded(false);
     restore();
-    close(fds[0]);
-    close(fds[1]);
+    if (close(fds[0]) != 0) abort();
+    if (close(fds[1]) != 0) abort();
 
     CHECK(!fresh, "a fresh diag layer already owes a tail");
     CHECK(!after_delivered,
@@ -528,9 +574,9 @@ test_parked(void)
           "to wait behind a fragment that is never going out, and a record "
           "written ahead of it would be spliced onto it");
     CHECK(!after_pump, "a pump against a drained sink left a tail parked");
-    printf("RT-112 unit: magnus_diag_parked() false on a fresh layer, after "
+    if (printf("RT-112 unit: magnus_diag_parked() false on a fresh layer, after "
            "a delivered line and after a line the stalled sink refused "
-           "(dropped whole, %zuB queued)\n", queued);
+           "(dropped whole, %zuB queued)\n", queued) < 0) abort();
 }
 
 int main(void)
@@ -545,12 +591,12 @@ int main(void)
     test_errno_preserved();
     test_parked();
     restore();
-    close(saved_stderr);
+    if (close(saved_stderr) != 0) abort();
     saved_stderr = -1;
     if (failures != 0) {
-        printf("test-diag FAILED (%d check(s))\n", failures);
+        if (printf("test-diag FAILED (%d check(s))\n", failures) < 0) abort();
         return 1;
     }
-    printf("test-diag ok\n");
+    if (printf("test-diag ok\n") < 0) abort();
     return 0;
 }

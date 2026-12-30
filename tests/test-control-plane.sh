@@ -1054,7 +1054,7 @@ def run_gate_case(use_tls):
         # must be rejected by SO_PEERCRED before receiving any HTTP response.
         probe_code = """
 import socket, ssl, sys
-path, use_tls, target = sys.argv[1], sys.argv[2] == '1', sys.argv[3]
+path, use_tls, target = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(2)
 try:

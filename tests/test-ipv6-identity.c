@@ -87,8 +87,8 @@ set_header(magnus_http_request_t *request, const char *name, const char *value)
     h = &request->headers[request->header_count++];
     assert(strlen(name) < sizeof(h->name));
     assert(strlen(value) < sizeof(h->value));
-    strcpy(h->name, name);
-    strcpy(h->value, value);
+    memcpy(h->name, name, strlen(name) + 1);
+    memcpy(h->value, value, strlen(value) + 1);
     assert(magnus_http_collect_field(request, name, strlen(name), value,
                                      strlen(value)));
 }
@@ -381,8 +381,8 @@ main(void)
         magnus_http_request_t request;
         char error[160];
         memset(&request, 0, sizeof(request));
-        strcpy(request.method, "GET");
-        strcpy(request.target, "/internal/x");
+        memcpy(request.method, "GET", sizeof("GET"));
+        memcpy(request.target, "/internal/x", sizeof("/internal/x"));
         assert(magnus_route_parse("path_prefix=/internal;"
                                   " source_cidr=10.0.0.0/8; action=static",
                                   &route, error, sizeof(error)));
@@ -551,14 +551,14 @@ main(void)
             "10.0.0.1]"
         };
 
-        for (size_t i = 0; i < sizeof(adopted) / sizeof(adopted[0]); i++) {
+        for (size_t i = 0; i < 9; i++) {
             magnus_http_request_t request;
             magnus_client_ip_t resolved;
             char chain[320];
             char value[320];
 
-            snprintf(chain, sizeof(chain), "203.0.113.9, %s, 10.0.0.1",
-                     adopted[i].hop);
+            assert(snprintf(chain, sizeof(chain), "203.0.113.9, %s, 10.0.0.1",
+                     adopted[i].hop) >= 0);
             memset(&request, 0, sizeof(request));
             set_header(&request, "x-forwarded-for", chain);
             assert(magnus_realip_resolve_headers(&request, trusted, 2,
@@ -567,23 +567,23 @@ main(void)
 
             /* ...and the same hop as an RFC 7239 `for=` element. */
             memset(&request, 0, sizeof(request));
-            snprintf(value, sizeof(value),
+            assert(snprintf(value, sizeof(value),
                      "for=203.0.113.9, for=\"%s\", for=10.0.0.1",
-                     adopted[i].hop);
+                     adopted[i].hop) >= 0);
             set_header(&request, "forwarded", value);
             assert(magnus_realip_resolve_headers(&request, trusted, 2,
                                                  &resolved));
             assert(strcmp(text_of(resolved), adopted[i].expect) == 0);
         }
 
-        for (size_t i = 0; i < sizeof(stepped) / sizeof(stepped[0]); i++) {
+        for (size_t i = 0; i < 2; i++) {
             magnus_http_request_t request;
             magnus_client_ip_t resolved;
             char chain[320];
             char value[320];
 
-            snprintf(chain, sizeof(chain), "203.0.113.9, %s, 10.0.0.1",
-                     stepped[i]);
+            assert(snprintf(chain, sizeof(chain), "203.0.113.9, %s, 10.0.0.1",
+                     stepped[i]) >= 0);
             memset(&request, 0, sizeof(request));
             set_header(&request, "x-forwarded-for", chain);
             assert(magnus_realip_resolve_headers(&request, trusted, 2,
@@ -591,23 +591,23 @@ main(void)
             assert(strcmp(text_of(resolved), "203.0.113.9") == 0);
 
             memset(&request, 0, sizeof(request));
-            snprintf(value, sizeof(value),
+            assert(snprintf(value, sizeof(value),
                      "for=203.0.113.9, for=\"%s\", for=10.0.0.1",
-                     stepped[i]);
+                     stepped[i]) >= 0);
             set_header(&request, "forwarded", value);
             assert(magnus_realip_resolve_headers(&request, trusted, 2,
                                                  &resolved));
             assert(strcmp(text_of(resolved), "203.0.113.9") == 0);
         }
 
-        for (size_t i = 0; i < sizeof(opaque) / sizeof(opaque[0]); i++) {
+        for (size_t i = 0; i < 12; i++) {
             magnus_http_request_t request;
             magnus_client_ip_t resolved;
             char chain[320];
             char value[320];
 
-            snprintf(chain, sizeof(chain), "203.0.113.9, %s, 10.0.0.1",
-                     opaque[i]);
+            assert(snprintf(chain, sizeof(chain), "203.0.113.9, %s, 10.0.0.1",
+                     opaque[i]) >= 0);
             memset(&request, 0, sizeof(request));
             set_header(&request, "x-forwarded-for", chain);
             assert(magnus_realip_resolve_headers(&request, trusted, 2,
@@ -615,9 +615,9 @@ main(void)
             assert(strcmp(text_of(resolved), "10.0.0.1") == 0);
 
             memset(&request, 0, sizeof(request));
-            snprintf(value, sizeof(value),
+            assert(snprintf(value, sizeof(value),
                      "for=203.0.113.9, for=\"%s\", for=10.0.0.1",
-                     opaque[i]);
+                     opaque[i]) >= 0);
             set_header(&request, "forwarded", value);
             assert(magnus_realip_resolve_headers(&request, trusted, 2,
                                                  &resolved));
@@ -692,7 +692,7 @@ main(void)
         size_t joined = 0;
         bool rejected = false;
         memset(&request, 0, sizeof(request));
-        snprintf(hop, sizeof(hop), "[2001:db8:85a3:8d3:1319:8a2e:370:7348]:443");
+        assert(snprintf(hop, sizeof(hop), "[2001:db8:85a3:8d3:1319:8a2e:370:7348]:443") >= 0);
         while (joined < 64) {
             if (!magnus_http_collect_field(&request, "x-forwarded-for",
                                            strlen("x-forwarded-for"), hop,
@@ -707,6 +707,6 @@ main(void)
         assert(strlen(request.x_forwarded_for) < MAGNUS_HTTP_FORWARDED_MAX);
     }
 
-    printf("test-ipv6-identity: ok\n");
+    assert(printf("test-ipv6-identity: ok\n") >= 0);
     return 0;
 }

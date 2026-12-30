@@ -94,7 +94,10 @@ main(void)
     assert(magnus_negotiate_encoding("gzip") == MAGNUS_ENCODING_GZIP);
     assert(magnus_negotiate_encoding("gzip ; q=0.5, deflate")
            == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("GZip;q=0") == MAGNUS_ENCODING_GZIP);
+    /* cycle1231 RT-139: q=0 is a refusal, case-insensitively in both the
+     * coding token and the parameter name. Was MAGNUS_ENCODING_GZIP
+     * through 2.73.0 -- that expectation WAS the defect, pinned. */
+    assert(magnus_negotiate_encoding("GZip;q=0") == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding(NULL) == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("xbr, xgzip, deflate")
            == MAGNUS_ENCODING_NONE);
@@ -116,7 +119,7 @@ main(void)
      * zstd, beats gzip, in either offered order either way. */
     assert(magnus_negotiate_encoding("br") == MAGNUS_ENCODING_BROTLI);
     assert(magnus_negotiate_encoding("Br") == MAGNUS_ENCODING_BROTLI);
-    assert(magnus_negotiate_encoding("br;q=0") == MAGNUS_ENCODING_BROTLI);
+    assert(magnus_negotiate_encoding("br;q=0") == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("gzip, br") == MAGNUS_ENCODING_BROTLI);
     assert(magnus_negotiate_encoding("br, gzip") == MAGNUS_ENCODING_BROTLI);
     assert(magnus_negotiate_encoding("zstd, br") == MAGNUS_ENCODING_ZSTD);
@@ -126,6 +129,106 @@ main(void)
     /* "brotli" itself is not a valid Accept-Encoding token (RFC 7932
      * registers "br"), so it must not match. */
     assert(magnus_negotiate_encoding("brotli") == MAGNUS_ENCODING_NONE);
+
+    /* ---- cycle1231 RT-139: Accept-Encoding q-values ---------------
+     * The policy itself (what each shape below means and why) is
+     * documented on magnus_negotiate_encoding() in
+     * src/magnus_compression.h; this block pins it. The live,
+     * per-protocol half is tests/test-pentest.sh RT-139.
+     *
+     * 1. q=0 refuses that coding and only that coding. */
+    assert(magnus_negotiate_encoding("gzip;q=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("zstd;q=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=0, br;q=0, zstd;q=0")
+           == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("zstd;q=0, br") == MAGNUS_ENCODING_BROTLI);
+    assert(magnus_negotiate_encoding("zstd;q=0, br;q=0, gzip")
+           == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("zstd;q=0, gzip, br")
+           == MAGNUS_ENCODING_BROTLI);
+    /* Every spelling of zero is zero, including the ones past the qvalue
+     * ABNF's own three-decimal cap. */
+    assert(magnus_negotiate_encoding("gzip;q=0.0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=0.000") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=0.0000") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=00") == MAGNUS_ENCODING_NONE);
+    /* ...and no spelling of a non-zero weight is ("0.001" is not "0"). */
+    assert(magnus_negotiate_encoding("gzip;q=0.001") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=1") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=1.0") == MAGNUS_ENCODING_GZIP);
+
+    /* 2. Weights above zero never reorder the server's own preference. */
+    assert(magnus_negotiate_encoding("gzip, br;q=0.1")
+           == MAGNUS_ENCODING_BROTLI);
+    assert(magnus_negotiate_encoding("gzip;q=1.0, zstd;q=0.2")
+           == MAGNUS_ENCODING_ZSTD);
+
+    /* 3. The wildcard, both ways -- and an explicitly named coding always
+     * decides for itself, whichever side of the wildcard it is on. */
+    assert(magnus_negotiate_encoding("*") == MAGNUS_ENCODING_ZSTD);
+    assert(magnus_negotiate_encoding("*;q=0.5") == MAGNUS_ENCODING_ZSTD);
+    assert(magnus_negotiate_encoding("deflate, *") == MAGNUS_ENCODING_ZSTD);
+    assert(magnus_negotiate_encoding("*;q=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("*;q=0, gzip") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip, *;q=0") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=0, *") == MAGNUS_ENCODING_ZSTD);
+    assert(magnus_negotiate_encoding("zstd;q=0, *") == MAGNUS_ENCODING_BROTLI);
+    assert(magnus_negotiate_encoding("zstd;q=0, br;q=0, *")
+           == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("*;q=0, zstd;q=0, br")
+           == MAGNUS_ENCODING_BROTLI);
+
+    /* 4. identity;q=0 is not a 406 and not an encoding: the caller sends
+     * the identity body, exactly as RFC 9110 12.5.3 recommends. */
+    assert(magnus_negotiate_encoding("identity;q=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("identity;q=0, gzip;q=0")
+           == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("identity;q=0, gzip")
+           == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("identity") == MAGNUS_ENCODING_NONE);
+    /* An empty field value asks for no coding at all. */
+    assert(magnus_negotiate_encoding("") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding(" ") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding(",") == MAGNUS_ENCODING_NONE);
+
+    /* 5. A malformed weight falls back to "no weight given", so the
+     * coding stays acceptable -- never a silent loss of compression. */
+    assert(magnus_negotiate_encoding("gzip;q=abc") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=-1") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=0.5x") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=0.0.0") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=.") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=1.5") == MAGNUS_ENCODING_GZIP);
+    /* A bare "." is malformed, but ".5" is a (non-zero) weight. */
+    assert(magnus_negotiate_encoding("gzip;q=.5") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=.0") == MAGNUS_ENCODING_NONE);
+
+    /* 6. Parameter-list shapes: the weight is found wherever in the
+     * parameter list it sits, OWS and case are tolerated around it, a
+     * parameter that is not a weight is skipped, and the first q wins. */
+    assert(magnus_negotiate_encoding("gzip;foo=bar;q=0")
+           == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=0;foo=bar")
+           == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip ; q=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip; Q = 0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=0;q=1") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=1;q=0") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;qq=0") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;quality=0") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;") == MAGNUS_ENCODING_GZIP);
+    /* A refusal anywhere wins over a duplicate element that accepts. */
+    assert(magnus_negotiate_encoding("gzip;q=0, gzip") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip, gzip;q=0") == MAGNUS_ENCODING_NONE);
+    /* A prefix of a real token is still not that token, with or without
+     * a weight -- the 2a-5/2a-6 "xgzip"/"brotli" rule, re-pinned now
+     * that the parameter half of the element is parsed too. */
+    assert(magnus_negotiate_encoding("xgzip;q=1") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("brotli;q=1") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzipx;q=0, gzip")
+           == MAGNUS_ENCODING_GZIP);
 
     assert(strcmp(magnus_encoding_name(MAGNUS_ENCODING_GZIP), "gzip") == 0);
     assert(strcmp(magnus_encoding_name(MAGNUS_ENCODING_ZSTD), "zstd") == 0);

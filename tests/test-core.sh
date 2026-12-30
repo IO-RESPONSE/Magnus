@@ -172,7 +172,7 @@ done
 
 headers=$(curl --fail --silent --dump-header - --output /dev/null \
   "http://127.0.0.1:$port/")
-printf '%s' "$headers" | grep -qi '^Server: Magnus/'
+printf '%s' "$headers" | grep -qi '^Server: Magnus[[:space:]]*$'
 printf '%s' "$headers" | grep -qi '^X-Magnus-Engine: native-c17/0.1'
 first=$(printf '%s' "$headers" | sed -n 's/^X-Magnus-Request-Id: \([0-9a-f]*\).*/\1/ip')
 second=$(curl --fail --silent --dump-header - --output /dev/null \
@@ -1837,8 +1837,16 @@ def rst_stream_frame(stream_id):
 
 def connect():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    # TLS verification ON by default: fixture CA via
+    # MAGNUS_TEST_CA_FILE; unverified only on explicit
+    # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    else:
+        ctx.load_default_certs()
     ctx.set_alpn_protocols(['h2'])
     raw = socket.create_connection((HOST, PORT), timeout=5)
     raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
@@ -1953,8 +1961,16 @@ python3 -c "
 import socket, ssl, time
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
+# TLS verification ON by default: fixture CA via
+# MAGNUS_TEST_CA_FILE; unverified only on explicit
+# MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+    ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+else:
+    ctx.load_default_certs()
 ctx.set_alpn_protocols(['h2'])
 raw = socket.create_connection(('127.0.0.1', $port_h2goaway), timeout=5)
 tls = ctx.wrap_socket(raw, server_hostname='localhost')
@@ -2351,6 +2367,9 @@ curl --http1.1 --insecure --fail --silent --dump-header "$stream_plain_headers" 
 grep -qi "^content-length: $stream_size" "$stream_plain_headers"
 grep -qi '^connection: keep-alive' "$stream_plain_headers"
 cmp "$compression_root/streaming.html" "$web_root/stream.out.plain"
+# Release verified large responses before the next group on small tmpfs.
+rm "$web_root/stream.out.gz" "$web_root/stream.out.zst" \
+   "$web_root/stream.out.br" "$web_root/stream.out.plain"
 
 # HEAD deliberately never takes the streaming path (see that function's
 # own doc comment) -- still answers with the file's real, uncompressed
@@ -2406,6 +2425,9 @@ curl --http2 --insecure --fail --silent --dump-header "$h2_stream_plain_headers"
 ! grep -qi '^content-encoding:' "$h2_stream_plain_headers"
 grep -qi "^content-length: $stream_size" "$h2_stream_plain_headers"
 cmp "$compression_root/streaming.html" "$web_root/h2-stream.out.plain"
+# Release verified large responses before the next group on small tmpfs.
+rm "$web_root/h2-stream.out.gz" "$web_root/h2-stream.out.zst" \
+   "$web_root/h2-stream.out.br" "$web_root/h2-stream.out.plain"
 
 h2_stream_head_headers="$web_root/h2-stream-head.headers"
 curl --http2 --insecure --fail --silent --head -H 'Accept-Encoding: gzip' \
@@ -2540,8 +2562,16 @@ class HpackDecoder:
 
 def open_h2_tls(port, win_bytes=4 * 1024 * 1024, timeout=15.0):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    # TLS verification ON by default: fixture CA via
+    # MAGNUS_TEST_CA_FILE; unverified only on explicit
+    # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    else:
+        ctx.load_default_certs()
     ctx.set_alpn_protocols(["h2"])
     raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -2643,8 +2673,16 @@ def run_healthz_probe(port, ready_evt, start_evt, stop_evt, samples, errors,
     tls = None
     try:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        # TLS verification ON by default: fixture CA via
+        # MAGNUS_TEST_CA_FILE; unverified only on explicit
+        # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+        if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+            ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+        else:
+            ctx.load_default_certs()
         ctx.set_alpn_protocols(["http/1.1"])
         raw = socket.create_connection(("127.0.0.1", port), timeout=10.0)
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -2866,8 +2904,16 @@ assert max(firsts) < min(ends) * 0.5, (
 # T4: C=4 H1 static streaming compression shares the global turn budget
 def fetch_h1_chunked_gzip(b):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    # TLS verification ON by default: fixture CA via
+    # MAGNUS_TEST_CA_FILE; unverified only on explicit
+    # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    else:
+        ctx.load_default_certs()
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", port), timeout=20.0)
     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -5141,8 +5187,16 @@ def capture_clienthello(hostname):
     t.start()
     ready.wait()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    # TLS verification ON by default: fixture CA via
+    # MAGNUS_TEST_CA_FILE; unverified only on explicit
+    # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    else:
+        ctx.load_default_certs()
     raw = socket.create_connection(('127.0.0.1', captured['port']), timeout=3)
     try:
         ctx.wrap_socket(raw, server_hostname=hostname)
@@ -5361,8 +5415,16 @@ def capture_clienthello(hostname):
     t.start()
     ready.wait()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    # TLS verification ON by default: fixture CA via
+    # MAGNUS_TEST_CA_FILE; unverified only on explicit
+    # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
+    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
+        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    else:
+        ctx.load_default_certs()
     raw = socket.create_connection(('127.0.0.1', captured['port']), timeout=3)
     try:
         ctx.wrap_socket(raw, server_hostname=hostname)
@@ -7145,7 +7207,12 @@ udp_port = sys.argv[2]
 srv_pid = int(sys.argv[3])
 checker = sys.argv[4]
 
-ctx = ssl._create_unverified_context()
+# TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+# MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+ctx = (ssl._create_unverified_context()
+       if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+       else ssl.create_default_context(
+           cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
 raw = socket.create_connection(("127.0.0.1", tcp_port), timeout=5)
 tls_sock = ctx.wrap_socket(raw, server_hostname="localhost")
 tls_sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
@@ -9292,7 +9359,12 @@ def decode_status(block):
     raise AssertionError(f"could not decode :status from HPACK block {block!r}")
 
 def send_h1_raw(req):
-    ctx = ssl._create_unverified_context()
+    # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+    # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+    ctx = (ssl._create_unverified_context()
+           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           else ssl.create_default_context(
+               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -9312,7 +9384,12 @@ def send_h1_raw(req):
         sock.close()
 
 def send_h1(path, host_value):
-    ctx = ssl._create_unverified_context()
+    # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+    # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+    ctx = (ssl._create_unverified_context()
+           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           else ssl.create_default_context(
+               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -9334,7 +9411,12 @@ def send_h1(path, host_value):
         sock.close()
 
 def send_h2(headers):
-    ctx = ssl._create_unverified_context()
+    # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+    # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+    ctx = (ssl._create_unverified_context()
+           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           else ssl.create_default_context(
+               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
     ctx.set_alpn_protocols(["h2"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10046,7 +10128,12 @@ def decode_status(block):
     raise AssertionError(f"no :status in {block!r}")
 
 def send_h2(headers):
-    ctx = ssl._create_unverified_context()
+    # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+    # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+    ctx = (ssl._create_unverified_context()
+           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           else ssl.create_default_context(
+               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
     ctx.set_alpn_protocols(["h2"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10103,7 +10190,12 @@ def send_h3(path, authority=None, omit_authority=False, host=None):
     return status, "\n".join(lines)
 
 def send_h1(path, raw_request=None):
-    ctx = ssl._create_unverified_context()
+    # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+    # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+    ctx = (ssl._create_unverified_context()
+           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           else ssl.create_default_context(
+               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10601,7 +10693,12 @@ def decode_hpack_headers(block):
     return status, headers
 
 def send_h2(req_headers):
-    ctx = ssl._create_unverified_context()
+    # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+    # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+    ctx = (ssl._create_unverified_context()
+           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           else ssl.create_default_context(
+               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
     ctx.set_alpn_protocols(["h2"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10633,7 +10730,12 @@ def send_h2(req_headers):
         sock.close()
 
 def send_h1(raw_req):
-    ctx = ssl._create_unverified_context()
+    # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
+    # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
+    ctx = (ssl._create_unverified_context()
+           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           else ssl.create_default_context(
+               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")

@@ -88,7 +88,7 @@ int main(void)
     const uint32_t masks[] = { EPOLLERR, EPOLLHUP, EPOLLRDHUP, EPOLLIN, EPOLLOUT };
     ep = epoll_create1(0);
     assert(ep >= 0);
-    for (unsigned i = 0; i < sizeof(masks)/sizeof(masks[0]); i++) {
+    for (unsigned i = 0; i < 5; i++) {
         first_pass = true;
         run(0, true, true, masks[i]);
         run(0, true, false, masks[i]);

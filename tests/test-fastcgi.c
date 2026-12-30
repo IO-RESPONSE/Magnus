@@ -121,7 +121,7 @@ main(void)
         /* (deliberately not using the bogus Status: 999 above -- build a
          * clean no-Status block instead, tested separately below) */
         const char *clean = "Content-Type: text/html\r\nX-App: yes\r\n";
-        n = magnus_fastcgi_translate_headers(clean, strlen(clean), 42, false,
+        n = magnus_fastcgi_translate_headers(false, clean, strlen(clean), 42, false,
                                              NULL, "magnus-fastcgi/0.1", out,
                                              sizeof(out), &status);
         assert(n > 0);
@@ -147,7 +147,7 @@ main(void)
         const char *clean = "Content-Type: text/html\r\n";
         char out[1024];
         unsigned status = 0;
-        int n = magnus_fastcgi_translate_headers(clean, strlen(clean), 0,
+        int n = magnus_fastcgi_translate_headers(false, clean, strlen(clean), 0,
                                                  false, NULL,
                                                  "magnus-scgi/0.1", out,
                                                  sizeof(out), &status);
@@ -163,7 +163,7 @@ main(void)
         const char *clean = "Content-Type: text/html\r\n";
         char out[1024];
         unsigned status = 0;
-        int n = magnus_fastcgi_translate_headers(clean, strlen(clean), 0,
+        int n = magnus_fastcgi_translate_headers(false, clean, strlen(clean), 0,
                                                  false, "05-abc123",
                                                  "magnus-fastcgi/0.1", out,
                                                  sizeof(out), &status);
@@ -185,7 +185,7 @@ main(void)
             "X-App: yes\r\n";
         char out[1024];
         unsigned status = 0;
-        int n = magnus_fastcgi_translate_headers(hdrs, strlen(hdrs), 3, true,
+        int n = magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 3, true,
                                                   NULL, "magnus-fastcgi/0.1",
                                                   out, sizeof(out), &status);
         assert(n > 0);
@@ -202,7 +202,7 @@ main(void)
         const char *hdrs = "Status: 404\r\n";
         char out[1024];
         unsigned status = 0;
-        int n = magnus_fastcgi_translate_headers(hdrs, strlen(hdrs), 0, false,
+        int n = magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0, false,
                                                   NULL, "magnus-fastcgi/0.1",
                                                   out, sizeof(out), &status);
         assert(n > 0);
@@ -215,7 +215,7 @@ main(void)
         const char *hdrs = "Status: not-a-number\r\n";
         char out[1024];
         unsigned status = 0;
-        assert(magnus_fastcgi_translate_headers(hdrs, strlen(hdrs), 0, false,
+        assert(magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0, false,
                                                  NULL, "magnus-fastcgi/0.1",
                                                  out, sizeof(out),
                                                  &status) == -1);
@@ -226,7 +226,7 @@ main(void)
         const char *hdrs = "X-App: yes\r\n";
         char out[8];
         unsigned status = 0;
-        assert(magnus_fastcgi_translate_headers(hdrs, strlen(hdrs), 0, false,
+        assert(magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0, false,
                                                  NULL, "magnus-fastcgi/0.1",
                                                  out, sizeof(out),
                                                  &status) == -1);
@@ -249,7 +249,7 @@ main(void)
         /* An LF-only header block still translates, field for field. */
         const char *lf_only = "Status: 200 OK\nContent-Type: text/html\n"
                               "X-App: yes";
-        int n = magnus_fastcgi_translate_headers(lf_only, strlen(lf_only), 5,
+        int n = magnus_fastcgi_translate_headers(false, lf_only, strlen(lf_only), 5,
                                                   false, NULL,
                                                   "magnus-fastcgi/0.1", out,
                                                   sizeof(out), &status);
@@ -265,7 +265,7 @@ main(void)
                 "Content-Type: text/html\nX-Echo: a\r"
                 "Set-Cookie: session=attacker\n";
             out[0] = '\0';
-            assert(magnus_fastcgi_translate_headers(cr_injected,
+            assert(magnus_fastcgi_translate_headers(false, cr_injected,
                 strlen(cr_injected), 5, false, NULL, "magnus-fastcgi/0.1",
                 out, sizeof(out), &status) == -1);
             assert(strstr(out, "session=attacker") == NULL);
@@ -279,7 +279,7 @@ main(void)
             const char *mixed = "Status: 200 OK\r\nContent-Type: text/html\n"
                                 "X-App: yes\n";
             size_t index;
-            n = magnus_fastcgi_translate_headers(mixed, strlen(mixed), 5,
+            n = magnus_fastcgi_translate_headers(false, mixed, strlen(mixed), 5,
                                                   false, NULL,
                                                   "magnus-fastcgi/0.1", out,
                                                   sizeof(out), &status);
@@ -310,14 +310,14 @@ main(void)
         };
         for (size_t i = 0; te_hdrs[i] != NULL; i++) {
             out[0] = '\0';
-            assert(magnus_fastcgi_translate_headers(te_hdrs[i],
+            assert(magnus_fastcgi_translate_headers(false, te_hdrs[i],
                 strlen(te_hdrs[i]), 5, false, NULL, "magnus-fastcgi/0.1",
                 out, sizeof(out), &status) == -1);
             assert(strstr(out, "Transfer-Encoding") == NULL);
             assert(strstr(out, "transfer-encoding") == NULL);
             /* Same translator serves SCGI too. */
             out[0] = '\0';
-            assert(magnus_fastcgi_translate_headers(te_hdrs[i],
+            assert(magnus_fastcgi_translate_headers(false, te_hdrs[i],
                 strlen(te_hdrs[i]), 5, false, NULL, "magnus-scgi/0.1",
                 out, sizeof(out), &status) == -1);
         }
@@ -333,7 +333,7 @@ main(void)
                 "Trailer: X-Sum\r\n"
                 "Proxy-Connection: keep-alive\r\n"
                 "X-App: preserved\r\n";
-            int n = magnus_fastcgi_translate_headers(hop, strlen(hop), 5,
+            int n = magnus_fastcgi_translate_headers(false, hop, strlen(hop), 5,
                                                      false, NULL,
                                                      "magnus-fastcgi/0.1", out,
                                                      sizeof(out), &status);
@@ -377,21 +377,21 @@ main(void)
             NULL
         };
         for (size_t i = 0; bad_hdrs[i] != NULL; i++) {
-            assert(magnus_fastcgi_translate_headers(bad_hdrs[i],
+            assert(magnus_fastcgi_translate_headers(false, bad_hdrs[i],
                 strlen(bad_hdrs[i]), 5, false, NULL, "magnus-fastcgi/0.1",
                 out, sizeof(out), &status) == -1);
-            assert(magnus_fastcgi_translate_headers(bad_hdrs[i],
+            assert(magnus_fastcgi_translate_headers(false, bad_hdrs[i],
                 strlen(bad_hdrs[i]), 5, false, NULL, "magnus-scgi/0.1",
                 out, sizeof(out), &status) == -1);
         }
         {
             const char nul_hdr[] = "Status: 200 OK\r\nX-A: ok\0evil\r\n";
-            assert(magnus_fastcgi_translate_headers(nul_hdr,
+            assert(magnus_fastcgi_translate_headers(false, nul_hdr,
                 sizeof(nul_hdr) - 1, 5, false, NULL, "magnus-fastcgi/0.1",
                 out, sizeof(out), &status) == -1);
         }
     }
 
-    printf("test-fastcgi: ok\n");
+    assert(printf("test-fastcgi: ok\n") >= 0);
     return 0;
 }

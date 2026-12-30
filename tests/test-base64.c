@@ -57,7 +57,7 @@ main(void)
         };
         char encoded[32];
         /* base64url of the 12-byte settings block above. */
-        strcpy(encoded, "AAMAAABkAAQAAP__");
+        memcpy(encoded, "AAMAAABkAAQAAP__", sizeof("AAMAAABkAAQAAP__"));
         result = magnus_base64url_decode(encoded, strlen(encoded), out,
                                          sizeof(out));
         assert(result == 12 && memcmp(out, settings, 12) == 0);
