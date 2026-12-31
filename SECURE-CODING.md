@@ -21,8 +21,12 @@ the destination capacity.
 ## The project helpers (`src/magnus_strcopy.h`)
 
 Added by cycle0631 RT-154, which rewrote every `strcpy`, `strncpy` and
-return-value-dropping `snprintf` call site in `src/` except the two
-largest files onto them. Header-only `static inline`, so no translation
+return-value-dropping `snprintf` call site in `src/` outside `magnus.c`
+and `magnusd.c` onto them. Subsequent sweeps cleared classes A/B/C/E in
+`src/magnusd.c` and A/B in `src/magnus.c`, and RT-162 cleared all Class
+D (`close`/`fclose`/`unlink`) sites in `src/magnusd.c`, bringing
+`src/magnusd.c` to zero across all five pattern classes (A=0, B=0, C=0,
+D=0, E=0). Header-only `static inline`, so no translation
 unit gains a link dependency and the compiler still sees through them.
 
 | Helper | Use for | Returns |
@@ -71,6 +75,27 @@ the terminator, with a canary byte past every destination.
 - Free every resource on every exit path.
 - Guard integer arithmetic against overflow/underflow before it happens.
 
+## Checked cleanup helpers (`close`/`fclose`/`unlink`)
+
+Added to `src/magnusd.c` by RT-162 to eliminate all Class D findings
+(50 positional sites counted by `tools/secure-coding-count.sh`, plus 12
+inline sites on `if (...)` lines) without changing runtime behavior:
+
+- `magnusd_close_fd(fd, context)` / `magnusd_fclose_file(file, context)`
+  check the return value explicitly, preserve the caller's `errno`, and
+  log failures via `magnus_diag()`. They return `void` for the same
+  reason `magnus_strcopy_trunc()` does: cleanup failure is reported
+  rather than propagated, leaving no return value to drop or `(void)`-
+  cast. Commit-critical writes (such as `magnusd_write_file_atomic()`
+  before `rename()`) keep their own `if (fclose(file) != 0)` check so a
+  flush error still aborts the commit.
+- `magnusd_close_fd_postfork(fd)` handles post-`fork()` / pre-`execve()`
+  cleanup where calling `magnus_diag()` is not async-signal-safe; it
+  checks `close(fd) != 0` explicitly with a non-fatal rationale comment
+  and preserves `errno`.
+- `magnusd_unlink_path(path)` treats `ENOENT` as already clean, logs any
+  other `unlink()` failure via `magnus_diag()`, and preserves `errno`.
+
 ## Process
 
 - New code must introduce zero new scanner findings in `src/`.
@@ -86,3 +111,9 @@ the terminator, with a canary byte past every destination.
   return value on `close`/`fclose`/`unlink`, **E** `(void)`-cast call
   results. Counts are taken over comment-stripped sources, so prose
   *about* a removed `strcpy` never counts as one.
+- **Current `src/magnusd.c` coverage (RT-162)**: `tools/secure-coding-count.sh`
+  reports **A=0, B=0, C=0, D=0, E=0** for `src/magnusd.c` (down from
+  D=50 at 2.81.0; tree-wide TOTAL reduced from A=0 B=0 C=1 D=250 E=75 to
+  A=0 B=0 C=1 D=200 E=75). Every remaining `close()`, `fclose()`, and
+  `unlink()` in `src/magnusd.c` -- including inline `if (...)` call
+  sites -- is explicitly checked.

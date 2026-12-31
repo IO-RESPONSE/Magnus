@@ -1,5 +1,188 @@
 # Changelog
 
+## 2.88.0
+
+### Fixed
+
+- **TLS HTTP/1.1 Range responses no longer over-send (RT-179, DEF-01).**
+  The static-file TLS write path read a full 4096-byte block regardless
+  of the remaining range length, sending bytes past the declared
+  Content-Length and corrupting keep-alive framing. Reads are now
+  capped at the bytes remaining in the response.
+- **Compression negotiation honors duplicates and q-values (RT-180,
+  DEF-02).** Accept-Encoding fields are accumulated across all header
+  lines with q-value weighting (explicit entries beat the wildcard, a
+  q=0 or malformed q refuses that coding, x-gzip folds into gzip), and
+  Cache-Control no-transform now blocks response transformation on
+  one-shot, streaming and cache-store paths alike.
+- **magnus_config cleanup is checked (RT-178).** close return values
+  are inspected through one helper that preserves errno
+  (secure-coding D class 17 -> 0 in magnus_config.c).
+
+## 2.87.0
+
+### Fixed
+
+- **TLS certificate expiry warnings are fresh (RT-172, BB-66-03).**
+  Short-lived certificates (total lifetime 30 days or less) now get
+  expiring warnings like long-lived ones, and /metrics expiry gauges
+  no longer sit on the startup snapshot until the next 15s scan.
+- **fd exhaustion is 503, not 404/502 (RT-175, D-04).** When openat,
+  socket or fcntl fail with EMFILE/ENFILE, static and proxy/CGI paths
+  answer 503 service unavailable instead of misclassifying the
+  failure as not-found or bad-gateway, and upstream health is not
+  debited for a local fd shortage.
+- **magnusctl cleanup is checked (RT-177).** close/fclose/unlink
+  return values are inspected (secure-coding D class 24 -> 0 in
+  magnusctl.c); the Makefile RT-113 gate now counts the fifth
+  log-cell give-up site RT-174 added.
+
+## 2.86.0
+
+### Fixed
+
+- **The Proxy request header no longer reaches CGI environments
+  (RT-173, black-box D-01).** FastCGI, SCGI and uWSGI encoders share
+  one header-to-environment conversion; a field named Proxy in any
+  case spelling is now dropped there, so it can never become
+  HTTP_PROXY for the application. Proxy-X and X-Proxy are preserved.
+- **SERVER_NAME no longer carries the port (RT-173, D-02).** The CGI
+  SERVER_NAME is the validated Host without its port (IPv6 literals
+  keep their brackets); SERVER_PORT remains the listener port, and a
+  missing Host still yields localhost.
+- **SIGXFSZ can no longer kill the worker (RT-174, D-03).** The
+  signal is ignored at startup, so hitting RLIMIT_FSIZE surfaces as
+  EFBIG on the write instead of terminating the process.
+- **Cached responses carry an Age header (RT-176, D-05)**, computed
+  from the stored response time, and **admin 405 responses carry an
+  Allow header (RT-176, D-06)** naming the permitted methods.
+
+## 2.85.0
+
+### Fixed
+
+- **Control bytes in HTTP/2 and HTTP/3 header values are rejected
+  (RT-170, black-box BB-66-01).** A header value containing C0 controls
+  (other than HTAB) or DEL is no longer silently stripped and served;
+  the stream is reset (PROTOCOL_ERROR on HTTP/2, H3_MESSAGE_ERROR on
+  HTTP/3) before routing and cache lookup, so a damaged Cookie can no
+  longer turn an authenticated request into an anonymous cache hit.
+  HTAB and obs-text bytes remain allowed.
+- **The built-in `/proxy` mount and configured proxy routes forward
+  the same canonical target (RT-171, black-box BB-66-02).** Both modes
+  now serialize the normalized path for the origin, so dot segments,
+  duplicate slashes, backslashes and percent-encoded spellings cannot
+  reach the upstream in one spelling while route matching and the
+  cache key use another. Non-canonical spellings bypass the cache and
+  are never answered from, or stored into, the canonical entry.
+
+## 2.84.0
+
+### Fixed
+
+- **Oversized headers answer 431, long URIs up to 4 KiB work, and ALPN
+  is negotiated properly (RT-166, black-box BB-63-06/07).** A header
+  value that exceeds the forwarding buffer now returns
+  `431 Request Header Fields Too Large` instead of a generic 400 on
+  HTTP/1.1, HTTP/2 and HTTP/3. The request target limit rises from
+  255 B to 4096 B (414 beyond that) across parsing, normalization,
+  routing views and static file resolution. ALPN selects h2, then
+  http/1.1, and a client offering no common protocol receives the
+  RFC 7301 fatal `no_application_protocol` alert instead of a silent
+  unnegotiated connection.
+- **An HTTP/3 Content-Length mismatch resets only its stream, and an
+  HTTP/2 PRIORITY frame for stream 0 closes the connection (RT-168,
+  black-box BB-64-01/02).** A body shorter or longer than the declared
+  Content-Length now ends that stream with H3_MESSAGE_ERROR while
+  sibling and subsequent requests keep serving, instead of tearing
+  down the whole QUIC connection. A PRIORITY frame naming stream 0 is
+  answered with GOAWAY (PROTOCOL_ERROR) as RFC 9113 requires.
+
+## 2.83.0
+
+### Fixed
+
+- **Static directory requests resolve the index file and slow clients
+  get a 408 (RT-167, black-box BB-63-08/09).** A directory request is
+  resolved to its index file with traversal and symlink defenses kept,
+  and a client that stalls mid-request or mid-body receives
+  `408 Request Timeout` with a log line instead of a silent EOF when a
+  response can still be sent.
+- **Rate-limit refill is millisecond-precise and 429 carries
+  Retry-After (RT-169, black-box BB-64-05).** Sub-second rps settings
+  refill continuously instead of in one-second quanta, and the 429
+  response includes a spec-form `Retry-After` for the next token with
+  the same meaning on HTTP/1.1, HTTP/2 and HTTP/3.
+- **IPv6 test harness quote fix.** `tests/test-ipv6-realip.sh` and
+  `tests/test-ipv6-cidr.sh` no longer lose the quotes around the
+  environment variable names inside their inline Python, which had
+  stopped the 2.82.0 integration `make test` at `test-ipv6-realip.sh`
+  (TEST_RC=2) before the remaining suites ran.
+
+## 2.82.0
+
+### Fixed
+
+- **gRPC timeouts and status mapping follow the specification
+  (RT-163, black-box BB-63-04).** Sub-second `grpc-timeout` values are
+  enforced at millisecond precision instead of rounding up to about a
+  second, zero/negative/malformed values no longer pass silently,
+  HTTP status to `grpc-status` mapping follows the gRPC table (for
+  example 503 maps to 14 UNAVAILABLE, not 2 UNKNOWN), and non-numeric
+  or out-of-range `grpc-status` values are not propagated.
+- **Compressed cached responses keep one Vary and compress on HIT
+  (RT-164, black-box BB-63-05).** `Vary: Accept-Encoding` is merged
+  without duplication, a cache HIT applies the same compression and
+  Vary semantics as the MISS that stored it, and responses varying
+  only on `Accept-Encoding` are cached per encoding variant without
+  cross-variant sharing.
+- **stream/udp listeners honor the listen address and PROXY protocol
+  names the real destination (RT-165, black-box BB-64-03/04).**
+  `--stream-listen` and `--udp-listen` bind the configured
+  `--listen-address` instead of the wildcard address, and PROXY
+  protocol v1/v2 destination fields carry the receiving listener
+  address rather than the upstream backend address.
+
+### Hardened
+
+- **magnusd.c secure-coding D class eliminated (RT-162).** All 62
+  unchecked `close`/`fclose`/`unlink` results in the supervisor are
+  checked through an errno-preserving diagnostic helper; the file now
+  reports 0/0/0/0/0 and a regression guard in `make test` pins it.
+  Tree-wide TOTAL is now A=0 B=0 C=1 D=194 E=75.
+
+## 2.81.0
+
+### Fixed
+
+- **TLS requests larger than one read no longer stall (RT-159,
+  black-box BB-63-01, Critical).** A TLS HTTP/1.1 request whose head
+  fit in the first 2048-byte read but whose body (or pipelined next
+  request) stayed decrypted inside OpenSSL waited forever for a socket
+  event that never came. Input now resumes whenever `SSL_pending`
+  reports buffered plaintext after a body wait, a `100 Continue`, or a
+  completed response, so record boundaries no longer matter.
+- **WebSocket 101 switching preserves frame bytes and validates the
+  upstream handshake (RT-160, black-box BB-63-02, High).** Server
+  frames arriving with the `101` head and client frames sent early are
+  carried into the tunnel byte-exact instead of being overwritten or
+  dropped. The upstream `101` must carry a single `Upgrade: websocket`,
+  an `Upgrade` connection token, and the exact `Sec-WebSocket-Accept`
+  for the request key, with no `Content-Length`/`Transfer-Encoding`
+  and no unrequested subprotocol; anything else is a 502 before the
+  tunnel opens.
+- **A `--config` path containing a literal LF works under magnusd
+  again (RT-116 regression from the security sweep).** The exec-argv
+  control-byte refusal now exempts LF for the operator-named config
+  path only; the audit record still %XX-escapes it.
+- **CGI-family anomalous responses are refused or redirected
+  correctly (RT-161, black-box BB-63-03, Medium).** A FastCGI/SCGI
+  `Location:` without `Status:` is now a 302 (RFC 3875 6.2.3) instead
+  of 200. A declared `Content-Length` that disagrees with the actual
+  body (truncated, excess, or conflicting duplicates) is a 502 in
+  FastCGI, SCGI and uWSGI instead of a truncated 200, and a malformed
+  uWSGI status line (for example `HTTP/9.9`) is refused.
+
 ## 2.80.0
 
 ### Fixed

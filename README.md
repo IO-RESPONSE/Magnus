@@ -185,8 +185,9 @@ independently by IORESPONSE.
   bind address is restart-only, like `port` (a reload or zero-downtime
   upgrade inherits the already-bound socket and so refuses a change
   rather than ignoring it). QUIC/H3 shares the HTTP listener's bind
-  address and IPv6-only setting, with its own UDP port. L4 TCP stream
-  and UDP passthrough listeners remain IPv4-only. Both `trusted_proxies` and route
+  address and IPv6-only setting, with its own UDP port. Stream and UDP
+  passthrough share that bind address and IPv6 policy too. A bind failure
+  prevents startup. Their upstream endpoints remain IPv4. Both `trusted_proxies` and route
   `source_cidr=` take IPv6 prefixes as well as IPv4 ones
   (`2001:db8::/32`, `::1/128`, `::/0`, and `::ffff:a.b.c.d/N` normalized
   to the IPv4 range it denotes), so an IPv6 balancer can be named as
@@ -222,10 +223,17 @@ independently by IORESPONSE.
   with `grpc-status` conveying the real outcome. An HTTP/1.1 request
   against an `action=grpc` route gets an explicit `505`, never a silent
   proxy/static fallback. A client's own `grpc-timeout` request header is
-  propagated into an absolute deadline (clamped to 5 minutes) that
+  parsed as 1–8 ASCII digits and one of H/M/S/m/u/n. Zero expires
+  immediately (4). Invalid or repeated values are rejected (3) before
+  dispatch. Positive durations round up to milliseconds and set an
+  absolute deadline (clamped to 5 minutes) that
   replaces the stream's default connect/read timeout budget; exceeding
   it answers `grpc-status: 4` (DEADLINE_EXCEEDED) rather than waiting on
-  a slow or stuck upstream indefinitely. A new `header_prefix:<name>=<value>`
+  a slow or stuck upstream indefinitely if headers have not yet been
+  sent. An in-flight response is reset on expiry. Missing upstream
+  `grpc-status` uses the [HTTP fallback table](https://grpc.github.io/grpc/core/md_doc_http-grpc-status-mapping.html).
+  Malformed, repeated or out-of-range codes become UNKNOWN (2).
+  A new `header_prefix:<name>=<value>`
   route condition (case-insensitive prefix match on a header's value)
   can gate `action=grpc` on `content-type` alone
   (`header_prefix:content-type=application/grpc`), covering every codec
@@ -440,8 +448,9 @@ independently by IORESPONSE.
   default; applies uniformly to the whole `stream_listen` surface,
   regardless of which cluster a connection ends up at (the plain
   `stream_upstream` cluster or a matched `stream_sni_route` one). Both
-  wire formats supported: v1 text (`PROXY TCP4 <src> <dst> <sport>
-  <dport>\r\n`) and the fixed 28-byte v2 binary layout. Built once per
+  wire formats carry the accepted socket's local IP and port as the
+  destination, including on wildcard listeners. IPv4 uses TCP4 in v1
+  and 28 bytes in v2. IPv6 uses TCP6 and 52 bytes. Built once per
   connection and always flushed ahead of any relay traffic -- including a
   peeked TLS ClientHello prefix (SNI routing above), which still arrives
   byte-for-byte immediately after the header

@@ -465,7 +465,8 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/test-policy build/test-proxy build/test-config \
 		build/test-tls-pem \
 		build/test-route build/test-dns build/test-ws build/test-h2 build/test-rt144 \
-		build/test-base64 build/test-compression build/test-realip \
+		build/test-rt162 \
+		build/test-base64 build/test-rt180 build/test-compression build/test-realip \
 		build/test-strcopy \
 		build/test-ipv6-identity build/test-ipv6-cidr \
 		build/test-ipv6-listener \
@@ -482,6 +483,12 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 # test below would fail for that one reason and say nothing useful. The
 # required profile's own behaviour is covered without this knob, by the
 # build/magnus-profile-* binaries tests/test-auth-profile.sh drives.
+	python3 -I tests/test-rt165.py
+	python3 -I tests/test-rt168.py
+	python3 -I tests/test-rt174.py
+	python3 -I tests/test-rt172.py
+	python3 -I tests/test-rt175.py
+	python3 -I tests/test-rt179.py
 	case '$(PROFILE)' in default|off) ;; *) \
 		echo "make test runs against a bootable profile; PROFILE=$(PROFILE) is covered by tests/test-auth-profile.sh instead" >&2; \
 		exit 1;; esac
@@ -735,10 +742,10 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	test "$$(grep -A1 'if (magnus_phase_engine.needs_context) {' src/magnus_quic.c | grep -c 'magnus_phase_request_context(&')" = 1
 # Cycle1831 RT-113 item 1: the log cell counts every batch it gives up
 # on, and publishes the aggregate only from a record boundary.
-#   - Five mentions of magnusd_log_cell_note_abandon(): its definition
-#     plus the FOUR give-up sites in the relay (fd 2 DEAD, poll()
-#     failure, POLLERR/POLLHUP/POLLNVAL, REFUSE_MS). A fifth give-up
-#     site added without accounting is a silently lost record, which is
+#   - Six mentions of magnusd_log_cell_note_abandon(): its definition
+#     plus five give-up sites (fd 2 DEAD, poll() failure, poll errors,
+#     RT-174 file limit, REFUSE_MS). Pin the limit branch separately.
+#     A batch abandoned without accounting is a silently lost record,
 #     the whole defect this closed -- a batch abandoned at offset 0
 #     leaves no truncated record to notice and the cell has no /metrics.
 #   - One report call, inside the one boundary gate. The report is the
@@ -748,7 +755,8 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 #     itself, which is where it would naturally be written, is exactly
 #     that mistake.
 # tests/test-pentest.sh RT-113 carries the behavioural half.
-	test "$$(grep -c 'magnusd_log_cell_note_abandon(' src/magnusd.c)" = 5
+	test "$$(grep -c 'magnusd_log_cell_note_abandon(' src/magnusd.c)" = 6
+	test "$$(grep -A2 'if (limited) {' src/magnusd.c | grep -c 'magnusd_log_cell_note_abandon(')" = 1
 	test "$$(grep -c 'magnusd_log_cell_report_abandon();' src/magnusd.c)" = 1
 	test "$$(grep -c 'if (!sink_cut && !magnus_diag_parked()) {' src/magnusd.c)" = 1
 # Cycle1831 RT-113 item 3: magnusd's audit log is written finitely.
@@ -918,8 +926,11 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 #      "= 3" magnus_tls_pem_read() guard above is the whole budget, and
 #      the report is taken from the SSL_CTX the pass filled.)
 	test "$$(grep -c 'define MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS 30' src/magnus_tls_pem.h)" = 1
+	test "$$(grep -c 'define MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT 20' src/magnus_tls_pem.h)" = 1
 	test "$$(grep -c 'MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS' src/magnusctl.c)" = 1
+	test "$$(grep -c 'MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT' src/magnusctl.c)" = 1
 	! grep -nE '^[^*/]*"[^"]*30-day' src/magnusctl.c
+	! grep -nE '^[^*/]*"[^"]*20%' src/magnusctl.c src/magnus.c
 #   2. The report comes out of the loaded context, both halves of the
 #      presented chain. Dropping SSL_CTX_get0_chain_certs() would make
 #      an expired INTERMEDIATE silent while every assertion about the
@@ -972,6 +983,11 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 # once inside the periodic scan (never on a request path).
 	test "$$(grep -c 'magnus_tls_pem_report_anchors(magnus_upstream_tls_context, &anchors);' src/magnus.c)" = 1
 	test "$$(grep -c 'magnus_tls_pem_report_anchors(context, &report->anchors);' src/magnus_tls_pem.c)" = 1
+# ...and RT-172's query-time /metrics freshness guard: magnus_format_metrics()
+# refreshes TLS cert/CA gauges on scrape (`periodic_sweep = false`), while
+# magnus_tls_validity_scan() runs periodic sweeps (`periodic_sweep = true`).
+	test "$$(grep -c 'magnus_tls_validity_refresh(steady_now, true);' src/magnus.c)" = 1
+	test "$$(grep -c 'magnus_tls_validity_refresh(magnus_steady_seconds(), false);' src/magnus.c)" = 1
 # ...and magnusctl's three staged-reload opens stay finite the same way
 # (cycle2231 RT-117 part 2): the rollback snapshot of the live config,
 # the staged source, and the staged destination. A plain fopen() on any
@@ -1018,18 +1034,10 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 #      so a `trusted_proxies` containing 0.0.0.0/0 would trust every IPv6
 #      client on the box and believe its X-Forwarded-For. The `^[^*]*`
 #      prefix excludes the prose in src/magnus_realip.h that names it.
-#   2. The HTTP accept buffer stays a sockaddr_storage. Accepting an
-#      AF_INET6 peer into a 16-byte sockaddr_in has the kernel truncate
-#      it, and the first four bytes of an IPv6 address then read as an
-#      IPv4 one -- a wrong *identity* rather than a failure, which is how
-#      it would survive a test run. Pinned as a count pair rather than a
-#      ban, because the OTHER accept loop in this file
-#      (magnus_stream_accept(), the L4 passthrough listener) is still
-#      AF_INET by design and legitimately keeps its sockaddr_in: 1 of
-#      each, and giving the stream listener a bind address of its own
-#      later must move the number deliberately.
+#   2. Both HTTP and stream accept into sockaddr_storage and normalize
+#      mapped IPv4 peers. A sockaddr_in would truncate native IPv6 peers.
 #   3. IPV6_V6ONLY is set explicitly, exactly once, in
-#      magnus_create_listener(). Dropping the setsockopt leaves the
+#      magnus_bind_listener(). Dropping the setsockopt leaves the
 #      dual-stack policy to the host's net.ipv6.bindv6only sysctl, so the
 #      same config would serve both families on one box and refuse IPv4
 #      on the next. The `^[^*]*` prefix excludes the four comment blocks
@@ -1038,10 +1046,10 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 # behavioural halves.
 	! grep -En '^[^*]*magnus_realip_is_trusted[[:space:]]*\(' src/magnus.c \
 		src/magnus_quic.c src/magnus_static.h
-	test "$$(grep -cE 'struct sockaddr_storage[[:space:]]+peer_address' src/magnus.c)" = 1
-	test "$$(grep -cE 'struct sockaddr_in[[:space:]]+peer_address' src/magnus.c)" = 1
+	test "$$(grep -cE 'struct sockaddr_storage[[:space:]]+peer_address' src/magnus.c)" = 2
+	test "$$(grep -cE 'struct sockaddr_in[[:space:]]+peer_address' src/magnus.c)" = 0
 	test "$$(grep -cE '^[^*]*IPV6_V6ONLY' src/magnus.c)" = 1
-	test "$$(grep -c 'magnus_client_ip_from_sockaddr(&peer_address' src/magnus.c)" = 1
+	test "$$(grep -c 'magnus_client_ip_from_sockaddr(&peer_address' src/magnus.c)" = 2
 # Cycle0031 item 1: in a cached-response builder the malloc()ed header
 # `copy` must outlive the submit call that reads every headers[].value
 # straight out of it. A source check rather than a wire test because
@@ -1064,6 +1072,7 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 # (see docs/spdx-license-audit.md).
 	python3 tests/test-spdx-audit.py
 	python3 -I tests/test-rt156.py
+	python3 -I tests/test-rt161.py
 	./build/test-epoll
 	./build/test-dispatch
 	./build/test-cell
@@ -1074,6 +1083,7 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	./build/test-auth-profile
 	./build/test-policy
 	./build/test-proxy
+	python3 -I tests/test-cache-encoding.py
 	./build/test-config
 	./build/test-tls-pem
 ifeq ($(HTTP3),off)
@@ -1091,6 +1101,14 @@ endif
 # destination -- the one failure mode that would make the whole sweep
 # worse than what it replaced.
 	./build/test-strcopy
+# RT-177: keep all five secure-coding classes clear in the CLI.
+	test "$$(sh tools/secure-coding-count.sh src/magnusctl.c | awk '/^TOTAL/ { print $$2, $$3, $$4, $$5, $$6 }')" = "0 0 0 0 0"
+# RT-162: src/magnusd.c stays at A=0 B=0 C=0 D=0 E=0 in the secure-coding
+# counter, and its checked close/fclose/unlink helpers preserve errno and
+# report failures without silencing them via (void).
+	test "$$(sh tools/secure-coding-count.sh src/magnusd.c | awk '/^TOTAL/ { print $$2, $$3, $$4, $$5, $$6 }')" = "0 0 0 0 0"
+	./build/test-rt162
+	./build/test-rt180
 	./build/test-compression
 	./build/test-realip
 	./build/test-ipv6-identity
@@ -1189,7 +1207,8 @@ endif
 	./tests/test-ipv6-listener.sh
 # Only the compatibility subset runs without the QUIC fixture.
 	./tests/test-pentest.sh
-	python3 tests/rt158.py
+	python3 -B tests/rt158.py
+	node tests/test-grpc-deadline.mjs
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
 	./tests/test-workers-lifecycle.sh
@@ -1270,17 +1289,17 @@ build/test-policy: tests/test-policy.c src/magnus_policy.c src/magnus_policy.h \
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-policy.c src/magnus_policy.c $(LDFLAGS) -o $@
 
-build/test-proxy: tests/test-proxy.c src/magnus_proxy.c src/magnus_proxy.h \
+build/test-proxy: src/magnus_compression.h tests/test-proxy.c src/magnus_proxy.c src/magnus_proxy.h \
 		src/magnus_http.c src/magnus_http.h src/magnus_static.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-proxy.c src/magnus_proxy.c \
 		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-config: tests/test-config.c src/magnus_config.c src/magnus_config.h \
-		src/magnus_route.c src/magnus_http.c
+		src/magnus_route.c src/magnus_http.c src/magnus_diag.c src/magnus_diag.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-config.c src/magnus_config.c \
-		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
+		src/magnus_route.c src/magnus_http.c src/magnus_diag.c $(LDFLAGS) -o $@
 
 # cycle2231 RT-117: the memory-BIO replacements for OpenSSL's *_file()
 # loaders. Links src/magnus_config.c for the one finite reader they all
@@ -1290,11 +1309,11 @@ build/test-config: tests/test-config.c src/magnus_config.c src/magnus_config.h \
 # `test` target's RT-117 grep forbids those loaders under src/ only.
 build/test-tls-pem: tests/test-tls-pem.c src/magnus_tls_pem.c \
 		src/magnus_tls_pem.h src/magnus_config.c src/magnus_config.h \
-		src/magnus_route.c src/magnus_http.c
+		src/magnus_route.c src/magnus_http.c src/magnus_diag.c src/magnus_diag.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-tls-pem.c \
 		src/magnus_tls_pem.c src/magnus_config.c src/magnus_route.c \
-		src/magnus_http.c -lssl -lcrypto $(LDFLAGS) -o $@
+		src/magnus_http.c src/magnus_diag.c -lssl -lcrypto $(LDFLAGS) -o $@
 
 build/test-route: tests/test-route.c src/magnus_route.c src/magnus_route.h \
 		src/magnus_http.c src/magnus_http.h src/magnus_ipaddr.h
@@ -1370,14 +1389,14 @@ build/fuzz-base64: tests/fuzz-base64.c src/magnus_base64.c src/magnus_base64.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-base64.c src/magnus_base64.c $(LDFLAGS) -o $@
 
 build/test-compression: tests/test-compression.c src/magnus_compression.c \
-		src/magnus_compression.h
+		src/magnus_compression.h src/magnus_encoding_weights.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-compression.c \
 		src/magnus_compression.c -lz -lzstd -lbrotlienc -lbrotlicommon \
 		-lbrotlidec $(LDFLAGS) -o $@
 
 build/fuzz-compression: tests/fuzz-compression.c src/magnus_compression.c \
-		src/magnus_compression.h
+		src/magnus_compression.h src/magnus_encoding_weights.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-compression.c \
 		src/magnus_compression.c -lz -lzstd -lbrotlienc -lbrotlicommon $(LDFLAGS) -o $@
@@ -1464,10 +1483,10 @@ build/fuzz-cache: tests/fuzz-cache.c src/magnus_cache.c src/magnus_cache.h \
 		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/fuzz-config: tests/fuzz-config.c src/magnus_config.c src/magnus_config.h \
-		src/magnus_route.c src/magnus_http.c
+		src/magnus_route.c src/magnus_http.c src/magnus_diag.c src/magnus_diag.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-config.c src/magnus_config.c \
-		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
+		src/magnus_route.c src/magnus_http.c src/magnus_diag.c $(LDFLAGS) -o $@
 
 # Standalone QUIC/HTTP-3 client (Phase 4 regression coverage,
 # tests/test-core.sh drives it against a running magnus) -- not a unit
@@ -1484,3 +1503,20 @@ clean:
 
 build/test-rt144: tests/test-rt144.c src/magnus.c $(filter-out build/magnus.o,$(OBJECTS))
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
+
+build/test-rt162: tests/test-rt162.c src/magnusd.c src/magnus_cell.c \
+		src/magnus_cell_proto.c src/magnus_epoll.c src/magnus_diag.c \
+		src/magnus_config.c src/magnus_fdguard.c src/magnus_route.c \
+		src/magnus_http.c src/magnus_cell.h src/magnus_cell_proto.h \
+		src/magnus_epoll.h src/magnus_diag.h src/magnus_config.h \
+		src/magnus_tls_pem.h src/magnus_fdguard.h src/magnusd_protocol.h \
+		src/magnus_strcopy.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-rt162.c src/magnus_cell.c \
+		src/magnus_cell_proto.c src/magnus_epoll.c src/magnus_diag.c \
+		src/magnus_config.c src/magnus_fdguard.c src/magnus_route.c \
+		src/magnus_http.c $(LDFLAGS) -lssl -lcrypto -o $@
+
+build/test-rt180: tests/test-rt180.c src/magnus_http.c src/magnus_proxy.c src/magnus_compression.c $(wildcard src/*.h)
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $(filter %.c,$^) $(LDFLAGS) -lz -lzstd -lbrotlienc -lbrotlicommon -o $@
