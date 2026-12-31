@@ -1,7 +1,9 @@
 #include "magnus_epoll.h"
+#include "magnus_strcopy.h"
 #include "magnus_phase.h"
 #include "magnus_base64.h"
 #include "magnus_cache.h"
+#include "magnus_cached_encoding.h"
 #include "magnus_cell.h"
 #include "magnus_cell_proto.h"
 #include "magnus_config.h"
@@ -74,9 +76,10 @@ typedef nghttp2_data_provider nghttp2_data_provider2;
  * and h2 connection idleness, the header- and body-phase slowloris
  * guards, the h2 Rapid-Reset abuse window, reverse-proxy/FastCGI/SCGI/
  * uwsgi/gRPC connect+read budgets, L4 TCP stream peek/connect/idle,
- * UDP session idleness, the per-client-IP rate-limit table and every
+ * UDP session idleness and every
  * pooled upstream connection's idle_since -- reads CLOCK_MONOTONIC
- * through these two helpers, never time(NULL).
+ * through these two helpers, never time(NULL). The rate-limit table
+ * reads that clock in milliseconds via magnus_now_ms().
  *
  * Why: time(NULL) is CLOCK_REALTIME, which an NTP step (or a plain
  * `date -s`) moves arbitrarily in either direction. The clock belongs
@@ -601,12 +604,12 @@ typedef struct {
     bool proxy_headers_sent;
     bool proxy_eof;
     /* Sized for the worst case a WebSocket handshake relay can produce
-     * (forward_path up to 255 bytes, Sec-WebSocket-Protocol/-Extensions
+     * (forward_path up to MAGNUS_HTTP_TARGET_MAX bytes, Sec-WebSocket-Protocol/-Extensions
      * up to 191 bytes each per magnus_http_header_t's own field size,
      * plus fixed overhead) -- 512 was enough for the plain-request format
      * alone but is not always enough once those headers are forwarded
      * verbatim. */
-    char proxy_request[8192];
+    char proxy_request[8192 + MAGNUS_HTTP_TARGET_MAX];
     size_t proxy_request_length;
     size_t proxy_request_sent;
     /* How much of `body` has been relayed to the upstream so far, once
@@ -777,6 +780,7 @@ typedef struct {
     size_t proxy_header_out_length;
     size_t proxy_header_out_sent;
     bool proxy_response_started;
+    magnus_retry_after_t retry_after;
     char proxy_request_id[33];
     magnus_steady_t proxy_connect_started;
     magnus_steady_t proxy_last_activity;
@@ -898,7 +902,7 @@ typedef struct {
      * magnus_handle_upstream()/magnus_proxy_flush() directly rather
      * than running alongside it. proxy_accept_encoding is decided once,
      * at dispatch time (magnus_proxy_pick_and_start()), from the
-     * client's own original Accept-Encoding (magnus_negotiate_encoding(),
+     * client's own original Accept-Encoding (magnus_encoding_select(),
      * roadmap 2a-5 -- zstd preferred over gzip when the client offers
      * both) -- like cache_host/cache_target, the client's parsed
      * request does not survive the asynchronous upstream fetch.
@@ -1717,8 +1721,12 @@ static int magnus_quic_listener = -1;
 
 typedef struct {
     bool in_use;
-    struct in_addr client_addr;
-    in_port_t client_port;
+    /* Only validated IPv4/IPv6 addresses enter this fixed-size table. */
+    union {
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } client;
+    socklen_t client_length;
     int upstream_fd;
     size_t endpoint_index;
     bool endpoint_counted;
@@ -1808,14 +1816,13 @@ typedef struct {
      * peer_port is only ever used to build a PROXY protocol preamble
      * (magnus_stream_connect()) -- nothing else in this file needs the
      * client's own source port. */
-    struct in_addr peer_address;
-    in_port_t peer_port;
+    magnus_client_ip_t peer_address;
+    uint16_t peer_port;
     magnus_steady_t last_active;
     magnus_steady_t connect_started;
     magnus_steady_t peek_started;
     /* PROXY protocol emission: built once by magnus_stream_connect(),
-     * right when the upstream connect() is confirmed (synchronously or
-     * async), and flushed to the backend before a single byte of actual
+     * before opening the upstream socket, and flushed to the backend before a single byte of actual
      * client<->backend relay traffic -- see
      * magnus_stream_flush_proxy_protocol()'s own comment.
      * proxy_protocol_header_length stays 0 (this whole mechanism a
@@ -2896,10 +2903,7 @@ static bool magnus_reuseport;
  * listener, and the zero-downtime handoff carries the already-bound fd
  * over SCM_RIGHTS, so the successor inherits the *socket* rather than
  * re-deriving the address -- which is why --inherit-fd needs no
- * knowledge of this at all. Scoped to the primary HTTP listener: the
- * L4 stream/UDP passthrough listeners and the QUIC/H3 UDP listener keep
- * their own AF_INET bind (see magnus_create_listener()'s `bind`
- * parameter, which those call sites pass NULL for). */
+ * knowledge of this at all. Stream and UDP share the configured bind policy. */
 static magnus_bind_addr_t magnus_listen_bind;
 static bool magnus_listen_bind_set;
 /* The `listen_address` literal exactly as the config file spelled it
@@ -2938,7 +2942,7 @@ typedef struct {
      * src/magnus_static.h), an IPv4 client's full address. */
     magnus_client_ip_t address;
     bool in_use;
-    magnus_steady_t last_seen;
+    uint64_t last_seen;
     magnus_rate_limit_t limiter;
 } magnus_rate_entry_t;
 
@@ -3068,6 +3072,7 @@ magnus_request_boundary(char *input, size_t length)
     return NULL;
 }
 
+static int magnus_resume_input(int epoll_fd, magnus_connection_t *connection, uint32_t events);
 static int magnus_process_input(int epoll_fd, magnus_connection_t *connection);
 static int magnus_handle_write(int epoll_fd, magnus_connection_t *connection);
 static int magnus_ws_update_interest(int epoll_fd, magnus_connection_t *connection);
@@ -3640,9 +3645,9 @@ magnus_now_ms(void)
  * fd 2 being closed outright, which is not a stall and never recovers: see
  * magnus_access_log_flush()'s MAGNUS_STDERR_DEAD branch. */
 static size_t
-magnus_access_log_emit_stderr(const char *data, size_t length)
+magnus_access_log_emit_stderr(const char *data, size_t length, bool *limited)
 {
-    return magnus_stderr_try_write(data, length);
+    return magnus_stderr_write_log(data, length, limited);
 }
 
 static void
@@ -3679,8 +3684,24 @@ magnus_access_log_flush(void)
      * and never a frozen event loop, and that no mechanism used to keep that
      * promise is allowed to mutate state stderr's open file description
      * shares with other processes. */
-    size_t sent_bytes = magnus_access_log_emit_stderr(magnus_access_log_buffer,
-                                                      magnus_access_log_length);
+    static bool partial = false;
+    bool limited = false;
+    size_t sent_bytes = magnus_access_log_emit_stderr(
+        magnus_access_log_buffer, magnus_access_log_length, &limited);
+    if (limited) {
+        /* RT-174: drop complete records immediately on EFBIG. Keep only
+         * the tail of a record started by a short write, so recovery
+         * cannot splice two records together (RT-107). */
+        size_t keep = 0;
+        if (partial) {
+            while (keep < magnus_access_log_length) {
+                if (magnus_access_log_buffer[keep++] == '\n') break;
+            }
+        }
+        magnus_access_log_dropped_bytes += magnus_access_log_length - keep;
+        magnus_access_log_length = keep;
+        return;
+    }
     /* cycle1431 RT-111, closing cycle1231 RT-110's residual risk 5: an
      * fd 2 that cannot be written AT ALL -- closed, or opened O_RDONLY,
      * or reporting POLLNVAL -- is not a stalled consumer, it is the
@@ -3696,6 +3717,7 @@ magnus_access_log_flush(void)
      * dup()-failure path did. Checked after the emit, not before,
      * because that is where EBADF and POLLNVAL are discovered. */
     if (sent_bytes == 0 && magnus_stderr_dead()) {
+        partial = false;
         magnus_access_log_dropped_bytes += magnus_access_log_length;
         magnus_access_log_length = 0;
         return;
@@ -3732,7 +3754,7 @@ magnus_access_log_flush(void)
      * kind the splice below cannot even be set up; the remainder-parking rule
      * stays for the kinds where it still can.)
      *
-     * A hard write error is treated the same way, and deliberately: nothing
+     * Other hard write errors are treated the same way, and deliberately: nothing
      * left the buffer, so there is no reason to discard records that are
      * still intact, and if an earlier short write already half-emitted the
      * record at the head of the buffer, discarding its tail is precisely the
@@ -3743,6 +3765,8 @@ magnus_access_log_flush(void)
      * have not been given up on, and only the final flush at exit can
      * actually lose them.) */
     if (sent_bytes == 0) return;
+    partial = sent_bytes < magnus_access_log_length
+              && magnus_access_log_buffer[sent_bytes - 1] != '\n';
     if (sent_bytes < magnus_access_log_length) {
         memmove(magnus_access_log_buffer,
                 magnus_access_log_buffer + sent_bytes,
@@ -3902,20 +3926,9 @@ magnus_record_latency(double latency_ms)
     }
 }
 
-/* Admits or rejects one request from `address` against the shared
- * per-client-IP token bucket table. Always returns true when rate
- * limiting is disabled. Finds (or creates, evicting the oldest entry if
- * the bounded table is full) that client's bucket and consumes a token.
- *
- * cycle0831: `now` is a CLOCK_MONOTONIC second (magnus_steady_seconds()),
- * never time(NULL). The bucket itself measures refill in *milliseconds*
- * held in a uint64_t (magnus_rate_allow() in src/magnus_policy.c), so on
- * the old wall clock a backwards NTP step made `now_ms - updated_ms`
- * wrap to ~1.8e19 ms of "elapsed" time and refilled every bucket to its
- * full burst -- i.e. it switched ingress rate limiting off, silently,
- * for every client in the table at once. A monotonic second can never
- * go backwards, so that subtraction is now always well defined (and
- * magnus_rate_allow() clamps it defensively regardless). */
+/* Keep monotonic milliseconds through lookup, eviction and refill.
+ * Rounding the clock to seconds would release a full second of tokens
+ * at each boundary even for requests only one millisecond apart. */
 /* The table key for one client identity: an IPv4 address keys on
  * itself; an IPv6 address keys on its /64 prefix with the interface
  * identifier zeroed, so one host cannot mint a fresh bucket per request
@@ -3929,22 +3942,21 @@ magnus_rate_bucket_key(magnus_client_ip_t address)
     return address;
 }
 
-static bool
-magnus_rate_check(magnus_client_ip_t address, magnus_steady_t now)
+static magnus_rate_limit_t *
+magnus_rate_bucket(magnus_client_ip_t address, uint64_t now_ms)
 {
-    uint64_t now_ms = (uint64_t) now * 1000;
     size_t free_slot = MAGNUS_RATE_TABLE_SIZE;
     size_t oldest_slot = 0;
-    magnus_steady_t oldest_seen = 0;
-    size_t index;
+    uint64_t oldest_seen = 0;
+    size_t index = 0;
 
     address = magnus_rate_bucket_key(address);
 
     for (index = 0; index < MAGNUS_RATE_TABLE_SIZE; index++) {
         magnus_rate_entry_t *entry = &magnus_rate_table[index];
         if (entry->in_use && magnus_client_ip_equal(&entry->address, &address)) {
-            entry->last_seen = now;
-            return magnus_rate_allow(&entry->limiter, now_ms);
+            entry->last_seen = now_ms;
+            return &entry->limiter;
         }
         if (!entry->in_use && free_slot == MAGNUS_RATE_TABLE_SIZE) {
             free_slot = index;
@@ -3958,10 +3970,10 @@ magnus_rate_check(magnus_client_ip_t address, magnus_steady_t now)
     index = free_slot != MAGNUS_RATE_TABLE_SIZE ? free_slot : oldest_slot;
     magnus_rate_table[index].address = address;
     magnus_rate_table[index].in_use = true;
-    magnus_rate_table[index].last_seen = now;
+    magnus_rate_table[index].last_seen = now_ms;
     magnus_rate_init(&magnus_rate_table[index].limiter, magnus_rate_limit_rps,
                      magnus_rate_limit_burst, now_ms);
-    return magnus_rate_allow(&magnus_rate_table[index].limiter, now_ms);
+    return &magnus_rate_table[index].limiter;
 }
 
 bool
@@ -4000,11 +4012,22 @@ magnus_realip_headers_trusted(const magnus_connection_t *connection)
 }
 
 bool
-magnus_rate_allow_client_steady(magnus_client_ip_t address)
+magnus_rate_allow_client_steady(magnus_client_ip_t address,
+                                magnus_retry_after_t *retry)
 {
+    if (retry == NULL) return false;
+    retry->seconds[0] = '\0';
     /* A disabled limiter needs neither a bucket nor a clock sample. */
     if (!magnus_rate_limit_enabled) return true;
-    if (!magnus_rate_check(address, magnus_steady_seconds())) {
+    uint64_t now_ms = magnus_now_ms();
+    magnus_rate_limit_t *limit = magnus_rate_bucket(address, now_ms);
+    if (!magnus_rate_allow(limit, now_ms)) {
+        int written = snprintf(retry->seconds, sizeof(retry->seconds), "%u",
+                               (unsigned) magnus_rate_retry_seconds(limit));
+        if (written <= 0 || (size_t) written >= sizeof(retry->seconds)) {
+            retry->seconds[0] = '1';
+            retry->seconds[1] = '\0';
+        }
         magnus_rate_limited_total++;
         return false;
     }
@@ -4133,23 +4156,37 @@ magnus_proxy_attach_upstream(int epoll_fd, magnus_connection_t *connection,
     return 0;
 }
 
+static void
+magnus_close_fd_preserve_errno(int fd, const char *context)
+{
+    int saved_errno = errno;
+    if (fd >= 0 && close(fd) != 0) {
+        magnus_diag("magnus: %s close failed fd=%d errno=%d\n",
+                    context != NULL ? context : "fd", fd, errno);
+    }
+    errno = saved_errno;
+}
+
 /* A pooled idle connection for this endpoint is tried first -- skipping
  * the TCP handshake (and, for a TLS upstream endpoint, roadmap 1a-2, its
  * handshake too, since a pooled TLS session was already fully established
  * before it was checked in) entirely -- before falling back to opening a
  * fresh one, exactly as before this pool existed. Every caller of this
  * function (including retries against a different endpoint after a connect
- * failure) benefits automatically; none of them needed to change. */
+ * failure) benefits automatically; none of them needed to change.
+ * RT-175: returns MAGNUS_CONNECT_UNAVAILABLE on local fd/memory exhaustion
+ * (EMFILE/ENFILE/ENOMEM/ENOBUFS or fd >= MAGNUS_MAX_FDS) so callers answer
+ * 503 Service Unavailable without charging upstream passive health. */
 static int
 magnus_proxy_connect_endpoint_mode(int epoll_fd,
                                    magnus_connection_t *connection,
                                    size_t endpoint_index, bool allow_pool)
 {
     struct sockaddr_in address = {0};
-    int result;
-    int fd;
+    int result = 0;
+    int fd = -1;
     if (allow_pool) {
-        unsigned pooled_requests_served;
+        unsigned pooled_requests_served = 0;
         SSL *pooled_tls = NULL;
         int pooled_fd = magnus_pool_checkout(endpoint_index,
                                              &pooled_requests_served,
@@ -4170,14 +4207,21 @@ magnus_proxy_connect_endpoint_mode(int epoll_fd,
 
     if (!magnus_endpoint_sockaddr(endpoint_index, &address)) return -1;
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
-        if (fd >= 0) close(fd);
-        return -1;
+    if (fd < 0) {
+        int sock_errno = errno;
+        return magnus_errno_resource_exhausted(sock_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
+    }
+    if (fd >= MAGNUS_MAX_FDS) {
+        magnus_close_fd_preserve_errno(fd, "proxy socket");
+        return MAGNUS_CONNECT_UNAVAILABLE;
     }
     result = connect(fd, (struct sockaddr *) &address, sizeof(address));
     if (result < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
+        int conn_errno = errno;
+        magnus_close_fd_preserve_errno(fd, "proxy connect");
+        return magnus_errno_resource_exhausted(conn_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
     }
     {
         /* TLS-upstream connection support (roadmap 1a-2): a fresh
@@ -4735,26 +4779,45 @@ magnus_serve_cached_response(magnus_connection_t *connection,
      * comparable in spirit to MAGNUS_PROXY_SANITIZED_LIMIT's own margin
      * over MAGNUS_PROXY_HEADER_LIMIT for the same kind of appended
      * trailer. */
+    if (headers_length > SIZE_MAX - 288) return -1;
     header_block = malloc(headers_length + 96 + 192);
     if (header_block == NULL) return -1;
     memcpy(header_block, headers, headers_length);
+    unsigned char *encoded = NULL;
     if (conditional) {
         headers_length = magnus_cached_304(header_block, headers_length);
         body_length = 0;
     } else {
-        written = snprintf(header_block + headers_length, 96,
+        if (!connection->proxy_head_only)
+            encoded = magnus_cached_encode(entry, connection->proxy_accept_encoding,
+                                           body, &body_length);
+        if (encoded != NULL) {
+            written = snprintf(header_block + headers_length, 48,
+                               "Content-Encoding: %s\r\n",
+                               magnus_encoding_name(connection->proxy_accept_encoding));
+            if (written < 0 || (size_t)written >= 48) {
+                free(encoded);
+                free(header_block);
+                return -1;
+            }
+            headers_length += (size_t)written;
+        }
+        written = snprintf(header_block + headers_length, 48,
                            "Content-Length: %zu\r\n", body_length);
-        if (written < 0 || (size_t) written >= 96) {
+        if (written < 0 || (size_t) written >= 48) {
+            free(encoded);
             free(header_block);
             return -1;
         }
         headers_length += (size_t) written;
     }
     written = snprintf(header_block + headers_length, 192,
-        "Connection: %s\r\nX-Cache: %s\r\n"
+        "Connection: %s\r\nX-Cache: %s\r\nAge: %llu\r\n"
         "X-Magnus-Via: magnus-proxy/0.1\r\n\r\n",
-        keep_alive ? "keep-alive" : "close", x_cache_value);
+        keep_alive ? "keep-alive" : "close", x_cache_value,
+        (unsigned long long)magnus_cache_age(entry, magnus_cache_now_ms()));
     if (written < 0 || (size_t) written >= 192) {
+        free(encoded);
         free(header_block);
         return -1;
     }
@@ -4775,7 +4838,9 @@ magnus_serve_cached_response(magnus_connection_t *connection,
      * connection by emitting a body a conformant client will read as
      * the next response. */
     if (connection->proxy_head_only) body_length = 0;
-    if (body_length > 0) {
+    if (encoded != NULL) {
+        connection->cache_serve_body = (char *)encoded;
+    } else if (body_length > 0) {
         connection->cache_serve_body = malloc(body_length);
         if (connection->cache_serve_body == NULL) {
             free(header_block);
@@ -5136,8 +5201,7 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
     connection->proxy_client_http11 = parsed->http_11;
     connection->proxy_head_only = strcmp(request->method, "HEAD") == 0;
     connection->proxy_accept_encoding = strcmp(request->method, "GET") == 0
-        ? magnus_negotiate_encoding(
-              magnus_http_header_find(parsed, "accept-encoding"))
+        ? magnus_http_encoding(parsed)
         : MAGNUS_ENCODING_NONE;
     /* RT-134 (cycle0431): the cache is consulted only for a forward target
      * that is ALREADY canonical, so the key below names the very URI this
@@ -5262,31 +5326,37 @@ magnus_proxy_pick_and_start(int epoll_fd, magnus_connection_t *connection,
             connection->proxy_issue_affinity_cookie = true;
         }
         connection->proxy_attempt++;
-        if (magnus_proxy_connect_endpoint(epoll_fd, connection,
-                                          (size_t) endpoint) == 0) {
-            /* Connection draining (roadmap 1a's other remaining gap): the
-             * endpoint just attached is now known, so is exactly how many
-             * requests it has already served -- if this attempt would be
-             * its last allowed one, rebuild with "Connection: close"
-             * instead of the "keep-alive" every attempt started out with
-             * above (see magnus_proxy_build_request()'s own comment). A
-             * fresh (non-pooled) connection has requests_served==0 and can
-             * never trip this until MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION
-             * itself is absurdly small, so the common case pays nothing
-             * extra. */
-            if (connection->proxy_upstream_requests_served + 1
-                >= MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION
-                && magnus_proxy_build_request(connection, request, parsed, forward_path,
-                                              conditional_headers, "close") != 0) {
-                magnus_proxy_teardown_upstream(epoll_fd, connection);
-                return -1;
+        {
+            int connect_rc = magnus_proxy_connect_endpoint(epoll_fd, connection,
+                                                           (size_t) endpoint);
+            if (connect_rc == 0) {
+                /* Connection draining (roadmap 1a's other remaining gap): the
+                 * endpoint just attached is now known, so is exactly how many
+                 * requests it has already served -- if this attempt would be
+                 * its last allowed one, rebuild with "Connection: close"
+                 * instead of the "keep-alive" every attempt started out with
+                 * above (see magnus_proxy_build_request()'s own comment). A
+                 * fresh (non-pooled) connection has requests_served==0 and can
+                 * never trip this until MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION
+                 * itself is absurdly small, so the common case pays nothing
+                 * extra. */
+                if (connection->proxy_upstream_requests_served + 1
+                    >= MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION
+                    && magnus_proxy_build_request(connection, request, parsed, forward_path,
+                                                  conditional_headers, "close") != 0) {
+                    magnus_proxy_teardown_upstream(epoll_fd, connection);
+                    return -1;
+                }
+                if (connection->proxy_issue_affinity_cookie) {
+                    magnus_encode_affinity_cookie(connection->proxy_affinity_key,
+                                                  sizeof(connection->proxy_affinity_key),
+                                                  (size_t) endpoint);
+                }
+                return magnus_update_interest(epoll_fd, connection, EPOLLRDHUP);
             }
-            if (connection->proxy_issue_affinity_cookie) {
-                magnus_encode_affinity_cookie(connection->proxy_affinity_key,
-                                              sizeof(connection->proxy_affinity_key),
-                                              (size_t) endpoint);
+            if (connect_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                return MAGNUS_CONNECT_UNAVAILABLE;
             }
-            return magnus_update_interest(epoll_fd, connection, EPOLLRDHUP);
         }
         magnus_cluster_result(&magnus_cluster, (size_t) endpoint, false,
                               magnus_now_ms());
@@ -5389,7 +5459,9 @@ magnus_proxy_fail(int epoll_fd, magnus_connection_t *connection,
                                method, target, connection->proxy_request_id);
     magnus_prepare_response(connection, status, reason, "text/plain",
                             status == 504 ? "gateway timeout\n"
-                                          : "bad gateway\n",
+                                          : (status == 503
+                                                 ? "service unavailable\n"
+                                                 : "bad gateway\n"),
                             head_only, true, &request);
     magnus_phase_notify(MAGNUS_PHASE_LOG, &request);
     {
@@ -5469,10 +5541,12 @@ magnus_proxy_connect_failed(int epoll_fd, magnus_connection_t *connection,
         int endpoint = magnus_cluster_select(&magnus_cluster, magnus_now_ms(),
                                              NULL, connection->client_address);
         if (endpoint >= 0) {
+            int retry_rc = 0;
             connection->proxy_attempt++;
-            if (magnus_proxy_connect_endpoint_mode(
-                    epoll_fd, connection, (size_t) endpoint,
-                    !stale_pooled_retry) == 0) {
+            retry_rc = magnus_proxy_connect_endpoint_mode(
+                epoll_fd, connection, (size_t) endpoint,
+                !stale_pooled_retry);
+            if (retry_rc == 0) {
                 /* deviated from whatever selection strategy produced the
                  * failed attempt: refresh the cookie to match reality. */
                 connection->proxy_issue_affinity_cookie = true;
@@ -5481,6 +5555,10 @@ magnus_proxy_connect_failed(int epoll_fd, magnus_connection_t *connection,
                                               (size_t) endpoint);
                 return magnus_update_interest(epoll_fd, connection,
                                               EPOLLRDHUP);
+            }
+            if (retry_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                return magnus_proxy_fail(epoll_fd, connection, 503,
+                                         "Service Unavailable");
             }
             magnus_cluster_result(&magnus_cluster, (size_t) endpoint, false,
                                   magnus_now_ms());
@@ -5668,6 +5746,106 @@ magnus_proxy_drain_headers(int epoll_fd, magnus_connection_t *connection)
         connection->proxy_response_started = connection->proxy_headers_received;
     }
     return 2;
+}
+
+/* RT-160: use complete wire fields, including repeated offers beyond the
+ * retained HTTP header slots. Protocol names are case sensitive. */
+static bool
+magnus_ws_list_contains(const char *value, const char *name, bool exact)
+{
+    if (value == NULL || name == NULL || *name == '\0') return false;
+    size_t length = strlen(name);
+    while (*value != '\0') {
+        value += strspn(value, " \t,");
+        const char *next = value + strcspn(value, ",");
+        const char *end = next;
+        while (end > value && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t) (end - value) == length
+            && (exact ? memcmp(value, name, length)
+                      : strncasecmp(value, name, length)) == 0)
+            return true;
+        value = next;
+    }
+    return false;
+}
+
+/* RFC 6455 section 4.2.2 mandates SHA-1 over the encoded nonce + GUID.
+ * The key here is the canonical value from our own completed request. */
+static bool
+magnus_ws_accept_matches(const char *key, const char *accept)
+{
+    unsigned char challenge[60] = {0};
+    unsigned char digest[EVP_MAX_MD_SIZE] = {0};
+    unsigned char encoded[29] = {0};
+    unsigned int length = 0;
+    const EVP_MD *algorithm = EVP_sha1();
+
+    if (algorithm == NULL || key == NULL || accept == NULL
+        || strlen(key) != 24 || strlen(accept) != 28) return false;
+    memcpy(challenge, key, 24);
+    memcpy(challenge + 24, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", 36);
+    return EVP_Digest(challenge, sizeof(challenge), digest, &length,
+                      algorithm, NULL) == 1
+        && length == 20 && EVP_EncodeBlock(encoded, digest, 20) == 28
+        && memcmp(encoded, accept, 28) == 0;
+}
+
+/* Consume the already sent, non-retryable upgrade request and a disposable
+ * copy of the sanitized parser's input. The original response stays intact. */
+static bool
+magnus_ws_confirm(magnus_connection_t *connection, char *response, size_t length)
+{
+    magnus_http_header_lines_t lines = {0};
+    bool upgrade = false, option = false, offered = false;
+    const char *accept = NULL, *protocol = NULL, *key = NULL;
+
+    if (connection == NULL || response == NULL
+        || connection->proxy_request_length >= sizeof(connection->proxy_request))
+        return false;
+    magnus_http_header_lines_init(&lines, response, length, false);
+    char *line = magnus_http_header_lines_next(&lines);
+    if (line == NULL || strncmp(line, "HTTP/1.1 ", 9) != 0) return false;
+    while ((line = magnus_http_header_lines_next(&lines)) != NULL && *line) {
+        char *value = strchr(line, ':');
+        if (value == NULL) return false;
+        *value++ = '\0';
+        value += strspn(value, " \t");
+        size_t n = strlen(value);
+        while (n && (value[n-1] == ' ' || value[n-1] == '\t')) value[--n] = '\0';
+        if (strcasecmp(line, "Upgrade") == 0) {
+            if (upgrade || strcasecmp(value, "websocket") != 0) return false;
+            upgrade = true;
+        } else if (strcasecmp(line, "Connection") == 0) {
+            option |= magnus_ws_list_contains(value, "upgrade", false);
+        } else if (strcasecmp(line, "Sec-WebSocket-Accept") == 0) {
+            if (accept != NULL) return false;
+            accept = value;
+        } else if (strcasecmp(line, "Sec-WebSocket-Protocol") == 0) {
+            if (protocol != NULL || !*value) return false;
+            for (const char *p = value; *p; p++)
+                if (!magnus_http_token_char((unsigned char) *p)) return false;
+            protocol = value;
+        } else if (strcasecmp(line, "Content-Length") == 0
+                   || strcasecmp(line, "Transfer-Encoding") == 0) return false;
+    }
+    if (line == NULL || !upgrade || !option || accept == NULL) return false;
+
+    magnus_http_header_lines_init(&lines, connection->proxy_request,
+                                  connection->proxy_request_length, false);
+    if (magnus_http_header_lines_next(&lines) == NULL) return false;
+    while ((line = magnus_http_header_lines_next(&lines)) != NULL && *line) {
+        char *value = strchr(line, ':');
+        if (value == NULL) return false;
+        *value++ = '\0';
+        value += strspn(value, " \t");
+        if (strcasecmp(line, "Sec-WebSocket-Key") == 0) {
+            if (key != NULL) return false;
+            key = value;
+        } else if (protocol != NULL && strcasecmp(line, "Sec-WebSocket-Protocol") == 0)
+            offered |= magnus_ws_list_contains(value, protocol, true);
+    }
+    return line != NULL && (protocol == NULL || offered)
+        && magnus_ws_accept_matches(key, accept);
 }
 
 static int magnus_proxy_receive_headers(int epoll_fd, magnus_connection_t *connection);
@@ -5937,11 +6115,8 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
      * attached to the same read as its headers) has now been fully
      * relayed to the client -- hand off to the raw bidirectional pump
      * instead of any of the ordinary "is this proxied response complete"
-     * reasoning below, none of which applies once upgraded. Both
-     * buffers are empty at this point (the drain loops above only ever
-     * reach here once they have fully sent whatever they held), so
-     * magnus_ws_update_interest() will correctly arm both fds for
-     * reading. */
+     * reasoning below, none of which applies once upgraded. Client read-ahead may still need
+     * upstream EPOLLOUT even if the client sends nothing more. */
     if (connection->proxy_ws_active) {
         magnus_write_budget_clear(&connection->write_budget);
         connection->proxy_upstream_paused = false;
@@ -6068,8 +6243,7 @@ magnus_proxy_flush(int epoll_fd, magnus_connection_t *connection)
                 return magnus_process_input(epoll_fd, connection);
             }
         }
-        return magnus_update_interest(epoll_fd, connection,
-                                      EPOLLIN | EPOLLRDHUP);
+        return magnus_resume_input(epoll_fd, connection, EPOLLIN | EPOLLRDHUP);
     }
 }
 
@@ -6261,6 +6435,13 @@ next_head:
         return magnus_proxy_connect_failed(epoll_fd, connection, 502,
                                            "Bad Gateway");
 
+    if (info.status == 101) {
+        memcpy(sanitize_scratch, header_copy, header_length);
+        if (!magnus_ws_confirm(connection, sanitize_scratch, header_length))
+            return magnus_proxy_connect_failed(epoll_fd, connection, 502,
+                                               "Bad Gateway");
+    }
+
     if (connection->cache_invalidate)
         magnus_cache_invalidate_normalized(connection->cache_host,
             connection->cache_target, info.status);
@@ -6313,13 +6494,15 @@ next_head:
         entry = magnus_cache_lookup_normalized(connection->cache_host,
                                                connection->cache_target);
         if (entry != NULL) {
-            magnus_cache_freshness_t freshness = { false, 0 };
-            if (!info.cache_header_overflow) {
+            magnus_cache_freshness_t freshness = {0};
+            if (magnus_proxy_cache_identity(&info)) {
                 magnus_cache_compute_freshness(
                     info.cache_control[0] != '\0' ? info.cache_control : NULL,
                     info.expires[0] != '\0' ? info.expires : NULL, NULL, false,
                     magnus_cache_now_ms(), &freshness);
             }
+            freshness.no_transform = info.no_transform;
+            freshness.initial_age = info.age;
             magnus_cache_revalidated(entry, &freshness);
             {
                 /* Seeded through the shared entry point rather than by
@@ -6428,6 +6611,22 @@ next_head:
      * proxied response -- magnus_dispatch_request() never promised the
      * client an upgrade, only relayed the attempt. */
     if (connection->proxy_ws_requested && info.status == 101) {
+        /* Both read-ahead regions are binary. Queue them once, only
+         * after confirmation, before allowing either pump to read again. */
+        if (connection->input_length > 0) {
+            if (connection->input == NULL
+                || connection->input_length > connection->input_capacity
+                || connection->input_length > MAGNUS_PROXY_BUFFER)
+                return magnus_proxy_abort(epoll_fd, connection);
+            connection->ws_buffer = malloc(MAGNUS_PROXY_BUFFER);
+            if (connection->ws_buffer == NULL)
+                return magnus_proxy_abort(epoll_fd, connection);
+            memcpy(connection->ws_buffer, connection->input, connection->input_length);
+            connection->ws_buffer_length = connection->input_length;
+            connection->ws_buffer_sent = 0;
+            connection->input_length = 0;
+        }
+        memmove(connection->proxy_buffer, body_start, leftover);
         connection->proxy_header_out = malloc(header_length);
         if (connection->proxy_header_out == NULL)
             return magnus_proxy_connect_failed(epoll_fd, connection, 502,
@@ -6481,22 +6680,16 @@ next_head:
      * arrive (whole-buffered or streamed)" has no sensible answer for
      * a chunked/close-delimited upstream body. */
     bool try_compress = connection->proxy_accept_encoding != MAGNUS_ENCODING_NONE
-        && info.status == 200
-        && !info.has_content_encoding && info.has_content_length
-        && info.content_length >= MAGNUS_COMPRESSION_MIN_SIZE
-        && info.content_length <= MAGNUS_COMPRESSION_MAX_SIZE
-        && magnus_content_type_compressible(info.content_type);
+        && info.can_encode
+        && info.content_length <= MAGNUS_COMPRESSION_MAX_SIZE;
     /* Roadmap 2a-10: the streaming analogue of try_compress, for exactly
      * the one case its own MAGNUS_COMPRESSION_MAX_SIZE bound excludes --
      * a response too large to buffer whole before compressing once.
-     * MAGNUS_COMPRESSION_MIN_SIZE is not checked: anything past
-     * MAX_SIZE is already far past MIN_SIZE. */
+     * Both paths share the cache eligibility check for transformations. */
     bool try_stream_compress = connection->proxy_client_http11
         && connection->proxy_accept_encoding != MAGNUS_ENCODING_NONE
-        && info.status == 200
-        && !info.has_content_encoding && info.has_content_length
-        && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE
-        && magnus_content_type_compressible(info.content_type);
+        && info.can_encode
+        && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE;
     connection->proxy_compress_pending = try_compress;
     connection->proxy_stream_compress = NULL;
     if (try_compress) {
@@ -6670,12 +6863,14 @@ next_head:
      * failure can never affect the normal relay below. */
     connection->cache_this_response_cacheable = false;
     if (connection->cache_enabled && info.status == 200 && info.has_content_length
-        && !info.cache_header_overflow) {
+        && magnus_proxy_cache_identity(&info)) {
         magnus_cache_compute_freshness(
             info.cache_control[0] != '\0' ? info.cache_control : NULL,
             info.expires[0] != '\0' ? info.expires : NULL,
-            info.vary[0] != '\0' ? info.vary : NULL, info.has_set_cookie,
+            NULL, info.has_set_cookie,
             magnus_cache_now_ms(), &connection->cache_freshness);
+        connection->cache_freshness.initial_age = info.age;
+        connection->cache_freshness.can_encode = info.can_encode;
         connection->cache_this_response_cacheable
             = connection->cache_freshness.cacheable;
     }
@@ -6894,6 +7089,10 @@ magnus_ws_pump_direction(magnus_connection_t *connection, bool from_client)
 static int
 magnus_ws_service(int epoll_fd, magnus_connection_t *connection)
 {
+    /* A partial 101 write must finish before frames reach the client. */
+    if (connection == NULL) return -1;
+    if (connection->proxy_header_out != NULL || connection->proxy_upstream_paused)
+        return magnus_proxy_flush(epoll_fd, connection);
     if (connection->ws_buffer == NULL) {
         connection->ws_buffer = malloc(MAGNUS_PROXY_BUFFER);
         if (connection->ws_buffer == NULL) return -1;
@@ -7515,8 +7714,7 @@ magnus_compress_static(int fd, const struct stat *metadata,
      * the caller falls back to an ordinary uncompressed relay. */
     if (!magnus_turn_compress_available())
         return MAGNUS_ENCODING_NONE;
-    encoding = magnus_negotiate_encoding(
-        magnus_http_header_find(request, "accept-encoding"));
+    encoding = magnus_http_encoding(request);
     if (encoding == MAGNUS_ENCODING_NONE) return MAGNUS_ENCODING_NONE;
     length = (size_t) metadata->st_size;
     input = malloc(length);
@@ -7540,17 +7738,28 @@ magnus_compress_static(int fd, const struct stat *metadata,
     return encoding;
 }
 
+static void
+magnus_static_release(int fd)
+{
+    int saved_errno = errno;
+    if (close(fd) != 0)
+        magnus_diag("magnus: static close failed fd=%d errno=%d\n", fd, errno);
+    errno = saved_errno;
+}
+
 int
 magnus_open_static(const char *target, struct stat *metadata,
                    const char *root_override)
 {
-    char path[256];
-    char *part;
-    char *next;
+    char path[MAGNUS_HTTP_TARGET_MAX + 1] = {0};
+    char *part = NULL;
+    char *next = NULL;
     char *state = NULL;
-    size_t length = strcspn(target, "?");
-    int directory;
+    int directory = -1;
     int fd = -1;
+    int open_errno = 0;
+    if (target == NULL || metadata == NULL) return -1;
+    size_t length = strcspn(target, "?");
     /* Traversal safety now lives in exactly one place for the whole
      * codebase -- magnus_http_path_traversal_safe() (src/magnus_http.h)
      * -- rather than being spelled out only here: the FastCGI/SCGI/uwsgi
@@ -7575,16 +7784,16 @@ magnus_open_static(const char *target, struct stat *metadata,
      * magnus_root_fd itself is below) rather than cached, since which
      * route (if any) applies is not known until routing already ran, one
      * request at a time; magnus_config.c already validated this path is
-     * a real, stat()-able directory at config-load time, so a failure
-     * here means it stopped being one (removed/permissions changed)
-     * since then, not a config bug -- treated the same as any other
-     * open() failure below, a clean -1/404. */
+     * a real, stat()-able directory at config-load time, so a non-resource
+     * failure here (ENOENT/ENOTDIR/EACCES) stays a clean -1/404, while
+     * EMFILE/ENFILE/ENOMEM (RT-175) maps to MAGNUS_STATIC_UNAVAILABLE/503. */
     if (root_override != NULL) {
         /* Walk every path component from '/' with O_DIRECTORY | O_NOFOLLOW
          * via the common root opener so neither a final symlink nor an
          * intermediate-component symlink swap (post-startup TOCTOU) can
          * escape the configured route root. */
         directory = magnus_config_open_root_dir(root_override);
+        if (directory < 0) open_errno = errno;
     } else {
         /* cycle0631 RT-121 (CLOEXEC audit): F_DUPFD_CLOEXEC, not dup().
          * dup(2) never copies FD_CLOEXEC -- the duplicate always comes
@@ -7595,13 +7804,21 @@ magnus_open_static(const char *target, struct stat *metadata,
          * below, the route-root opener above) is already O_CLOEXEC; this
          * was the one hole in it. */
         directory = fcntl(magnus_root_fd, F_DUPFD_CLOEXEC, 0);
+        if (directory < 0) open_errno = errno;
     }
-    if (directory < 0) return -1;
+    if (directory < 0) {
+        return magnus_errno_resource_exhausted(open_errno)
+            ? MAGNUS_STATIC_UNAVAILABLE : -1;
+    }
+    if (directory >= MAGNUS_MAX_FDS) {
+        magnus_static_release(directory);
+        return MAGNUS_STATIC_UNAVAILABLE;
+    }
     part = strtok_r(path, "/", &state);
     while (part != NULL) {
         next = strtok_r(NULL, "/", &state);
         if (strcmp(part, ".") == 0 || strcmp(part, "..") == 0) {
-            close(directory);
+            magnus_static_release(directory);
             return -1;
         }
         /* cycle2031 RT-129: no path component may begin with '.'. A
@@ -7633,21 +7850,36 @@ magnus_open_static(const char *target, struct stat *metadata,
          * does not become a general hidden-file window. */
         if (part[0] == '.'
             && !(part == path && strcmp(part, ".well-known") == 0)) {
-            close(directory);
+            magnus_static_release(directory);
             return -1;
         }
-        fd = openat(directory, part, O_RDONLY | O_CLOEXEC | O_NOFOLLOW
+        fd = openat(directory, part, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
                     | (next != NULL ? O_DIRECTORY : 0));
-        close(directory);
-        if (fd < 0) return -1;
+        open_errno = (fd < 0) ? errno : 0;
+        magnus_static_release(directory);
+        if (fd < 0) {
+            return magnus_errno_resource_exhausted(open_errno)
+                ? MAGNUS_STATIC_UNAVAILABLE : -1;
+        }
+        if (fd >= MAGNUS_MAX_FDS) {
+            magnus_static_release(fd);
+            return MAGNUS_STATIC_UNAVAILABLE;
+        }
         if (next == NULL) break;
         directory = fd;
         fd = -1;
         part = next;
     }
-    if (fd < 0 || fstat(fd, metadata) < 0 || !S_ISREG(metadata->st_mode)) {
-        if (fd >= 0) close(fd);
-        return -1;
+    if (fd < 0) return -1;
+    if (fstat(fd, metadata) < 0) {
+        open_errno = errno;
+        magnus_static_release(fd);
+        return magnus_errno_resource_exhausted(open_errno)
+            ? MAGNUS_STATIC_UNAVAILABLE : -1;
+    }
+    if (!S_ISREG(metadata->st_mode) || target[length - 1] == '/') {
+        magnus_static_release(fd);
+        return S_ISDIR(metadata->st_mode) ? MAGNUS_STATIC_DIRECTORY : -1;
     }
     return fd;
 }
@@ -7749,8 +7981,7 @@ magnus_prepare_streaming_compressed_file_response(
         || (metadata->st_size <= MAGNUS_COMPRESSION_MAX_SIZE
             && magnus_turn_compress_available()))
         return false;
-    encoding = magnus_negotiate_encoding(
-        magnus_http_header_find(parsed, "accept-encoding"));
+    encoding = magnus_http_encoding(parsed);
     if (encoding == MAGNUS_ENCODING_NONE) return false;
     if (!magnus_connection_ensure_output(connection)) return false;
     connection->stream_compress = magnus_stream_compress_begin(encoding);
@@ -8116,6 +8347,7 @@ struct magnus_h2_stream {
      * to bound field count for it, so this is the only thing that
      * does. */
     bool headers_overflow;
+    bool allow_relay_methods;
     bool head_only;
     bool logged;
     /* Real IP (roadmap 2b): this stream's own resolved client address,
@@ -8245,6 +8477,7 @@ struct magnus_h2_stream {
     bool upstream_paused;
     uint64_t started_ms;
     char request_id[33];
+    magnus_retry_after_t retry_after;
     char log_method[8];
     char log_target[256];
     char affinity_key[64];
@@ -8355,7 +8588,7 @@ struct magnus_h2_stream {
     bool stream_compress_input_eof;
     /* Built once at proxy start: "METHOD target HTTP/1.1\r\nHost: ...
      * \r\n...\r\n\r\n", sent to the upstream ahead of any request body. */
-    char proxy_request[8192];
+    char proxy_request[8192 + MAGNUS_HTTP_TARGET_MAX];
     size_t proxy_request_length;
     size_t proxy_request_sent;
     /* Cycle2231 RT-133: the h2 analogue of magnus_connection_t's own
@@ -8453,7 +8686,7 @@ struct magnus_h2_stream {
      * deadline parsed from the client's own "grpc-timeout" request
      * header (magnus_grpc_parse_timeout()), clamped to
      * MAGNUS_GRPC_MAX_TIMEOUT_MS -- 0 means the client sent no
-     * grpc-timeout at all (or a malformed one), in which case this
+     * grpc-timeout at all, in which case this
      * stream falls back to the same default MAGNUS_PROXY_CONNECT_TIMEOUT_SECONDS/
      * MAGNUS_PROXY_READ_TIMEOUT_SECONDS budget every other proxy/gRPC
      * stream already gets (see magnus_expire_proxies()). Set exactly
@@ -8873,7 +9106,7 @@ magnus_h2_submit_status(magnus_connection_t *connection,
                         struct magnus_h2_stream *stream,
                         const char *status)
 {
-    nghttp2_nv headers[3];
+    nghttp2_nv headers[4] = {0};
     size_t count = 2;
     if (stream != NULL && stream->request_id[0] == '\0')
         magnus_generate_token(stream->request_id);
@@ -8883,6 +9116,13 @@ magnus_h2_submit_status(magnus_connection_t *connection,
         headers[count++] = magnus_h2_nv("x-magnus-request-id",
                                         stream->request_id);
     }
+    /* 405 and 429 share the last slot. Early rejections have no route. */
+    if (stream != NULL && status != NULL && strcmp(status, "405") == 0)
+        headers[count++] = magnus_h2_nv("allow", stream->allow_relay_methods
+            ? MAGNUS_RELAY_METHODS : "GET, HEAD");
+    else if (stream != NULL && status != NULL && strcmp(status, "429") == 0
+             && stream->retry_after.seconds[0] != '\0')
+        headers[count++] = magnus_h2_nv("retry-after", stream->retry_after.seconds);
     (void) magnus_h2_submit_response(connection, stream,
                                      (unsigned) strtoul(status, NULL, 10),
                                      headers, count, NULL, true);
@@ -9167,8 +9407,7 @@ magnus_h2_dispatch_static_streaming(magnus_connection_t *connection,
         || (metadata->st_size <= MAGNUS_COMPRESSION_MAX_SIZE
             && magnus_turn_compress_available()))
         return false;
-    encoding = magnus_negotiate_encoding(
-        magnus_http_header_find(&stream->parsed, "accept-encoding"));
+    encoding = magnus_http_encoding(&stream->parsed);
     if (encoding == MAGNUS_ENCODING_NONE) return false;
     stream->stream_compress = magnus_stream_compress_begin(encoding);
     if (stream->stream_compress == NULL) return false;
@@ -9252,7 +9491,10 @@ magnus_h2_dispatch_static(magnus_connection_t *connection,
 
     fd = magnus_open_static(stream->parsed.target, &metadata, root_override);
     if (fd < 0) {
-        magnus_h2_submit_status(connection, stream, "404");
+        const char *status_code = "404";
+        if (fd == MAGNUS_STATIC_DIRECTORY) status_code = "403";
+        else if (fd == MAGNUS_STATIC_UNAVAILABLE) status_code = "503";
+        magnus_h2_submit_status(connection, stream, status_code);
         return;
     }
     stream->head_only = strcmp(stream->parsed.method, "HEAD") == 0;
@@ -9401,13 +9643,6 @@ magnus_route_decide(const magnus_http_request_t *parsed,
      * src/magnus_static.h. */
     out->route_index = MAGNUS_PHASE_ROUTE_NONE;
     out->proxy_forward_path = parsed->target;
-    if (!skip_routing && magnus_upstream_enabled
-        && strncmp(parsed->target, "/proxy", 6) == 0
-        && (parsed->target[6] == '/' || parsed->target[6] == '\0'
-            || parsed->target[6] == '?')) {
-        out->is_proxy_route = true;
-        out->proxy_forward_path = out->literal_target;
-    }
     if (skip_routing) return true;
     for (size_t r = 0; r < magnus_route_count; r++) {
         if (!magnus_route_matches(&magnus_routes[r], parsed, client_address))
@@ -9415,8 +9650,9 @@ magnus_route_decide(const magnus_http_request_t *parsed,
         switch (magnus_routes[r].action) {
         case MAGNUS_ROUTE_ACTION_PROXY:
             out->is_proxy_route = true;
-            out->proxy_forward_path = parsed->target;
-            out->cache_route_enabled = magnus_routes[r].cache_enabled;
+            /* RT-171: preserve RT-134 bypass before wire serialization. */
+            out->cache_route_enabled = magnus_routes[r].cache_enabled
+                && magnus_http_target_is_canonical(parsed->target);
             break;
         case MAGNUS_ROUTE_ACTION_DENY:
             out->route_denied = true;
@@ -9461,9 +9697,14 @@ magnus_route_decide(const magnus_http_request_t *parsed,
                                                     : NULL;
         break;
     }
-    return out->proxy_forward_path != out->literal_target
-        || magnus_http_literal_proxy_target(parsed->target, out->literal_target,
-                                             sizeof(out->literal_target));
+    if (!magnus_upstream_enabled && !out->is_proxy_route)
+        return true;
+    if (!magnus_http_proxy_target(parsed->target, out->is_proxy_route,
+                                  &out->is_proxy_route, out->literal_target,
+                                  sizeof(out->literal_target)))
+        return false;
+    if (out->is_proxy_route) out->proxy_forward_path = out->literal_target;
+    return true;
 }
 
 /* Routes, then branches to either a proxied upstream request (1e-2), a
@@ -9526,7 +9767,7 @@ magnus_h2_reject_early(magnus_connection_t *connection,
     stream->dispatched = true;
     if (!connection->gate_only
         && !magnus_rate_allow_client_steady(
-               stream->effective_client_address)) {
+                   stream->effective_client_address, &stream->retry_after)) {
         magnus_h2_submit_status(connection, stream, "429");
         return;
     }
@@ -9734,7 +9975,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
     /* Cycle1031 H-2 + cycle1431: too many header fields, or a combined Cookie/
      * X-Forwarded-For/Forwarded value that did not fit -- 431 routed through
      * the common rate-limit + observability tail, matching HTTP/1.1 and HTTP/3. */
-    if (stream->headers_overflow) {
+    if (stream->headers_overflow || stream->parsed.fields_overflow) {
         magnus_h2_reject_early(connection, stream, "431");
         return;
     }
@@ -9869,7 +10110,7 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
                  || stream->content_length_declared);
         if (!healthz_metrics_exempt
             && !magnus_rate_allow_client_steady(
-                                         stream->effective_client_address)) {
+                   stream->effective_client_address, &stream->retry_after)) {
             magnus_h2_submit_status(connection, stream, "429");
             return;
         }
@@ -9981,6 +10222,11 @@ magnus_h2_dispatch(magnus_connection_t *connection, struct magnus_h2_stream *str
         return;
     }
     if (!magnus_http_method_allowed(stream->parsed.method)) {
+        stream->allow_relay_methods = !is_healthz_path
+            && (!is_metrics_path || magnus_admin_enabled)
+            && (decision.is_proxy_route || decision.is_grpc_route
+                || decision.is_fastcgi_route || decision.is_scgi_route
+                || decision.is_uwsgi_route);
         magnus_h2_submit_status(connection, stream, "405");
         return;
     }
@@ -10131,11 +10377,20 @@ magnus_h2_abuse_window_refresh(magnus_connection_t *connection,
 /* Count at frame start, before automatic replies. A fatal callback
  * error would bypass the normal GOAWAY output and EAGAIN retry path. */
 static int
+magnus_h2_terminate(nghttp2_session *session, magnus_connection_t *connection,
+                    uint32_t error_code)
+{
+    if (session == NULL || connection == NULL)
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
+    connection->h2_read_eof = true;
+    return nghttp2_session_terminate_session(session, error_code) == 0
+        ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
+}
+
+static int
 magnus_h2_calm(nghttp2_session *session, magnus_connection_t *connection)
 {
-    connection->h2_read_eof = true;
-    return nghttp2_session_terminate_session(session, NGHTTP2_ENHANCE_YOUR_CALM)
-        == 0 ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
+    return magnus_h2_terminate(session, connection, NGHTTP2_ENHANCE_YOUR_CALM);
 }
 
 static int
@@ -10144,6 +10399,14 @@ magnus_h2_on_begin_frame(nghttp2_session *session, const nghttp2_frame_hd *hd,
 {
     magnus_connection_t *connection = user_data;
     if (connection == NULL || hd == NULL) return 0;
+    if (connection->h2_read_eof) return 0;
+    /* RT-168 (RFC 9113 section 6.3): a PRIORITY frame always identifies a
+     * stream; receiving PRIORITY with stream_id == 0 MUST be treated as a
+     * connection error of type PROTOCOL_ERROR (GOAWAY). nghttp2 >= 1.60
+     * removed RFC 7540 priority handling and skips 5-byte PRIORITY payloads
+     * without rejecting stream_id == 0, so enforce it here at frame start. */
+    if (hd->type == NGHTTP2_PRIORITY && hd->stream_id == 0)
+        return magnus_h2_terminate(session, connection, NGHTTP2_PROTOCOL_ERROR);
     if (hd->type != NGHTTP2_SETTINGS && hd->type != NGHTTP2_PING
         && hd->type != NGHTTP2_RST_STREAM) return 0;
     magnus_h2_abuse_window_refresh(connection, magnus_steady_seconds());
@@ -10162,8 +10425,9 @@ magnus_h2_on_begin_headers(nghttp2_session *session, const nghttp2_frame *frame,
                            void *user_data)
 {
     magnus_connection_t *connection = user_data;
-    struct magnus_h2_stream *stream;
-    if (connection == NULL || frame == NULL) return 0;
+    struct magnus_h2_stream *stream = NULL;
+    if (connection == NULL || frame == NULL || connection->h2_read_eof)
+        return 0;
     if (frame->hd.type != NGHTTP2_HEADERS
         || frame->headers.cat != NGHTTP2_HCAT_REQUEST)
         return 0;
@@ -10190,6 +10454,17 @@ magnus_h2_on_begin_headers(nghttp2_session *session, const nghttp2_frame *frame,
     return 0;
 }
 
+/* RT-170: set the same stream error on both nghttp2 callback paths.
+ * Returning zero from on_invalid_header would silently drop the field. */
+static int
+magnus_h2_reject_controls(nghttp2_session *session, int32_t stream_id)
+{
+    if (nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id,
+                                  NGHTTP2_PROTOCOL_ERROR) != 0)
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
+    return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+}
+
 static int
 magnus_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
                     const uint8_t *name, size_t namelen, const uint8_t *value,
@@ -10201,6 +10476,9 @@ magnus_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
     if (frame->hd.type != NGHTTP2_HEADERS
         || frame->headers.cat != NGHTTP2_HCAT_REQUEST)
         return 0;
+    if (name != NULL && namelen != 0 && name[0] != ':'
+        && !magnus_http_field_controls_valid(value, valuelen))
+        return magnus_h2_reject_controls(session, frame->hd.stream_id);
     stream = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
     if (stream == NULL) return 0;
 
@@ -10329,7 +10607,8 @@ magnus_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
  *      reach an attacker-supplied earlier hop. Appending an empty list element
  *      stops the walk at the dropped hop without letting a client-injected
  *      malformed XFF disrupt a valid proxy-emitted `Forwarded` field.
- * Unrelated invalid fields (such as OWS-only `authorization`, pinned by
+ * RT-170 rejects forbidden controls first. Unrelated whitespace errors
+ * (such as OWS-only `authorization`, pinned by
  * test-auth-credential-reject.sh / RT-60) stay dropped as before. */
 static int
 magnus_h2_on_invalid_header(nghttp2_session *session,
@@ -10339,13 +10618,14 @@ magnus_h2_on_invalid_header(nghttp2_session *session,
                             uint8_t flags, void *user_data)
 {
     struct magnus_h2_stream *stream;
-    (void) value;
-    (void) valuelen;
     (void) flags;
     (void) user_data;
     if (frame->hd.type != NGHTTP2_HEADERS
         || frame->headers.cat != NGHTTP2_HCAT_REQUEST)
         return 0;
+    if (name != NULL && namelen != 0 && name[0] != ':'
+        && !magnus_http_field_controls_valid(value, valuelen))
+        return magnus_h2_reject_controls(session, frame->hd.stream_id);
     stream = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
     if (stream == NULL) return 0;
 
@@ -10488,8 +10768,9 @@ magnus_h2_on_frame_recv(nghttp2_session *session, const nghttp2_frame *frame,
                         void *user_data)
 {
     magnus_connection_t *connection = user_data;
-    struct magnus_h2_stream *stream;
+    struct magnus_h2_stream *stream = NULL;
 
+    if (connection == NULL || connection->h2_read_eof) return 0;
     if (frame->hd.type != NGHTTP2_HEADERS && frame->hd.type != NGHTTP2_DATA)
         return 0;
     if (frame->hd.type == NGHTTP2_HEADERS
@@ -11090,14 +11371,21 @@ magnus_h2_proxy_connect_endpoint_mode(magnus_connection_t *connection,
     }
     if (!magnus_endpoint_sockaddr(endpoint_index, &address)) return -1;
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
-        if (fd >= 0) close(fd);
-        return -1;
+    if (fd < 0) {
+        int sock_errno = errno;
+        return magnus_errno_resource_exhausted(sock_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
+    }
+    if (fd >= MAGNUS_MAX_FDS) {
+        magnus_close_fd_preserve_errno(fd, "h2 proxy socket");
+        return MAGNUS_CONNECT_UNAVAILABLE;
     }
     result = connect(fd, (struct sockaddr *) &address, sizeof(address));
     if (result < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
+        int conn_errno = errno;
+        magnus_close_fd_preserve_errno(fd, "h2 proxy connect");
+        return magnus_errno_resource_exhausted(conn_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
     }
     {
         /* TLS-upstream connection support (roadmap 1a-2) -- see
@@ -11161,14 +11449,20 @@ magnus_h2_proxy_connect_failed(magnus_connection_t *connection,
         int endpoint = magnus_cluster_select(&magnus_cluster, magnus_now_ms(),
                                              NULL, stream->effective_client_address);
         if (endpoint >= 0) {
+            int retry_rc = 0;
             stream->attempt++;
-            if (magnus_h2_proxy_connect_endpoint_mode(
-                    connection, stream, (size_t) endpoint,
-                    !stale_pooled_retry) == 0) {
+            retry_rc = magnus_h2_proxy_connect_endpoint_mode(
+                connection, stream, (size_t) endpoint,
+                !stale_pooled_retry);
+            if (retry_rc == 0) {
                 stream->issue_affinity_cookie = true;
                 magnus_encode_affinity_cookie(stream->affinity_key,
                                               sizeof(stream->affinity_key),
                                               (size_t) endpoint);
+                return;
+            }
+            if (retry_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                magnus_h2_proxy_fail(connection, stream, "503");
                 return;
             }
             magnus_cluster_result(&magnus_cluster, (size_t) endpoint, false,
@@ -11438,25 +11732,32 @@ magnus_h2_proxy_start(magnus_connection_t *connection,
             stream->issue_affinity_cookie = true;
         }
         stream->attempt++;
-        if (magnus_h2_proxy_connect_endpoint(connection, stream,
-                                             (size_t) endpoint) == 0) {
-            /* Connection draining (roadmap 1a's other remaining gap) --
-             * see magnus_proxy_build_request()'s own comment; identical
-             * reasoning, h2-to-h1 upstream leg. */
-            if (stream->upstream_requests_served + 1
-                >= MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION
-                && magnus_h2_proxy_build_request(stream, forward_path,
-                                                 conditional_headers,
-                                                 "close") != 0) {
-                magnus_h2_proxy_fail(connection, stream, "502");
+        {
+            int connect_rc = magnus_h2_proxy_connect_endpoint(connection, stream,
+                                                              (size_t) endpoint);
+            if (connect_rc == 0) {
+                /* Connection draining (roadmap 1a's other remaining gap) --
+                 * see magnus_proxy_build_request()'s own comment; identical
+                 * reasoning, h2-to-h1 upstream leg. */
+                if (stream->upstream_requests_served + 1
+                    >= MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION
+                    && magnus_h2_proxy_build_request(stream, forward_path,
+                                                     conditional_headers,
+                                                     "close") != 0) {
+                    magnus_h2_proxy_fail(connection, stream, "502");
+                    return;
+                }
+                if (stream->issue_affinity_cookie) {
+                    magnus_encode_affinity_cookie(stream->affinity_key,
+                                                  sizeof(stream->affinity_key),
+                                                  (size_t) endpoint);
+                }
                 return;
             }
-            if (stream->issue_affinity_cookie) {
-                magnus_encode_affinity_cookie(stream->affinity_key,
-                                              sizeof(stream->affinity_key),
-                                              (size_t) endpoint);
+            if (connect_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                magnus_h2_proxy_fail(connection, stream, "503");
+                return;
             }
-            return;
         }
         magnus_cluster_result(&magnus_cluster, (size_t) endpoint, false,
                               magnus_now_ms());
@@ -11730,7 +12031,7 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
 {
     const char *entry_headers, *entry_body, *etag, *last_modified;
     size_t entry_headers_length, entry_body_length;
-    nghttp2_nv headers[24];
+    nghttp2_nv headers[28] = {0}; /* 24 plus coding, length, cache status and Age */
     char name_storage[24][64];
     size_t count = 0;
     char status_text[8];
@@ -11747,7 +12048,8 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
         magnus_not_modified(&stream->parsed, etag, last_modified);
     if (conditional) status = 304;
 
-    copy = malloc(entry_headers_length + 97);
+    copy = entry_headers_length <= SIZE_MAX - 97
+        ? malloc(entry_headers_length + 97) : NULL;
     if (copy == NULL) {
         magnus_h2_submit_status(connection, stream, "500");
         return;
@@ -11791,12 +12093,36 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
      * every name/value pair into its own storage. Freed once that call
      * has returned, below. */
 
-    if (!conditional && count < 24) {
-        if (snprintf(content_length_text, sizeof(content_length_text), "%zu", entry_body_length) < 0) (content_length_text)[0] = 0;
+    magnus_encoding_t encoding = magnus_http_encoding(&stream->parsed);
+    unsigned char *encoded = NULL;
+    if (!conditional && !stream->head_only)
+        encoded = magnus_cached_encode(entry, encoding, entry_body, &entry_body_length);
+    if (encoded != NULL)
+        headers[count++] = magnus_h2_nv("content-encoding", magnus_encoding_name(encoding));
+
+    if (!conditional) {
+        int n = snprintf(content_length_text, sizeof(content_length_text),
+                         "%zu", entry_body_length);
+        if (n < 0 || (size_t)n >= sizeof(content_length_text)) {
+            free(encoded);
+            free(copy);
+            magnus_h2_submit_status(connection, stream, "500");
+            return;
+        }
         headers[count] = magnus_h2_nv("content-length", content_length_text);
         count++;
     }
-    if (count < 24) {
+    char age_text[32] = {0};
+    int age_length = snprintf(age_text, sizeof(age_text), "%llu",
+        (unsigned long long)magnus_cache_age(entry, magnus_cache_now_ms()));
+    if (age_length < 0 || (size_t)age_length >= sizeof(age_text)) {
+        free(encoded);
+        free(copy);
+        magnus_h2_submit_status(connection, stream, "500");
+        return;
+    }
+    headers[count++] = magnus_h2_nv("age", age_text);
+    if (count < 28) {
         headers[count] = magnus_h2_nv("x-cache", x_cache_value);
         count++;
     }
@@ -11815,13 +12141,13 @@ magnus_h2_submit_cached_response(magnus_connection_t *connection,
      * that free(copy) stays strictly *after* the single submit call on
      * every path: every headers[].value still points into `copy`. */
     if (!conditional && !stream->head_only && entry_body_length > 0) {
-        stream->io_buffer = malloc(entry_body_length);
+        stream->io_buffer = encoded != NULL ? (void *)encoded : malloc(entry_body_length);
         if (stream->io_buffer == NULL) {
             free(copy);
             magnus_h2_submit_status(connection, stream, "500");
             return;
         }
-        memcpy(stream->io_buffer, entry_body, entry_body_length);
+        if (encoded == NULL) memcpy(stream->io_buffer, entry_body, entry_body_length);
         stream->io_length = entry_body_length;
     } else {
         stream->io_length = 0;
@@ -12195,13 +12521,15 @@ next_head:
         entry = magnus_cache_lookup_normalized(stream->cache_host,
                                                stream->cache_target);
         if (entry != NULL) {
-            magnus_cache_freshness_t freshness = { false, 0 };
-            if (!info.cache_header_overflow) {
+            magnus_cache_freshness_t freshness = {0};
+            if (magnus_proxy_cache_identity(&info)) {
                 magnus_cache_compute_freshness(
                     info.cache_control[0] != '\0' ? info.cache_control : NULL,
                     info.expires[0] != '\0' ? info.expires : NULL, NULL, false,
                     magnus_cache_now_ms(), &freshness);
             }
+            freshness.no_transform = info.no_transform;
+            freshness.initial_age = info.age;
             magnus_cache_revalidated(entry, &freshness);
             /* Deliberately no magnus_h2_push() here -- see
              * magnus_h2_proxy_start()'s own identical comment on why
@@ -12226,12 +12554,14 @@ next_head:
      * magnus_proxy_receive_headers()'s own identical comment. */
     stream->cache_this_response_cacheable = false;
     if (stream->cache_enabled && info.status == 200 && info.has_content_length
-        && !info.cache_header_overflow) {
+        && magnus_proxy_cache_identity(&info)) {
         magnus_cache_compute_freshness(
             info.cache_control[0] != '\0' ? info.cache_control : NULL,
             info.expires[0] != '\0' ? info.expires : NULL,
-            info.vary[0] != '\0' ? info.vary : NULL, info.has_set_cookie,
+            NULL, info.has_set_cookie,
             magnus_cache_now_ms(), &stream->cache_freshness);
+        stream->cache_freshness.initial_age = info.age;
+        stream->cache_freshness.can_encode = info.can_encode;
         stream->cache_this_response_cacheable = stream->cache_freshness.cacheable;
     }
     if (stream->cache_this_response_cacheable
@@ -12264,24 +12594,18 @@ next_head:
      * captured at dispatch time. */
     {
         magnus_encoding_t encoding = strcmp(stream->parsed.method, "GET") == 0
-            ? magnus_negotiate_encoding(
-                  magnus_http_header_find(&stream->parsed, "accept-encoding"))
+            ? magnus_http_encoding(&stream->parsed)
             : MAGNUS_ENCODING_NONE;
         bool try_compress = encoding != MAGNUS_ENCODING_NONE
-            && info.status == 200 && !info.has_content_encoding
-            && info.has_content_length
-            && info.content_length >= MAGNUS_COMPRESSION_MIN_SIZE
-            && info.content_length <= MAGNUS_COMPRESSION_MAX_SIZE
-            && magnus_content_type_compressible(info.content_type);
+            && info.can_encode
+            && info.content_length <= MAGNUS_COMPRESSION_MAX_SIZE;
         /* Roadmap 2a-11: the streaming analogue of try_compress, for
          * exactly the one case its own MAGNUS_COMPRESSION_MAX_SIZE
          * bound excludes -- see magnus_proxy_receive_headers()'s own
          * identical HTTP/1.1 comment. */
         bool try_stream_compress = encoding != MAGNUS_ENCODING_NONE
-            && info.status == 200 && !info.has_content_encoding
-            && info.has_content_length
-            && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE
-            && magnus_content_type_compressible(info.content_type);
+            && info.can_encode
+            && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE;
         stream->compress_pending = try_compress;
         stream->proxy_stream_compress = NULL;
         if (try_compress) {
@@ -12860,38 +13184,45 @@ magnus_stream_endpoint_sockaddr(size_t index, struct sockaddr_in *out)
  * decimal digits followed by exactly one unit character (H/M/S hours/
  * minutes/seconds, m/u/n milli-/micro-/nanoseconds -- the full set the
  * gRPC-over-HTTP/2 wire spec defines) -- into a millisecond duration.
- * Returns false (leaving *out_ms untouched) for anything that does not
- * match that shape exactly, including empty, digit-only, unit-only, too
- * many digits, or an unrecognized unit -- a malformed grpc-timeout is
- * simply treated as though the header had been absent (see
- * magnus_h2_grpc_start()'s own comment), not itself an error worth
- * rejecting the request over. A sub-millisecond result (a client asking
- * for e.g. "1n") is rounded up to 1ms rather than 0, since 0 is reserved
- * on the struct field to mean "no deadline at all." */
+ * Eight digits bound even the hours product below 3.6e14. Round
+ * positive fractions up to the next tick and preserve zero. */
 static bool
 magnus_grpc_parse_timeout(const char *value, uint64_t *out_ms)
 {
-    char *end;
-    unsigned long digits;
-    double ms;
-    size_t value_length = strlen(value);
-    if (value_length < 2 || value_length > 9) return false;
-    errno = 0;
-    digits = strtoul(value, &end, 10);
-    if (errno != 0 || end == value || (size_t) (end - value) > 8) return false;
-    if ((size_t) (end - value) != value_length - 1) return false;
-    switch (*end) {
-        case 'H': ms = (double) digits * 3600000.0; break;
-        case 'M': ms = (double) digits * 60000.0; break;
-        case 'S': ms = (double) digits * 1000.0; break;
-        case 'm': ms = (double) digits; break;
-        case 'u': ms = (double) digits / 1000.0; break;
-        case 'n': ms = (double) digits / 1000000.0; break;
+    uint64_t digits = 0;
+    size_t i = 0;
+    if (value == NULL || out_ms == NULL) return false;
+    while (value[i] >= '0' && value[i] <= '9') {
+        if (i >= 8) return false;
+        digits = digits * 10 + (uint64_t) (value[i] - '0');
+        i++;
+    }
+    if (i == 0 || value[i] == 0 || value[i + 1] != 0) return false;
+    switch (value[i]) {
+        case 'H': *out_ms = digits * 3600000; break;
+        case 'M': *out_ms = digits * 60000; break;
+        case 'S': *out_ms = digits * 1000; break;
+        case 'm': *out_ms = digits; break;
+        case 'u': *out_ms = (digits + 999) / 1000; break;
+        case 'n': *out_ms = (digits + 999999) / 1000000; break;
         default: return false;
     }
-    if (ms < 1.0) ms = 1.0;
-    *out_ms = (uint64_t) ms;
     return true;
+}
+
+/* gRPC HTTP fallback table applies only to missing grpc-status. */
+static const char *
+magnus_grpc_http_fallback(const char *status)
+{
+    if (status == NULL) return "2";
+    if (strcmp(status, "400") == 0) return "13";
+    if (strcmp(status, "401") == 0) return "16";
+    if (strcmp(status, "403") == 0) return "7";
+    if (strcmp(status, "404") == 0) return "12";
+    if (strcmp(status, "429") == 0 || strcmp(status, "502") == 0
+        || strcmp(status, "503") == 0 || strcmp(status, "504") == 0)
+        return "14";
+    return "2";
 }
 
 /* Submits a "Trailers-Only" gRPC error response directly to the real
@@ -13192,9 +13523,16 @@ magnus_h2_grpc_client_on_header(nghttp2_session *session,
     stream->last_activity = magnus_steady_seconds();
 
     if (namelen == 11 && memcmp(name, "grpc-status", 11) == 0) {
-        if (valuelen < sizeof(stream->grpc_status)) {
-            memcpy(stream->grpc_status, value, valuelen);
-            stream->grpc_status[valuelen] = '\0';
+        /* Only canonical decimal 0..16. Malformed or repeated status
+         * is UNKNOWN even if HTTP would otherwise imply another code. */
+        if (value != NULL && stream->grpc_status[0] == 0
+            && ((valuelen == 1 && value[0] >= '0' && value[0] <= '9')
+                || (valuelen == 2 && value[0] == '1'
+                    && value[1] >= '0' && value[1] <= '6'))) {
+            magnus_strcopy_bounded(stream->grpc_status, sizeof(stream->grpc_status),
+                                   (const char *) value, valuelen);
+        } else {
+            memcpy(stream->grpc_status, "2", 2);
         }
         return 0;
     }
@@ -13552,7 +13890,7 @@ magnus_grpc_conn_fail(magnus_grpc_conn_t *conn)
  * (magnus_h2_grpc_fail()); one that did is marked response_complete (and
  * woken if its own data-provider was deferred waiting for exactly this)
  * so magnus_h2_grpc_read_response() can emit its trailer -- with a
- * synthesized UNKNOWN(2) grpc-status if the upstream's h2 stream simply
+ * synthesized HTTP fallback grpc-status if the upstream's h2 stream simply
  * ended without ever naming a real one, exactly as before pooling.
  * Logging/counters happen here, not at magnus_h2_grpc_submit_headers()
  * time, for the same reason as before: latency and the final outcome are
@@ -13590,8 +13928,8 @@ magnus_grpc_conn_finalize_closed_streams(magnus_grpc_conn_t *conn)
                                     "response");
             } else {
                 if (stream->grpc_status[0] == '\0') {
-                    stream->grpc_status[0] = '2';
-                    stream->grpc_status[1] = '\0';
+                    magnus_strcopy_trunc(stream->grpc_status, sizeof(stream->grpc_status),
+                        magnus_grpc_http_fallback(stream->grpc_response_status));
                 }
                 stream->response_complete = true;
                 if (stream->deferred) {
@@ -14021,16 +14359,20 @@ magnus_grpc_conn_open(size_t endpoint_index)
 
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
-        if (fd >= 0) close(fd);
+        int sock_errno = (fd < 0) ? errno : EMFILE;
+        if (fd >= 0) magnus_close_fd_preserve_errno(fd, "grpc socket");
         nghttp2_session_del(conn->session);
         conn->session = NULL;
+        errno = sock_errno;
         return NULL;
     }
     result = connect(fd, (struct sockaddr *) &address, sizeof(address));
     if (result < 0 && errno != EINPROGRESS) {
-        close(fd);
+        int conn_errno = errno;
+        magnus_close_fd_preserve_errno(fd, "grpc connect");
         nghttp2_session_del(conn->session);
         conn->session = NULL;
+        errno = conn_errno;
         return NULL;
     }
 
@@ -14219,6 +14561,10 @@ magnus_grpc_stream_attach(struct magnus_h2_stream *stream,
     return 0;
 }
 
+/* Earliest absolute wakeup in this worker. Cancellation can leave a
+ * stale early wakeup, never a dangling stream pointer. */
+static uint64_t magnus_grpc_wakeup_ms = UINT64_MAX;
+
 /* Entry point from magnus_h2_dispatch(): picks a healthy
  * magnus_grpc_cluster endpoint, then picks or opens a pooled connection
  * for it (magnus_grpc_conn_pick()) and attaches this stream's request
@@ -14268,7 +14614,7 @@ static void
 magnus_h2_grpc_start(magnus_connection_t *connection,
                      struct magnus_h2_stream *stream)
 {
-    const char *timeout_header;
+    size_t timeout_cursor = 0;
     /* Combined cookie value -- see magnus_h2_proxy_start() (cycle1031 H-2). */
     const char *cookie_header = stream->parsed.cookie[0] != '\0'
         ? stream->parsed.cookie : NULL;
@@ -14289,16 +14635,27 @@ magnus_h2_grpc_start(magnus_connection_t *connection,
      * once here, never recomputed on a connect retry (see
      * grpc_deadline_ms's own comment on the struct). Left at 0 (no
      * deadline -- falls back to the default connect/read timeout budget
-     * in magnus_expire_proxies()) when the header is absent or
-     * malformed. */
-    timeout_header = magnus_http_header_find(&stream->parsed, "grpc-timeout");
+     * in magnus_expire_proxies()) when the header is absent. */
+    const magnus_http_header_t *timeout_header =
+        magnus_http_header_next(&stream->parsed, "grpc-timeout", &timeout_cursor);
     if (timeout_header != NULL) {
-        uint64_t timeout_ms;
-        if (magnus_grpc_parse_timeout(timeout_header, &timeout_ms)) {
-            if (timeout_ms > MAGNUS_GRPC_MAX_TIMEOUT_MS)
-                timeout_ms = MAGNUS_GRPC_MAX_TIMEOUT_MS;
-            stream->grpc_deadline_ms = magnus_now_ms() + timeout_ms;
+        uint64_t timeout_ms = 0;
+        const uint64_t now = magnus_now_ms();
+        if (!magnus_grpc_parse_timeout(timeout_header->value, &timeout_ms)
+            || magnus_http_header_next(&stream->parsed, "grpc-timeout",
+                                       &timeout_cursor) != NULL) {
+            magnus_h2_grpc_fail(connection, stream, "3", "invalid grpc-timeout");
+            return;
         }
+        if (timeout_ms > MAGNUS_GRPC_MAX_TIMEOUT_MS)
+            timeout_ms = MAGNUS_GRPC_MAX_TIMEOUT_MS;
+        if (timeout_ms == 0 || now >= UINT64_MAX - timeout_ms) {
+            magnus_h2_grpc_fail(connection, stream, "4", "deadline exceeded");
+            return;
+        }
+        stream->grpc_deadline_ms = now + timeout_ms;
+        if (stream->grpc_deadline_ms < magnus_grpc_wakeup_ms)
+            magnus_grpc_wakeup_ms = stream->grpc_deadline_ms;
     }
 
     if (cookie_header != NULL)
@@ -14331,6 +14688,7 @@ magnus_h2_grpc_start(magnus_connection_t *connection,
         stream->attempt++;
         stream->endpoint_index = (size_t) endpoint;
 
+        errno = 0;
         conn = magnus_grpc_conn_pick((size_t) endpoint);
         if (conn != NULL && magnus_grpc_stream_attach(stream, conn) == 0) {
             if (stream->issue_affinity_cookie) {
@@ -14338,6 +14696,11 @@ magnus_h2_grpc_start(magnus_connection_t *connection,
                                               sizeof(stream->affinity_key),
                                               (size_t) endpoint);
             }
+            return;
+        }
+        if (conn == NULL && magnus_errno_resource_exhausted(errno)) {
+            magnus_h2_grpc_fail(connection, stream, "14",
+                                "gRPC local resource exhausted");
             return;
         }
         magnus_cluster_result(&magnus_grpc_cluster, (size_t) endpoint, false,
@@ -14387,11 +14750,8 @@ magnus_grpc_pool_close_all(void)
  * it once per *stream* there would mean the first stream's own reaction
  * (magnus_grpc_conn_fail() closing the connection) leaves every later
  * stream in that same per-stream loop iteration pointing at an
- * already-freed connection -- a use-after-free. Per-stream concerns
- * (grpc-timeout deadlines, and the default per-stream read/inactivity
- * timeout once a connection *is* connected) stay in
- * magnus_expire_proxies() itself, where reacting to them individually is
- * safe -- see that function's own comment. */
+ * already-freed connection -- a use-after-free. Per-stream deadlines
+ * run in magnus_grpc_wait_ms(), default inactivity in magnus_expire_proxies(). */
 static void
 magnus_grpc_pool_expire(magnus_steady_t now)
 {
@@ -14532,20 +14892,26 @@ magnus_prepare_response(magnus_connection_t *connection, unsigned status,
         connection->close_after_write = true;
         return;
     }
+    bool retry = status == 429 && connection->retry_after.seconds[0] != '\0';
     written = snprintf(connection->output, MAGNUS_OUTPUT_LIMIT,
         "HTTP/1.1 %u %s\r\n"
         "Server: Magnus\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "Connection: %s\r\n"
-        "%s%s"
+        "%s%s%s%s%s"
         "X-Magnus-Request-Id: %s\r\n"
         "\r\n%s",
         status, reason, content_type, body_length,
         close_connection ? "close" : "keep-alive",
+        status == 405 ? (request->allow_relay_methods
+            ? "Allow: " MAGNUS_RELAY_METHODS "\r\n" : "Allow: GET, HEAD\r\n") :
         status == 200 && strcmp(request->path, "*") == 0
             && strcmp(request->method, "OPTIONS") == 0
             ? "Allow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS\r\n" : "",
+        retry ? "Retry-After: " : "",
+        retry ? connection->retry_after.seconds : "",
+        retry ? "\r\n" : "",
         magnus_response_diagnostic_headers(status), request->request_id,
         head_only ? "" : body);
     if (written < 0 || (size_t) written >= MAGNUS_OUTPUT_LIMIT) {
@@ -14574,7 +14940,9 @@ static bool
 magnus_tls_watch_report(const magnus_tls_pem_validity_report_t *report)
 {
     bool rejected_now = false;
-    size_t index;
+    size_t index = 0;
+
+    if (report == NULL) return false;
 
     /* Every %s below carries an explicit PRECISION matching the buffer
      * it prints: magnus_diag() formats into a fixed PIPE_BUF buffer and
@@ -14586,8 +14954,8 @@ magnus_tls_watch_report(const magnus_tls_pem_validity_report_t *report)
      * alone even though the widest argument here is a char[192]. */
     for (index = 0; index < report->stored; index++) {
         const magnus_tls_pem_validity_t *cert = &report->certs[index];
-        char position[64];
-        char duration[64];
+        char position[64] = {0};
+        char duration[64] = {0};
 
         if (cert->depth == 0) {
             if (snprintf(position, sizeof(position), "leaf certificate") < 0) (position)[0] = 0;
@@ -14612,11 +14980,19 @@ magnus_tls_watch_report(const magnus_tls_pem_validity_report_t *report)
                         cert->not_before, cert->not_after);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
-            magnus_diag("magnus: tls_cert: %.64s %.192s expires in %.64s "
-                        "(notBefore %.32s, notAfter %.32s), inside the %d-day "
-                        "notice window\n", position, cert->subject, duration,
-                        cert->not_before, cert->not_after,
-                        MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS);
+            if (cert->short_lived_notice)
+                magnus_diag("magnus: tls_cert: %.64s %.192s expires in %.64s "
+                            "(notBefore %.32s, notAfter %.32s), inside the "
+                            "final %d%% notice window for short-lived "
+                            "certificates\n", position, cert->subject,
+                            duration, cert->not_before, cert->not_after,
+                            MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT);
+            else
+                magnus_diag("magnus: tls_cert: %.64s %.192s expires in %.64s "
+                            "(notBefore %.32s, notAfter %.32s), inside the "
+                            "%d-day notice window\n", position, cert->subject,
+                            duration, cert->not_before, cert->not_after,
+                            MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
             magnus_diag("magnus: tls_cert: %.64s %.192s has validity dates "
@@ -14648,7 +15024,9 @@ magnus_tls_watch_report(const magnus_tls_pem_validity_report_t *report)
 static bool
 magnus_tls_watch_report_anchors(const magnus_tls_pem_anchor_report_t *anchors)
 {
-    char duration[64];
+    char duration[64] = {0};
+
+    if (anchors == NULL) return false;
 
     magnus_tls_pem_render_duration(anchors->seconds, duration,
                                    sizeof(duration));
@@ -14679,13 +15057,23 @@ magnus_tls_watch_report_anchors(const magnus_tls_pem_anchor_report_t *anchors)
                     anchors->not_before, anchors->not_after);
         return true;
     case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
-        magnus_diag("magnus: upstream_tls_ca_file: all %zu usable trust "
-                    "anchor(s) (of %zu) expire soon (latest %.192s expires in "
-                    "%.64s, notBefore %.32s, notAfter %.32s), inside the "
-                    "%d-day notice window\n",
-                    anchors->usable, anchors->total, anchors->subject,
-                    duration, anchors->not_before, anchors->not_after,
-                    MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS);
+        if (anchors->short_lived_notice)
+            magnus_diag("magnus: upstream_tls_ca_file: all %zu usable trust "
+                        "anchor(s) (of %zu) expire soon (latest %.192s "
+                        "expires in %.64s, notBefore %.32s, notAfter %.32s), "
+                        "inside the final %d%% notice window for short-lived "
+                        "certificates\n",
+                        anchors->usable, anchors->total, anchors->subject,
+                        duration, anchors->not_before, anchors->not_after,
+                        MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT);
+        else
+            magnus_diag("magnus: upstream_tls_ca_file: all %zu usable trust "
+                        "anchor(s) (of %zu) expire soon (latest %.192s "
+                        "expires in %.64s, notBefore %.32s, notAfter %.32s), "
+                        "inside the %d-day notice window\n",
+                        anchors->usable, anchors->total, anchors->subject,
+                        duration, anchors->not_before, anchors->not_after,
+                        MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS);
         return false;
     case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
         magnus_diag("magnus: upstream_tls_ca_file: none of %zu trust "
@@ -14697,6 +15085,8 @@ magnus_tls_watch_report_anchors(const magnus_tls_pem_anchor_report_t *anchors)
         return false;
     case MAGNUS_TLS_PEM_VALIDITY_OK:
         break;
+    default:
+        break;
     }
     return false;
 }
@@ -14705,34 +15095,36 @@ magnus_tls_watch_report_anchors(const magnus_tls_pem_anchor_report_t *anchors)
  * and of any explicitly loaded upstream_tls_ca_file trust store, and
  * republishes the /metrics series derived from them; warns on stderr
  * when a finding changes, and at most once per
- * MAGNUS_TLS_WATCH_WARN_SECONDS while it does not. cycle1231 RT-123 /
- * RT-151 -- see that block's own comment above magnus_tls_watch_examined
- * for the measured baseline, for why none of this refuses anything, and
- * for why the cadence is on the steady clock while the window is a date
- * read in src/magnus_tls_pem.c.
+ * MAGNUS_TLS_WATCH_WARN_SECONDS while it does not.
  *
- * Called from exactly one place: main()'s 1 Hz sweep. Never from a
- * request path -- that is the whole cost contract, and `make test`
- * pins the single call site. */
+ * RT-172: shared by two call sites:
+ *   1. magnus_tls_validity_scan(steady_now) (`periodic_sweep = true`)
+ *      from main()'s 1 Hz sweep on the MAGNUS_TLS_WATCH_SCAN_SECONDS
+ *      cadence -- keeps idle workers covered, advances checks_total,
+ *      and accounts for rate-capped repeat suppressions.
+ *   2. magnus_format_metrics() (`periodic_sweep = false`) on /metrics
+ *      scrapes -- keeps expired/expiring/seconds_remaining gauges fresh
+ *      at query time instead of serving a stale startup/sweep snapshot
+ *      after notAfter has elapsed, and emits transition warnings
+ *      immediately without inflating checks_total or repeat-suppression
+ *      counts. Ordinary client request paths never invoke this. */
 static void
-magnus_tls_validity_scan(magnus_steady_t steady_now)
+magnus_tls_validity_refresh(magnus_steady_t steady_now, bool periodic_sweep)
 {
-    magnus_tls_pem_validity_report_t report;
-    magnus_tls_pem_anchor_report_t anchors;
-    size_t counts[4];
-    bool rejected_now;
-    bool changed;
+    magnus_tls_pem_validity_report_t report = {0};
+    magnus_tls_pem_anchor_report_t anchors = {0};
+    size_t counts[4] = {0, 0, 0, 0};
+    bool rejected_now = false;
+    bool changed = false;
 
-    if (!magnus_steady_elapsed(steady_now, magnus_tls_watch_last_scan,
-                               MAGNUS_TLS_WATCH_SCAN_SECONDS))
-        return;
-    magnus_tls_watch_last_scan = steady_now;
-    /* Counted even when there turns out to be nothing to look at, so
-     * that a zero on every finding gauge is a MEASURED zero. A
-     * checks_total of 0 then means one specific thing -- this sweep is
-     * not running at all -- rather than being indistinguishable from a
-     * healthy worker. */
-    magnus_tls_watch_checks_total++;
+    if (periodic_sweep) {
+        /* Counted even when there turns out to be nothing to look at, so
+         * that a zero on every finding gauge is a MEASURED zero. A
+         * checks_total of 0 then means one specific thing -- this sweep is
+         * not running at all -- rather than being indistinguishable from a
+         * healthy worker. */
+        magnus_tls_watch_checks_total++;
+    }
 
     /* ---- Part 1: presented server certificate chain (tls_cert) ----- */
     /* No chain is PRESENTED: a plain-HTTP worker, or a reload that
@@ -14819,7 +15211,7 @@ magnus_tls_validity_scan(magnus_steady_t steady_now)
              * before: the transition back is the event, and a worker that
              * has never had a finding must stay silent forever. */
             if (magnus_tls_watch_warned) {
-                char duration[64];
+                char duration[64] = {0};
                 magnus_tls_pem_render_duration(report.remaining_seconds,
                                                duration, sizeof(duration));
                 magnus_diag("magnus: tls_cert: the presented chain is back "
@@ -14836,10 +15228,10 @@ magnus_tls_validity_scan(magnus_steady_t steady_now)
                    && !magnus_steady_elapsed(steady_now,
                                              magnus_tls_watch_last_warn,
                                              MAGNUS_TLS_WATCH_WARN_SECONDS)) {
-            /* Withheld by the ceiling. Counted, because a suppression
-             * nobody can see is what makes a ceiling a bad trade -- the
-             * same rule magnus_diag_dropped_total already follows. */
-            magnus_tls_watch_warnings_suppressed_total++;
+            /* Withheld by the ceiling. Counted on periodic sweeps so
+             * repeated /metrics scrapes do not inflate suppression
+             * totals while periodic scans remain observable. */
+            if (periodic_sweep) magnus_tls_watch_warnings_suppressed_total++;
         } else {
             rejected_now = magnus_tls_watch_report(&report);
             if (rejected_now)
@@ -14923,7 +15315,7 @@ magnus_tls_validity_scan(magnus_steady_t steady_now)
 
         if (anchors.state == MAGNUS_TLS_PEM_VALIDITY_OK) {
             if (magnus_tls_watch_ca_warned) {
-                char duration[64];
+                char duration[64] = {0};
                 magnus_tls_pem_render_duration(anchors.remaining_seconds,
                                                duration, sizeof(duration));
                 magnus_diag("magnus: upstream_tls_ca_file: trust bundle is "
@@ -14946,7 +15338,7 @@ magnus_tls_validity_scan(magnus_steady_t steady_now)
             && !magnus_steady_elapsed(steady_now,
                                       magnus_tls_watch_ca_last_warn,
                                       MAGNUS_TLS_WATCH_WARN_SECONDS)) {
-            magnus_tls_watch_ca_warnings_suppressed_total++;
+            if (periodic_sweep) magnus_tls_watch_ca_warnings_suppressed_total++;
             return;
         }
         if (magnus_tls_watch_report_anchors(&anchors))
@@ -14970,6 +15362,20 @@ magnus_tls_validity_scan(magnus_steady_t steady_now)
         magnus_tls_watch_ca_warned_remaining_known = anchors.remaining_known;
         magnus_tls_watch_ca_warned_not_after = anchors.not_after_epoch;
     }
+}
+
+/* Periodic TLS validity sweep entry point (cycle1231 RT-123 / RT-151 /
+ * RT-172). Called from exactly one place: main()'s 1 Hz sweep. Never
+ * from an ordinary client request path -- `make test` pins the single
+ * call site. */
+static void
+magnus_tls_validity_scan(magnus_steady_t steady_now)
+{
+    if (!magnus_steady_elapsed(steady_now, magnus_tls_watch_last_scan,
+                               MAGNUS_TLS_WATCH_SCAN_SECONDS))
+        return;
+    magnus_tls_watch_last_scan = steady_now;
+    magnus_tls_validity_refresh(steady_now, true);
 }
 
 /* Renders the Prometheus text-exposition-format /metrics body into
@@ -15303,14 +15709,16 @@ magnus_format_metrics(char *out, size_t out_capacity)
             written += (size_t) line;
     }
 
-    /* Served-certificate validity (cycle1231 RT-123) -- the half of
-     * this round that a monitoring system, rather than a person
-     * reading stderr, consumes. Written by main()'s periodic scan;
-     * reading them here is an integer load, which is why a scrape
-     * costs nothing and a request costs nothing at all (see
-     * magnus_tls_validity_scan()).
-     *
-     * ALWAYS EMITTED, not gated on TLS being configured, and
+    /* Served-certificate validity (cycle1231 RT-123 / RT-172) --
+     * refreshed at /metrics query time via magnus_tls_validity_refresh()
+     * so expired/expiring/seconds_remaining reflect the scrape instant
+     * instead of staying pinned to the startup/periodic snapshot for up
+     * to MAGNUS_TLS_WATCH_SCAN_SECONDS, while ordinary client requests
+     * still pay zero TLS-validity work and main()'s 1 Hz periodic sweep
+     * still covers idle workers. */
+    magnus_tls_validity_refresh(magnus_steady_seconds(), false);
+
+    /* ALWAYS EMITTED, not gated on TLS being configured, and
      * magnus_tls_cert_examined is why that is safe: a flat
      * magnus_tls_cert_expired 0 means "no expired certificate" only
      * next to a non-zero examined count, and means "nothing was
@@ -15330,19 +15738,16 @@ magnus_format_metrics(char *out, size_t out_capacity)
      * MAGNUS_TLS_WATCH_SCAN_SECONDS' own block). For advance warning
      * use magnus_tls_cert_not_after_seconds (absolute Unix time, so the
      * rule needs no clock agreement with this process):
-     * `magnus_tls_cert_not_after_seconds - time() < 7*86400`. Prefer it
-     * over magnus_tls_cert_expiring, which carries RT-120's deliberate
-     * span gate and is therefore silent for every certificate whose
-     * whole lifetime is under 30 days.
+     * `magnus_tls_cert_not_after_seconds - time() < 7*86400`, or
+     * magnus_tls_cert_expiring > 0 (30-day window for >30-day certs,
+     * final 20% window for short-lived certs; RT-172).
      * magnus_tls_cert_seconds_remaining is the same instant as a signed
      * countdown, for a human reading `curl /metrics` in a terminal; it
-     * goes negative once the chain is past notAfter, except for the
-     * first second after it, where whole-second granularity reads 0
-     * (so magnus_tls_cert_expired, not the sign of this, is the
-     * unambiguous "already past" signal -- see the report field's own
-     * comment in src/magnus_tls_pem.h). Both time gauges are omitted
-     * entirely -- rather than published as a misleading 0 -- when no
-     * notAfter could be read. */
+     * goes negative immediately once the chain is past notAfter (clamped
+     * to -1 at the exact second now == notAfter so expired > 0 and
+     * seconds_remaining < 0 agree without a 1-second lag). Both time
+     * gauges are omitted entirely -- rather than published as a
+     * misleading 0 -- when no notAfter could be read. */
     if (written < out_capacity) {
         int line = snprintf(out + written, out_capacity - written,
             "# TYPE magnus_tls_cert_examined gauge\n"
@@ -15528,7 +15933,9 @@ magnus_fastcgi_fail(int epoll_fd, magnus_connection_t *connection,
                                    ? connection->fastcgi_request_id : NULL);
     magnus_prepare_response(connection, status, reason, "text/plain",
                             status == 504 ? "gateway timeout\n"
-                                          : "bad gateway\n",
+                                          : (status == 503
+                                                 ? "service unavailable\n"
+                                                 : "bad gateway\n"),
                             head_only, true, &request);
     magnus_phase_notify(MAGNUS_PHASE_LOG, &request);
     {
@@ -15693,6 +16100,29 @@ magnus_fastcgi_script_prefix_length(const char *root, const char *script_name,
     }
 }
 
+/* RT-173: use the validated Host without its optional port. Keep IPv6
+ * brackets and internal colons. HTTP/1.0 without Host retains localhost.
+ * SERVER_PORT comes from the listener, never from the client. */
+static bool
+magnus_cgi_server_name(const magnus_http_request_t *request,
+                       char *out, size_t capacity)
+{
+    char *port = NULL;
+    if (request == NULL || out == NULL || capacity == 0) return false;
+    if (request->host[0] == '\0')
+        return magnus_strcopy(out, capacity, "localhost");
+    if (!magnus_strcopy(out, capacity, request->host)) return false;
+    if (out[0] == '[') {
+        char *end = strchr(out, ']');
+        if (end == NULL) return false;
+        port = strchr(end, ':');
+    } else {
+        port = strchr(out, ':');
+    }
+    if (port != NULL) *port = '\0';
+    return true;
+}
+
 /* Cycle0431 RT-135 (F7): the per-protocol sinks magnus_http_cgi_http_meta()
  * emits each translated HTTP_* metavariable through. One per wire format,
  * because each one's name-value encoder is its own -- everything about
@@ -15796,11 +16226,11 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
      * rather than reaching the responder with fields missing. */
     unsigned char params[12288];
     size_t params_length = 0;
-    char script_filename[MAGNUS_CONFIG_PATH_MAX + 256];
-    char script_name[256];
-    char path_info[256];
-    char query_string[256];
+    char script_filename[MAGNUS_CONFIG_PATH_MAX + MAGNUS_HTTP_TARGET_MAX + 1] = {0};
+    char script_name[MAGNUS_HTTP_TARGET_MAX + 1] = {0};
+    char path_info[MAGNUS_HTTP_TARGET_MAX + 1] = {0};
     char server_port[8];
+    char server_name[sizeof(parsed->host)] = {0};
     /* INET6_ADDRSTRLEN (cycle2231): REMOTE_ADDR carries the IPv6
      * literal of a client a trusted L4 balancer declared over the PROXY
      * protocol, so the application behind this gateway sees the client
@@ -15830,8 +16260,7 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
     if (script_name_length >= sizeof(script_name)) return false;
     memcpy(script_name, forward_path, script_name_length);
     script_name[script_name_length] = '\0';
-    (memcpy(query_string, query_mark != NULL ? query_mark + 1 : "", strnlen(query_mark != NULL ? query_mark + 1 : "", sizeof(query_string) - 1)), (query_string)[strnlen(query_mark != NULL ? query_mark + 1 : "", sizeof(query_string) - 1)] = 0);
-    query_string[sizeof(query_string) - 1] = '\0';
+    const char *query_string = query_mark != NULL ? query_mark + 1 : "";
 
     /* cycle1906 finding 1-1: `forward_path` is the raw request target,
      * and this is the one place in the codebase where a request path
@@ -15903,8 +16332,9 @@ magnus_fastcgi_build_request(magnus_connection_t *connection,
     MAGNUS_FASTCGI_ADD_NV("REQUEST_URI", forward_path);
     MAGNUS_FASTCGI_ADD_NV("SERVER_PROTOCOL", "HTTP/1.1");
     MAGNUS_FASTCGI_ADD_NV("SERVER_SOFTWARE", "Magnus");
-    MAGNUS_FASTCGI_ADD_NV("SERVER_NAME",
-                          parsed->host[0] != '\0' ? parsed->host : "localhost");
+    if (!magnus_cgi_server_name(parsed, server_name, sizeof(server_name)))
+        return false;
+    MAGNUS_FASTCGI_ADD_NV("SERVER_NAME", server_name);
     MAGNUS_FASTCGI_ADD_NV("SERVER_PORT", server_port);
     MAGNUS_FASTCGI_ADD_NV("REMOTE_ADDR", remote_addr);
     MAGNUS_FASTCGI_ADD_NV("CONTENT_LENGTH", content_length_text);
@@ -16090,14 +16520,21 @@ magnus_fastcgi_connect_endpoint(int epoll_fd, magnus_connection_t *connection,
                  &address.sin_addr) != 1)
         return -1;
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
-        if (fd >= 0) close(fd);
-        return -1;
+    if (fd < 0) {
+        int sock_errno = errno;
+        return magnus_errno_resource_exhausted(sock_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
+    }
+    if (fd >= MAGNUS_MAX_FDS) {
+        magnus_close_fd_preserve_errno(fd, "fastcgi socket");
+        return MAGNUS_CONNECT_UNAVAILABLE;
     }
     result = connect(fd, (struct sockaddr *) &address, sizeof(address));
     if (result < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
+        int conn_errno = errno;
+        magnus_close_fd_preserve_errno(fd, "fastcgi connect");
+        return magnus_errno_resource_exhausted(conn_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
     }
     return magnus_fastcgi_attach_upstream(epoll_fd, connection, endpoint_index,
                                           fd, result == 0, 0);
@@ -16176,13 +16613,21 @@ magnus_fastcgi_pick_and_start(int epoll_fd, magnus_connection_t *connection,
              * and_start()'s own identical branch documents. */
             connection->fastcgi_issue_affinity_cookie = true;
         }
-        if (magnus_fastcgi_connect_endpoint(epoll_fd, connection,
-                                            (size_t) endpoint) == 0) {
-            if (connection->fastcgi_issue_affinity_cookie)
-                magnus_encode_affinity_cookie(connection->fastcgi_affinity_key,
-                    sizeof(connection->fastcgi_affinity_key),
-                    (size_t) endpoint);
-            return 0;
+        {
+            int connect_rc = magnus_fastcgi_connect_endpoint(epoll_fd, connection,
+                                                             (size_t) endpoint);
+            if (connect_rc == 0) {
+                if (connection->fastcgi_issue_affinity_cookie)
+                    magnus_encode_affinity_cookie(connection->fastcgi_affinity_key,
+                        sizeof(connection->fastcgi_affinity_key),
+                        (size_t) endpoint);
+                return 0;
+            }
+            if (connect_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                free(connection->fastcgi_out);
+                connection->fastcgi_out = NULL;
+                return MAGNUS_CONNECT_UNAVAILABLE;
+            }
         }
         magnus_cluster_result(&magnus_fastcgi_cluster, (size_t) endpoint,
                               false, magnus_now_ms());
@@ -16231,9 +16676,11 @@ magnus_fastcgi_connect_failed(int epoll_fd, magnus_connection_t *connection,
                                              magnus_now_ms(), NULL,
                                              connection->client_address);
         if (endpoint >= 0) {
+            int retry_rc = 0;
             connection->fastcgi_attempt++;
-            if (magnus_fastcgi_connect_endpoint(epoll_fd, connection,
-                                                (size_t) endpoint) == 0) {
+            retry_rc = magnus_fastcgi_connect_endpoint(epoll_fd, connection,
+                                                       (size_t) endpoint);
+            if (retry_rc == 0) {
                 /* deviated from whatever selection produced the failed
                  * attempt: refresh the cookie to match reality, same
                  * as magnus_proxy_connect_failed()'s own identical
@@ -16244,6 +16691,10 @@ magnus_fastcgi_connect_failed(int epoll_fd, magnus_connection_t *connection,
                     (size_t) endpoint);
                 return magnus_update_interest(epoll_fd, connection,
                                               EPOLLRDHUP);
+            }
+            if (retry_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                return magnus_fastcgi_fail(epoll_fd, connection, 503,
+                                           "Service Unavailable");
             }
             magnus_cluster_result(&magnus_fastcgi_cluster, (size_t) endpoint,
                                   false, magnus_now_ms());
@@ -16695,9 +17146,9 @@ magnus_scgi_build_request(magnus_connection_t *connection,
      * reasoning as magnus_fastcgi_build_request()'s own params buffer. */
     char headers[12288];
     size_t headers_length = 0;
-    char script_name[256];
-    char query_string[256];
+    char script_name[MAGNUS_HTTP_TARGET_MAX + 1] = {0};
     char server_port[8];
+    char server_name[sizeof(parsed->host)] = {0};
     /* INET6_ADDRSTRLEN (cycle2231): REMOTE_ADDR carries the IPv6
      * literal of a client a trusted L4 balancer declared over the PROXY
      * protocol, so the application behind this gateway sees the client
@@ -16727,8 +17178,7 @@ magnus_scgi_build_request(magnus_connection_t *connection,
     if (!magnus_http_path_traversal_safe(forward_path)) return false;
     memcpy(script_name, forward_path, script_name_length);
     script_name[script_name_length] = '\0';
-    (memcpy(query_string, query_mark != NULL ? query_mark + 1 : "", strnlen(query_mark != NULL ? query_mark + 1 : "", sizeof(query_string) - 1)), (query_string)[strnlen(query_mark != NULL ? query_mark + 1 : "", sizeof(query_string) - 1)] = 0);
-    query_string[sizeof(query_string) - 1] = '\0';
+    const char *query_string = query_mark != NULL ? query_mark + 1 : "";
 
     if (snprintf(server_port, sizeof(server_port), "%u", magnus_listen_port) < 0) (server_port)[0] = 0;
     magnus_client_ip_text(&connection->client_address, remote_addr,
@@ -16754,8 +17204,9 @@ magnus_scgi_build_request(magnus_connection_t *connection,
     MAGNUS_SCGI_ADD_NV("DOCUMENT_ROOT", magnus_scgi_root);
     MAGNUS_SCGI_ADD_NV("SERVER_PROTOCOL", "HTTP/1.1");
     MAGNUS_SCGI_ADD_NV("SERVER_SOFTWARE", "Magnus");
-    MAGNUS_SCGI_ADD_NV("SERVER_NAME",
-                       parsed->host[0] != '\0' ? parsed->host : "localhost");
+    if (!magnus_cgi_server_name(parsed, server_name, sizeof(server_name)))
+        return false;
+    MAGNUS_SCGI_ADD_NV("SERVER_NAME", server_name);
     MAGNUS_SCGI_ADD_NV("SERVER_PORT", server_port);
     MAGNUS_SCGI_ADD_NV("REMOTE_ADDR", remote_addr);
     if (content_type != NULL) MAGNUS_SCGI_ADD_NV("CONTENT_TYPE", content_type);
@@ -16861,14 +17312,21 @@ magnus_scgi_connect_endpoint(int epoll_fd, magnus_connection_t *connection,
                  &address.sin_addr) != 1)
         return -1;
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
-        if (fd >= 0) close(fd);
-        return -1;
+    if (fd < 0) {
+        int sock_errno = errno;
+        return magnus_errno_resource_exhausted(sock_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
+    }
+    if (fd >= MAGNUS_MAX_FDS) {
+        magnus_close_fd_preserve_errno(fd, "scgi socket");
+        return MAGNUS_CONNECT_UNAVAILABLE;
     }
     result = connect(fd, (struct sockaddr *) &address, sizeof(address));
     if (result < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
+        int conn_errno = errno;
+        magnus_close_fd_preserve_errno(fd, "scgi connect");
+        return magnus_errno_resource_exhausted(conn_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
     }
     return magnus_scgi_attach_upstream(epoll_fd, connection, endpoint_index,
                                        fd, result == 0);
@@ -16881,17 +17339,15 @@ magnus_scgi_connect_endpoint(int epoll_fd, magnus_connection_t *connection,
  * buffer to send once it completes) is in flight -- magnus_scgi_
  * handle_upstream() drives the rest, the same "asynchronous from here"
  * contract every other dispatch path in this codebase already has.
- * Returns -1 on any failure -- no cluster endpoint available, the
- * request buffer failing to build, or the connect attempt itself
- * failing immediately -- never partially started; there is no retry
- * yet to fall back to (see MAGNUS_ROUTE_ACTION_SCGI's own doc
- * comment), so any failure here is final, the caller answers 502. */
+ * Returns MAGNUS_CONNECT_UNAVAILABLE on local fd/memory exhaustion (503),
+ * or -1 on any other failure (502) -- never partially started. */
 static int
 magnus_scgi_pick_and_start(int epoll_fd, magnus_connection_t *connection,
                            magnus_request_t *request,
                            const magnus_http_request_t *parsed,
                            const char *forward_path, bool client_wants_close)
 {
+    int connect_rc = 0;
     int endpoint = magnus_cluster_select(&magnus_scgi_cluster, magnus_now_ms(),
                                          NULL, connection->client_address);
     if (endpoint < 0) return -1;
@@ -16902,9 +17358,15 @@ magnus_scgi_pick_and_start(int epoll_fd, magnus_connection_t *connection,
     memcpy(connection->scgi_request_id, request->request_id,
           sizeof(connection->scgi_request_id));
 
-    if (magnus_scgi_connect_endpoint(epoll_fd, connection,
-                                     (size_t) endpoint) == 0)
+    connect_rc = magnus_scgi_connect_endpoint(epoll_fd, connection,
+                                              (size_t) endpoint);
+    if (connect_rc == 0)
         return 0;
+    if (connect_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+        free(connection->scgi_out);
+        connection->scgi_out = NULL;
+        return MAGNUS_CONNECT_UNAVAILABLE;
+    }
     magnus_cluster_result(&magnus_scgi_cluster, (size_t) endpoint, false,
                           magnus_now_ms());
     free(connection->scgi_out);
@@ -17350,7 +17812,7 @@ magnus_gateway_submit_response(int epoll_fd, magnus_connection_t *connection,
          * variable). The uwsgi route issues no affinity cookie yet
          * (NULL), so this wires the flag without inventing one. */
         headers_length = magnus_uwsgi_translate_headers_ex(
-            stdout_buffer, header_text_length, body_length,
+            stdout_buffer, header_text_length, body_length, head_request,
             client_wants_close, NULL, connection->tls != NULL,
             headers, MAGNUS_PROXY_SANITIZED_LIMIT, &status);
     } else {
@@ -17360,7 +17822,7 @@ magnus_gateway_submit_response(int epoll_fd, magnus_connection_t *connection,
          * drop the cookie. SCGI shares this translator with a NULL
          * affinity value, so it is unaffected either way. */
         headers_length = magnus_fastcgi_translate_headers_ex(
-            stdout_buffer, header_text_length, body_length,
+            stdout_buffer, header_text_length, body_length, head_request,
             client_wants_close,
             (kind == MAGNUS_GATEWAY_FASTCGI
              && connection->fastcgi_issue_affinity_cookie)
@@ -17478,9 +17940,9 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
      * reasoning as magnus_fastcgi_build_request()'s own params buffer. */
     unsigned char vars[12288];
     size_t vars_length = 0;
-    char path_info[256];
-    char query_string[256];
+    char path_info[MAGNUS_HTTP_TARGET_MAX + 1] = {0};
     char server_port[8];
+    char server_name[sizeof(parsed->host)] = {0};
     /* INET6_ADDRSTRLEN (cycle2231): REMOTE_ADDR carries the IPv6
      * literal of a client a trusted L4 balancer declared over the PROXY
      * protocol, so the application behind this gateway sees the client
@@ -17504,8 +17966,7 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
     if (!magnus_http_path_traversal_safe(forward_path)) return false;
     memcpy(path_info, forward_path, path_info_length);
     path_info[path_info_length] = '\0';
-    (memcpy(query_string, query_mark != NULL ? query_mark + 1 : "", strnlen(query_mark != NULL ? query_mark + 1 : "", sizeof(query_string) - 1)), (query_string)[strnlen(query_mark != NULL ? query_mark + 1 : "", sizeof(query_string) - 1)] = 0);
-    query_string[sizeof(query_string) - 1] = '\0';
+    const char *query_string = query_mark != NULL ? query_mark + 1 : "";
 
     if (snprintf(server_port, sizeof(server_port), "%u", magnus_listen_port) < 0) (server_port)[0] = 0;
     magnus_client_ip_text(&connection->client_address, remote_addr,
@@ -17530,8 +17991,9 @@ magnus_uwsgi_build_request(magnus_connection_t *connection,
     MAGNUS_UWSGI_ADD_VAR("DOCUMENT_ROOT", magnus_uwsgi_root);
     MAGNUS_UWSGI_ADD_VAR("SERVER_PROTOCOL", "HTTP/1.1");
     MAGNUS_UWSGI_ADD_VAR("SERVER_SOFTWARE", "Magnus");
-    MAGNUS_UWSGI_ADD_VAR("SERVER_NAME",
-                        parsed->host[0] != '\0' ? parsed->host : "localhost");
+    if (!magnus_cgi_server_name(parsed, server_name, sizeof(server_name)))
+        return false;
+    MAGNUS_UWSGI_ADD_VAR("SERVER_NAME", server_name);
     MAGNUS_UWSGI_ADD_VAR("SERVER_PORT", server_port);
     MAGNUS_UWSGI_ADD_VAR("REMOTE_ADDR", remote_addr);
     MAGNUS_UWSGI_ADD_VAR("CONTENT_LENGTH", content_length_text);
@@ -17624,14 +18086,21 @@ magnus_uwsgi_connect_endpoint(int epoll_fd, magnus_connection_t *connection,
                  &address.sin_addr) != 1)
         return -1;
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
-        if (fd >= 0) close(fd);
-        return -1;
+    if (fd < 0) {
+        int sock_errno = errno;
+        return magnus_errno_resource_exhausted(sock_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
+    }
+    if (fd >= MAGNUS_MAX_FDS) {
+        magnus_close_fd_preserve_errno(fd, "uwsgi socket");
+        return MAGNUS_CONNECT_UNAVAILABLE;
     }
     result = connect(fd, (struct sockaddr *) &address, sizeof(address));
     if (result < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
+        int conn_errno = errno;
+        magnus_close_fd_preserve_errno(fd, "uwsgi connect");
+        return magnus_errno_resource_exhausted(conn_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
     }
     return magnus_uwsgi_attach_upstream(epoll_fd, connection, endpoint_index,
                                        fd, result == 0);
@@ -17646,6 +18115,7 @@ magnus_uwsgi_pick_and_start(int epoll_fd, magnus_connection_t *connection,
                             const magnus_http_request_t *parsed,
                             const char *forward_path, bool client_wants_close)
 {
+    int connect_rc = 0;
     int endpoint = magnus_cluster_select(&magnus_uwsgi_cluster, magnus_now_ms(),
                                          NULL, connection->client_address);
     if (endpoint < 0) return -1;
@@ -17656,9 +18126,15 @@ magnus_uwsgi_pick_and_start(int epoll_fd, magnus_connection_t *connection,
     memcpy(connection->uwsgi_request_id, request->request_id,
           sizeof(connection->uwsgi_request_id));
 
-    if (magnus_uwsgi_connect_endpoint(epoll_fd, connection,
-                                      (size_t) endpoint) == 0)
+    connect_rc = magnus_uwsgi_connect_endpoint(epoll_fd, connection,
+                                               (size_t) endpoint);
+    if (connect_rc == 0)
         return 0;
+    if (connect_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+        free(connection->uwsgi_out);
+        connection->uwsgi_out = NULL;
+        return MAGNUS_CONNECT_UNAVAILABLE;
+    }
     magnus_cluster_result(&magnus_uwsgi_cluster, (size_t) endpoint, false,
                           magnus_now_ms());
     free(connection->uwsgi_out);
@@ -17985,7 +18461,8 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
              && connection->body_length == 0
              && !(parsed->has_content_length
                   && parsed->content_length > 0))
-        && !magnus_rate_allow_client_steady(connection->client_address)) {
+        && !magnus_rate_allow_client_steady(
+                   connection->client_address, &connection->retry_after)) {
         magnus_prepare_response(connection, 429, "Too Many Requests",
                                 "text/plain", "rate limit exceeded\n", head_only,
                                 true, &request);
@@ -18182,6 +18659,11 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
                                 "forbidden\n", head_only, close_connection,
                                 &request);
     } else if (!magnus_http_method_allowed(request.method)) {
+        request.allow_relay_methods = !connection->admin_only && !builtin_health
+            && (magnus_admin_enabled || strcmp(request.path, "/metrics") != 0)
+            && (decision.is_proxy_route || decision.is_grpc_route
+                || decision.is_fastcgi_route || decision.is_scgi_route
+                || decision.is_uwsgi_route);
         magnus_prepare_response(connection, 405, "Method Not Allowed",
                                 "text/plain", "method not allowed\n", false,
                                 close_connection, &request);
@@ -18330,8 +18812,14 @@ upload_ready:
                 sizeof(connection->fastcgi_log_target) - 1] = '\0';
             return 1;
         }
-        magnus_prepare_response(connection, 502, "Bad Gateway", "text/plain",
-                                "bad gateway\n", head_only, true, &request);
+        if (start_result == MAGNUS_CONNECT_UNAVAILABLE) {
+            magnus_prepare_response(connection, 503, "Service Unavailable",
+                                    "text/plain", "service unavailable\n",
+                                    head_only, true, &request);
+        } else {
+            magnus_prepare_response(connection, 502, "Bad Gateway", "text/plain",
+                                    "bad gateway\n", head_only, true, &request);
+        }
     } else if (decision.is_scgi_route) {
         /* Any method, with or without a body -- see magnus_scgi_build_
          * request()'s own doc comment for why request-body support is
@@ -18353,8 +18841,14 @@ upload_ready:
                 sizeof(connection->scgi_log_target) - 1] = '\0';
             return 1;
         }
-        magnus_prepare_response(connection, 502, "Bad Gateway", "text/plain",
-                                "bad gateway\n", head_only, true, &request);
+        if (start_result == MAGNUS_CONNECT_UNAVAILABLE) {
+            magnus_prepare_response(connection, 503, "Service Unavailable",
+                                    "text/plain", "service unavailable\n",
+                                    head_only, true, &request);
+        } else {
+            magnus_prepare_response(connection, 502, "Bad Gateway", "text/plain",
+                                    "bad gateway\n", head_only, true, &request);
+        }
     } else if (decision.is_uwsgi_route) {
         /* Any method, with or without a body -- see MAGNUS_ROUTE_
          * ACTION_UWSGI's own doc comment for why this is not deferred
@@ -18372,8 +18866,14 @@ upload_ready:
                 sizeof(connection->uwsgi_log_target) - 1] = '\0';
             return 1;
         }
-        magnus_prepare_response(connection, 502, "Bad Gateway", "text/plain",
-                                "bad gateway\n", head_only, true, &request);
+        if (start_result == MAGNUS_CONNECT_UNAVAILABLE) {
+            magnus_prepare_response(connection, 503, "Service Unavailable",
+                                    "text/plain", "service unavailable\n",
+                                    head_only, true, &request);
+        } else {
+            magnus_prepare_response(connection, 502, "Bad Gateway", "text/plain",
+                                    "bad gateway\n", head_only, true, &request);
+        }
     } else if (decision.is_proxy_route) {
         /* M-6(1): unify proxy_invalid across H1/H2/H3 as 400 Bad Request
          * (client header defect caught before any upstream connect, never a
@@ -18402,6 +18902,10 @@ upload_ready:
                 connection->proxy_log_target[
                     sizeof(connection->proxy_log_target) - 1] = '\0';
                 return 1;
+            } else if (start_result == MAGNUS_CONNECT_UNAVAILABLE) {
+                magnus_prepare_response(connection, 503, "Service Unavailable",
+                                        "text/plain", "service unavailable\n",
+                                        head_only, true, &request);
             } else if (start_result != 2) {
                 magnus_prepare_response(connection, 502, "Bad Gateway",
                                         "text/plain", "bad gateway\n",
@@ -18425,6 +18929,14 @@ upload_ready:
             magnus_prepare_file_response(connection, file_fd, &metadata,
                                          head_only, close_connection, &request,
                                          parsed);
+        else if (file_fd == MAGNUS_STATIC_DIRECTORY)
+            magnus_prepare_response(connection, 403, "Forbidden", "text/plain",
+                                    "forbidden\n", head_only, close_connection,
+                                    &request);
+        else if (file_fd == MAGNUS_STATIC_UNAVAILABLE)
+            magnus_prepare_response(connection, 503, "Service Unavailable",
+                                    "text/plain", "service unavailable\n",
+                                    head_only, close_connection, &request);
         else
             magnus_prepare_response(connection, 404, "Not Found", "text/plain",
                                     "not found\n", head_only, close_connection,
@@ -18995,7 +19507,7 @@ magnus_h1_reject_early(magnus_connection_t *connection, unsigned status,
                                 &request);
     } else if (!connection->admin_only && !connection->gate_only
                && !magnus_rate_allow_client_steady(
-                      connection->client_address)) {
+                   connection->client_address, &connection->retry_after)) {
         magnus_prepare_response(connection, 429, "Too Many Requests",
                                 "text/plain", "rate limit exceeded\n",
                                 head_only, true, &request);
@@ -19848,7 +20360,7 @@ magnus_h1_request_begin(magnus_connection_t *connection)
 }
 
 static int
-magnus_process_input(int epoll_fd, magnus_connection_t *connection)
+magnus_parse_input(int epoll_fd, magnus_connection_t *connection)
 {
     char *end = magnus_request_boundary(connection->input,
                                        connection->input_length);
@@ -19864,6 +20376,23 @@ magnus_process_input(int epoll_fd, magnus_connection_t *connection)
     if (end == NULL) {
         if (connection->input_length == MAGNUS_INPUT_LIMIT) {
             magnus_h1_request_begin(connection);
+            /* A target can exhaust the head budget before CRLF arrives.
+             * Inspect only the first line, without requiring a terminator. */
+            size_t start = 0;
+            while (start < MAGNUS_INPUT_LIMIT && connection->input[start] != ' '
+                   && connection->input[start] != '\r' && connection->input[start] != '\n')
+                start++;
+            if (start < MAGNUS_INPUT_LIMIT && connection->input[start] == ' ') {
+                size_t stop = ++start;
+                while (stop < MAGNUS_INPUT_LIMIT && connection->input[stop] != ' '
+                       && connection->input[stop] != '\r' && connection->input[stop] != '\n')
+                    stop++;
+                if (stop - start > MAGNUS_HTTP_TARGET_MAX) {
+                    magnus_h1_reject_early(connection, 414, "URI Too Long",
+                                           "URI too long\n", NULL);
+                    return magnus_h1_arm_write(epoll_fd, connection, EPOLLOUT);
+                }
+            }
             magnus_h1_reject_early(connection, 431,
                                    "Request Header Fields Too Large",
                                    "headers too large\n", NULL);
@@ -19945,6 +20474,19 @@ magnus_process_input(int epoll_fd, magnus_connection_t *connection)
     }
     if (process_result == 1) return 0;
     return magnus_h1_arm_write(epoll_fd, connection, EPOLLOUT);
+}
+
+/* RT-159: SSL_read can empty the socket while retaining plaintext.
+ * At the header/body transition drain it through the normal bounded
+ * body readers, preserving the original deadline and 100 ordering. */
+static int
+magnus_process_input(int epoll_fd, magnus_connection_t *connection)
+{
+    int rc = magnus_parse_input(epoll_fd, connection);
+    if (rc != 0 || !connection->reading_body || connection->writing_continue)
+        return rc;
+    /* A pipelined header may have been parsed from the write handler. */
+    return magnus_resume_input(epoll_fd, connection, EPOLLIN | EPOLLRDHUP);
 }
 
 /* ---- Lingering close (cycle1831 RT-142) ---------------------------
@@ -20080,8 +20622,8 @@ magnus_handle_read(int epoll_fd, magnus_connection_t *connection)
      * out of the kernel to decrypt it, so after returning the first 2 KiB
      * of an 8 KiB record the remaining plaintext sits in OpenSSL's own
      * buffer with the socket receive queue EMPTY -- level-triggered epoll
-     * has nothing left to report and never fires again (nothing in this
-     * file calls SSL_pending()). The connection then sat until
+     * has nothing left to report and never fires again. The connection
+     * then sat until
      * MAGNUS_HEADER_TIMEOUT_SECONDS and was closed with no response at
      * all. Measured on the 2.75.0 baseline: an HTTPS request whose header
      * block was a single ~2.2 KiB write got NO response after 11.0s, and
@@ -20169,6 +20711,18 @@ magnus_handle_read(int epoll_fd, magnus_connection_t *connection)
     return magnus_process_input(epoll_fd, connection);
 }
 
+/* RT-159: restore read interest before consuming pending TLS data
+ * so a partial next request can still wait for the next record.
+ * A complete buffered header always takes precedence at the caller. */
+static int
+magnus_resume_input(int epoll_fd, magnus_connection_t *connection, uint32_t events)
+{
+    int rc = magnus_update_interest(epoll_fd, connection, events);
+    if (rc != 0 || connection->tls == NULL || SSL_pending(connection->tls) <= 0)
+        return rc;
+    return magnus_handle_read(epoll_fd, connection);
+}
+
 static int
 magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
 {
@@ -20201,7 +20755,7 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
         connection->writing_continue = false;
         connection->output_sent = connection->output_length = 0;
         magnus_write_budget_clear(&connection->write_budget);
-        return magnus_update_interest(epoll_fd, connection, EPOLLIN);
+        return magnus_resume_input(epoll_fd, connection, EPOLLIN);
     }
     while (connection->compressed_body_sent
            < connection->compressed_body_length) {
@@ -20485,13 +21039,18 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
     while (connection->tls != NULL && connection->file_fd >= 0
            && connection->file_offset < connection->file_length) {
         if (connection->file_buffer_sent == connection->file_buffer_length) {
+            /* A 206 may end before EOF. Bound each TLS refill so even
+             * partial writes drain only bytes in the selected range. */
+            const size_t buffer_capacity = 4096;
+            const off_t remaining = connection->file_length - connection->file_offset;
+            const size_t count = remaining < (off_t) buffer_capacity
+                ? (size_t) remaining : buffer_capacity;
             if (connection->file_buffer == NULL) {
-                connection->file_buffer = malloc(4096);
+                connection->file_buffer = malloc(buffer_capacity);
                 if (connection->file_buffer == NULL) return -1;
             }
             ssize_t loaded = pread(connection->file_fd, connection->file_buffer,
-                                   4096,
-                                   connection->file_offset);
+                                   count, connection->file_offset);
             if (loaded <= 0) return -1;
             connection->file_buffer_length = (size_t) loaded;
             connection->file_buffer_sent = 0;
@@ -20756,7 +21315,7 @@ magnus_handle_write(int epoll_fd, magnus_connection_t *connection)
         if (magnus_request_boundary(connection->input, connection->input_length) != NULL)
             return magnus_process_input(epoll_fd, connection);
     }
-    return magnus_update_interest(epoll_fd, connection, EPOLLIN | EPOLLRDHUP);
+    return magnus_resume_input(epoll_fd, connection, EPOLLIN | EPOLLRDHUP);
 }
 
 static bool
@@ -21092,6 +21651,32 @@ magnus_resume_paused_listener(int epoll_fd, int listener_fd)
      * here; we simply try again on the next sweep. */
 }
 
+/* RT-167: one nonblocking attempt only. Never extend the expired
+ * deadline to flush a short write, EAGAIN or TLS WANT_READ/WRITE.
+ * A drained interim 100 permits a final reply. Pending output, an
+ * unfinished handshake/preamble and multiplexed sessions do not.
+ * Between requests neither read phase is armed. */
+static void
+magnus_request_timeout(magnus_connection_t *connection)
+{
+    static const char reply[] =
+        "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n"
+        "Content-Length: 0\r\n\r\n";
+    const char *result = "skipped";
+    if (connection == NULL) return;
+    if (connection->fd >= 0 && connection->fd < MAGNUS_MAX_FDS
+        && connection->tls_ready && connection->proxy_proto_done
+        && !connection->h2_active && !connection->gate_only
+        && !connection->writing_continue && connection->output_length == 0
+        && connection->output_sent == 0 && !connection->write_budget.blocked) {
+        ssize_t sent = magnus_socket_write(connection, reply, sizeof(reply) - 1);
+        result = sent == (ssize_t)(sizeof(reply) - 1) ? "sent" : "incomplete";
+    }
+    magnus_diag("magnus: request timeout phase=%s fd=%d 408=%s\n",
+                connection->reading_body ? "body" : "header", connection->fd,
+                result);
+}
+
 static void
 magnus_expire_idle(int epoll_fd, magnus_steady_t now)
 {
@@ -21113,12 +21698,16 @@ magnus_expire_idle(int epoll_fd, magnus_steady_t now)
             if (now_ms == 0) now_ms = magnus_now_ms();
             if (magnus_write_budget_expired(&connection->write_budget, now_ms,
                                             magnus_write_timeout_seconds)) {
+                /* A stalled response cannot carry another status line. */
+                magnus_diag("magnus: write timeout fd=%d 408=skipped\n", fd);
                 magnus_close_connection(epoll_fd, connection);
                 continue;
             }
         }
         if (magnus_steady_elapsed(now, connection->last_active,
                                   MAGNUS_IDLE_SECONDS + 1)) {
+            if (connection->reading_body || connection->header_phase)
+                magnus_request_timeout(connection);
             magnus_close_connection(epoll_fd, connection);
             continue;
         }
@@ -21141,6 +21730,7 @@ magnus_expire_idle(int epoll_fd, magnus_steady_t now)
          * two sides of the compare are on one timeline. */
         if (connection->header_phase
             && now > connection->header_deadline) {
+            magnus_request_timeout(connection);
             magnus_close_connection(epoll_fd, connection);
             continue;
         }
@@ -21150,6 +21740,7 @@ magnus_expire_idle(int epoll_fd, magnus_steady_t now)
          * MAGNUS_BODY_TIMEOUT_SECONDS's own doc comment for the real
          * slow-POST/RUDY gap this closes). */
         if (connection->reading_body && now > connection->body_deadline) {
+            magnus_request_timeout(connection);
             magnus_close_connection(epoll_fd, connection);
         }
     }
@@ -21244,9 +21835,8 @@ magnus_expire_proxies(int epoll_fd, magnus_steady_t now)
      * stream in this same loop iteration pointing at a freed one) -- see
      * magnus_grpc_pool_expire()'s own comment, called once per second
      * alongside this function instead. Only the per-stream read/
-     * inactivity timeout (once connected) and the deadline check above
-     * remain here, both of which only ever affect the *one* stream being
-     * checked. */
+     * inactivity timeout (once connected) remains here. Explicit deadlines
+     * have their own millisecond wakeup in magnus_grpc_wait_ms(). */
     for (fd = 0; fd < MAGNUS_MAX_FDS; fd++) {
         magnus_connection_t *connection = magnus_connections[fd];
         struct magnus_h2_stream *stream;
@@ -21293,14 +21883,7 @@ magnus_expire_proxies(int epoll_fd, magnus_steady_t now)
             }
             if (stream->is_grpc && stream->grpc_conn != NULL
                 && stream->grpc_deadline_ms != 0) {
-                if (now_ms == 0) now_ms = magnus_now_ms();
-                if (now_ms < stream->grpc_deadline_ms) {
-                    stream = next;
-                    continue;
-                }
-                magnus_h2_grpc_fail_or_abort(connection, stream, "4",
-                                             "deadline exceeded");
-                push_needed = true;
+                /* Independently scheduled by magnus_grpc_wait_ms(). */
                 stream = next;
                 continue;
             }
@@ -21354,6 +21937,43 @@ magnus_expire_proxies(int epoll_fd, magnus_steady_t now)
             magnus_close_connection(epoll_fd, connection);
         }
     }
+}
+
+/* Run before taking the epoll snapshot. Only a due timer scans live
+ * streams. Keep the unrelated 1 Hz housekeeping cadence unchanged. */
+static int
+magnus_grpc_wait_ms(int epoll_fd)
+{
+    if (magnus_grpc_wakeup_ms == UINT64_MAX) return 1000;
+    uint64_t now = magnus_now_ms();
+    if (magnus_grpc_wakeup_ms <= now) {
+        magnus_grpc_wakeup_ms = UINT64_MAX;
+        for (int fd = 0; fd < MAGNUS_MAX_FDS; fd++) {
+            magnus_connection_t *connection = magnus_connections[fd];
+            bool push = false;
+            if (connection == NULL || !connection->h2_active) continue;
+            for (struct magnus_h2_stream *stream = connection->h2_streams;
+                 stream != NULL; stream = stream->next) {
+                const uint64_t deadline = stream->grpc_deadline_ms;
+                if (!stream->is_grpc || stream->grpc_conn == NULL || deadline == 0)
+                    continue;
+                if (deadline <= now) {
+                    magnus_h2_grpc_fail_or_abort(connection, stream, "4",
+                                                 "deadline exceeded");
+                    push = true;
+                } else if (deadline < magnus_grpc_wakeup_ms) {
+                    magnus_grpc_wakeup_ms = deadline;
+                }
+            }
+            if (push && magnus_h2_push(epoll_fd, connection) < 0
+                && magnus_connections[fd] == connection)
+                magnus_close_connection(epoll_fd, connection);
+        }
+        now = magnus_now_ms();
+    }
+    if (magnus_grpc_wakeup_ms <= now) return 0;
+    const uint64_t remaining = magnus_grpc_wakeup_ms - now;
+    return remaining < 1000 ? (int) remaining : 1000;
 }
 
 /* Active health checking (roadmap 2f): independent of live traffic,
@@ -22095,6 +22715,18 @@ magnus_stream_close(int epoll_fd, magnus_stream_conn_t *conn)
     free(conn);
 }
 
+/* Validate kernel address lengths before extracting the host-order port. */
+static uint16_t
+magnus_l4_port(const struct sockaddr_storage *addr, socklen_t length)
+{
+    if (addr == NULL) return 0;
+    if (addr->ss_family == AF_INET && length == sizeof(struct sockaddr_in))
+        return ntohs(((const struct sockaddr_in *) addr)->sin_port);
+    if (addr->ss_family == AF_INET6 && length == sizeof(struct sockaddr_in6))
+        return ntohs(((const struct sockaddr_in6 *) addr)->sin6_port);
+    return 0;
+}
+
 /* Opens a non-blocking connect() to endpoint `selected` of `cluster` for
  * a connection that has already been accepted (conn->fd already
  * registered with epoll) -- shared by magnus_stream_accept()'s own
@@ -22112,11 +22744,29 @@ magnus_stream_connect(int epoll_fd, magnus_stream_conn_t *conn,
                       magnus_cluster_t *cluster, size_t selected)
 {
     struct sockaddr_in upstream_address = {0};
-    int upstream_fd;
-    int connect_result;
+    int upstream_fd = -1;
+    int connect_result = -1;
     int one = 1;
-    struct epoll_event event;
+    struct epoll_event event = {0};
 
+    if (conn == NULL || conn->fd < 0 || conn->fd >= MAGNUS_MAX_FDS) return false;
+    /* The accepted socket resolves wildcard binds to the actual destination.
+     * Fail before opening the backend if the required header cannot be built. */
+    if (magnus_stream_proxy_protocol_mode != MAGNUS_PROXY_PROTOCOL_OFF) {
+        struct sockaddr_storage local = {0};
+        socklen_t length = sizeof(local);
+        uint16_t port = 0;
+        if (getsockname(conn->fd, (struct sockaddr *) &local, &length) != 0)
+            return false;
+        port = magnus_l4_port(&local, length);
+        if (port == 0 || conn->peer_port == 0) return false;
+        conn->proxy_protocol_header_length = magnus_proxy_proto_build_ip(
+            magnus_stream_proxy_protocol_mode, conn->peer_address, conn->peer_port,
+            magnus_client_ip_from_sockaddr(&local, length), port,
+            (unsigned char *) conn->proxy_protocol_header,
+            sizeof(conn->proxy_protocol_header));
+        if (conn->proxy_protocol_header_length == 0) return false;
+    }
     if (!magnus_cluster_endpoint_sockaddr(cluster, selected, &upstream_address))
         return false;
     upstream_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -22150,21 +22800,6 @@ magnus_stream_connect(int epoll_fd, magnus_stream_conn_t *conn,
     if (upstream_fd >= 0 && upstream_fd < MAGNUS_MAX_FDS) magnus_stream_upstream_owner[upstream_fd] = conn;
     conn->stage = connect_result != 0 ? MAGNUS_STREAM_CONNECTING
                                        : MAGNUS_STREAM_RELAYING;
-    /* Built unconditionally here (pure computation, no I/O) regardless of
-     * whether the connect() itself resolved synchronously or not -- `dst`
-     * is this endpoint, exactly what was just connect()ed to, so it is
-     * already fully known now. Actually flushing it to upstream_fd is
-     * left to magnus_stream_after_connect()/magnus_stream_service(),
-     * since it must never precede a still-outstanding connect(). A no-op
-     * (proxy_protocol_header_length stays 0) whenever
-     * magnus_stream_proxy_protocol_mode is MAGNUS_PROXY_PROTOCOL_OFF. */
-    conn->proxy_protocol_header_length = magnus_proxy_proto_build(
-        magnus_stream_proxy_protocol_mode, conn->peer_address,
-        ntohs(conn->peer_port), upstream_address.sin_addr,
-        ntohs(upstream_address.sin_port),
-        (unsigned char *) conn->proxy_protocol_header,
-        sizeof(conn->proxy_protocol_header));
-    conn->proxy_protocol_header_sent = 0;
     if (connect_result == 0) {
         magnus_cluster_result(cluster, selected, true, magnus_now_ms());
     }
@@ -22252,12 +22887,8 @@ magnus_stream_peek_decide(int epoll_fd, magnus_stream_conn_t *conn,
     int selected;
 
     if (cluster == NULL) cluster = &magnus_stream_cluster;
-    /* The L4 stream listener is an AF_INET socket and reads no inbound
-     * PROXY preamble of its own, so its peer is an IPv4 address by
-     * construction -- an `ip_hash` stream cluster therefore never sees
-     * an IPv6 identity here (cycle2231). */
     selected = magnus_cluster_select(cluster, magnus_now_ms(), NULL,
-                                     magnus_client_ip_from_v4(conn->peer_address));
+                                     conn->peer_address);
     if (selected < 0
         || !magnus_stream_connect(epoll_fd, conn, cluster, (size_t) selected)) {
         magnus_stream_close(epoll_fd, conn);
@@ -22403,7 +23034,7 @@ static void
 magnus_stream_accept(int epoll_fd)
 {
     for (;;) {
-        struct sockaddr_in peer_address = {0};
+        struct sockaddr_storage peer_address = {0};
         socklen_t peer_length = sizeof(peer_address);
         int client = accept4(magnus_stream_listener,
                              (struct sockaddr *) &peer_address, &peer_length,
@@ -22428,8 +23059,8 @@ magnus_stream_accept(int epoll_fd)
         }
         conn->fd = client;
         conn->upstream_fd = -1;
-        conn->peer_address = peer_address.sin_addr;
-        conn->peer_port = peer_address.sin_port;
+        conn->peer_address = magnus_client_ip_from_sockaddr(&peer_address, peer_length);
+        conn->peer_port = magnus_l4_port(&peer_address, peer_length);
         conn->last_active = magnus_steady_seconds();
         conn->peek_started = conn->last_active;
         if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0)
@@ -22447,7 +23078,7 @@ magnus_stream_accept(int epoll_fd)
         if (magnus_sni_cluster_count == 0) {
             int selected = magnus_cluster_select(&magnus_stream_cluster,
                 magnus_now_ms(), NULL,
-                magnus_client_ip_from_v4(conn->peer_address));
+                conn->peer_address);
             if (selected < 0
                 || !magnus_stream_connect(epoll_fd, conn, &magnus_stream_cluster,
                                           (size_t) selected)) {
@@ -22507,13 +23138,14 @@ magnus_stream_expire_idle(int epoll_fd, magnus_steady_t now)
  * magnus_udp_max_sessions -- see magnus_udp_upstream_owner's own comment
  * on why. */
 static magnus_udp_session_t *
-magnus_udp_find_session(struct in_addr client_addr, in_port_t client_port)
+magnus_udp_find_session(const struct sockaddr_storage *client, socklen_t length)
 {
+    if (client == NULL || length > sizeof(magnus_udp_sessions[0].client)) return NULL;
     for (size_t index = 0; index < magnus_udp_max_sessions; index++) {
         magnus_udp_session_t *session = &magnus_udp_sessions[index];
         if (session->in_use
-            && session->client_addr.s_addr == client_addr.s_addr
-            && session->client_port == client_port)
+            && session->client_length == length
+            && memcmp(&session->client, client, length) == 0)
             return session;
     }
     return NULL;
@@ -22544,8 +23176,8 @@ magnus_udp_close_session(int epoll_fd, magnus_udp_session_t *session)
  * first place; the very next packet from the same client tries again
  * from scratch. */
 static magnus_udp_session_t *
-magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
-                          in_port_t client_port)
+magnus_udp_create_session(int epoll_fd, const struct sockaddr_storage *client,
+                          socklen_t length)
 {
     struct sockaddr_in upstream_address = {0};
     int upstream_fd;
@@ -22554,10 +23186,9 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
     struct epoll_event event;
 
     if (magnus_udp_session_count >= magnus_udp_max_sessions) return NULL;
-    /* Same for the UDP listener: AF_INET, recvfrom() into a
-     * sockaddr_in, so always an IPv4 client identity. */
+    if (client == NULL || length > sizeof(magnus_udp_sessions[0].client)) return NULL;
     selected = magnus_cluster_select(&magnus_udp_cluster, magnus_now_ms(), NULL,
-                                     magnus_client_ip_from_v4(client_addr));
+                                     magnus_client_ip_from_sockaddr(client, length));
     if (selected < 0
         || !magnus_cluster_endpoint_sockaddr(&magnus_udp_cluster,
                                              (size_t) selected, &upstream_address))
@@ -22596,8 +23227,8 @@ magnus_udp_create_session(int epoll_fd, struct in_addr client_addr,
         return NULL;
     }
     session->in_use = true;
-    session->client_addr = client_addr;
-    session->client_port = client_port;
+    memcpy(&session->client, client, length);
+    session->client_length = length;
     session->upstream_fd = upstream_fd;
     session->endpoint_index = (size_t) selected;
     session->last_active = magnus_steady_seconds();
@@ -22624,7 +23255,7 @@ magnus_udp_listener_service(int epoll_fd)
 {
     for (;;) {
         char buffer[MAGNUS_UDP_DATAGRAM_MAX];
-        struct sockaddr_in client_address = {0};
+        struct sockaddr_storage client_address = {0};
         socklen_t address_length = sizeof(client_address);
         ssize_t received;
         magnus_udp_session_t *session;
@@ -22636,12 +23267,15 @@ magnus_udp_listener_service(int epoll_fd)
             if (errno == EINTR) continue;
             return;
         }
-        session = magnus_udp_find_session(client_address.sin_addr,
-                                          client_address.sin_port);
+        /* Preserve scope and mapped IPv4 form for replies on IPv6 sockets. */
+        if (!(client_address.ss_family == AF_INET
+              && address_length == sizeof(struct sockaddr_in))
+            && !(client_address.ss_family == AF_INET6
+                 && address_length == sizeof(struct sockaddr_in6))) continue;
+        session = magnus_udp_find_session(&client_address, address_length);
         if (session == NULL) {
             if (magnus_draining) continue;
-            session = magnus_udp_create_session(epoll_fd, client_address.sin_addr,
-                                                client_address.sin_port);
+            session = magnus_udp_create_session(epoll_fd, &client_address, address_length);
             if (session == NULL) continue;
         }
         session->last_active = magnus_steady_seconds();
@@ -22666,7 +23300,6 @@ magnus_udp_session_service(int epoll_fd, magnus_udp_session_t *session)
 {
     for (;;) {
         char buffer[MAGNUS_UDP_DATAGRAM_MAX];
-        struct sockaddr_in client_address = {0};
         ssize_t received = recv(session->upstream_fd, buffer, sizeof(buffer), 0);
 
         if (received < 0) {
@@ -22675,15 +23308,10 @@ magnus_udp_session_service(int epoll_fd, magnus_udp_session_t *session)
             return;
         }
         session->last_active = magnus_steady_seconds();
-        client_address = (struct sockaddr_in) {
-            .sin_family = AF_INET,
-            .sin_addr = session->client_addr,
-            .sin_port = session->client_port
-        };
         if (magnus_udp_listener >= 0
             && sendto(magnus_udp_listener, buffer, (size_t) received, 0,
-                      (struct sockaddr *) &client_address,
-                      sizeof(client_address)) >= 0) {
+                      (const struct sockaddr *) &session->client,
+                      session->client_length) >= 0) {
             magnus_udp_bytes_u2c_total += (uint64_t) received;
         }
     }
@@ -22713,15 +23341,12 @@ magnus_udp_expire_idle(int epoll_fd, magnus_steady_t now)
     }
 }
 
-/* Opens, binds and listens on one TCP listener.
+/* Bind the requested socket and start listening for TCP.
  *
  * `bind` is the configured bind address (cycle0831: `listen_address`),
  * or NULL for the historical AF_INET behaviour -- INADDR_ANY, or
- * INADDR_LOOPBACK for the plain-CLI port-0 default. The L4 stream
- * passthrough listener and the post-handoff rebind in main() are the
- * callers that pass it; the stream listener passes NULL, because
- * `stream_listen` is a bare port with no address key of its own and
- * must not silently inherit the HTTP listener's family.
+ * INADDR_LOOPBACK for the plain-CLI port-0 default.
+ * HTTP, stream and UDP use the same address without wildcard retries.
  *
  * IPV6_V6ONLY is set *explicitly* on every IPv6 listener, never left to
  * the host's net.ipv6.bindv6only sysctl, so the same config produces the
@@ -22729,17 +23354,16 @@ magnus_udp_expire_idle(int epoll_fd, magnus_steady_t now)
  * (src/magnus_ipaddr.h) for the full policy and for why a dual-stack
  * listener's IPv4 peer still gets IPv4 semantics end to end. */
 static int
-magnus_create_listener(unsigned port, const magnus_bind_addr_t *bind_address)
+magnus_bind_listener(unsigned port, const magnus_bind_addr_t *bind_address, int type)
 {
-    int listener;
+    int listener = -1;
     int enabled = 1;
     struct sockaddr_storage address = {0};
     socklen_t address_length = 0;
-    magnus_bind_addr_t legacy;
-    int family;
+    magnus_bind_addr_t legacy = {0};
+    int family = AF_INET;
 
     if (bind_address == NULL) {
-        memset(&legacy, 0, sizeof(legacy));
         legacy.v4.s_addr = htonl(port ? INADDR_ANY : INADDR_LOOPBACK);
         bind_address = &legacy;
     }
@@ -22748,25 +23372,29 @@ magnus_create_listener(unsigned port, const magnus_bind_addr_t *bind_address)
     if (address_length == 0) {
         return -1;
     }
-    listener = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    listener = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0) {
         return -1;
     }
-    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &enabled,
-                   sizeof(enabled)) < 0) {
-        close(listener);
-        return -1;
+    if (listener >= MAGNUS_MAX_FDS) {
+        errno = EMFILE;
+        goto fail;
+    }
+    /* UDP SO_REUSEADDR can silently admit a second live owner. */
+    if (type == SOCK_STREAM
+        && setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &enabled,
+                      sizeof(enabled)) < 0) {
+        goto fail;
     }
     /* See magnus_reuseport's own doc comment: off by default, so a
      * plain standalone run binds exactly as exclusively as it always
      * has; a worker opting in lets the kernel spread new connections
      * on this same port across every other process that also opted
      * in. */
-    if (magnus_reuseport
+    if (type == SOCK_STREAM && magnus_reuseport
         && setsockopt(listener, SOL_SOCKET, SO_REUSEPORT, &enabled,
                       sizeof(enabled)) < 0) {
-        close(listener);
-        return -1;
+        goto fail;
     }
     if (bind_address->is_ipv6) {
         /* Set unconditionally, in both directions: a host with
@@ -22777,47 +23405,27 @@ magnus_create_listener(unsigned port, const magnus_bind_addr_t *bind_address)
         int v6only = bind_address->v6only ? 1 : 0;
         if (setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
                        sizeof(v6only)) < 0) {
-            close(listener);
-            return -1;
+            goto fail;
         }
     }
     if (bind(listener, (struct sockaddr *) &address, address_length) < 0
-        || listen(listener, SOMAXCONN) < 0) {
-        close(listener);
-        return -1;
+        || (type == SOCK_STREAM && listen(listener, SOMAXCONN) < 0)) {
+        goto fail;
     }
     return listener;
+
+fail: {
+        int saved = errno;
+        if (close(listener) < 0) magnus_diag_errno("magnus: listener close");
+        errno = saved;
+        return -1;
+    }
 }
 
-/* UDP passthrough (roadmap 3d): same shape as magnus_create_listener()
- * above, but SOCK_DGRAM and no listen() -- UDP has no connection
- * backlog to configure, since it has no connections to accept in the
- * first place; every arriving datagram is read directly off this one
- * socket via recvfrom() in magnus_udp_listener_service(). */
 static int
-magnus_create_udp_listener(unsigned port)
+magnus_create_listener(unsigned port, const magnus_bind_addr_t *address)
 {
-    int listener;
-    int enabled = 1;
-    struct sockaddr_in address = {0};
-
-    listener = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (listener < 0) {
-        return -1;
-    }
-    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &enabled,
-                   sizeof(enabled)) < 0) {
-        close(listener);
-        return -1;
-    }
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons((uint16_t) port);
-    if (bind(listener, (struct sockaddr *) &address, sizeof(address)) < 0) {
-        close(listener);
-        return -1;
-    }
-    return listener;
+    return magnus_bind_listener(port, address, SOCK_STREAM);
 }
 
 /* Binds the admin-only Unix domain socket listener at `path`: mode 0700
@@ -25023,6 +25631,10 @@ main(int argc, char **argv)
 {
     unsigned port;
     int listener;
+    /* RT-174: install before diagnostics and role dispatch. SIG_IGN
+     * survives fork and exec, including the pre-main child window.
+     * A capped stderr then returns EFBIG instead of killing the process. */
+    if (magnus_install_signal(SIGXFSZ, SIG_IGN) != 0) return 2;
     magnus_ensure_standard_fds();
     /* ...and immediately after the stdio trio is sound, drop every other
      * descriptor that was inherited rather than created here (cycle0631
@@ -25337,7 +25949,7 @@ main(int argc, char **argv)
     if (magnus_stream_enabled) {
         struct epoll_event stream_event;
         magnus_stream_listener = magnus_create_listener(magnus_stream_port,
-                                                       NULL);
+            magnus_listen_bind_set ? &magnus_listen_bind : NULL);
         if (magnus_stream_listener < 0) {
             magnus_diag_errno("magnus: stream-listen");
             if (magnus_admin_listener >= 0) close(magnus_admin_listener);
@@ -25360,7 +25972,8 @@ main(int argc, char **argv)
     }
     if (magnus_udp_enabled) {
         struct epoll_event udp_event;
-        magnus_udp_listener = magnus_create_udp_listener(magnus_udp_port);
+        magnus_udp_listener = magnus_bind_listener(magnus_udp_port,
+            magnus_listen_bind_set ? &magnus_listen_bind : NULL, SOCK_DGRAM);
         if (magnus_udp_listener < 0) {
             magnus_diag_errno("magnus: udp-listen");
             if (magnus_stream_listener >= 0) close(magnus_stream_listener);
@@ -25597,8 +26210,9 @@ main(int argc, char **argv)
         if (h3_first)
             magnus_quic_run_ready(true);
         h3_due = false;
+        const int wait_ms = magnus_grpc_wait_ms(epoll_fd);
         ready = epoll_wait(epoll_fd, events, MAGNUS_MAX_EVENTS,
-                           magnus_quic_work_pending() ? 0 : 1000);
+                           magnus_quic_work_pending() ? 0 : wait_ms);
         /* The one clock this loop reads. Every duration/deadline in the
          * sweep below -- and, since cycle1231, the 1 Hz sweep gate
          * itself -- is measured against it. Read once per turn so one
