@@ -2901,9 +2901,9 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
         magnus_diag("magnusd: %s rss=%ldkB over %dkB budget; "
                     "killing for respawn\n",
                 cell->name, rss, MAGNUSD_CELL_RSS_KILL_KB);
-        magnus_strfmt_trunc(reason, sizeof(reason),
-                            "rss over %dkB budget",
-                            MAGNUSD_CELL_RSS_KILL_KB);
+        if (snprintf(reason, sizeof(reason), "rss over %dkB budget",
+                     MAGNUSD_CELL_RSS_KILL_KB) < 0)
+            reason[0] = '\0';
         magnusd_kill_cell(cell, reason);
     } else if (rss >= MAGNUSD_CELL_RSS_HARD_KB
                && cell->rss_warned < 14) {
