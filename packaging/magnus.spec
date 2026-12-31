@@ -53,7 +53,7 @@ Name:           magnus
 # Must equal MAGNUS_VERSION in src/magnus_quic.h. RPM cannot read the tree at
 # parse time, so packaging/check-assets.sh compares the two (and the built
 # `magnus --version`) and fails on drift instead of shipping a mislabelled RPM.
-Version:        2.80.0
+Version:        2.88.0
 Release:        1%{?http3_rel}%{?dist}
 Summary:        Native C17/epoll web gateway and reverse proxy
 
@@ -424,6 +424,30 @@ fi
 %endif
 
 %changelog
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.88.0-1
++- Release 2.88.0 (RT-178 magnus_config checked close, RT-179 TLS Range over-send, RT-180 compression negotiation).
+
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.87.0-1
++- Release 2.87.0 (RT-172 TLS cert expiry freshness, RT-175 EMFILE 503 classification, RT-177 magnusctl checked cleanup).
+
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.86.0-1
++- Release 2.86.0 (RT-173 Proxy header dropped from CGI env and SERVER_NAME port stripped, RT-174 SIGXFSZ ignored, RT-176 cache Age and admin 405 Allow headers).
+
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.86.0-1
++- Release 2.86.0 (RT-170 control bytes in HTTP/2 and HTTP/3 header values rejected, RT-171 canonical proxy target shared by built-in and route proxy modes).
+
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.84.0-1
++- Release 2.84.0 (RT-166 header 431 / URI 414 limits and ALPN selection, RT-168 HTTP/3 Content-Length stream isolation and HTTP/2 PRIORITY stream-0 GOAWAY).
+
+* Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.83.0-1
++- Release 2.83.0 (RT-167 static directory index and slow-client 408, RT-169 rate-limit millisecond refill and Retry-After, IPv6 test harness quote fix).
+
+* Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.82.0-1
++- Release 2.82.0 (RT-162 magnusd.c D-class, RT-163 gRPC timeout/status, RT-164 Vary/cache compression, RT-165 stream/udp bind and PROXY destination).
+
+* Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.81.0-1
++- Release 2.81.0 (RT-159 TLS pending-plaintext stall, RT-160 WebSocket 101 frame preservation/validation, RT-161 CGI Location/Content-Length handling).
+
 * Wed Dec 30 2026 Magnus Packaging <ai@magnus.local> - 2.80.0-1
 - Release 2.80.0 (RT-156 upstream 1xx interim responses, RT-158 affinity cookie Secure/bare-LF 400).
 

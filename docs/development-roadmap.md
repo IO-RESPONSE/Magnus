@@ -605,15 +605,9 @@ connection-pool and common-request-model decisions).
       explicit refusal under RFC 9110 12.5.3 and was being answered
       `Content-Encoding: gzip` on every protocol and route, overriding
       the one switch a client or an intermediary has for turning a
-      coding off. `magnus_negotiate_encoding()` now parses the weight:
-      q=0 refuses that coding absolutely, `*` is honoured both ways,
-      `identity;q=0` is answered with the identity body rather than a
-      406 -- the fallback RFC 9110 12.5.3 itself recommends -- and a
-      malformed weight falls back to "no weight given" so compression is
-      never lost to an unparseable parameter. Weights above zero still
-      do not reorder the server's own benchmarked preference. The whole
-      policy, with the reasoning per clause, is on
-      `magnus_negotiate_encoding()` in `src/magnus_compression.h`;
+      coding off. RT-180 now combines all field lines, rejects invalid
+      weights and zeroes per coding, and uses server order only for
+      ties. Identity remains the fallback. See src/magnus_encoding_weights.h.
       `tests/test-pentest.sh` RT-139 is the live per-protocol half and
       `tests/test-compression.c` the unit half.)
       `magnus_proxy_sanitize_response_headers()` gained a
