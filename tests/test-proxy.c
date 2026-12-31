@@ -291,18 +291,14 @@ main(void)
         assert(strstr(first + 1, "Content-Length:") == NULL);
     }
 
-    /* An upstream Vary the client already needs (e.g. Accept-Language)
-     * passes through untouched, in addition to (not merged with -- see
-     * this function's own doc comment) the Accept-Encoding one this
-     * call adds. */
+    /* RT-164 merges upstream axes with the negotiated coding. */
     memcpy(raw,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
         "Vary: Accept-Language\r\nContent-Length: 100\r\n\r\n", sizeof("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" "Vary: Accept-Language\r\nContent-Length: 100\r\n\r\n"));
     written = magnus_proxy_sanitize_response_headers(false, raw, strlen(raw), out,
         sizeof(out), NULL, false, 42, "gzip", &info, NULL);
     assert(written > 0);
-    assert(strstr(out, "Vary: Accept-Language\r\n") != NULL);
-    assert(strstr(out, "Vary: Accept-Encoding\r\n") != NULL);
+    assert(strstr(out, "Vary: Accept-Language, Accept-Encoding\r\n") != NULL);
 
     /* Roadmap 2a-5: the same compressed_content_length path, but with
      * "zstd" as compressed_content_encoding -- proves the %s substitution

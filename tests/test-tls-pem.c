@@ -2348,6 +2348,277 @@ main(void)
         EVP_PKEY_free(l_key2);
     }
 
+    /* --- M. RT-172: short-lived proportional expiring window &
+     * exact-boundary remaining_seconds alignment -------------------- */
+    {
+        EVP_PKEY *m_key = make_key();
+        EVP_PKEY *m_ca_key = make_key();
+        char *m_key_pem = pem_of_key(m_key);
+        char *m_key_path = path_in_scratch("rt172.key");
+        char *m_cert_path = path_in_scratch("rt172.pem");
+        char *m_bundle_path = path_in_scratch("rt172-bundle.pem");
+        magnus_tls_pem_validity_report_t vrep;
+        magnus_tls_pem_anchor_report_t arep;
+
+        write_text(m_key_path, m_key_pem);
+
+#define RT172_JUDGE_CERT(cert, out_rep)                                       \
+        do {                                                                  \
+            char *pem_txt = pem_of_cert(cert);                                \
+            SSL_CTX *ctx = new_server_context();                              \
+            write_text(m_cert_path, pem_txt);                                 \
+            free(pem_txt);                                                    \
+            assert(magnus_tls_pem_use_certificate_chain(ctx, m_cert_path,     \
+                                                        NULL, 0)              \
+                   == MAGNUS_TLS_PEM_OK);                                     \
+            memset((out_rep), 0xA5, sizeof(*(out_rep)));                      \
+            magnus_tls_pem_report_validity(ctx, (out_rep));                   \
+            SSL_CTX_free(ctx);                                                \
+        } while (0)
+
+#define RT172_JUDGE_ANCHORS(cert1, cert2, out_rep)                            \
+        do {                                                                  \
+            char *p1 = pem_of_cert(cert1);                                    \
+            char *p2 = (cert2) != NULL ? pem_of_cert(cert2) : NULL;           \
+            size_t len = strlen(p1) + (p2 != NULL ? strlen(p2) : 0);          \
+            char *blob = malloc(len + 1);                                     \
+            SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());                  \
+            assert(blob != NULL && ctx != NULL);                              \
+            assert(snprintf(blob, len + 1, "%s%s", p1,                        \
+                            p2 != NULL ? p2 : "") >= 0);                      \
+            write_text(m_bundle_path, blob);                                  \
+            assert(magnus_tls_pem_load_verify_file(ctx, m_bundle_path,        \
+                                                   NULL, 0)                   \
+                   == MAGNUS_TLS_PEM_OK);                                     \
+            memset((out_rep), 0xA5, sizeof(*(out_rep)));                      \
+            magnus_tls_pem_report_anchors(ctx, (out_rep));                    \
+            SSL_CTX_free(ctx);                                                \
+            free(blob);                                                       \
+            free(p1);                                                         \
+            free(p2);                                                         \
+        } while (0)
+
+        /* M1. 1-day short-lived cert (span = 86400s, 20% = 17280s):
+         * warns at 5s, 10s, and 4h left; stays silent at 12h left and
+         * at issuance (negative controls). */
+        {
+            X509 *c_5s = make_cert_window("rt172-1d-5s", m_key, NULL, m_key,
+                                          false, -86395, 5);
+            X509 *c_10s = make_cert_window("rt172-1d-10s", m_key, NULL, m_key,
+                                           false, -86390, 10);
+            X509 *c_4h = make_cert_window("rt172-1d-4h", m_key, NULL, m_key,
+                                          false, -72000, 14400);
+            X509 *c_12h = make_cert_window("rt172-1d-12h", m_key, NULL, m_key,
+                                           false, -43200, 43200);
+            X509 *c_fresh = make_cert_window("rt172-1d-fresh", m_key, NULL,
+                                             m_key, false, 0, 86400);
+
+            RT172_JUDGE_CERT(c_5s, &vrep);
+            assert(vrep.examined == 1 && vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(vrep.certs[0].short_lived_notice);
+            assert(vrep.certs[0].seconds >= 1 && vrep.certs[0].seconds <= 5);
+
+            RT172_JUDGE_CERT(c_10s, &vrep);
+            assert(vrep.examined == 1 && vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(vrep.certs[0].short_lived_notice);
+
+            RT172_JUDGE_CERT(c_4h, &vrep);
+            assert(vrep.examined == 1 && vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(vrep.certs[0].short_lived_notice);
+
+            RT172_JUDGE_CERT(c_12h, &vrep);
+            assert(vrep.examined == 1 && vrep.flagged == 0);
+
+            RT172_JUDGE_CERT(c_fresh, &vrep);
+            assert(vrep.examined == 1 && vrep.flagged == 0);
+
+            X509_free(c_5s);
+            X509_free(c_10s);
+            X509_free(c_4h);
+            X509_free(c_12h);
+            X509_free(c_fresh);
+        }
+
+        /* M2. 60-second cert (20% = 12s): warns at 10s and 2s left;
+         * silent at 30s left and at issuance. */
+        {
+            X509 *c_10s = make_cert_window("rt172-60s-10s", m_key, NULL, m_key,
+                                           false, -50, 10);
+            X509 *c_2s = make_cert_window("rt172-60s-2s", m_key, NULL, m_key,
+                                          false, -58, 2);
+            X509 *c_30s = make_cert_window("rt172-60s-30s", m_key, NULL, m_key,
+                                           false, -30, 30);
+            X509 *c_new = make_cert_window("rt172-60s-new", m_key, NULL, m_key,
+                                           false, 0, 60);
+
+            RT172_JUDGE_CERT(c_10s, &vrep);
+            assert(vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(vrep.certs[0].short_lived_notice);
+
+            RT172_JUDGE_CERT(c_2s, &vrep);
+            assert(vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(vrep.certs[0].short_lived_notice);
+
+            RT172_JUDGE_CERT(c_30s, &vrep);
+            assert(vrep.flagged == 0);
+
+            RT172_JUDGE_CERT(c_new, &vrep);
+            assert(vrep.flagged == 0);
+
+            X509_free(c_10s);
+            X509_free(c_2s);
+            X509_free(c_30s);
+            X509_free(c_new);
+        }
+
+        /* M3. 6-day ACME short-lived profile (20% = 28.8h): warns at
+         * 12h left; silent at 2d left (33%, normal ACME renewal). */
+        {
+            X509 *c_12h = make_cert_window("rt172-6d-12h", m_key, NULL, m_key,
+                                           false, -(6 * 86400 - 12 * 3600),
+                                           12 * 3600);
+            X509 *c_2d = make_cert_window("rt172-6d-2d", m_key, NULL, m_key,
+                                          false, -4 * 86400, 2 * 86400);
+
+            RT172_JUDGE_CERT(c_12h, &vrep);
+            assert(vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(vrep.certs[0].short_lived_notice);
+
+            RT172_JUDGE_CERT(c_2d, &vrep);
+            assert(vrep.flagged == 0);
+
+            X509_free(c_12h);
+            X509_free(c_2d);
+        }
+
+        /* M4. 20-day cert (20% = 4d): warns at 3d left; silent at 5d
+         * left (25%, matching RT-120 J5). */
+        {
+            X509 *c_3d = make_cert_window("rt172-20d-3d", m_key, NULL, m_key,
+                                          false, -17 * 86400, 3 * 86400);
+            X509 *c_5d = make_cert_window("rt172-20d-5d", m_key, NULL, m_key,
+                                          false, -15 * 86400, 5 * 86400);
+
+            RT172_JUDGE_CERT(c_3d, &vrep);
+            assert(vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(vrep.certs[0].short_lived_notice);
+
+            RT172_JUDGE_CERT(c_5d, &vrep);
+            assert(vrep.flagged == 0);
+
+            X509_free(c_3d);
+            X509_free(c_5d);
+        }
+
+        /* M5. Ultra-short spans: 1s cert never warns at issuance
+         * (anti-always-on guard); 4s cert warns only at 1s left. */
+        {
+            X509 *c_1s = make_cert_window("rt172-1s", m_key, NULL, m_key,
+                                          false, 0, 1);
+            X509 *c_4s_ok = make_cert_window("rt172-4s-ok", m_key, NULL, m_key,
+                                             false, -1, 3);
+            X509 *c_4s_warn = make_cert_window("rt172-4s-warn", m_key, NULL,
+                                               m_key, false, -3, 1);
+
+            RT172_JUDGE_CERT(c_1s, &vrep);
+            assert(vrep.examined == 1);
+            assert(vrep.flagged == 0
+                   || vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+
+            RT172_JUDGE_CERT(c_4s_ok, &vrep);
+            assert(vrep.flagged == 0);
+
+            RT172_JUDGE_CERT(c_4s_warn, &vrep);
+            assert(vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING
+                   || vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+            if (vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING)
+                assert(vrep.certs[0].short_lived_notice);
+
+            X509_free(c_1s);
+            X509_free(c_4s_ok);
+            X509_free(c_4s_warn);
+        }
+
+        /* M6. Long-lived cert (> 30d) still uses the 30-day fixed
+         * window (`short_lived_notice == false`). */
+        {
+            X509 *c_90d = make_cert_window("rt172-90d-12d", m_key, NULL, m_key,
+                                           false, -78 * 86400, 12 * 86400);
+            RT172_JUDGE_CERT(c_90d, &vrep);
+            assert(vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(!vrep.certs[0].short_lived_notice);
+            X509_free(c_90d);
+        }
+
+        /* M7. Exact `now == notAfter` boundary: EXPIRED and
+         * `remaining_seconds < 0` agree immediately while
+         * `not_after_epoch` stays exact. */
+        {
+            time_t before_t = time(NULL);
+            X509 *c_edge = make_cert_window("rt172-edge", m_key, NULL, m_key,
+                                            false, -60, 0);
+            RT172_JUDGE_CERT(c_edge, &vrep);
+            assert(vrep.examined == 1 && vrep.flagged == 1);
+            assert(vrep.certs[0].state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED);
+            assert(vrep.remaining_known);
+            assert(vrep.remaining_seconds < 0);
+            assert(vrep.not_after_epoch >= (long long) before_t - 2
+                   && vrep.not_after_epoch <= (long long) before_t + 2);
+            X509_free(c_edge);
+        }
+
+        /* M8. Short-lived CA anchors share the exact same proportional
+         * rule, and rotation with a healthy CA remains silent (OK). */
+        {
+            X509 *ca_1d_5s = make_cert_window("rt172-ca-1d-5s", m_ca_key, NULL,
+                                              m_ca_key, true, -86395, 5);
+            X509 *ca_1d_12h = make_cert_window("rt172-ca-1d-12h", m_ca_key,
+                                               NULL, m_ca_key, true,
+                                               -43200, 43200);
+            X509 *ca_healthy = make_cert_window("rt172-ca-healthy", m_key,
+                                                NULL, m_key, true,
+                                                -86400, 365 * 86400);
+
+            RT172_JUDGE_ANCHORS(ca_1d_5s, NULL, &arep);
+            assert(arep.total == 1 && arep.usable == 1 && arep.expiring == 1);
+            assert(arep.state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING);
+            assert(arep.short_lived_notice);
+
+            RT172_JUDGE_ANCHORS(ca_1d_12h, NULL, &arep);
+            assert(arep.total == 1 && arep.usable == 1 && arep.expiring == 0);
+            assert(arep.state == MAGNUS_TLS_PEM_VALIDITY_OK);
+
+            RT172_JUDGE_ANCHORS(ca_healthy, ca_1d_5s, &arep);
+            assert(arep.total == 2 && arep.usable == 2 && arep.expiring == 1);
+            assert(arep.state == MAGNUS_TLS_PEM_VALIDITY_OK);
+
+            X509_free(ca_1d_5s);
+            X509_free(ca_1d_12h);
+            X509_free(ca_healthy);
+        }
+
+#undef RT172_JUDGE_CERT
+#undef RT172_JUDGE_ANCHORS
+        unlink(m_bundle_path);
+        unlink(m_cert_path);
+        unlink(m_key_path);
+        free(m_bundle_path);
+        free(m_cert_path);
+        free(m_key_path);
+        free(m_key_pem);
+        EVP_PKEY_free(m_key);
+        EVP_PKEY_free(m_ca_key);
+    }
+
     unlink(chain_path);
     unlink(leaf_only_path);
     unlink(key_path);

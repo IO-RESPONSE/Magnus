@@ -50,7 +50,7 @@ main(void)
         char out[1024];
         unsigned status = 0;
         int n = magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 42, false,
-                                               NULL, out, sizeof(out),
+                                               false, NULL, out, sizeof(out),
                                                &status);
         assert(n > 0);
         assert(status == 200);
@@ -71,8 +71,8 @@ main(void)
                            "text/plain\r\n";
         char out[1024];
         unsigned status = 0;
-        int n = magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 8, true,
-                                               NULL, out, sizeof(out),
+        int n = magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 8, false,
+                                               true, NULL, out, sizeof(out),
                                                &status);
         assert(n > 0);
         assert(status == 201);
@@ -86,7 +86,7 @@ main(void)
         char out[1024];
         unsigned status = 0;
         int n = magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 0, false,
-                                               NULL, out, sizeof(out),
+                                               false, NULL, out, sizeof(out),
                                                &status);
         assert(n > 0);
         assert(status == 404);
@@ -103,7 +103,7 @@ main(void)
         char out[1024];
         unsigned status = 0;
         int n = magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 5, false,
-                                               NULL, out, sizeof(out),
+                                               false, NULL, out, sizeof(out),
                                                &status);
         assert(n > 0);
         assert(status == 200);
@@ -119,8 +119,8 @@ main(void)
         char out[1024];
         unsigned status = 0;
         int n = magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 0, false,
-                                               "05-abc123", out, sizeof(out),
-                                               &status);
+                                               false, "05-abc123", out,
+                                               sizeof(out), &status);
         assert(n > 0);
         assert(strstr(out,
             "Set-Cookie: MAGNUS_AFFINITY=05-abc123; Path=/; HttpOnly; "
@@ -133,7 +133,7 @@ main(void)
         char out[1024];
         unsigned status = 0;
         int n = magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 0, false,
-                                               NULL, out, sizeof(out),
+                                               false, NULL, out, sizeof(out),
                                                &status);
         assert(n > 0);
         assert(strstr(out, "Set-Cookie:") == NULL);
@@ -145,7 +145,7 @@ main(void)
         char out[8];
         unsigned status = 0;
         assert(magnus_uwsgi_translate_headers(hdrs, strlen(hdrs), 0, false,
-                                              NULL, out, sizeof(out),
+                                              false, NULL, out, sizeof(out),
                                               &status) == -1);
     }
 
@@ -159,8 +159,8 @@ main(void)
                                "Set-Cookie: session=attacker\r\n";
         out[0] = '\0';
         assert(magnus_uwsgi_translate_headers(injected, strlen(injected), 0,
-                                              false, NULL, out, sizeof(out),
-                                              &status) == -1);
+                                              false, false, NULL, out,
+                                              sizeof(out), &status) == -1);
         assert(strstr(out, "session=attacker") == NULL);
     }
     {
@@ -173,8 +173,8 @@ main(void)
                               "X-App: yes\n";
         size_t index;
         int n = magnus_uwsgi_translate_headers(lf_only, strlen(lf_only), 0,
-                                               false, NULL, out, sizeof(out),
-                                               &status);
+                                               false, false, NULL, out,
+                                               sizeof(out), &status);
         assert(n > 0);
         assert(status == 200);
         assert(strstr(out, "Content-Type: text/html\r\n") != NULL);
@@ -203,7 +203,7 @@ main(void)
         for (size_t i = 0; te_hdrs[i] != NULL; i++) {
             out[0] = '\0';
             assert(magnus_uwsgi_translate_headers(te_hdrs[i],
-                strlen(te_hdrs[i]), 5, false, NULL, out, sizeof(out),
+                strlen(te_hdrs[i]), 5, false, false, NULL, out, sizeof(out),
                 &status) == -1);
             assert(strstr(out, "Transfer-Encoding") == NULL);
             assert(strstr(out, "transfer-encoding") == NULL);
@@ -220,8 +220,8 @@ main(void)
                 "Proxy-Connection: keep-alive\r\n"
                 "X-App: preserved\r\n";
             int n = magnus_uwsgi_translate_headers(hop, strlen(hop), 5, false,
-                                                   NULL, out, sizeof(out),
-                                                   &status);
+                                                   false, NULL, out,
+                                                   sizeof(out), &status);
             assert(n > 0);
             assert(strstr(out, "Keep-Alive") == NULL);
             assert(strstr(out, "Upgrade") == NULL);
@@ -270,7 +270,7 @@ main(void)
         };
         for (size_t i = 0; bad_hdrs[i] != NULL; i++) {
             assert(magnus_uwsgi_translate_headers(bad_hdrs[i],
-                strlen(bad_hdrs[i]), 5, false, NULL, out, sizeof(out),
+                strlen(bad_hdrs[i]), 5, false, false, NULL, out, sizeof(out),
                 &status) == -1);
         }
         {
@@ -278,13 +278,83 @@ main(void)
             const char nul_st[] = "HTTP/1.1 200 OK\0evil\r\nContent-Type: text/plain\r\n";
             const char nul_nm[] = "HTTP/1.1 200 OK\r\nX-A\0: ok\r\n";
             assert(magnus_uwsgi_translate_headers(nul_hdr,
-                sizeof(nul_hdr) - 1, 5, false, NULL, out, sizeof(out),
+                sizeof(nul_hdr) - 1, 5, false, false, NULL, out, sizeof(out),
                 &status) == -1);
             assert(magnus_uwsgi_translate_headers(nul_st,
-                sizeof(nul_st) - 1, 5, false, NULL, out, sizeof(out),
+                sizeof(nul_st) - 1, 5, false, false, NULL, out, sizeof(out),
                 &status) == -1);
             assert(magnus_uwsgi_translate_headers(nul_nm,
-                sizeof(nul_nm) - 1, 5, false, NULL, out, sizeof(out),
+                sizeof(nul_nm) - 1, 5, false, false, NULL, out, sizeof(out),
+                &status) == -1);
+        }
+    }
+
+    /* RT-161: strict HTTP/1.0|1.1 version validation, Content-Length
+     * validation/mismatch rejection, and Location-only 302 fallback. */
+    {
+        char out[1024];
+        unsigned status = 0;
+        const char *http10 = "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n";
+        const char *loc_only = "Location: https://example.test/next\r\n";
+        const char *loc_explicit =
+            "HTTP/1.1 200 OK\r\nLocation: https://example.test/next\r\n";
+        const char *cl_head = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n";
+        const char *cl_304 =
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n";
+        const char *bad_rt161[] = {
+            /* Unsupported HTTP versions */
+            "HTTP/9.9 200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/0.9 200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.2 200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/2.0 200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/1.10 200 OK\r\nContent-Type: text/plain\r\n",
+            "HTTP/",
+            /* Short / excess / duplicate / malformed Content-Length */
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5, 10\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: +5\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: \r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999\r\n",
+            NULL
+        };
+
+        /* HTTP/1.0 with matching Content-Length succeeds. */
+        assert(magnus_uwsgi_translate_headers(http10, strlen(http10), 5, false,
+            false, NULL, out, sizeof(out), &status) > 0);
+        assert(status == 200);
+        assert(strstr(out, "Content-Length: 5\r\n") != NULL);
+
+        /* Location without HTTP status line defaults to 302 Found;
+         * explicit HTTP/1.1 200 OK preserves 200. */
+        assert(magnus_uwsgi_translate_headers(loc_only, strlen(loc_only), 0,
+            false, false, NULL, out, sizeof(out), &status) > 0);
+        assert(status == 302);
+        assert(strncmp(out, "HTTP/1.1 302 Found\r\n", 20) == 0);
+        assert(magnus_uwsgi_translate_headers(loc_explicit,
+            strlen(loc_explicit), 0, false, false, NULL, out, sizeof(out),
+            &status) > 0);
+        assert(status == 200);
+
+        /* RFC 9110 8.6 zero-body HEAD / 304 preserve declared CL;
+         * non-zero mismatched HEAD fails closed. */
+        assert(magnus_uwsgi_translate_headers(cl_head, strlen(cl_head), 0, true,
+            false, NULL, out, sizeof(out), &status) > 0);
+        assert(strstr(out, "Content-Length: 42\r\n") != NULL);
+        assert(magnus_uwsgi_translate_headers(cl_head, strlen(cl_head), 5, true,
+            false, NULL, out, sizeof(out), &status) == -1);
+        assert(magnus_uwsgi_translate_headers(cl_304, strlen(cl_304), 0, false,
+            false, NULL, out, sizeof(out), &status) > 0);
+        assert(status == 304);
+        assert(strstr(out, "Content-Length: 42\r\n") != NULL);
+
+        for (size_t i = 0; bad_rt161[i] != NULL; i++) {
+            assert(magnus_uwsgi_translate_headers(bad_rt161[i],
+                strlen(bad_rt161[i]), 5, false, false, NULL, out, sizeof(out),
                 &status) == -1);
         }
     }

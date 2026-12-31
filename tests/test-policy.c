@@ -41,6 +41,22 @@ int main(void)
     assert(!magnus_rate_allow(&rate, 0));
     assert(magnus_rate_allow(&rate, 500));
 
+    magnus_rate_init(&rate, 4.0, 1.0, 990);
+    assert(magnus_rate_allow(&rate, 990));
+    assert(!magnus_rate_allow(&rate, 1000));
+    assert(!magnus_rate_allow(&rate, 1239));
+    assert(magnus_rate_retry_seconds(&rate) == 1);
+    assert(magnus_rate_allow(&rate, 1240));
+    magnus_rate_init(&rate, 0.25, 1.0, 0);
+    assert(magnus_rate_allow(&rate, 0));
+    assert(!magnus_rate_allow(&rate, 999));
+    assert(magnus_rate_retry_seconds(&rate) == 4);
+    assert(!magnus_rate_allow(&rate, 1000));
+    assert(magnus_rate_retry_seconds(&rate) == 3);
+    magnus_rate_init(&rate, 1e-100, 1.0, 0);
+    assert(magnus_rate_allow(&rate, 0));
+    assert(magnus_rate_retry_seconds(&rate) == UINT32_MAX);
+
     /* Cycle0831: `now_ms` must be monotonic, and a backwards reading
      * must not refill the bucket. The refill subtraction is on uint64_t,
      * so before this cycle a now_ms *behind* updated_ms wrapped to
@@ -48,7 +64,7 @@ int main(void)
      * single call -- i.e. a wall-clock NTP step backwards switched
      * ingress rate limiting off for every client in magnus.c's shared
      * table at once. src/magnus.c now feeds this a CLOCK_MONOTONIC
-     * second (magnus_steady_seconds()), and magnus_rate_allow() floors
+     * millisecond (magnus_now_ms()), and magnus_rate_allow() floors
      * the elapsed term at 0 regardless; this asserts the floor, since
      * the clock change itself is invisible to any test on a host whose
      * clock never steps.

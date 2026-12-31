@@ -264,11 +264,11 @@ int main(void)
     assert(request.path[0] == '\0');
 
     /* Over-long inputs truncate to a NUL-terminated prefix instead of
-     * overflowing (method[8]/path[256] are sized to match
+     * overflowing (method[8]/path are sized to match
      * magnus_http_request_t exactly, so in practice nothing truncates --
      * this pins the behaviour down anyway). */
     {
-        char long_path[600];
+        char long_path[MAGNUS_HTTP_TARGET_MAX + 2] = {0};
         char long_method[32];
         memset(long_path, 'p', sizeof(long_path) - 1);
         long_path[sizeof(long_path) - 1] = '\0';

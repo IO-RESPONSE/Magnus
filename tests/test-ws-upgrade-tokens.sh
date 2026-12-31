@@ -94,7 +94,7 @@ printf '%s\n' 'ws token fixture' >"$work_dir/hello.txt"
 
 # ---- upstream: 101 on a WebSocket upgrade, 200 NO-WS-UPGRADE otherwise --
 cat >"$work_dir/backend.py" <<'PY'
-import socket, sys, threading
+import socket, sys, threading, hashlib, base64
 
 port = int(sys.argv[1])
 
@@ -114,12 +114,43 @@ def serve(conn):
                 k, v = line.split(":", 1)
                 headers[k.strip().lower()] = v.strip()
         if headers.get("upgrade", "").lower() == "websocket":
-            conn.sendall(
-                b"HTTP/1.1 101 Switching Protocols\r\n"
-                b"Upgrade: websocket\r\n"
-                b"Connection: Upgrade\r\n"
-                b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
-            )
+            case = head[0].split()[1].split("/")[-1]
+            key = headers["sec-websocket-key"].encode()
+            accept = base64.b64encode(hashlib.sha1(
+                key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            fields = {
+                "upgrade": b"Upgrade: WebSocket",
+                "connection": b"Connection: keep-alive, Upgrade",
+                "accept": b"Sec-WebSocket-Accept: " + accept,
+            }
+            if case.startswith("missing-"):
+                del fields[case[8:]]
+            if case == "bad":
+                fields["accept"] = b"Sec-WebSocket-Accept: " + accept.swapcase()
+            if case == "duplicate":
+                fields["extra"] = fields["accept"]
+            if case == "length":
+                fields["extra"] = b"Content-Length: 0"
+            if case == "transfer":
+                fields["extra"] = b"Transfer-Encoding: chunked"
+            if case == "spoof":
+                fields["connection"] = b"Connection: not-upgrade"
+            if case.startswith("proto"):
+                fields["extra"] = b"Sec-WebSocket-Protocol: Chat"
+            greeting = b"\x81\x14GREETING_FROM_SERVER" if case in ("greet", "both") else b""
+            conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\n"
+                         + b"\r\n".join(fields.values()) + b"\r\n\r\n" + greeting)
+            if case == "control":
+                # Masked Ping("p"), then Close(1000). Verify both wire images.
+                if conn.recv(7, socket.MSG_WAITALL) == bytes.fromhex("89811234567862"):
+                    conn.sendall(b"\x8a\x01p")
+                if conn.recv(8, socket.MSG_WAITALL) == bytes.fromhex("88821234567811dc"):
+                    conn.sendall(b"\x88\x02\x03\xe8")
+            if case in ("early", "both"):
+                conn.settimeout(1)
+                frame = conn.recv(11, socket.MSG_WAITALL)
+                if frame == bytes.fromhex("818512345678775524146b"):
+                    conn.sendall(b"\x81\x0aECHO:early")
             return
         body = b"NO-WS-UPGRADE"
         conn.sendall(
@@ -159,6 +190,7 @@ port = $port
 root = $work_dir
 upstream = 127.0.0.1:$backend_port
 health_check_interval_seconds = 3600
+health_check_failure_threshold = 100
 route = path_prefix=/api; action=proxy
 EOF
 
@@ -176,6 +208,46 @@ import socket, sys
 
 port = int(sys.argv[1])
 KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+
+# RT-160. Read upgraded streams through EOF to catch duplicate frames.
+errors = []
+for case in ("control", "greet", "early", "both", "proto-ok", "bad", "missing-accept", "duplicate",
+             "missing-upgrade", "missing-connection", "spoof", "length",
+             "transfer", "proto", "proto-case"):
+    offer = {"proto-case": b"chat", "proto-ok": b"other, Chat"}.get(case)
+    req = (f"GET /api/{case} HTTP/1.1\r\nHost: localhost\r\n"
+           "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+           "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n"
+           "Sec-WebSocket-Version: 13\r\n").encode()
+    if offer:
+        req += b"Sec-WebSocket-Protocol: " + offer + b"\r\n"
+    req += b"\r\n"
+    expected = b""
+    if case in ("greet", "both"):
+        expected += b"\x81\x14GREETING_FROM_SERVER"
+    if case in ("early", "both"):
+        mask = bytes.fromhex("12345678")
+        req += b"\x81\x85" + mask + bytes(b ^ mask[i % 4] for i,b in enumerate(b"early"))
+        expected += b"\x81\x0aECHO:early"
+    with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
+        sock.sendall(req)
+        raw = sock.makefile("rb")
+        with raw:
+            head = raw.readline()
+            while raw.readline() not in (b"\r\n", b""):
+                pass
+            if case == "control":
+                assert b" 101 " in head, head
+                sock.sendall(bytes.fromhex("89811234567862"))
+                assert raw.read(3) == b"\x8a\x01p"
+                sock.sendall(bytes.fromhex("88821234567811dc"))
+                expected = b"\x88\x02\x03\xe8"
+            ok = bool(expected) or case == "proto-ok"
+            tail = raw.read() if b" 101 " in head else b""
+            print("RT-160", case, head.strip(), tail)
+            if (b" 101 " if ok else b" 502 ") not in head or tail != expected:
+                errors.append(case)
+assert not errors, errors
 
 def status(upgrade, extra=("Connection: Upgrade",),
            key=KEY, version="13"):
