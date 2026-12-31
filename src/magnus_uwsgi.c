@@ -65,50 +65,57 @@ magnus_uwsgi_is_hop_by_hop(const char *name)
 int
 magnus_uwsgi_translate_headers_ex(const char *header_text,
                                size_t header_text_length,
-                               size_t body_length, bool close_connection,
+                               size_t body_length, bool head_request,
+                               bool close_connection,
                                const char *affinity_cookie_value,
                                bool affinity_cookie_secure,
                                char *out, size_t out_capacity,
                                unsigned *out_status)
 {
     char scratch[8192];
-    magnus_http_header_lines_t lines;
-    char *line;
+    magnus_http_header_lines_t lines = {0};
+    char *line = NULL;
     unsigned status = 200;
     char reason[64] = "OK";
     size_t total = 0;
-    int written;
+    int written = 0;
     bool first_line_is_status = false;
     bool skipped_first = false;
+    bool content_length_seen = false;
+    size_t declared_content_length = 0;
+    size_t response_content_length = body_length;
 
+    if (header_text == NULL || out == NULL) return -1;
     if (header_text_length >= sizeof(scratch)) return -1;
     if (memchr(header_text, '\0', header_text_length) != NULL) return -1;
     memcpy(scratch, header_text, header_text_length);
     scratch[header_text_length] = '\0';
 
-    /* A real uWSGI server's first response line is a genuine HTTP
-     * status line ("HTTP/<digit>.<digit> <status> [reason]"), never a
-     * CGI "Status:" line -- see this file's own header comment for how
-     * this was confirmed against a real server, not assumed. Only the
-     * *first* line is ever checked (unlike magnus_fastcgi_translate_
-     * headers()'s own scan-anywhere "Status:" search), since a real
-     * HTTP status line is only ever meaningful in that position. When
-     * the first line begins with "HTTP/", any syntax defect (control
-     * bytes in the version token, non-3-digit/out-of-range status code,
-     * or C0/DEL control bytes in the reason phrase) fails closed (-1 ->
-     * 502) instead of silently dropping the line and defaulting to
-     * 200 OK. */
-    if (strncmp(scratch, "HTTP/", 5) == 0) {
-        const char *p;
-        unsigned parsed;
-        const char *end;
-        const char *reason_start;
-        const char *reason_end;
-        size_t reason_len;
+    /* A real uWSGI server's first response line is a genuine HTTP/1.x
+     * status line ("HTTP/1.0 <status> [reason]" or "HTTP/1.1 <status>
+     * [reason]"), never a CGI "Status:" line -- see this file's own
+     * header comment for how this was confirmed against a real server,
+     * not assumed. Only the *first* line is ever checked (unlike
+     * magnus_fastcgi_translate_headers()'s own scan-anywhere "Status:"
+     * search), since a real HTTP status line is only ever meaningful in
+     * that position. When the first line begins with "HTTP/", any syntax
+     * defect (unsupported HTTP version such as HTTP/9.9 or HTTP/2.0,
+     * control bytes in the version token, non-3-digit/out-of-range
+     * status code, or C0/DEL control bytes in the reason phrase) fails
+     * closed (-1 -> 502) instead of silently dropping the line and
+     * defaulting to 200 OK (RT-161). */
+    if (header_text_length >= 5 && strncmp(scratch, "HTTP/", 5) == 0) {
+        const char *p = NULL;
+        unsigned parsed = 0;
+        const char *end = NULL;
+        const char *reason_start = NULL;
+        const char *reason_end = NULL;
+        size_t reason_len = 0;
 
-        if (scratch[5] < '0' || scratch[5] > '9'
+        if (header_text_length < 12) return -1;
+        if (scratch[5] != '1'
             || scratch[6] != '.'
-            || scratch[7] < '0' || scratch[7] > '9'
+            || (scratch[7] != '0' && scratch[7] != '1')
             || scratch[8] != ' ')
             return -1;
         p = scratch + 9;
@@ -149,6 +156,31 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
             magnus_strcopy_bounded(reason, sizeof(reason), reason_start,
                                    reason_len);
         }
+    } else {
+        /* RT-161: when no HTTP/1.x status line was sent, a non-empty
+         * Location header defaults to 302 Found (RFC 3875 6.2.3),
+         * matching FastCGI/SCGI. */
+        char probe[8192];
+        magnus_http_header_lines_t probe_lines = {0};
+        char *probe_line = NULL;
+        bool location_seen = false;
+        memcpy(probe, scratch, header_text_length + 1);
+        magnus_http_header_lines_init(&probe_lines, probe, header_text_length,
+                                      true);
+        for (probe_line = magnus_http_header_lines_next(&probe_lines);
+             probe_line != NULL;
+             probe_line = magnus_http_header_lines_next(&probe_lines)) {
+            if (strncasecmp(probe_line, "location:", 9) == 0) {
+                const char *val = probe_line + 9;
+                while (*val == ' ' || *val == '\t') val++;
+                if (*val != '\0') location_seen = true;
+            }
+        }
+        if (magnus_http_header_lines_malformed(&probe_lines)) return -1;
+        if (location_seen) {
+            status = 302;
+            if (!magnus_strcopy(reason, sizeof(reason), "Found")) return -1;
+        }
     }
 
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
@@ -165,8 +197,8 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
     magnus_http_header_lines_init(&lines, scratch, header_text_length, true);
     for (line = magnus_http_header_lines_next(&lines); line != NULL;
          line = magnus_http_header_lines_next(&lines)) {
-        char *colon;
-        size_t name_length;
+        char *colon = NULL;
+        size_t name_length = 0;
         char name[64];
 
         if (!skipped_first) {
@@ -194,8 +226,19 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
          * 200 OK. */
         if (!first_line_is_status && strcasecmp(name, "status") == 0)
             return -1;
-        if (strcasecmp(name, "content-length") == 0
-            || strcasecmp(name, "status") == 0
+        /* RT-161: validate application Content-Length instead of silently
+         * dropping it. Duplicate (identical or conflicting) or malformed
+         * Content-Length fails closed (-1 -> 502). */
+        if (strcasecmp(name, "content-length") == 0) {
+            size_t parsed_cl = 0;
+            if (content_length_seen) return -1;
+            if (!magnus_http_parse_content_length(colon + 1, &parsed_cl))
+                return -1;
+            content_length_seen = true;
+            declared_content_length = parsed_cl;
+            continue;
+        }
+        if (strcasecmp(name, "status") == 0
             || magnus_uwsgi_is_hop_by_hop(name))
             continue;
         written = snprintf(out + total, out_capacity - total, "%s\r\n", line);
@@ -204,10 +247,24 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
     }
     if (magnus_http_header_lines_malformed(&lines)) return -1;
 
+    /* RT-161: enforce declared Content-Length against the actual body
+     * received. HEAD and 304 responses may legally declare a non-zero
+     * representation Content-Length while omitting the message body
+     * (RFC 9110 8.6); every other mismatch (truncation or excess bytes)
+     * fails closed (-1 -> 502). */
+    if (content_length_seen) {
+        if (body_length == 0 && (head_request || status == 304)) {
+            response_content_length = declared_content_length;
+        } else if (declared_content_length != body_length) {
+            return -1;
+        }
+    }
+
     written = snprintf(out + total, out_capacity - total,
                        "Content-Length: %zu\r\nConnection: %s\r\n"
                        "X-Magnus-Via: magnus-uwsgi/0.1\r\n",
-                       body_length, close_connection ? "close" : "keep-alive");
+                       response_content_length,
+                       close_connection ? "close" : "keep-alive");
     if (written < 0 || (size_t) written >= out_capacity - total) return -1;
     total += (size_t) written;
 
@@ -238,12 +295,14 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
 int
 magnus_uwsgi_translate_headers(const char *header_text,
                                size_t header_text_length,
-                               size_t body_length, bool close_connection,
+                               size_t body_length, bool head_request,
+                               bool close_connection,
                                const char *affinity_cookie_value,
                                char *out, size_t out_capacity,
                                unsigned *out_status)
 {
     return magnus_uwsgi_translate_headers_ex(
-        header_text, header_text_length, body_length, close_connection,
+        header_text, header_text_length, body_length, head_request,
+        close_connection,
         affinity_cookie_value, false, out, out_capacity, out_status);
 }

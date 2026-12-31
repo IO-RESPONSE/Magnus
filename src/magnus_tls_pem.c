@@ -651,26 +651,41 @@ magnus_tls_pem_describe_subject(X509 *certificate, char *out, size_t capacity)
 }
 
 /* Classifies a single certificate's validity window against `now` /
- * `reference` using OpenSSL's own X509_cmp_time() and RT-120's
- * two-condition notice rule (inside MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS
- * AND whole lifetime > that window). Shared by both presented-chain
- * judgement (magnus_tls_pem_judge_certificate) and trust-store anchor
- * judgement (magnus_tls_pem_report_anchors, RT-151) so the two cannot
- * drift into different grading rules. */
+ * `reference` using OpenSSL's own X509_cmp_time() and the shared notice
+ * rule (RT-120 / RT-151 / RT-172):
+ *   - lifetime > MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS (30 days): EXPIRING
+ *     when remaining <= 30 days (`*out_short_lived = false`).
+ *   - 2 seconds <= lifetime <= 30 days: EXPIRING when remaining enters
+ *     the final MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT (20%) of the
+ *     certificate's lifetime, floored at 1 second (`*out_short_lived =
+ *     true`). Because the threshold is strictly less than the lifetime,
+ *     newly issued short-lived certificates never warn at issuance.
+ * Shared by both presented-chain judgement
+ * (magnus_tls_pem_judge_certificate) and trust-store anchor judgement
+ * (magnus_tls_pem_report_anchors, RT-151) so `magnusctl check` and the
+ * running worker cannot drift into different grading rules. */
 static void
 magnus_tls_pem_classify_window(const ASN1_TIME *not_before,
                                const ASN1_TIME *not_after,
                                const ASN1_TIME *reference, time_t now,
                                magnus_tls_pem_validity_state_t *out_state,
-                               long long *out_seconds)
+                               long long *out_seconds,
+                               bool *out_short_lived)
 {
-    int before_cmp;
-    int after_cmp;
+    int before_cmp = 0;
+    int after_cmp = 0;
     long long gap = 0;
     long long span = 0;
 
+    if (out_state == NULL || out_seconds == NULL) return;
     *out_state = MAGNUS_TLS_PEM_VALIDITY_OK;
     *out_seconds = 0;
+    if (out_short_lived != NULL) *out_short_lived = false;
+
+    if (not_before == NULL || not_after == NULL || reference == NULL) {
+        *out_state = MAGNUS_TLS_PEM_VALIDITY_UNKNOWN;
+        return;
+    }
 
     /* X509_cmp_time() returns 0 on a time it cannot parse, and it
      * never returns 0 for a successful comparison (-1 or 1 only), so 0
@@ -693,21 +708,34 @@ magnus_tls_pem_classify_window(const ASN1_TIME *not_before,
         if (magnus_tls_pem_time_gap(reference, not_before, &gap) && gap > 0)
             *out_seconds = gap;
     } else {
-        /* In force. Two conditions, and BOTH are required before this
-         * says anything: notAfter has to be inside the notice window,
-         * and this certificate's whole lifetime has to be longer than
-         * that window. The second is what keeps the notice from being
-         * noise -- a certificate that lives for less than the notice
-         * period would warn from issuance to expiry, on every run,
-         * forever (see MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS). */
+        /* In force. Long-lived certificates (> 30d) use the fixed
+         * MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS window; short-lived
+         * certificates (2s .. 30d) use the final
+         * MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT (20%, floor 1s)
+         * of their own lifetime so they warn before expiry without
+         * warning from issuance (RT-172). */
         long long window =
             (long long) MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS * 86400LL;
         if (magnus_tls_pem_time_gap(reference, not_after, &gap)
-            && gap <= window
             && magnus_tls_pem_time_gap(not_before, not_after, &span)
-            && span > window) {
-            *out_state = MAGNUS_TLS_PEM_VALIDITY_EXPIRING;
-            *out_seconds = gap > 0 ? gap : 0;
+            && span > 0) {
+            if (span > window) {
+                if (gap <= window) {
+                    *out_state = MAGNUS_TLS_PEM_VALIDITY_EXPIRING;
+                    *out_seconds = gap > 0 ? gap : 0;
+                }
+            } else if (span >= 2) {
+                long long short_window =
+                    (span
+                     * (long long) MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT)
+                    / 100LL;
+                if (short_window < 1) short_window = 1;
+                if (gap <= short_window) {
+                    *out_state = MAGNUS_TLS_PEM_VALIDITY_EXPIRING;
+                    *out_seconds = gap > 0 ? gap : 0;
+                    if (out_short_lived != NULL) *out_short_lived = true;
+                }
+            }
         }
     }
 }
@@ -716,11 +744,11 @@ static void
 magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
                                  magnus_tls_pem_validity_report_t *report)
 {
-    const ASN1_TIME *not_before;
-    const ASN1_TIME *not_after;
-    ASN1_TIME *reference;
-    magnus_tls_pem_validity_t record;
-    long long remaining = 0;
+    const ASN1_TIME *not_before = NULL;
+    const ASN1_TIME *not_after = NULL;
+    ASN1_TIME *reference = NULL;
+    magnus_tls_pem_validity_t record = {0};
+    long long raw_remaining = 0;
 
     if (certificate == NULL || report == NULL) return;
     report->examined++;
@@ -750,25 +778,30 @@ magnus_tls_pem_judge_certificate(X509 *certificate, size_t depth, time_t now,
         magnus_strcopy_trunc(record.not_after, sizeof(record.not_after),
                              "(unreadable)");
 
-    /* cycle1231 RT-123: the chain's effective countdown, tracked for
-     * EVERY examined certificate and not just the flagged ones --
-     * `report->certs` carries only what needs saying, but
-     * `remaining_seconds` is the number a monitoring system graphs, so
-     * a healthy chain has to report one too. Signed: it keeps counting
-     * down past zero once notAfter is behind us, which is precisely
-     * the state this round exists to make visible. The minimum across
-     * the chain is the chain's own expiry -- an intermediate that dies
-     * first kills the handshake first. */
-    if (magnus_tls_pem_time_gap(reference, not_after, &remaining)
-        && (!report->remaining_known
-            || remaining < report->remaining_seconds)) {
-        report->remaining_known = true;
-        report->remaining_seconds = remaining;
-        report->not_after_epoch = (long long) now + remaining;
+    magnus_tls_pem_classify_window(not_before, not_after, reference, now,
+                                   &record.state, &record.seconds,
+                                   &record.short_lived_notice);
+
+    /* cycle1231 RT-123 / RT-172: the chain's effective countdown,
+     * tracked for EVERY examined certificate and not just the flagged
+     * ones. At the exact second `now == notAfter`, OpenSSL's
+     * X509_cmp_time() already classifies the cert as EXPIRED while the
+     * whole-second gap is 0; clamp `remaining_seconds` to -1 in that
+     * second while preserving the exact `not_after_epoch = now + 0` so
+     * `expired > 0` and `seconds_remaining < 0` agree immediately. */
+    if (magnus_tls_pem_time_gap(reference, not_after, &raw_remaining)) {
+        long long effective_remaining = raw_remaining;
+        if (record.state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED
+            && effective_remaining == 0)
+            effective_remaining = -1;
+        if (!report->remaining_known
+            || effective_remaining < report->remaining_seconds) {
+            report->remaining_known = true;
+            report->remaining_seconds = effective_remaining;
+            report->not_after_epoch = (long long) now + raw_remaining;
+        }
     }
 
-    magnus_tls_pem_classify_window(not_before, not_after, reference, now,
-                                   &record.state, &record.seconds);
     ASN1_STRING_free(reference);
 
     /* The report carries only what needs saying. */
@@ -872,14 +905,15 @@ void
 magnus_tls_pem_report_anchors(SSL_CTX *context,
                               magnus_tls_pem_anchor_report_t *report)
 {
-    STACK_OF(X509_OBJECT) *objects;
-    X509_STORE *store;
-    ASN1_TIME *reference;
-    time_t now;
-    int index;
+    STACK_OF(X509_OBJECT) *objects = NULL;
+    X509_STORE *store = NULL;
+    ASN1_TIME *reference = NULL;
+    time_t now = 0;
+    int index = 0;
     X509 *best_usable = NULL;
     long long best_usable_rem = 0;
     bool have_usable_rem = false;
+    bool best_usable_short_lived = false;
     X509 *latest_expired = NULL;
     long long latest_expired_age = 0;
     bool have_expired_age = false;
@@ -902,29 +936,40 @@ magnus_tls_pem_report_anchors(SSL_CTX *context,
     for (index = 0; index < sk_X509_OBJECT_num(objects); index++) {
         X509 *anchor = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objects,
                                                                   index));
-        const ASN1_TIME *not_before;
-        const ASN1_TIME *not_after;
-        magnus_tls_pem_validity_state_t anchor_state;
+        const ASN1_TIME *not_before = NULL;
+        const ASN1_TIME *not_after = NULL;
+        magnus_tls_pem_validity_state_t anchor_state =
+            MAGNUS_TLS_PEM_VALIDITY_OK;
         long long anchor_seconds = 0;
-        long long remaining = 0;
+        bool anchor_short_lived = false;
+        long long raw_remaining = 0;
 
         if (anchor == NULL) continue;
         report->total++;
         not_before = X509_get0_notBefore(anchor);
         not_after = X509_get0_notAfter(anchor);
 
+        magnus_tls_pem_classify_window(not_before, not_after, reference, now,
+                                       &anchor_state, &anchor_seconds,
+                                       &anchor_short_lived);
+
         /* Effective trust-store countdown: latest notAfter across all
-         * anchors with a readable notAfter. */
-        if (magnus_tls_pem_time_gap(reference, not_after, &remaining)
-            && (!report->remaining_known
-                || remaining > report->remaining_seconds)) {
-            report->remaining_known = true;
-            report->remaining_seconds = remaining;
-            report->not_after_epoch = (long long) now + remaining;
+         * anchors with a readable notAfter (RT-172: clamp 0 -> -1 when
+         * the anchor is already EXPIRED at now == notAfter while
+         * keeping not_after_epoch exact). */
+        if (magnus_tls_pem_time_gap(reference, not_after, &raw_remaining)) {
+            long long effective_remaining = raw_remaining;
+            if (anchor_state == MAGNUS_TLS_PEM_VALIDITY_EXPIRED
+                && effective_remaining == 0)
+                effective_remaining = -1;
+            if (!report->remaining_known
+                || effective_remaining > report->remaining_seconds) {
+                report->remaining_known = true;
+                report->remaining_seconds = effective_remaining;
+                report->not_after_epoch = (long long) now + raw_remaining;
+            }
         }
 
-        magnus_tls_pem_classify_window(not_before, not_after, reference, now,
-                                       &anchor_state, &anchor_seconds);
         switch (anchor_state) {
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRED:
             report->expired++;
@@ -951,12 +996,15 @@ magnus_tls_pem_report_anchors(SSL_CTX *context,
             /* fall through -- still currently usable */
         case MAGNUS_TLS_PEM_VALIDITY_OK:
             report->usable++;
-            if (magnus_tls_pem_time_gap(reference, not_after, &remaining)
-                && (!have_usable_rem || remaining > best_usable_rem)) {
+            if (magnus_tls_pem_time_gap(reference, not_after, &raw_remaining)
+                && (!have_usable_rem || raw_remaining > best_usable_rem)) {
                 have_usable_rem = true;
-                best_usable_rem = remaining;
+                best_usable_rem = raw_remaining;
                 best_usable = anchor;
+                best_usable_short_lived = anchor_short_lived;
             }
+            break;
+        default:
             break;
         }
     }
@@ -984,6 +1032,7 @@ magnus_tls_pem_report_anchors(SSL_CTX *context,
         }
     } else if (report->expiring == report->usable) {
         report->state = MAGNUS_TLS_PEM_VALIDITY_EXPIRING;
+        report->short_lived_notice = best_usable_short_lived;
         if (best_usable != NULL)
             magnus_tls_pem_describe_anchor(best_usable, best_usable_rem,
                                            report);

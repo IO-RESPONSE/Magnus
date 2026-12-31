@@ -23,6 +23,7 @@
 #include "magnus_policy.h"
 #include "magnus_route.h"
 
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -36,12 +37,35 @@
 /* Document root fd (O_DIRECTORY), or -1 if no root is configured. */
 extern int magnus_root_fd;
 
+/* RT-167: refuse directories explicitly. An implicit index would
+ * serve a second URI without running the index URI's route/ACL checks.
+ * The built-in H1 JSON endpoint "/" still takes precedence. */
+#define MAGNUS_STATIC_DIRECTORY (-2)
+
+/* RT-175: local resource/descriptor exhaustion (EMFILE/ENFILE/ENOMEM/
+ * ENOBUFS, or an opened fd past MAGNUS_MAX_FDS) while opening a static
+ * file or upstream/CGI socket. Kept distinct from -1 (404 Not Found for
+ * static opens, 502 Bad Gateway for upstream connects) so H1/H2/H3
+ * callers answer 503 Service Unavailable, charge 5xx instead of 4xx,
+ * and avoid falsely tripping upstream passive health checks on local
+ * fd exhaustion. */
+#define MAGNUS_STATIC_UNAVAILABLE (-3)
+#define MAGNUS_CONNECT_UNAVAILABLE (-2)
+
+static inline bool
+magnus_errno_resource_exhausted(int err)
+{
+    return err == EMFILE || err == ENFILE || err == ENOMEM || err == ENOBUFS;
+}
+
 /* Resolves `target` (a request path, e.g. "/index.html", query string
  * and all -- see the .c definition for the exact traversal-safety
  * rules) against `root_override` if non-NULL, or magnus_root_fd
  * otherwise, and returns an open, read-only fd for it plus its
- * metadata, or -1 if it doesn't resolve to a regular file the chosen
- * root can safely serve. `root_override` (roadmap 1b: a matched
+ * metadata, MAGNUS_STATIC_DIRECTORY for a directory,
+ * MAGNUS_STATIC_UNAVAILABLE on local fd/memory exhaustion (503), or -1
+ * if it doesn't resolve to a regular file the chosen root can safely
+ * serve (404). `root_override` (roadmap 1b: a matched
  * action=static route's own `root=<path>` -- src/magnus_route.h) is a
  * plain directory path, opened fresh (O_DIRECTORY) on every call rather
  * than cached the way magnus_root_fd is, since it is not known until a
@@ -354,7 +378,7 @@ void magnus_pool_checkin(size_t endpoint_index, int fd,
  * upstream rules as HTTP/1.1 and HTTP/2 without duplicating state. */
 bool magnus_is_draining(void);
 /* Admission check against the shared per-client-IP bucket table. The
- * clock is read *inside* (magnus_steady_seconds(), CLOCK_MONOTONIC) as
+ * clock is read *inside* (magnus_now_ms(), CLOCK_MONOTONIC) as
  * of cycle0831, so no caller can feed this one table a second timeline:
  * mixing a wall-clock second with a monotonic one here would make the
  * token bucket see an arbitrary elapsed time and refill to full burst,
@@ -371,7 +395,12 @@ bool magnus_is_draining(void);
  * other clients' buckets. Before this, every IPv6 client shared the
  * balancer's single bucket, so one of them could exhaust the limit for
  * every client behind that balancer. */
-bool magnus_rate_allow_client_steady(magnus_client_ip_t address);
+typedef struct {
+    char seconds[11]; /* decimal uint32_t plus terminator, empty on success */
+} magnus_retry_after_t;
+
+bool magnus_rate_allow_client_steady(magnus_client_ip_t address,
+                                     magnus_retry_after_t *retry);
 /* cycle1031: the cycle0831 `magnus_rate_allow_client(addr, time_t now)`
  * shim that took and discarded a wall-clock `now` for HTTP/3's own two
  * call sites is gone -- src/magnus_quic.c is on the steady clock now

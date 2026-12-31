@@ -17,6 +17,7 @@
 #include "magnus_quic.h"
 #include "magnus_static.h"
 #include "magnus_cache.h"
+#include "magnus_cached_encoding.h"
 #include "magnus_cell.h"
 #include "magnus_compression.h"
 #include "magnus_proxy.h"
@@ -227,6 +228,12 @@ typedef struct quic_connection {
     uint64_t bidi_streams_credited_total;
     uint64_t max_bidi_streams;
     int64_t last_counted_reset_stream_id;
+    /* RT-168: tracks DATA bytes already credited to connection-level flow
+     * control inside the active nghttp3_conn_read_stream() call so a
+     * per-stream NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING recovery credits
+     * exactly the un-credited framing remainder without over-crediting. */
+    int64_t active_read_stream_id;
+    size_t active_read_credited;
     uint64_t pending_app_close_error;
     const char *pending_app_close_reason;
     bool has_pending_immediate_dispatch;
@@ -259,11 +266,8 @@ typedef struct quic_connection {
      *
      * `shadow_failed` latches any unexpected Shadow-side failure (OOM, a
      * QPACK error on bytes libnghttp3 itself accepted, decoder-stream
-     * overflow). It is fail-CLOSED, not fail-open: every subsequent
-     * request on the connection is then treated as carrying an invalid
-     * `Forwarded` (magnus_quic_shadow_apply()), so X-Forwarded-For is
-     * never adopted and the client stays attributed to the raw QUIC peer
-     * -- 2.45.0's own rule for "a Forwarded field resolved nothing". */
+     * overflow). RT-170: an unverifiable field section triggers
+     * H3_INTERNAL_ERROR before dispatch. */
     nghttp3_qpack_decoder *shadow_qdec;
     struct magnus_quic_shadow_stream *shadow_streams;
     int64_t shadow_qenc_stream_id;
@@ -321,9 +325,7 @@ typedef struct quic_stream {
      * stream->parsed (magnus.c), reused verbatim here (not a QUIC-local
      * near-copy) specifically so magnus_route_matches() (roadmap 4f:
      * host/path-prefix/method/header/header_prefix/cookie/query/
-     * source-CIDR route matching) and magnus_negotiate_encoding()
-     * (roadmap 4e/2a-5, via magnus_http_header_find(&stream->parsed,
-     * "accept-encoding") -- no longer a separate ad hoc field) both
+     * source-CIDR route matching) and magnus_encoding_select() both
      * work identically regardless of which protocol a request arrived
      * over. See magnus_quic_http_recv_header()'s own comment for the
      * capture side. */
@@ -364,6 +366,7 @@ typedef struct quic_stream {
      * Doubles as the per-request count latch and as what the access
      * log's `forwarded_unresolved=1` field is rendered from. */
     bool forwarded_unresolved;
+    bool allow_relay_methods;
     bool head_only;
     bool request_body_received;
     /* Cycle0431 (17-round risk 4): a `content-length` request field with a
@@ -410,6 +413,7 @@ typedef struct quic_stream {
     bool phase_response_blocked;
     uint64_t started_ms;
     char request_id[33];
+    magnus_retry_after_t retry_after;
     /* The whole file, mmap()ed once at dispatch and handed to nghttp3
      * as a single vec (magnus_quic_http_read_file()) rather than
      * pread() in chunks -- found the hard way, not by review: a
@@ -1035,13 +1039,9 @@ static void release_capture(magnus_quic_stream_t *stream)
  * blocking work is added to the request path -- it is pure in-process
  * QPACK decoding of bytes already in cache.
  *
- * FAIL-CLOSED. Any unexpected shadow-side failure latches
- * `connection->shadow_failed`, after which every request on that
- * connection is treated as carrying an unresolvable `Forwarded`: the
- * X-Forwarded-For fallback is refused and the client stays attributed to
- * the raw QUIC peer. That is 2.45.0's own rule for a `Forwarded` field
- * that resolved nothing, so the degraded mode is a documented,
- * already-tested behaviour rather than a new one.
+ * RT-170: failure to verify the original fields closes the connection
+ * with H3_INTERNAL_ERROR before dispatch. Invalid control bytes instead
+ * reset only the affected stream with H3_MESSAGE_ERROR.
  *
  * SETTINGS. magnus_quic_setup_http3() advertises
  * SETTINGS_QPACK_BLOCKED_STREAMS = 0 (RFC 9204's own initial value, and
@@ -1080,6 +1080,7 @@ typedef struct magnus_quic_shadow_stream {
     uint8_t varint_need; /* its total length, from the 2-bit prefix */
     uint8_t varint_buf[8];
     /* An RFC-invalid `forwarded` was dropped on this stream. */
+    bool invalid_controls;
     bool forwarded_invalid;
     /* At least one RFC-invalid `x-forwarded-for` was dropped, so `xff`
      * below (not stream->parsed.x_forwarded_for, which is missing those
@@ -1243,6 +1244,9 @@ magnus_quic_shadow_note_field(magnus_quic_shadow_stream_t *shadow,
     bool value_valid;
 
     if (n.len == 0 || n.base[0] == ':') return; /* pseudo-header */
+    /* RT-170: nghttp3 can omit this field from recv_header. */
+    if (!magnus_http_field_controls_valid(v.base, v.len))
+        shadow->invalid_controls = true;
     value_valid = v.len == 0
         || nghttp3_check_header_value(v.base, v.len) != 0;
     if (nv->token == NGHTTP3_QPACK_TOKEN_FORWARDED
@@ -1507,7 +1511,7 @@ magnus_quic_shadow_observe(magnus_quic_connection_t *connection,
     /* Keep the node only while it still has something to say: either the
      * field section is unfinished, or a latch is waiting for dispatch. */
     if (shadow->state == MAGNUS_QUIC_SHADOW_DONE && !shadow->forwarded_invalid
-        && !shadow->xff_invalid)
+        && !shadow->xff_invalid && !shadow->invalid_controls)
         magnus_quic_shadow_stream_destroy(connection, shadow, false);
 }
 
@@ -1523,13 +1527,6 @@ magnus_quic_shadow_apply(magnus_quic_connection_t *connection,
 {
     magnus_quic_shadow_stream_t *shadow;
 
-    if (connection->shadow_failed) {
-        /* The field section could not be verified at all: refuse the
-         * X-Forwarded-For fallback for this (and every later) request on
-         * the connection rather than risk honouring a forged one. */
-        stream->parsed.forwarded_seen = true;
-        stream->parsed.forwarded_invalid = true;
-    }
     shadow = magnus_quic_shadow_find(connection, stream->stream_id);
     if (shadow == NULL) return;
     if (shadow->forwarded_invalid) {
@@ -1748,6 +1745,18 @@ magnus_quic_arm_h3_error(magnus_quic_connection_t *connection, int liberr)
     connection->pending_app_close_reason = "h3 stream error";
 }
 
+static magnus_quic_stream_t *
+magnus_quic_find_stream(magnus_quic_connection_t *connection, int64_t stream_id)
+{
+    magnus_quic_stream_t *stream = NULL;
+    if (connection == NULL) return NULL;
+    for (stream = TAILQ_FIRST(&connection->streams); stream != NULL;
+         stream = TAILQ_NEXT(stream, active)) {
+        if (stream->stream_id == stream_id) return stream;
+    }
+    return NULL;
+}
+
 static int
 magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
                              int64_t stream_id, uint64_t offset,
@@ -1756,11 +1765,79 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
 {
     magnus_quic_connection_t *connection = user_data;
     (void) stream_user_data;
+    if (conn == NULL || connection == NULL)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
     if (connection->http3_conn) {
-        nghttp3_ssize consumed = nghttp3_conn_read_stream(
+        nghttp3_ssize consumed = 0;
+        size_t credited = 0;
+        connection->active_read_stream_id = stream_id;
+        connection->active_read_credited = 0;
+        consumed = nghttp3_conn_read_stream(
             connection->http3_conn, stream_id, data, datalen,
             (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0);
+        credited = connection->active_read_credited;
+        connection->active_read_stream_id = -1;
+        connection->active_read_credited = 0;
         if (consumed < 0) {
+            bool client_bidi = !ngtcp2_conn_is_local_stream(conn, stream_id)
+                && ngtcp2_is_bidi_stream(stream_id);
+            if (consumed == NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING
+                && client_bidi) {
+                magnus_quic_stream_t *stream = magnus_quic_find_stream(
+                    connection, stream_id);
+                int rv = 0;
+                size_t uncredited = 0;
+
+                /* RT-168 (RFC 9114 section 4.1.2): a Content-Length vs DATA
+                 * mismatch (or malformed HTTP messaging on a client request
+                 * stream) is a STREAM error of type H3_MESSAGE_ERROR (0x010e),
+                 * not a connection error. libnghttp3 1.9.0 handles
+                 * NGHTTP3_ERR_MALFORMED_HTTP_HEADER per stream but bubbles
+                 * NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING out of
+                 * nghttp3_conn_read_stream() without corrupting connection-
+                 * level QPACK or control state. Reset only this stream,
+                 * cancel any deferred dispatch on it to avoid phantom access
+                 * logs, credit the un-credited connection flow-control
+                 * remainder, and keep sibling streams and the connection
+                 * alive. */
+                magnus_diag("magnus: quic nghttp3_conn_read_stream: %s\n",
+                       nghttp3_strerror((int) consumed));
+                if (stream != NULL) {
+                    stream->pending_immediate_dispatch = false;
+                    stream->pending_abort_read = false;
+                    stream->dispatched = true;
+                    stream->server_reset = true;
+                }
+                rv = nghttp3_conn_shutdown_stream_read(connection->http3_conn,
+                                                       stream_id);
+                if (rv != 0) {
+                    if (connection->pending_app_close_error == 0) {
+                        magnus_diag("magnus: quic "
+                                    "nghttp3_conn_shutdown_stream_read: %s\n",
+                                    nghttp3_strerror(rv));
+                        magnus_quic_arm_h3_error(connection, rv);
+                    }
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                nghttp3_conn_shutdown_stream_write(connection->http3_conn,
+                                                   stream_id);
+                rv = ngtcp2_conn_shutdown_stream(conn, 0, stream_id,
+                                                 NGHTTP3_H3_MESSAGE_ERROR);
+                if (rv != 0) {
+                    if (connection->pending_app_close_error == 0) {
+                        magnus_diag("magnus: quic "
+                                    "ngtcp2_conn_shutdown_stream: %s\n",
+                                    ngtcp2_strerror(rv));
+                        magnus_quic_arm_h3_error(connection,
+                                                 NGHTTP3_ERR_H3_INTERNAL_ERROR);
+                    }
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                uncredited = datalen > credited ? datalen - credited : 0;
+                if (uncredited > 0)
+                    ngtcp2_conn_extend_max_offset(conn, (uint64_t) uncredited);
+                return 0;
+            }
             if (connection->pending_app_close_error == 0) {
                 magnus_diag("magnus: quic nghttp3_conn_read_stream: %s\n",
                        nghttp3_strerror((int) consumed));
@@ -1772,13 +1849,7 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
                  * FAILURE makes ngtcp2_conn_read_pkt() fail, and that
                  * caller (magnus_quic_service()) frees the slot --
                  * which, with nothing armed here, sent the peer NOTHING
-                 * AT ALL. A client whose request nghttp3 rejected as
-                 * malformed (e.g. a GET whose Content-Length promised
-                 * bytes that the FIN then contradicted ->
-                 * NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING) therefore sat
-                 * waiting for a response that could never come until
-                 * its own idle timeout expired -- measured at the full
-                 * client deadline before this change, immediate after.
+                 * AT ALL.
                  *
                  * The reason phrase is a fixed string, deliberately NOT
                  * nghttp3_strerror(): the library name is already on the
@@ -1786,27 +1857,13 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
                  * would both duplicate it in the operator log and put a
                  * library-internal symbol on the wire.
                  *
-                 * Three things this must not disturb, each verified by
-                 * tests/test-h3-connection-close.sh:
-                 *   - Phantom logs: dispatch stays deferred to
-                 *     magnus_quic_flush_pending_dispatches(), which
-                 *     magnus_quic_service() still calls only when
-                 *     ngtcp2_conn_read_pkt() returned 0, so an earlier
-                 *     clean stream in the same datagram emits no access
-                 *     log, counter or MAGNUS_PHASE_LOG -- exactly as
-                 *     before. Arming an error code does not dispatch
-                 *     anything.
-                 *   - Sibling streams: a clean sibling still gets no
-                 *     response (the connection is going away either
-                 *     way); the only change is that the peer learns
-                 *     immediately instead of timing out.
-                 *   - Rapid-Reset budget: untouched. The per-second
-                 *     reset/stream counters are not read or written
-                 *     here, and the one place pending_app_close_error
-                 *     gates behaviour (the M-3 stream-credit
-                 *     replenishment in magnus_quic_stream_close())
-                 *     only withholds credit on a connection that is
-                 *     being torn down in this same read_pkt call. */
+                 * RT-168: Content-Length / HTTP messaging mismatches on a
+                 * client request stream are handled above as a per-stream
+                 * H3_MESSAGE_ERROR reset (RFC 9114 4.1.2); every true
+                 * connection-level error (unexpected/malformed frames,
+                 * QPACK failures, missing settings, closed critical stream)
+                 * still takes this branch and emits CONNECTION_CLOSE with
+                 * zero phantom sibling access logs. */
                 magnus_quic_arm_h3_error(connection, (int) consumed);
             }
             return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -1823,6 +1880,37 @@ magnus_quic_recv_stream_data(ngtcp2_conn *conn, uint32_t flags,
          * magnus_quic_flush_pending_dispatches() below. */
         magnus_quic_shadow_observe(connection, stream_id, offset, data,
                                    datalen);
+        /* RT-170: never dispatch an unverifiable request. Reset as soon
+         * as a bad value is decoded, even without FIN or a body. */
+        if (connection->shadow_failed) {
+            magnus_quic_arm_h3_error(connection, NGHTTP3_ERR_H3_INTERNAL_ERROR);
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+        if ((stream_id & 3) == 0) {
+            magnus_quic_shadow_stream_t *shadow =
+                magnus_quic_shadow_find(connection, stream_id);
+            if (shadow != NULL && shadow->invalid_controls) {
+                magnus_quic_stream_t *s = NULL;
+                TAILQ_FOREACH(s, &connection->streams, active) {
+                    if (s->stream_id != stream_id) continue;
+                    s->dispatched = true;
+                    s->pending_immediate_dispatch = false;
+                    s->pending_abort_read = false;
+                    s->server_reset = true;
+                    break;
+                }
+                nghttp3_conn_shutdown_stream_write(connection->http3_conn,
+                                                   stream_id);
+                if (nghttp3_conn_shutdown_stream_read(connection->http3_conn,
+                                                       stream_id) != 0
+                    || ngtcp2_conn_shutdown_stream(connection->conn, 0,
+                              stream_id, NGHTTP3_H3_MESSAGE_ERROR) != 0) {
+                    magnus_quic_arm_h3_error(connection,
+                                              NGHTTP3_ERR_H3_INTERNAL_ERROR);
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+            }
+        }
         /* Shut down the request read side (STOP_SENDING) immediately once
          * nghttp3_conn_read_stream() has accepted this STREAM frame cleanly,
          * so any subsequent STREAM frame for the SAME stream (either later in
@@ -2385,7 +2473,7 @@ static void
 magnus_quic_http_submit_status(magnus_quic_connection_t *connection,
                                magnus_quic_stream_t *stream, const char *status)
 {
-    nghttp3_nv headers[3];
+    nghttp3_nv headers[4] = {0};
     size_t count = 2;
     if (stream != NULL && stream->request_id[0] == '\0')
         magnus_generate_request_id(stream->request_id);
@@ -2395,6 +2483,13 @@ magnus_quic_http_submit_status(magnus_quic_connection_t *connection,
         headers[count++] = magnus_quic_nv("x-magnus-request-id",
                                           stream->request_id);
     }
+    /* 405 and 429 share the last slot. Early rejections have no route. */
+    if (stream != NULL && status != NULL && strcmp(status, "405") == 0)
+        headers[count++] = magnus_quic_nv("allow", stream->allow_relay_methods
+            ? MAGNUS_RELAY_METHODS : "GET, HEAD");
+    else if (stream != NULL && status != NULL && strcmp(status, "429") == 0
+             && stream->retry_after.seconds[0] != '\0')
+        headers[count++] = magnus_quic_nv("retry-after", stream->retry_after.seconds);
     (void) magnus_quic_submit_response(connection, stream,
                                        (unsigned) strtoul(status, NULL, 10),
                                        headers, count, NULL, true);
@@ -2724,6 +2819,17 @@ magnus_quic_proxy_teardown_upstream(magnus_quic_stream_t *stream)
  * inherit the failed attempt's EOF and declare the fresh response
  * complete (magnus_quic_proxy_maybe_complete()) before it is. */
 static void
+magnus_quic_close_fd_preserve_errno(int fd, const char *context)
+{
+    int saved_errno = errno;
+    if (fd >= 0 && close(fd) != 0) {
+        magnus_diag("magnus: %s close failed fd=%d errno=%d\n",
+                    context != NULL ? context : "quic fd", fd, errno);
+    }
+    errno = saved_errno;
+}
+
+static void
 magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
                        magnus_quic_stream_t *stream, const char *status)
 {
@@ -2757,6 +2863,7 @@ magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
                                              magnus_now_ms_local(), NULL,
                                              stream->effective_client_address);
         if (endpoint >= 0) {
+            int retry_rc = 0;
             stream->attempt++;
             stream->header_accum = 0;
             stream->upstream_eof = false;
@@ -2764,9 +2871,10 @@ magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
             stream->headers_received = false;
             stream->proxy_request_sent = 0;
             stream->upstream_headers_sent = false;
-            if (magnus_quic_proxy_connect_endpoint(connection, stream,
-                                                   (size_t) endpoint,
-                                                   !stale_pooled_retry) == 0) {
+            retry_rc = magnus_quic_proxy_connect_endpoint(connection, stream,
+                                                          (size_t) endpoint,
+                                                          !stale_pooled_retry);
+            if (retry_rc == 0) {
                 /* Deviated from whatever selection produced the failed
                  * attempt (roadmap 4h, matching
                  * magnus_h2_proxy_connect_failed()'s identical
@@ -2777,6 +2885,10 @@ magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
                 magnus_encode_affinity_cookie(stream->affinity_key,
                                               sizeof(stream->affinity_key),
                                               (size_t) endpoint);
+                return;
+            }
+            if (retry_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                magnus_quic_http_submit_status(connection, stream, "503");
                 return;
             }
             magnus_cluster_result(&magnus_cluster, (size_t) endpoint, false,
@@ -2884,14 +2996,21 @@ magnus_quic_proxy_connect_endpoint(magnus_quic_connection_t *connection,
     }
     if (!magnus_endpoint_sockaddr(endpoint_index, &address)) return -1;
     fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
-        if (fd >= 0) close(fd);
-        return -1;
+    if (fd < 0) {
+        int sock_errno = errno;
+        return magnus_errno_resource_exhausted(sock_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
+    }
+    if (fd >= MAGNUS_MAX_FDS) {
+        magnus_quic_close_fd_preserve_errno(fd, "quic proxy socket");
+        return MAGNUS_CONNECT_UNAVAILABLE;
     }
     result = connect(fd, (struct sockaddr *) &address, sizeof(address));
     if (result < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
+        int conn_errno = errno;
+        magnus_quic_close_fd_preserve_errno(fd, "quic proxy connect");
+        return magnus_errno_resource_exhausted(conn_errno)
+            ? MAGNUS_CONNECT_UNAVAILABLE : -1;
     }
     {
         /* TLS-upstream support matching HTTP/1.1 and HTTP/2: never fall
@@ -3341,13 +3460,15 @@ next_head:
             entry = magnus_cache_lookup_normalized(stream->cache_host,
                                                    stream->cache_target);
             if (entry != NULL) {
-                magnus_cache_freshness_t freshness = { false, 0 };
-                if (!info.cache_header_overflow) {
+                magnus_cache_freshness_t freshness = {0};
+                if (magnus_proxy_cache_identity(&info)) {
                     magnus_cache_compute_freshness(
                         info.cache_control[0] != '\0' ? info.cache_control : NULL,
                         info.expires[0] != '\0' ? info.expires : NULL, NULL,
                         false, magnus_cache_now_ms(), &freshness);
                 }
+                freshness.no_transform = info.no_transform;
+                freshness.initial_age = info.age;
                 magnus_cache_revalidated(entry, &freshness);
                 magnus_quic_submit_cached_response(connection, stream, entry,
                                                    "REVALIDATED");
@@ -3362,12 +3483,14 @@ next_head:
          * see magnus_h2_proxy_receive_headers()'s own identical
          * comment. */
         if (stream->cache_enabled && info.status == 200 && info.has_content_length
-            && !info.cache_header_overflow) {
+            && magnus_proxy_cache_identity(&info)) {
             magnus_cache_compute_freshness(
                 info.cache_control[0] != '\0' ? info.cache_control : NULL,
                 info.expires[0] != '\0' ? info.expires : NULL,
-                info.vary[0] != '\0' ? info.vary : NULL, info.has_set_cookie,
+                NULL, info.has_set_cookie,
                 magnus_cache_now_ms(), &stream->cache_freshness);
+            stream->cache_freshness.initial_age = info.age;
+            stream->cache_freshness.can_encode = info.can_encode;
             stream->cache_this_response_cacheable
                 = stream->cache_freshness.cacheable;
         }
@@ -3425,15 +3548,11 @@ next_head:
      * proxy_accept_encoding field captured at dispatch time. */
     {
         magnus_encoding_t encoding = strcmp(stream->parsed.method, "GET") == 0
-            ? magnus_negotiate_encoding(
-                  magnus_http_header_find(&stream->parsed, "accept-encoding"))
+            ? magnus_http_encoding(&stream->parsed)
             : MAGNUS_ENCODING_NONE;
         bool try_compress = encoding != MAGNUS_ENCODING_NONE
-            && info.status == 200 && !info.has_content_encoding
-            && info.has_content_length
-            && info.content_length >= MAGNUS_COMPRESSION_MIN_SIZE
-            && info.content_length <= MAGNUS_COMPRESSION_MAX_SIZE
-            && magnus_content_type_compressible(info.content_type);
+            && info.can_encode
+            && info.content_length <= MAGNUS_COMPRESSION_MAX_SIZE;
         /* Roadmap 2a-12: the streaming analogue of try_compress, for
          * exactly the one case its own MAGNUS_COMPRESSION_MAX_SIZE
          * bound excludes -- see magnus_proxy_receive_headers()'s own
@@ -3441,10 +3560,8 @@ next_head:
          * roadmap thread: HTTP/1.1 (2a-10) and HTTP/2 (2a-11) already
          * have it. */
         bool try_stream_compress = encoding != MAGNUS_ENCODING_NONE
-            && info.status == 200 && !info.has_content_encoding
-            && info.has_content_length
-            && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE
-            && magnus_content_type_compressible(info.content_type);
+            && info.can_encode
+            && info.content_length > MAGNUS_COMPRESSION_MAX_SIZE;
         /* Reserve before capture, including partially received bodies.
          * At most 16 MiB globally and 4 MiB per connection. */
         if (try_compress && (captures >= GLOBAL_LIMIT ||
@@ -4133,7 +4250,7 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
 {
     const char *entry_headers, *entry_body, *etag, *last_modified;
     size_t entry_headers_length, entry_body_length;
-    nghttp3_nv headers[24];
+    nghttp3_nv headers[28] = {0}; /* 24 plus coding, length, cache status and Age */
     char name_storage[24][64];
     size_t count = 0;
     char status_text[8];
@@ -4151,7 +4268,8 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
         magnus_not_modified(&stream->parsed, etag, last_modified);
     if (conditional) status = 304;
 
-    copy = malloc(entry_headers_length + 97);
+    copy = entry_headers_length <= SIZE_MAX - 97
+        ? malloc(entry_headers_length + 97) : NULL;
     if (copy == NULL) {
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
@@ -4207,12 +4325,20 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
      * were that not true, that pre-existing, already-ASan-verified code
      * would itself be a dangling-pointer bug). */
 
-    if (!conditional && count < sizeof(headers) / sizeof(headers[0])) {
+    magnus_encoding_t encoding = magnus_http_encoding(&stream->parsed);
+    unsigned char *encoded = NULL;
+    if (!conditional && !stream->head_only)
+        encoded = magnus_cached_encode(entry, encoding, entry_body, &entry_body_length);
+    if (encoded != NULL)
+        headers[count++] = magnus_quic_nv("content-encoding", magnus_encoding_name(encoding));
+
+    if (!conditional) {
         rendered = snprintf(content_length_text,
                             sizeof(content_length_text), "%zu",
                             entry_body_length);
         if (rendered < 0
             || (size_t) rendered >= sizeof(content_length_text)) {
+            free(encoded);
             free(copy);
             magnus_quic_http_submit_status(connection, stream, "500");
             return;
@@ -4220,7 +4346,17 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
         headers[count] = magnus_quic_nv("content-length", content_length_text);
         count++;
     }
-    if (count < 24) {
+    char age_text[32] = {0};
+    int age_length = snprintf(age_text, sizeof(age_text), "%llu",
+        (unsigned long long)magnus_cache_age(entry, magnus_cache_now_ms()));
+    if (age_length < 0 || (size_t)age_length >= sizeof(age_text)) {
+        free(encoded);
+        free(copy);
+        magnus_quic_http_submit_status(connection, stream, "500");
+        return;
+    }
+    headers[count++] = magnus_quic_nv("age", age_text);
+    if (count < 28) {
         headers[count] = magnus_quic_nv("x-cache", x_cache_value);
         count++;
     }
@@ -4241,13 +4377,14 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
      * 9110 9.3.2) -- that is what a NULL data reader means to
      * magnus_quic_submit_response(). */
     if (!conditional && !stream->head_only && entry_body_length > 0) {
-        stream->mmap_base = malloc(entry_body_length);
+        stream->mmap_base = encoded != NULL ? (void *)encoded : malloc(entry_body_length);
         if (stream->mmap_base == NULL) {
+            free(encoded);
             free(copy);
             magnus_quic_http_submit_status(connection, stream, "500");
             return;
         }
-        memcpy(stream->mmap_base, entry_body, entry_body_length);
+        if (encoded == NULL) memcpy(stream->mmap_base, entry_body, entry_body_length);
         stream->mmap_length = entry_body_length;
         stream->body_is_malloc = true;
     }
@@ -4479,13 +4616,22 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
             stream->issue_affinity_cookie = true;
         }
         stream->attempt++;
-        if (magnus_quic_proxy_connect_endpoint(connection, stream,
-                                               (size_t) endpoint, true) == 0) {
-            if (stream->issue_affinity_cookie)
-                magnus_encode_affinity_cookie(stream->affinity_key,
-                                              sizeof(stream->affinity_key),
-                                              (size_t) endpoint);
-            return;
+        {
+            int connect_rc = magnus_quic_proxy_connect_endpoint(connection,
+                                                                stream,
+                                                                (size_t) endpoint,
+                                                                true);
+            if (connect_rc == 0) {
+                if (stream->issue_affinity_cookie)
+                    magnus_encode_affinity_cookie(stream->affinity_key,
+                                                  sizeof(stream->affinity_key),
+                                                  (size_t) endpoint);
+                return;
+            }
+            if (connect_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                magnus_quic_http_submit_status(connection, stream, "503");
+                return;
+            }
         }
         magnus_cluster_result(&magnus_cluster, (size_t) endpoint, false,
                               magnus_now_ms_local());
@@ -4496,38 +4642,20 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
     }
 }
 
-/* Compresses fd's whole contents into a fresh malloc()ed buffer, the h3
- * analogue of magnus_compress_static() -- duplicated rather than reused
- * directly because that function takes a `magnus_http_request_t *`
- * purely to reach magnus_http_header_find(request, "accept-encoding"),
- * and pulling in magnus_http.h just for that would coupled this module
- * to a request shape it does not otherwise use anywhere
- * (magnus_quic_stream_t already carries its own flat accept_encoding
- * field, captured straight off the QPACK static-table token -- see
- * that field's own comment). Same eligibility rule (256 bytes..8 MiB,
- * compressible MIME type, client advertises gzip and/or zstd -- roadmap
- * 2a-5) and the same "buffer the whole file, compress once, exact
- * Content-Length" shape 2a already established for HTTP/1.1 and
- * HTTP/2. Returns the negotiated encoding and fills `*output`/
- * `*output_length` on success (caller owns the buffer);
- * MAGNUS_ENCODING_NONE leaves both untouched and the caller falls back
- * to the uncompressed path, exactly like magnus_compress_static()'s own
- * every-failure-mode contract. */
+/* Use the same negotiated coding for deferred and streaming files. */
 static magnus_encoding_t
 magnus_quic_compress_static(int fd, const struct stat *metadata,
                             const char *content_type,
-                            const char *accept_encoding,
+                            magnus_encoding_t encoding,
                             unsigned char **output, size_t *output_length)
 {
     unsigned char *input;
     size_t length;
     size_t offset = 0;
-    magnus_encoding_t encoding;
     if (metadata->st_size < MAGNUS_COMPRESSION_MIN_SIZE
         || metadata->st_size > MAGNUS_COMPRESSION_MAX_SIZE
         || !magnus_content_type_compressible(content_type))
         return MAGNUS_ENCODING_NONE;
-    encoding = magnus_negotiate_encoding(accept_encoding);
     if (encoding == MAGNUS_ENCODING_NONE) return MAGNUS_ENCODING_NONE;
     length = (size_t) metadata->st_size;
     input = malloc(length);
@@ -4581,8 +4709,7 @@ magnus_quic_http_dispatch_static_streaming(magnus_quic_connection_t *connection,
     if (stream->head_only || metadata->st_size <= MAGNUS_COMPRESSION_MAX_SIZE
         || !magnus_content_type_compressible(content_type))
         return false;
-    encoding = magnus_negotiate_encoding(
-        magnus_http_header_find(&stream->parsed, "accept-encoding"));
+    encoding = magnus_http_encoding(&stream->parsed);
     if (encoding == MAGNUS_ENCODING_NONE) return false;
     stream->stream_compress = magnus_stream_compress_begin(encoding);
     if (stream->stream_compress == NULL) return false;
@@ -4670,7 +4797,10 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
     } else {
         fd = magnus_open_static(stream->parsed.target, &metadata, root_override);
         if (fd < 0) {
-            magnus_quic_http_submit_status(connection, stream, "404");
+            const char *status_code = "404";
+            if (fd == MAGNUS_STATIC_DIRECTORY) status_code = "403";
+            else if (fd == MAGNUS_STATIC_UNAVAILABLE) status_code = "503";
+            magnus_quic_http_submit_status(connection, stream, status_code);
             return;
         }
     }
@@ -4730,7 +4860,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
      * coding and a byte range are never combined here. */
     if (deferred && !partial) {
         encoding = magnus_quic_compress_static(fd, &metadata, content_type,
-            magnus_http_header_find(&stream->parsed, "accept-encoding"),
+            magnus_http_encoding(&stream->parsed),
             &compressed, &compressed_length);
     } else if (!partial && open_files < GLOBAL_LIMIT
                && connection->files < CONNECTION_LIMIT) {
@@ -4740,8 +4870,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
         if (metadata.st_size >= MAGNUS_COMPRESSION_MIN_SIZE &&
             metadata.st_size <= MAGNUS_COMPRESSION_MAX_SIZE &&
             magnus_content_type_compressible(content_type) &&
-            magnus_negotiate_encoding(magnus_http_header_find(&stream->parsed,
-                "accept-encoding")) != MAGNUS_ENCODING_NONE) {
+            magnus_http_encoding(&stream->parsed) != MAGNUS_ENCODING_NONE) {
             stream->file_fd = fd;
             stream->metadata = metadata;
             open_files++;
@@ -4894,7 +5023,8 @@ magnus_quic_reject_early(magnus_quic_connection_t *connection,
                          const char *status)
 {
     stream->dispatched = true;
-    if (!magnus_rate_allow_client_steady(stream->effective_client_address)) {
+    if (!magnus_rate_allow_client_steady(
+                   stream->effective_client_address, &stream->retry_after)) {
         magnus_quic_http_submit_status(connection, stream, "429");
         return;
     }
@@ -5037,7 +5167,7 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
     }
     /* Cycle1031 H-2 + cycle1431: 431 routed through the common rate-limit +
      * observability tail, matching HTTP/1.1 and HTTP/2. */
-    if (stream->headers_overflow) {
+    if (stream->headers_overflow || stream->parsed.fields_overflow) {
         magnus_quic_reject_early(connection, stream, "431");
         return;
     }
@@ -5108,7 +5238,7 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
             && !stream->content_length_declared;
         if (!healthz_metrics_exempt
             && !magnus_rate_allow_client_steady(
-                   stream->effective_client_address)) {
+                   stream->effective_client_address, &stream->retry_after)) {
             magnus_quic_http_submit_status(connection, stream, "429");
             return;
         }
@@ -5183,6 +5313,9 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
         return;
     }
     if (!magnus_http_method_allowed(stream->parsed.method)) {
+        stream->allow_relay_methods = !is_healthz_path
+            && (!is_metrics_path || magnus_admin_enabled)
+            && (is_cgi_family_route || decision.is_grpc_route);
         magnus_quic_http_submit_status(connection, stream, "405");
         return;
     }
@@ -5392,6 +5525,12 @@ magnus_quic_http_recv_data(nghttp3_conn *conn, int64_t stream_id,
         stream->pending_immediate_dispatch = true;
         stream->pending_abort_read = true;
         connection->has_pending_immediate_dispatch = true;
+    }
+    if (connection->active_read_stream_id == stream_id) {
+        if (datalen <= SIZE_MAX - connection->active_read_credited)
+            connection->active_read_credited += datalen;
+        else
+            connection->active_read_credited = SIZE_MAX;
     }
     ngtcp2_conn_extend_max_stream_offset(connection->conn, stream_id, datalen);
     ngtcp2_conn_extend_max_offset(connection->conn, datalen);
@@ -5795,11 +5934,8 @@ magnus_quic_setup_http3(magnus_quic_connection_t *connection)
     /* Cycle1831: the Shadow QPACK decoder, created with exactly the
      * parameters nghttp3_conn_server_new() just gave its own internal
      * decoder, so the two stay in lockstep over the same wire bytes.
-     * Failing to create it is fail-closed by construction: with
-     * shadow_qdec NULL and shadow_failed latched, every request on this
-     * connection is treated as carrying an unresolvable `Forwarded`
-     * (magnus_quic_shadow_apply()) instead of trusting an unverified
-     * X-Forwarded-For. */
+     * Allocation failure latches shadow_failed for the receive path
+     * to close the connection before dispatch. */
     connection->shadow_qenc_stream_id = -1;
     /* nghttp3_mem_default(), not NULL: unlike nghttp3_conn_server_new()
      * (which substitutes the default allocator for a NULL `mem` itself),
@@ -6462,6 +6598,8 @@ magnus_quic_accept_new(int listener_fd, const struct sockaddr *local_addr,
     connection->in_use = true;
     connection->max_bidi_streams = MAGNUS_QUIC_MAX_BIDI_STREAMS;
     connection->last_counted_reset_stream_id = -1;
+    connection->active_read_stream_id = -1;
+    connection->active_read_credited = 0;
     memcpy(&connection->local_addr, local_addr, (size_t) local_addrlen);
     connection->local_addrlen = local_addrlen;
     memcpy(&connection->remote_addr, remote_addr, (size_t) remote_addrlen);

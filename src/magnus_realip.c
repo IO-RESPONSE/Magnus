@@ -978,59 +978,54 @@ magnus_proxy_proto_build(magnus_proxy_protocol_mode_t mode,
                          struct in_addr dst_addr, uint16_t dst_port,
                          unsigned char *out, size_t out_capacity)
 {
-    /* Emission stays IPv4-only on purpose (cycle2231 IPv6 audit): its one
-     * caller is the L4 stream proxy (magnus_stream_connect(),
-     * src/magnus.c), whose listener is an AF_INET socket and which reads
-     * no inbound PROXY preamble of its own, so its peer is always a
-     * direct IPv4 TCP peer. There is no code path by which an IPv6
-     * client reaches this function, and a TCP6/AF_INET6 emitter would be
-     * unreachable code; the HTTP listeners, which *can* carry an IPv6
-     * client (from an inbound preamble, or -- since cycle0831 --
-     * directly, on an IPv6 `listen_address` listener), do not emit
-     * PROXY protocol. */
-    if (out == NULL || out_capacity == 0) return 0;
+    return magnus_proxy_proto_build_ip(mode, magnus_client_ip_from_v4(src_addr),
+                                       src_port, magnus_client_ip_from_v4(dst_addr),
+                                       dst_port, out, out_capacity);
+}
+
+size_t
+magnus_proxy_proto_build_ip(magnus_proxy_protocol_mode_t mode,
+                            magnus_client_ip_t src, uint16_t src_port,
+                            magnus_client_ip_t dst, uint16_t dst_port,
+                            unsigned char *out, size_t out_capacity)
+{
+    if (out == NULL || out_capacity == 0 || src.is_ipv6 != dst.is_ipv6) return 0;
     if (mode == MAGNUS_PROXY_PROTOCOL_V1) {
-        /* "PROXY TCP4 " (11) + up to 15 + " " + up to 15 + " " + up to 5
-         * + " " + up to 5 + "\r\n" (2) = 56 bytes worst case, well under
-         * MAGNUS_PROXY_PROTO_BUILD_MAX. Ports are printed as plain host-
-         * order decimal, exactly what "%u" already expects. */
-        char src_text[INET_ADDRSTRLEN] = {0};
-        char dst_text[INET_ADDRSTRLEN] = {0};
+        char src_text[INET6_ADDRSTRLEN] = {0};
+        char dst_text[INET6_ADDRSTRLEN] = {0};
         int length = 0;
-        if (inet_ntop(AF_INET, &src_addr, src_text, sizeof(src_text)) == NULL
-            || inet_ntop(AF_INET, &dst_addr, dst_text, sizeof(dst_text)) == NULL)
-            return 0;
+        magnus_client_ip_text(&src, src_text, sizeof(src_text));
+        magnus_client_ip_text(&dst, dst_text, sizeof(dst_text));
+        if (!src_text[0] || !dst_text[0]) return 0;
         length = snprintf((char *) out, out_capacity,
-                          "PROXY TCP4 %s %s %u %u\r\n",
+                          "PROXY %s %s %s %u %u\r\n", src.is_ipv6 ? "TCP6" : "TCP4",
                           src_text, dst_text, (unsigned) src_port,
                           (unsigned) dst_port);
         if (length <= 0 || (size_t) length >= out_capacity) return 0;
         return (size_t) length;
     }
     if (mode == MAGNUS_PROXY_PROTOCOL_V2) {
-        /* Fixed 28-byte layout for TCP-over-IPv4 (RFC-less, but this is
-         * the widely-implemented HAProxy PROXY protocol v2 spec): the
-         * same 12-byte signature magnus_proxy_proto_parse() above
-         * already recognizes on the receiving side, then version+command
-         * (0x21 = v2, PROXY), address-family+transport (0x11 = AF_INET,
-         * STREAM), a 2-byte big-endian address-block length (12), and
-         * the address block itself (src addr, dst addr, src port, dst
-         * port -- ports in network byte order on the wire, per spec,
-         * hence the explicit htons() here even though this function's
-         * own parameters are host order). */
+        /* Two addresses and two network-order ports follow the 16-byte prefix. */
+        const size_t width = src.is_ipv6 ? 16u : 4u;
+        const size_t ports = 16u + 2u * width;
         uint16_t src_port_be = htons(src_port);
         uint16_t dst_port_be = htons(dst_port);
-        if (out_capacity < 28) return 0;
+        if (out_capacity < ports + 4u) return 0;
         memcpy(out, MAGNUS_PROXY_V2_SIG, 12);
         out[12] = 0x21;
-        out[13] = 0x11;
-        out[14] = 0x00;
-        out[15] = 12;
-        memcpy(out + 16, &src_addr, 4);
-        memcpy(out + 20, &dst_addr, 4);
-        memcpy(out + 24, &src_port_be, 2);
-        memcpy(out + 26, &dst_port_be, 2);
-        return 28;
+        out[13] = src.is_ipv6 ? 0x21 : 0x11;
+        out[14] = 0;
+        out[15] = src.is_ipv6 ? 36 : 12;
+        if (src.is_ipv6) {
+            memcpy(out + 16, &src.v6, 16);
+            memcpy(out + 32, &dst.v6, 16);
+        } else {
+            memcpy(out + 16, &src.v4, 4);
+            memcpy(out + 20, &dst.v4, 4);
+        }
+        memcpy(out + ports, &src_port_be, 2);
+        memcpy(out + ports + 2, &dst_port_be, 2);
+        return ports + 4u;
     }
     return 0;
 }

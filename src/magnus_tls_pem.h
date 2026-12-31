@@ -351,8 +351,9 @@ typedef enum {
      * certificate deployed ahead of its window on purpose. */
     MAGNUS_TLS_PEM_VALIDITY_NOT_YET_VALID,
     /* In force, but inside MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS of
-     * notAfter -- and only for a certificate whose whole lifetime is
-     * LONGER than that window (see the macro). */
+     * notAfter (when lifetime > 30 days) or inside the final
+     * MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT of lifetime (when
+     * lifetime is 2 seconds .. 30 days; see the macros below). */
     MAGNUS_TLS_PEM_VALIDITY_EXPIRING,
     /* notBefore/notAfter could not be read as times at all. OpenSSL
      * accepted the certificate, so this is a malformed or
@@ -387,6 +388,21 @@ typedef enum {
  * are facts about now, not forecasts. */
 #define MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS 30
 
+/* Proportional notice threshold for short-lived certificates (RT-172).
+ *
+ * Certificates whose entire lifetime (notAfter - notBefore) is at most
+ * MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS (30 days) cannot use the fixed
+ * 30-day window without warning from issuance to expiry. Instead, they
+ * enter MAGNUS_TLS_PEM_VALIDITY_EXPIRING only during the final 20% of
+ * their own lifetime (minimum 1 second for spans >= 2s; spans <= 1s
+ * never emit EXPIRING because any positive threshold would fire at
+ * issuance). Because the effective window is strictly less than the
+ * certificate's lifetime, newly issued short-lived certificates (1-day
+ * fixtures, 6-day ACME short-lived profiles, 20-day certs with 5 days
+ * left) remain silent, while an unrenewed short-lived certificate warns
+ * before it lapses instead of jumping straight from silent to EXPIRED. */
+#define MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT 20
+
 /* One certificate's record. `state` is never
  * MAGNUS_TLS_PEM_VALIDITY_OK in a stored record: the report carries
  * only what needs saying. */
@@ -406,6 +422,11 @@ typedef struct {
      * notAfter (EXPIRED), seconds UNTIL notBefore (NOT_YET_VALID), or
      * seconds UNTIL notAfter (EXPIRING). Zero under _UNKNOWN. */
     long long seconds;
+    /* True when MAGNUS_TLS_PEM_VALIDITY_EXPIRING was triggered by the
+     * proportional short-lived window (MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT)
+     * rather than the fixed MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS window
+     * (RT-172), so diagnostics describe the actual rule that fired. */
+    bool short_lived_notice;
 } magnus_tls_pem_validity_t;
 
 /* Deep enough that it cannot truncate on anything real: no public PKI
@@ -446,8 +467,9 @@ typedef struct {
     size_t expired;
     /* Anchors ahead of notBefore (now < notBefore). */
     size_t not_yet_valid;
-    /* Currently in-force anchors inside MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS
-     * whose whole lifetime exceeds that window (RT-120 span gate). */
+    /* Currently in-force anchors inside the applicable expiry notice
+     * window (30 days for span > 30 days, or final 20% for short-lived
+     * anchors with span >= 2s; RT-120 / RT-172). */
     size_t expiring;
     /* Anchors whose notBefore/notAfter could not be parsed. */
     size_t unknown;
@@ -466,6 +488,9 @@ typedef struct {
      * notBefore (NOT_YET_VALID), or seconds until latest usable
      * notAfter (EXPIRING). Zero under OK / UNKNOWN. */
     long long seconds;
+    /* True when state == MAGNUS_TLS_PEM_VALIDITY_EXPIRING and the
+     * representative usable anchor is short-lived (RT-172). */
+    bool short_lived_notice;
     /* Latest notAfter across all anchors with a readable notAfter:
      * positive while at least one anchor's notAfter is in the future,
      * negative once every anchor is past notAfter. Derived from the
@@ -502,12 +527,12 @@ typedef struct {
      * the same distinction `examined` draws for the records, and is why
      * a caller must not read 0 as "expires right now".
      *
-     * GRANULARITY: the gap is whole seconds (ASN1_TIME_diff), so for
-     * the first second AFTER notAfter this reads 0 rather than -1. The
-     * unambiguous "already past" signal is the EXPIRED state, not the
-     * sign of this field; an alert written on `< 0` is a second late
-     * on a condition measured in days, which is why that is documented
-     * rather than papered over. */
+     * GRANULARITY (RT-172): ASN1_TIME_diff() computes whole-second
+     * gaps, so at the exact second `now == notAfter` OpenSSL's
+     * X509_cmp_time() already grades the certificate EXPIRED while the
+     * raw gap is 0. In that second `remaining_seconds` is clamped to -1
+     * while `not_after_epoch` keeps the exact `notAfter` Unix time, so
+     * `expired > 0` and `remaining_seconds < 0` agree immediately. */
     bool remaining_known;
     long long remaining_seconds;
     /* The same instant as a Unix time, so a scrubber/scraper can alert

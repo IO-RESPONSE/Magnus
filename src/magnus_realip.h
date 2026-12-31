@@ -333,11 +333,8 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
  * the receiver, prefixing its own outbound connection to a backend with
  * a preamble identifying the real (source IP, source port) a plain TCP
  * connection would otherwise never reveal (every connection would
- * otherwise look like it originates from magnus's own address). `dst`
- * is the backend connection's own endpoint (what magnus itself just
- * connect()ed to), not any notion of an original/transparent
- * destination -- there is no such thing here, unlike a transparent
- * proxy. `src_port`/`dst_port` are host byte order (the natural,
+ * otherwise look like it originates from magnus's own address). The destination is
+ * the accepted socket’s local endpoint. `src_port`/`dst_port` are host byte order (the natural,
  * conventional way to pass a port number at this API boundary); this
  * function performs whatever byte-order conversion each wire format
  * itself actually needs internally, so callers never have to reason
@@ -350,7 +347,11 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
  * MAGNUS_PROXY_PROTO_BUILD_MAX, so this cannot fail as long as callers
  * pass a buffer of at least that size (checked defensively regardless,
  * returning 0 only in that unreachable-in-practice case). */
-#define MAGNUS_PROXY_PROTO_BUILD_MAX 64
+#define MAGNUS_PROXY_PROTO_BUILD_MAX 108
+size_t magnus_proxy_proto_build_ip(magnus_proxy_protocol_mode_t mode,
+                                   magnus_client_ip_t src, uint16_t src_port,
+                                   magnus_client_ip_t dst, uint16_t dst_port,
+                                   unsigned char *out, size_t out_capacity);
 size_t magnus_proxy_proto_build(magnus_proxy_protocol_mode_t mode,
                                 struct in_addr src_addr, uint16_t src_port,
                                 struct in_addr dst_addr, uint16_t dst_port,

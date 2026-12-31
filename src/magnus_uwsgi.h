@@ -66,14 +66,19 @@ size_t magnus_uwsgi_encode_var(const char *name, const char *value,
  * find_body() already does -- reused directly, since finding a blank
  * line is not protocol-specific) into a real HTTP/1.1 response header
  * block written to `out` (capacity `out_capacity`). A first line
- * matching "HTTP/<version> <status> [reason]" sets the real status/
- * reason (this codebase's own tolerant default, mirroring magnus_
- * fastcgi_translate_headers()'s own "absent means 200 OK" behavior, is
- * that a first line NOT matching this shape at all is instead treated
- * as an ordinary header line and the status defaults to 200 -- a real
- * uWSGI server always sends one, so this only ever matters for a
- * malformed/non-conforming application). `Content-Length` is always
- * `body_length` and `Connection` is `close_connection ? "close" :
+ * matching "HTTP/1.0 <status> [reason]" or "HTTP/1.1 <status> [reason]"
+ * sets the real status/reason; any other HTTP/ version (such as
+ * HTTP/9.9, HTTP/0.9, HTTP/1.2, HTTP/2.0) fails closed (-1 -> 502,
+ * RT-161). When no HTTP/ status line is present, a non-empty
+ * "Location:" header defaults to 302 Found (RFC 3875 6.2.3, RT-161),
+ * and otherwise the status defaults to 200 OK (a real uWSGI server
+ * always sends an HTTP status line, so this only matters for a
+ * header-only application). If the application supplies `Content-Length`,
+ * RT-161 enforces the same strict single-field validation and exact
+ * `body_length` match as magnus_fastcgi_translate_headers() (with the
+ * RFC 9110 8.6 exception for zero-body HEAD / 304 responses); any
+ * duplicate, malformed, or mismatched `Content-Length` fails closed
+ * (-1 -> 502). `Connection` is `close_connection ? "close" :
  * "keep-alive"`, the identical client-preference-driven decision every
  * other response in this codebase makes; any Status-line/Content-
  * Length/Connection the application sent is consumed, not passed
@@ -81,15 +86,16 @@ size_t magnus_uwsgi_encode_var(const char *name, const char *value,
  * Cookie: MAGNUS_AFFINITY=<value>; Path=/; HttpOnly; SameSite=Lax`
  * line, identical format to every other dispatch path's own. Returns
  * the number of bytes written to `out` (excluding the NUL terminator),
- * or -1 if `out` is too small. `*out_status` is set to the real status
- * code decided whenever a non-negative value is returned. */
+ * or -1 if the status line/headers/Content-Length are malformed or
+ * mismatched, or `out` is too small. `*out_status` is set to the real
+ * status code decided whenever a non-negative value is returned. */
 /* Same as magnus_uwsgi_translate_headers(), plus
  * `affinity_cookie_secure` (Secure attribute on the affinity
  * Set-Cookie when the client-facing transport is TLS; magnus.c
  * judges by `connection->tls != NULL`). The plain form passes false. */
 int magnus_uwsgi_translate_headers_ex(const char *header_text,
                                    size_t header_text_length,
-                                   size_t body_length,
+                                   size_t body_length, bool head_request,
                                    bool close_connection,
                                    const char *affinity_cookie_value,
                                    bool affinity_cookie_secure,
@@ -98,7 +104,8 @@ int magnus_uwsgi_translate_headers_ex(const char *header_text,
 
 int magnus_uwsgi_translate_headers(const char *header_text,
                                    size_t header_text_length,
-                                   size_t body_length, bool close_connection,
+                                   size_t body_length, bool head_request,
+                                   bool close_connection,
                                    const char *affinity_cookie_value,
                                    char *out, size_t out_capacity,
                                    unsigned *out_status);
