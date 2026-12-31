@@ -53,21 +53,46 @@
 
 /* Open `count` descriptors on /dev/null and report them. Every one is a
  * stray from the sweep's point of view unless a test names it. */
-static void
+/* Returns false (having closed and cleared every descriptor it had
+ * already opened) instead of asserting mid-loop: an assert abort
+ * here would leak the earlier strays, and a side effect inside
+ * assert() would vanish under NDEBUG (leak class). */
+static bool
 open_strays(int *out, size_t count)
 {
-    assert(out != NULL);
-    if (out == NULL) return;
+    if (out == NULL) return false;
+    for (size_t index = 0; index < count; index++) out[index] = -1;
     for (size_t index = 0; index < count; index++) {
         out[index] = open("/dev/null", O_RDONLY);
-        assert(out[index] >= 0);
+        if (out[index] < 0) {
+            for (size_t prior = 0; prior < index; prior++) {
+                if (out[prior] >= 0 && close(out[prior]) != 0) {
+                    /* already failing; keep clearing the rest */
+                }
+                out[prior] = -1;
+            }
+            return false;
+        }
     }
+    return true;
 }
 
 static bool
 fd_open(int fd)
 {
+    if (fd < 0) return false;
     return fcntl(fd, F_GETFD) >= 0;
+}
+
+/* printf outside assert(): the call itself must not be the thing
+ * NDEBUG removes. */
+static void
+report_ok(const char *message)
+{
+    int written = 0;
+    if (message == NULL) message = "";
+    written = printf("%s", message);
+    assert(written >= 0);
 }
 
 /* Parks a descriptor at an exact number so a test can reason about the
@@ -75,12 +100,27 @@ fd_open(int fd)
 static int
 place_at(int wanted)
 {
-    int fd = open("/dev/null", O_RDONLY);
+    int fd = -1;
+    int dup_result = -1;
+    int close_result = 0;
+    if (wanted < 0) return -1;
+    fd = open("/dev/null", O_RDONLY);
     assert(fd >= 0);
+    if (fd < 0) return -1;
     if (fd == wanted) return fd;
-    assert(dup2(fd, wanted) == wanted);
-    int close_result = close(fd);
+    /* dup2/close outside assert(): under NDEBUG the descriptor must
+     * still land on `wanted` and the original must still be closed
+     * exactly once (leak / double-close class). */
+    dup_result = dup2(fd, wanted);
+    close_result = close(fd);
+    fd = -1;
+    assert(fd == -1);
+    assert(dup_result == wanted);
     assert(close_result == 0);
+    if (dup_result != wanted) {
+        if (close(wanted) != 0) { /* best effort on a failed fixture */ }
+        return -1;
+    }
     return wanted;
 }
 
@@ -90,9 +130,12 @@ test_keep_set_normalization(void)
     int strays[32] = {0};
     int low = place_at(200);
     int high = place_at(400);
-    int keep[] = { high, -1, 1, 2, low, low, 0, high };
+    int keep[8] = { high, -1, 1, 2, low, low, 0, high };
+    bool strays_open = false;
 
-    open_strays(strays, 32);
+    for (size_t index = 0; index < 32; index++) strays[index] = -1;
+    strays_open = open_strays(strays, 32);
+    assert(strays_open);
     assert(fd_open(low) && fd_open(high));
     magnus_fdguard_close_inherited(keep, 8);
 
@@ -121,7 +164,8 @@ test_keep_set_normalization(void)
     int high_close = close(high);
     assert(high_close == 0);
     high = -1;
-    assert(printf("fdguard: keep-set normalization (duplicates, order, stdio) ok\n") >= 0);
+    assert(low == -1 && high == -1);
+    report_ok("fdguard: keep-set normalization (duplicates, order, stdio) ok\n");
 }
 
 static void
@@ -141,12 +185,26 @@ test_keep_set_overflow_keeps_the_last(void)
     magnus_fdguard_close_inherited(keep, MAGNUS_FDGUARD_MAX_KEEP + 1);
 
     for (size_t index = 1; index < MAGNUS_FDGUARD_MAX_KEEP + 1; index++) {
+        int close_result = 0;
         assert(fd_open(keep[index]));
-        assert(close(keep[index]) == 0);
+        close_result = close(keep[index]);
+        assert(close_result == 0);
+        keep[index] = -1;
     }
-    assert(!fd_open(evicted));
-    assert(printf("fdguard: an over-long keep set keeps its last %d entries ok\n",
-           MAGNUS_FDGUARD_MAX_KEEP) >= 0);
+    /* Explicit release path for the evicted entry if the sweep left
+     * it, so ownership does not rest on the sweep alone. */
+    if (evicted >= 0 && fd_open(evicted)) {
+        int evicted_close = close(evicted);
+        assert(evicted_close == 0);
+    }
+    evicted = -1;
+    keep[0] = -1;
+    assert(evicted == -1 && keep[0] == -1);
+    {
+        int written = printf("fdguard: an over-long keep set keeps its last %d entries ok\n",
+                             MAGNUS_FDGUARD_MAX_KEEP);
+        assert(written >= 0);
+    }
 }
 
 static void
@@ -157,28 +215,51 @@ test_proc_fallback_refills_its_batch(void)
     enum { STRAYS = 600 };
     static int strays[STRAYS] = {0};
     int kept = place_at(900);
-    int keep[] = { kept };
+    int keep[1] = { kept };
+    bool strays_open = false;
+    bool swept = false;
     struct rlimit limit = {0};
 
     if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < STRAYS + 64) {
-        assert(printf("fdguard: SKIP /proc batch refill (RLIMIT_NOFILE=%llu too low)\n",
-               (unsigned long long) limit.rlim_cur) >= 0);
-        assert(close(kept) == 0);
+        int written = printf("fdguard: SKIP /proc batch refill (RLIMIT_NOFILE=%llu too low)\n",
+                             (unsigned long long) limit.rlim_cur);
+        int kept_close = 0;
+        assert(written >= 0);
+        kept_close = close(kept);
+        assert(kept_close == 0);
+        kept = -1;
+        keep[0] = -1;
+        assert(kept == -1);
         return;
     }
-    open_strays(strays, STRAYS);
-    assert(magnus_fdguard_close_via_proc(keep, 1));
+    for (size_t index = 0; index < STRAYS; index++) strays[index] = -1;
+    strays_open = open_strays(strays, STRAYS);
+    assert(strays_open);
+    swept = magnus_fdguard_close_via_proc(keep, 1);
+    assert(swept);
     assert(fd_open(kept));
     for (size_t index = 0; index < STRAYS; index++)
         assert(!fd_open(strays[index]));
     /* Explicit release path, as in the normalization case above. */
-    for (size_t index = 0; index < STRAYS; index++)
-        if (strays[index] >= 0 && fd_open(strays[index]))
-            assert(close(strays[index]) == 0);
+    for (size_t index = 0; index < STRAYS; index++) {
+        if (strays[index] >= 0 && fd_open(strays[index])) {
+            int close_result = close(strays[index]);
+            assert(close_result == 0);
+        }
+        strays[index] = -1;
+    }
     assert(fd_open(0) && fd_open(1) && fd_open(2));
-    assert(close(kept) == 0);
-    assert(printf("fdguard: /proc fallback closed %d strays across batch refills, "
-           "kept its keep set ok\n", STRAYS) >= 0);
+    {
+        int kept_close = close(kept);
+        int written = 0;
+        assert(kept_close == 0);
+        kept = -1;
+        keep[0] = -1;
+        assert(kept == -1);
+        written = printf("fdguard: /proc fallback closed %d strays across batch refills, "
+                         "kept its keep set ok\n", STRAYS);
+        assert(written >= 0);
+    }
 }
 
 static void
@@ -192,11 +273,17 @@ test_limit_fallback_reaches_above_the_soft_limit(void)
     struct rlimit lowered = {0};
     int keep[1] = {-1};
 
-    assert(getrlimit(RLIMIT_NOFILE, &original) == 0);
+    {
+        int limit_result = getrlimit(RLIMIT_NOFILE, &original);
+        assert(limit_result == 0);
+        if (limit_result != 0) return;
+    }
     if (original.rlim_cur != RLIM_INFINITY
         && (unsigned long long) original.rlim_cur <= KEEP_FD) {
-        assert(printf("fdguard: SKIP soft-limit fallback (RLIMIT_NOFILE=%llu below "
-               "fd %d)\n", (unsigned long long) original.rlim_cur, KEEP_FD) >= 0);
+        int written = printf("fdguard: SKIP soft-limit fallback (RLIMIT_NOFILE=%llu below "
+                             "fd %d)\n",
+                             (unsigned long long) original.rlim_cur, KEEP_FD);
+        assert(written >= 0);
         return;
     }
     int stray = place_at(STRAY_FD);
@@ -210,12 +297,29 @@ test_limit_fallback_reaches_above_the_soft_limit(void)
      * where they were -- setrlimit(2) closes nothing. */
     lowered = original;
     lowered.rlim_cur = 64;
-    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+    {
+        int lower_result = setrlimit(RLIMIT_NOFILE, &lowered);
+        assert(lower_result == 0);
+        if (lower_result != 0) {
+            /* Release both descriptors before giving up: no leak on
+             * the fixture-failure path. */
+            if (fd_open(stray) && close(stray) != 0) { /* failing */ }
+            stray = -1;
+            if (fd_open(kept) && close(kept) != 0) { /* failing */ }
+            kept = -1;
+            keep[0] = -1;
+            assert(stray == -1 && kept == -1 && keep[0] == -1);
+            return;
+        }
+    }
     assert(fd_open(STRAY_FD) && fd_open(KEEP_FD));
 
     magnus_fdguard_close_by_limit(keep, 1);
 
-    assert(setrlimit(RLIMIT_NOFILE, &original) == 0);
+    {
+        int restore_result = setrlimit(RLIMIT_NOFILE, &original);
+        assert(restore_result == 0);
+    }
     assert(fd_open(KEEP_FD));
     assert(!fd_open(STRAY_FD));
     /* Explicit release path for the stray if the sweep left it, as in
@@ -231,9 +335,13 @@ test_limit_fallback_reaches_above_the_soft_limit(void)
     assert(kept_close == 0);
     kept = -1;
     keep[0] = -1;
-    assert(printf("fdguard: bounded close() fallback reached fd %d above a soft "
-           "limit of %llu ok\n", STRAY_FD,
-           (unsigned long long) lowered.rlim_cur) >= 0);
+    assert(stray == -1 && kept == -1 && keep[0] == -1);
+    {
+        int written = printf("fdguard: bounded close() fallback reached fd %d above a soft "
+                             "limit of %llu ok\n", STRAY_FD,
+                             (unsigned long long) lowered.rlim_cur);
+        assert(written >= 0);
+    }
 }
 
 int
@@ -243,6 +351,6 @@ main(void)
     test_keep_set_overflow_keeps_the_last();
     test_proc_fallback_refills_its_batch();
     test_limit_fallback_reaches_above_the_soft_limit();
-    assert(printf("test-fdguard: all sections ok\n") >= 0);
+    report_ok("test-fdguard: all sections ok\n");
     return 0;
 }

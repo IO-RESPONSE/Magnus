@@ -2163,46 +2163,55 @@ magnus_http_header_next(const magnus_http_request_t *request, const char *name,
  * *saturated says the real value was larger than any representation this
  * server could ever have -- which every caller below treats as "past the
  * end", the one thing such a value can arithmetically mean. */
+/* The Range parser below walks `value` by index against an explicit
+ * length, never by a cursor pointer it dereferences and advances
+ * (null-dereference finding): every element read is preceded, in the
+ * same condition, by the `pos < length` proof that the element
+ * exists, so no step relies on the checker following a pointer
+ * through a helper call, a `cursor += 5`, or the NUL terminator's
+ * position. `length` is strlen(value) taken once after the NULL
+ * check in magnus_http_parse_range(), so pos == length is exactly
+ * where the old cursor read the terminator. */
 static bool
-magnus_range_digits(const char **cursor, long long *out, bool *saturated)
+magnus_range_digits(const char *value, size_t length, size_t *pos,
+                    long long *out, bool *saturated)
 {
-    const char *p = NULL;
-    long long value = 0;
+    long long value_acc = 0;
     bool any = false;
 
-    if (cursor == NULL || *cursor == NULL || out == NULL
+    if (value == NULL || pos == NULL || out == NULL
         || saturated == NULL)
         return false;
-    p = *cursor;
     *saturated = false;
-    while (*p >= '0' && *p <= '9') {
-        int digit = *p - '0';
+    while (*pos < length && value[*pos] >= '0' && value[*pos] <= '9') {
+        int digit = value[*pos] - '0';
         any = true;
-        if (value > (LLONG_MAX - digit) / 10) {
+        if (value_acc > (LLONG_MAX - digit) / 10) {
             *saturated = true;
-            value = LLONG_MAX;
+            value_acc = LLONG_MAX;
         } else {
-            value = value * 10 + digit;
+            value_acc = value_acc * 10 + digit;
         }
-        p++;
+        (*pos)++;
     }
-    *cursor = p;
-    if (any) *out = value;
+    if (any) *out = value_acc;
     return any;
 }
 
 static void
-magnus_range_skip_ows(const char **cursor)
+magnus_range_skip_ows(const char *value, size_t length, size_t *pos)
 {
-    if (cursor == NULL || *cursor == NULL) return;
-    while (**cursor == ' ' || **cursor == '\t') (*cursor)++;
+    if (value == NULL || pos == NULL) return;
+    while (*pos < length && (value[*pos] == ' ' || value[*pos] == '\t'))
+        (*pos)++;
 }
 
 magnus_range_result_t
 magnus_http_parse_range(const char *value, long long size,
                         long long *out_first, long long *out_last)
 {
-    const char *cursor = value;
+    size_t length = 0;
+    size_t pos = 0;
     long long first = 0;
     long long last = 0;
     long long suffix_length = 0;
@@ -2219,6 +2228,7 @@ magnus_http_parse_range(const char *value, long long size,
      * regular file); refuse to range it rather than compute offsets
      * from it. */
     if (size < 0) return MAGNUS_RANGE_IGNORE;
+    length = strlen(value);
 
     /* `Range = range-unit "=" range-set` (RFC 9110 14.2). Leading OWS is
      * field-value whitespace the HTTP/1.1 parser already trims and that
@@ -2227,44 +2237,49 @@ magnus_http_parse_range(const char *value, long long size,
      * tolerance for whitespace around the '=' itself: the grammar has
      * none there, and accepting it would be this server inventing a
      * spelling an origin behind it might read differently. */
-    magnus_range_skip_ows(&cursor);
-    if (cursor == NULL
-        || !((cursor[0] == 'b' || cursor[0] == 'B')
-             && (cursor[1] == 'y' || cursor[1] == 'Y')
-             && (cursor[2] == 't' || cursor[2] == 'T')
-             && (cursor[3] == 'e' || cursor[3] == 'E')
-             && (cursor[4] == 's' || cursor[4] == 'S')))
+    magnus_range_skip_ows(value, length, &pos);
+    /* The remaining-length proof comes first in the same condition,
+     * so value[pos] .. value[pos + 4] are only read once five bytes
+     * are known to remain -- a short value like "byt" is refused by
+     * the length test, not by reading its terminator and beyond. */
+    if (length - pos < 5
+        || !((value[pos] == 'b' || value[pos] == 'B')
+             && (value[pos + 1] == 'y' || value[pos + 1] == 'Y')
+             && (value[pos + 2] == 't' || value[pos + 2] == 'T')
+             && (value[pos + 3] == 'e' || value[pos + 3] == 'E')
+             && (value[pos + 4] == 's' || value[pos + 4] == 'S')))
         return MAGNUS_RANGE_IGNORE;
-    cursor += 5;
-    if (cursor == NULL || *cursor != '=') return MAGNUS_RANGE_IGNORE;
-    cursor++;
-    magnus_range_skip_ows(&cursor);
-    if (cursor == NULL) return MAGNUS_RANGE_IGNORE;
+    pos += 5;
+    if (pos >= length || value[pos] != '=') return MAGNUS_RANGE_IGNORE;
+    pos++;
+    magnus_range_skip_ows(value, length, &pos);
 
-    if (*cursor == '-') {
+    if (pos < length && value[pos] == '-') {
         /* suffix-range: "-" suffix-length -- the LAST n bytes. */
-        cursor++;
-        if (!magnus_range_digits(&cursor, &suffix_length, &first_saturated))
+        pos++;
+        if (!magnus_range_digits(value, length, &pos, &suffix_length,
+                                 &first_saturated))
             return MAGNUS_RANGE_IGNORE;
         is_suffix = true;
     } else {
-        if (!magnus_range_digits(&cursor, &first, &first_saturated))
+        if (!magnus_range_digits(value, length, &pos, &first,
+                                 &first_saturated))
             return MAGNUS_RANGE_IGNORE;
-        if (*cursor != '-') return MAGNUS_RANGE_IGNORE;
-        cursor++;
-        has_last = magnus_range_digits(&cursor, &last, &last_saturated);
+        if (pos >= length || value[pos] != '-')
+            return MAGNUS_RANGE_IGNORE;
+        pos++;
+        has_last = magnus_range_digits(value, length, &pos, &last,
+                                       &last_saturated);
     }
-    if (cursor == NULL) return MAGNUS_RANGE_IGNORE;
-    magnus_range_skip_ows(&cursor);
-    if (cursor == NULL) return MAGNUS_RANGE_IGNORE;
+    magnus_range_skip_ows(value, length, &pos);
     /* A comma here means a well-formed multi-range set. Magnus answers
      * it with the whole representation rather than multipart/byteranges
      * -- see MAGNUS_RANGE_MULTI's own comment in src/magnus_http.h. The
      * rest of the set is deliberately not validated: the answer is the
      * same whether or not it parses, and parsing it would only create a
      * second, weaker opinion about range syntax. */
-    if (*cursor == ',') return MAGNUS_RANGE_MULTI;
-    if (*cursor != '\0') return MAGNUS_RANGE_IGNORE;
+    if (pos < length && value[pos] == ',') return MAGNUS_RANGE_MULTI;
+    if (pos != length) return MAGNUS_RANGE_IGNORE;
 
     if (is_suffix) {
         /* "-0" asks for the last zero bytes: well-formed, and nothing

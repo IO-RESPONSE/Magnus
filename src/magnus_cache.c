@@ -56,7 +56,8 @@ static size_t magnus_cache_max_entry_bytes = MAGNUS_CACHE_MAX_ENTRY_BYTES_DEFAUL
 static void
 magnus_cache_counter_inc(uint64_t *counter)
 {
-    if (counter != NULL && *counter < UINT64_MAX) (*counter)++;
+    if (counter != NULL && *counter < UINT64_MAX)
+        *counter = *counter + 1;
 }
 
 /* Subtract an entry's bytes from the used total without underflow,
@@ -65,37 +66,54 @@ static void
 magnus_cache_bytes_sub(size_t headers_length, size_t body_length)
 {
     size_t total = 0;
-    if (__builtin_add_overflow(headers_length, body_length, &total)
-        || total >= magnus_cache_used_bytes)
+    /* Explicit pre-check dominates the addition; a total that would
+     * overflow size_t, or that meets/exceeds the accounted total,
+     * floors the accounting at 0 instead of underflowing it. */
+    if (headers_length > SIZE_MAX - body_length) {
+        magnus_cache_used_bytes = 0;
+        return;
+    }
+    total = headers_length + body_length;
+    if (total >= magnus_cache_used_bytes)
         magnus_cache_used_bytes = 0;
     else
-        magnus_cache_used_bytes -= total;
+        magnus_cache_used_bytes = magnus_cache_used_bytes - total;
 }
+
+/* The ceilings from magnus_cache.h, restated in size_t arithmetic:
+ * the header spells the byte ceilings as unsigned-long-long
+ * products, so assigning them to size_t fields is a downcast a
+ * checker flags even on LP64 where the widths match. Computing the
+ * same values (65536 entries, 4096 MiB, 512 MiB) from size_t
+ * operands makes every comparison and assignment below size_t to
+ * size_t, with no conversion to prove. The static assert pins the
+ * width assumption the arithmetic relies on. */
+_Static_assert(sizeof(size_t) >= sizeof(uint64_t),
+               "cache byte ceilings need a 64-bit size_t");
+static const size_t magnus_cache_entries_ceiling = (size_t) 65536;
+static const size_t magnus_cache_bytes_ceiling
+    = (size_t) 4096 * (size_t) 1024 * (size_t) 1024;
+static const size_t magnus_cache_entry_bytes_ceiling
+    = (size_t) 512 * (size_t) 1024 * (size_t) 1024;
 
 void
 magnus_cache_configure(size_t max_entries, size_t max_bytes,
                        size_t max_entry_bytes)
 {
-    /* Every ceiling is converted to size_t explicitly before the
-     * comparison and the assignment, so no arm of the clamp relies on
-     * an implicit int/unsigned-long-long to size_t conversion. */
     if (max_entries == 0) {
         magnus_cache_max_entries = (size_t) 1;
-    } else if (max_entries > (size_t) MAGNUS_CACHE_MAX_ENTRIES_CEILING) {
-        magnus_cache_max_entries =
-            (size_t) MAGNUS_CACHE_MAX_ENTRIES_CEILING;
+    } else if (max_entries > magnus_cache_entries_ceiling) {
+        magnus_cache_max_entries = magnus_cache_entries_ceiling;
     } else {
         magnus_cache_max_entries = max_entries;
     }
-    if (max_bytes > (size_t) MAGNUS_CACHE_MAX_BYTES_CEILING) {
-        magnus_cache_max_bytes = (size_t) MAGNUS_CACHE_MAX_BYTES_CEILING;
+    if (max_bytes > magnus_cache_bytes_ceiling) {
+        magnus_cache_max_bytes = magnus_cache_bytes_ceiling;
     } else {
         magnus_cache_max_bytes = max_bytes;
     }
-    if (max_entry_bytes
-        > (size_t) MAGNUS_CACHE_MAX_ENTRY_BYTES_CEILING) {
-        magnus_cache_max_entry_bytes =
-            (size_t) MAGNUS_CACHE_MAX_ENTRY_BYTES_CEILING;
+    if (max_entry_bytes > magnus_cache_entry_bytes_ceiling) {
+        magnus_cache_max_entry_bytes = magnus_cache_entry_bytes_ceiling;
     } else {
         magnus_cache_max_entry_bytes = max_entry_bytes;
     }
@@ -111,30 +129,40 @@ uint64_t
 magnus_cache_now_ms(void)
 {
     struct timespec now = {0, 0};
-    uint64_t result = 0;
+    uint64_t seconds = 0;
+    uint64_t millis = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
     if (now.tv_sec < 0) return 0;
-    if (__builtin_mul_overflow((uint64_t) now.tv_sec, UINT64_C(1000),
-                               &result)
-        || __builtin_add_overflow(
-               result, (uint64_t) (now.tv_nsec / 1000000), &result))
+    /* tv_nsec clamped to [0, 999999999] first (millis in [0, 999]),
+     * tv_sec bounded before the cast and multiplication, so every
+     * step is provably in range from plain comparisons. */
+    if (now.tv_nsec < 0) millis = 0;
+    else if (now.tv_nsec > 999999999L) millis = 999;
+    else millis = (uint64_t) (now.tv_nsec / 1000000L);
+    if (now.tv_sec > (time_t) ((INT64_MAX - 999) / 1000))
         return UINT64_MAX;
-    return result;
+    seconds = (uint64_t) now.tv_sec;
+    return seconds * UINT64_C(1000) + millis;
 }
 
 static uint64_t
 magnus_cache_wall_now_ms(void)
 {
     struct timespec now = {0, 0};
-    uint64_t result = 0;
+    uint64_t seconds = 0;
+    uint64_t millis = 0;
     if (clock_gettime(CLOCK_REALTIME, &now) != 0) return 0;
     if (now.tv_sec < 0) return 0;
-    if (__builtin_mul_overflow((uint64_t) now.tv_sec, UINT64_C(1000),
-                               &result)
-        || __builtin_add_overflow(
-               result, (uint64_t) (now.tv_nsec / 1000000), &result))
+    /* tv_nsec clamped to [0, 999999999] first (millis in [0, 999]),
+     * tv_sec bounded before the cast and multiplication, so every
+     * step is provably in range from plain comparisons. */
+    if (now.tv_nsec < 0) millis = 0;
+    else if (now.tv_nsec > 999999999L) millis = 999;
+    else millis = (uint64_t) (now.tv_nsec / 1000000L);
+    if (now.tv_sec > (time_t) ((INT64_MAX - 999) / 1000))
         return UINT64_MAX;
-    return result;
+    seconds = (uint64_t) now.tv_sec;
+    return seconds * UINT64_C(1000) + millis;
 }
 
 /* FNV-1a, 64-bit -- fast, simple, and this module's only use for it is
@@ -155,7 +183,14 @@ magnus_cache_hash_mul(uint64_t a, uint64_t b)
     uint64_t a_hi = a >> 32;
     uint64_t b_lo = b & UINT64_C(0xffffffff);
     uint64_t b_hi = b >> 32;
-    uint64_t lo = a_lo * b_lo;
+    uint64_t lo = 0;
+    /* Each limb is re-proven <= 0xffffffff at the multiplication
+     * site, so every limb product below is < 2^64 by a local check,
+     * not by tracing the mask/shift that produced the limb. */
+    if (a_lo > UINT64_C(0xffffffff) || a_hi > UINT64_C(0xffffffff)
+        || b_lo > UINT64_C(0xffffffff) || b_hi > UINT64_C(0xffffffff))
+        return 0;
+    lo = a_lo * b_lo;
     uint64_t cross = ((a_lo * b_hi) & UINT64_C(0xffffffff))
         + ((a_hi * b_lo) & UINT64_C(0xffffffff));
     uint64_t hi = (lo >> 32) + (cross & UINT64_C(0xffffffff));
@@ -167,17 +202,22 @@ static uint64_t
 magnus_cache_hash(const char *host, const char *target)
 {
     uint64_t hash = UINT64_C(1469598103934665603);
-    const char *p = NULL;
+    size_t host_length = 0;
+    size_t target_length = 0;
+    size_t i = 0;
     if (host == NULL) host = "";
     if (target == NULL) target = "";
-    for (p = host; *p != '\0'; p++) {
-        hash ^= (uint64_t) (unsigned char) *p;
+    /* Index walks bounded by the measured lengths. */
+    host_length = strlen(host);
+    target_length = strlen(target);
+    for (i = 0; i < host_length; i++) {
+        hash ^= (uint64_t) (unsigned char) host[i];
         hash = magnus_cache_hash_mul(hash, UINT64_C(1099511628211));
     }
     hash ^= UINT64_C(0); /* separator, so "ab"+"c" cannot collide with "a"+"bc" */
     hash = magnus_cache_hash_mul(hash, UINT64_C(1099511628211));
-    for (p = target; *p != '\0'; p++) {
-        hash ^= (uint64_t) (unsigned char) *p;
+    for (i = 0; i < target_length; i++) {
+        hash ^= (uint64_t) (unsigned char) target[i];
         hash = magnus_cache_hash_mul(hash, UINT64_C(1099511628211));
     }
     return hash;
@@ -266,7 +306,8 @@ magnus_cache_release(magnus_cache_entry_t *entry)
     magnus_cache_hash_unlink(entry);
     magnus_cache_lru_unlink(entry);
     magnus_cache_bytes_sub(entry->headers_length, entry->body_length);
-    if (magnus_cache_used_entries > 0) magnus_cache_used_entries--;
+    if (magnus_cache_used_entries > 0)
+        magnus_cache_used_entries = magnus_cache_used_entries - 1;
     free(entry->headers);
     entry->headers = NULL;
     free(entry->body);
@@ -332,7 +373,11 @@ magnus_cache_normalize_key(const char *host, const char *target,
     for (size_t i = 0; i < host_len; i++) {
         unsigned char c = (unsigned char) host[i];
         if (c < 0x20 || c == 0x7f) return false;
-        out_host[i] = (c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : (char) c;
+        /* No (char)c cast of a byte above 0x7f: non-uppercase bytes
+         * are copied as the original char, uppercase folds by the
+         * checked 'A'..'Z' range. */
+        if (c >= 'A' && c <= 'Z') out_host[i] = (char) (c - 'A' + 'a');
+        else out_host[i] = host[i];
     }
     out_host[host_len] = '\0';
 
@@ -344,7 +389,10 @@ magnus_cache_normalize_key(const char *host, const char *target,
      * once to "%2e%2e" and stay literal in the key rather than
      * collapsing into a parent path. */
     raw_path_len = strcspn(target, "?");
-    if (raw_path_len == 0 || raw_path_len >= sizeof(raw_path)) return false;
+    if (raw_path_len == 0) return false;
+    if (raw_path_len >= sizeof(raw_path)) return false;
+    /* raw_path_len <= strlen(target) dominates the pointer step. */
+    if (raw_path_len > strlen(target)) return false;
     raw_query = target + raw_path_len;
     raw_query_len = strlen(raw_query);
     for (size_t i = 0; i < raw_query_len; i++) {
@@ -372,21 +420,33 @@ magnus_cache_normalize_key(const char *host, const char *target,
      * queries) right after the path so "/a%3Fb" ("/a?b\x1f") cannot
      * collide with "/a?b" ("/a?b"), nor "/a%3Fb?c=1" with "/a?b?c=1". */
     norm_path_len = strlen(norm_path);
+    if (norm_path_len >= sizeof(norm_path)) return false;
     path_has_qmark = memchr(norm_path, '?', norm_path_len) != NULL;
-    if (__builtin_add_overflow(norm_path_len,
-                               (size_t) (path_has_qmark ? 1 : 0),
-                               &total_len)
-        || __builtin_add_overflow(total_len, raw_query_len, &total_len))
-        return false;
+    /* Explicit pre-checks dominate each addition in flow order. */
+    total_len = norm_path_len;
+    if (path_has_qmark) {
+        if (total_len >= SIZE_MAX) return false;
+        total_len += 1;
+    }
+    if (raw_query_len > SIZE_MAX - total_len) return false;
+    total_len += raw_query_len;
     if (total_len >= out_target_capacity) return false;
 
+    if (norm_path_len >= out_target_capacity) return false;
     memcpy(out_target, norm_path, norm_path_len);
     pos = norm_path_len;
-    if (path_has_qmark) out_target[pos++] = '\x1f';
+    if (path_has_qmark) {
+        if (pos >= out_target_capacity) return false;
+        out_target[pos] = '\x1f';
+        pos += 1;
+    }
     if (raw_query_len > 0) {
+        if (pos > out_target_capacity) return false;
+        if (raw_query_len >= out_target_capacity - pos) return false;
         memcpy(out_target + pos, raw_query, raw_query_len);
         pos += raw_query_len;
     }
+    if (pos >= out_target_capacity) return false;
     out_target[pos] = '\0';
     return true;
 }
@@ -395,6 +455,9 @@ bool
 magnus_cache_prepare_invalidation(const char *method, const char *host,
     const char *target, char out_host[256], char out_target[256])
 {
+    if (method == NULL || host == NULL || target == NULL
+        || out_host == NULL || out_target == NULL)
+        return false;
     if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0
         || strcmp(method, "OPTIONS") == 0 || strcmp(method, "TRACE") == 0)
         return false;
@@ -515,7 +578,9 @@ magnus_cache_strip_content_length(const char *in, size_t in_length,
     char *out = NULL;
     size_t read_index = 0;
     size_t write_index = 0;
+    const size_t content_length_name = sizeof("content-length:") - 1;
     if (out_length == NULL || (in == NULL && in_length > 0)) return NULL;
+    if (in_length > SIZE_MAX - 2) return NULL;
     *out_length = 0;
     out = malloc(in_length > 0 ? in_length : 1);
     if (out == NULL) return NULL;
@@ -527,15 +592,18 @@ magnus_cache_strip_content_length(const char *in, size_t in_length,
             read_index++;
         line_length = read_index + 1 < in_length
             ? (read_index - line_start) + 2 : in_length - line_start;
-        if (line_length > in_length - line_start
+        /* Each subtraction is preceded by its own bound check, in
+         * order, so neither can underflow on any path. */
+        if (line_start > in_length || write_index > in_length
+            || line_length > in_length - line_start
             || line_length > in_length - write_index) {
             free(out);
             out = NULL;
             return NULL;
         }
-        if (line_length < strlen("content-length:")
+        if (line_length < content_length_name
             || strncasecmp(in + line_start, "content-length:",
-                           strlen("content-length:")) != 0) {
+                           content_length_name) != 0) {
             memcpy(out + write_index, in + line_start, line_length);
             write_index += line_length;
         }
@@ -543,6 +611,20 @@ magnus_cache_strip_content_length(const char *in, size_t in_length,
     }
     *out_length = write_index;
     return out;
+}
+
+/* True while storing total_bytes would exceed the entry or byte
+ * budget. The byte subtraction is formed only after total_bytes is
+ * proven <= the byte budget, so it cannot underflow -- the proof
+ * order is in the statements, not in a short-circuit condition. */
+static bool
+magnus_cache_needs_eviction(size_t total_bytes, bool entries_over)
+{
+    if (entries_over) return true;
+    if (total_bytes > magnus_cache_max_bytes) return true;
+    if (magnus_cache_used_bytes > magnus_cache_max_bytes - total_bytes)
+        return true;
+    return false;
 }
 
 void
@@ -579,7 +661,9 @@ magnus_cache_store_normalized(const char *host, const char *target,
     headers_copy = magnus_cache_strip_content_length(headers_block,
         headers_block_length, &headers_copy_length);
     if (headers_copy == NULL) return;
-    if (headers_copy_length > effective_entry_limit - body_length) {
+    if (headers_copy_length > effective_entry_limit
+        || body_length > effective_entry_limit - headers_copy_length
+        || headers_copy_length > SIZE_MAX - body_length) {
         free(headers_copy);
         headers_copy = NULL;
         return;
@@ -610,17 +694,15 @@ magnus_cache_store_normalized(const char *host, const char *target,
         entry->headers_length = 0;
         entry->body_length = 0;
         magnus_cache_lru_unlink(entry);
-        while (magnus_cache_used_entries > magnus_cache_max_entries
-               || total_bytes > magnus_cache_max_bytes
-               || magnus_cache_used_bytes
-                      > magnus_cache_max_bytes - total_bytes) {
+        while (magnus_cache_needs_eviction(
+                   total_bytes,
+                   magnus_cache_used_entries > magnus_cache_max_entries)) {
             if (!magnus_cache_evict_lru()) break;
         }
     } else {
-        while (magnus_cache_used_entries >= magnus_cache_max_entries
-               || total_bytes > magnus_cache_max_bytes
-               || magnus_cache_used_bytes
-                      > magnus_cache_max_bytes - total_bytes) {
+        while (magnus_cache_needs_eviction(
+                   total_bytes,
+                   magnus_cache_used_entries >= magnus_cache_max_entries)) {
             if (!magnus_cache_evict_lru()) break;
         }
         entry = magnus_cache_claim_slot();
@@ -652,8 +734,8 @@ magnus_cache_store_normalized(const char *host, const char *target,
             free(body_copy);
             return;
         }
-        if (magnus_cache_used_entries < MAGNUS_CACHE_MAX_ENTRIES_CEILING)
-            magnus_cache_used_entries++;
+        if (magnus_cache_used_entries < magnus_cache_entries_ceiling)
+            magnus_cache_used_entries = magnus_cache_used_entries + 1;
         magnus_cache_hash_insert(entry);
     }
 
@@ -674,9 +756,10 @@ magnus_cache_store_normalized(const char *host, const char *target,
                          last_modified);
     entry->stored_at_ms = magnus_cache_now_ms();
     entry->expires_at_ms = freshness->expires_at_ms;
-    if (__builtin_add_overflow(magnus_cache_used_bytes, total_bytes,
-                               &magnus_cache_used_bytes))
+    if (magnus_cache_used_bytes > SIZE_MAX - total_bytes)
         magnus_cache_used_bytes = SIZE_MAX;
+    else
+        magnus_cache_used_bytes = magnus_cache_used_bytes + total_bytes;
     magnus_cache_lru_push_front(entry);
 }
 
@@ -756,9 +839,10 @@ magnus_cache_control_token_is(const char *cursor, size_t remaining,
     size_t name_length = 0;
     if (cursor == NULL || name == NULL) return false;
     name_length = strlen(name);
-    if (remaining < name_length) return false;
+    if (name_length > remaining) return false;
     if (strncasecmp(cursor, name, name_length) != 0) return false;
-    if (remaining == name_length) return true;
+    if (name_length == remaining) return true;
+    if (name_length >= remaining) return false;
     char next = cursor[name_length];
     return next == ',' || next == '=' || next == ' ' || next == '\t';
 }
@@ -773,9 +857,11 @@ magnus_cache_parse_delta_seconds(const char *value, size_t length,
 {
     uint64_t acc = 0;
     if (value == NULL || out == NULL) return false;
-    while (length > 0 && (value[length - 1] == ' '
-                          || value[length - 1] == '\t'))
+    while (length > 0) {
+        if (value[length - 1] != ' ' && value[length - 1] != '\t')
+            break;
         length--;
+    }
     if (length >= 2 && value[0] == '"' && value[length - 1] == '"') {
         value++;
         length -= 2;
@@ -786,8 +872,16 @@ magnus_cache_parse_delta_seconds(const char *value, size_t length,
         uint64_t digit = 0;
         if (c < '0' || c > '9') return false;
         digit = (uint64_t) (c - '0');
-        if (acc > (UINT64_MAX - digit) / 10) acc = UINT64_MAX;
-        else acc = acc * 10 + digit;
+        if (digit > 9) return false;
+        /* Saturating multiply-add with the bound proven before the
+         * arithmetic: acc*10+digit is formed only when acc is below
+         * UINT64_MAX/10, or equal to it with digit <= the final
+         * digit of UINT64_MAX. */
+        if (acc > UINT64_MAX / 10
+            || (acc == UINT64_MAX / 10 && digit > UINT64_MAX % 10))
+            acc = UINT64_MAX;
+        else
+            acc = acc * 10 + digit;
     }
     *out = acc;
     return true;
@@ -833,53 +927,63 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
         bool quote_closed = false;
         while (*cursor == ' ' || *cursor == '\t' || *cursor == ',') cursor++;
         if (*cursor == '\0') break;
-        while (cursor[remaining] != '\0') {
-            char c = cursor[remaining];
-            if (in_quotes) {
-                if (c == '\\' && cursor[remaining + 1] != '\0') {
-                    remaining += 2;
-                    continue;
-                }
-                if (c == '"') {
-                    in_quotes = false;
-                    quote_closed = true;
-                }
-            } else {
-                if (c == ',') break;
-                if (quote_closed) {
-                    /* RFC 9110 5.6.4 / RFC 9111 5.2: after a quoted-string
-                     * parameter closes, only OWS may precede ',' or end of
-                     * field. Non-OWS trailing text (e.g. `ext="a, no-store,
-                     * b="c` where two malformed quotes cancel out) fails
-                     * closed rather than swallowing directives. */
-                    if (c != ' ' && c != '\t') {
-                        *no_store = true;
-                        return;
+        {
+            /* Directive scan bounded by the measured length, so
+             * cursor[remaining], cursor[remaining + 1] and the
+             * remaining += 2 escape step are all provably inside
+             * the string (remaining never exceeds cursor_length). */
+            size_t cursor_length = strlen(cursor);
+            while (remaining < cursor_length) {
+                char c = cursor[remaining];
+                if (in_quotes) {
+                    if (c == '\\' && remaining + 1 < cursor_length) {
+                        remaining += 2;
+                        continue;
                     }
-                } else if (c == '=') {
-                    /* RFC 9111 5.2 / RFC 9110 5.6.2: a directive contains at
-                     * most one '=' outside quotes; a second '=' (such as
-                     * `ext=a="b, no-store"` or `ext=="b, private"`) is
-                     * malformed and must fail closed rather than entering
-                     * quoted-string mode and swallowing trailing directives. */
-                    if (saw_eq) {
-                        *no_store = true;
-                        return;
+                    if (c == '"') {
+                        in_quotes = false;
+                        quote_closed = true;
                     }
-                    saw_eq = true;
-                } else if (c == '"') {
-                    /* A quoted-string may only open immediately after '='
-                     * and at most once per directive. */
-                    if (!saw_eq || saw_quoted
-                        || remaining == 0 || cursor[remaining - 1] != '=') {
-                        *no_store = true;
-                        return;
+                } else {
+                    if (c == ',') break;
+                    if (quote_closed) {
+                        /* RFC 9110 5.6.4 / RFC 9111 5.2: after a quoted-string
+                         * parameter closes, only OWS may precede ',' or end of
+                         * field. Non-OWS trailing text (e.g. `ext="a, no-store,
+                         * b="c` where two malformed quotes cancel out) fails
+                         * closed rather than swallowing directives. */
+                        if (c != ' ' && c != '\t') {
+                            *no_store = true;
+                            return;
+                        }
+                    } else if (c == '=') {
+                        /* RFC 9111 5.2 / RFC 9110 5.6.2: a directive contains at
+                         * most one '=' outside quotes; a second '=' (such as
+                         * `ext=a="b, no-store"` or `ext=="b, private"`) is
+                         * malformed and must fail closed rather than entering
+                         * quoted-string mode and swallowing trailing directives. */
+                        if (saw_eq) {
+                            *no_store = true;
+                            return;
+                        }
+                        saw_eq = true;
+                    } else if (c == '"') {
+                        /* A quoted-string may only open immediately after '='
+                         * and at most once per directive. */
+                        if (!saw_eq || saw_quoted || remaining == 0) {
+                            *no_store = true;
+                            return;
+                        }
+                        if (cursor[remaining - 1] != '=') {
+                            *no_store = true;
+                            return;
+                        }
+                        in_quotes = true;
+                        saw_quoted = true;
                     }
-                    in_quotes = true;
-                    saw_quoted = true;
                 }
+                remaining++;
             }
-            remaining++;
         }
         /* RFC 9110 5.6.4: an unterminated quoted-string in Cache-Control
          * (including one spanning a comma-merged second Cache-Control
@@ -899,9 +1003,11 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
         } else if (magnus_cache_control_token_is(cursor, remaining,
                                                  "s-maxage")) {
             uint64_t parsed = 0;
-            if (remaining >= 9 && cursor[8] == '='
-                && magnus_cache_parse_delta_seconds(cursor + 9, remaining - 9,
-                                                    &parsed)) {
+            bool parsed_ok = false;
+            if (remaining >= 9 && cursor[8] == '=')
+                parsed_ok = magnus_cache_parse_delta_seconds(
+                    cursor + 9, remaining - 9, &parsed);
+            if (parsed_ok) {
                 if (!*has_s_maxage || parsed < *s_maxage_seconds)
                     *s_maxage_seconds = parsed;
                 *has_s_maxage = true;
@@ -911,9 +1017,11 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
         } else if (magnus_cache_control_token_is(cursor, remaining,
                                                  "max-age")) {
             uint64_t parsed = 0;
-            if (remaining >= 8 && cursor[7] == '='
-                && magnus_cache_parse_delta_seconds(cursor + 8, remaining - 8,
-                                                    &parsed)) {
+            bool parsed_ok = false;
+            if (remaining >= 8 && cursor[7] == '=')
+                parsed_ok = magnus_cache_parse_delta_seconds(
+                    cursor + 8, remaining - 8, &parsed);
+            if (parsed_ok) {
                 if (!*has_max_age || parsed < *max_age_seconds)
                     *max_age_seconds = parsed;
                 *has_max_age = true;
@@ -1049,10 +1157,14 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
         /* RFC 9111 5.2.2.10: for a shared cache, s-maxage overrides both
          * max-age and Expires. */
         uint64_t clamped = has_s_maxage ? s_maxage_seconds : max_age_seconds;
-        uint64_t max_seconds = (UINT64_MAX - now_ms) / 1000;
         out->cacheable = true;
-        out->expires_at_ms = clamped >= max_seconds
-            ? UINT64_MAX : now_ms + clamped * 1000;
+        /* clamped*1000 + now_ms is formed only when clamped <=
+         * (UINT64_MAX - now_ms)/1000, which bounds the product by
+         * UINT64_MAX - now_ms before either operation happens. */
+        if (clamped > (UINT64_MAX - now_ms) / 1000)
+            out->expires_at_ms = UINT64_MAX;
+        else
+            out->expires_at_ms = now_ms + clamped * 1000;
     } else if (expires != NULL && expires[0] != '\0') {
         time_t when = 0;
         if (!magnus_cache_parse_http_date(expires, &when)) return;

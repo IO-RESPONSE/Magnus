@@ -652,8 +652,8 @@ typedef struct {
      * Neither framing mode returns the upstream socket to the pool. */
     bool proxy_upstream_poolable;
     bool proxy_has_response_length;
-    unsigned long proxy_response_length;
-    unsigned long proxy_response_received;
+    unsigned long proxy_response_length = 0;
+    unsigned long proxy_response_received = 0;
     /* Carried over from a pooled connection at checkout (0 for a freshly
      * connected one) so magnus_proxy_flush() can decide, once this
      * response completes, whether the connection has already done its
@@ -8444,8 +8444,8 @@ struct magnus_h2_stream {
      * eligible again. */
     bool deferred;
     bool has_response_length;
-    unsigned long response_length;
-    unsigned long response_received;
+    unsigned long response_length = 0;
+    unsigned long response_received = 0;
     bool upstream_poolable;
 
     /* -- gRPC dispatch (roadmap 2c-1, streaming since 2c-2): client h2
@@ -12899,7 +12899,7 @@ static bool
 magnus_grpc_parse_timeout(const char *value, uint64_t *out_ms)
 {
     char *end;
-    unsigned long digits;
+    unsigned long digits = 0;
     double ms;
     size_t value_length = strlen(value);
     if (value_length < 2 || value_length > 9) return false;
@@ -24051,7 +24051,7 @@ magnus_parse_options(int argc, char **argv)
                 }
                 (memcpy(magnus_gate_socket_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_gate_socket_path) - 1)), (magnus_gate_socket_path)[strnlen(argv[index + 1], sizeof(magnus_gate_socket_path) - 1)] = 0);
             } else if (strcmp(argv[index], "--ready-fd") == 0) {
-                unsigned long value;
+                unsigned long value = 0;
                 if (!magnus_config_parse_uint(argv[index + 1],
                                               STDERR_FILENO + 1,
                                               MAGNUS_MAX_FDS - 1, &value)) {
@@ -24161,7 +24161,7 @@ magnus_parse_options(int argc, char **argv)
     for (index = 1; index < argc; index += 2) {
         if (index + 1 >= argc) break;
         if (strcmp(argv[index], "--port") == 0) {
-            unsigned long value;
+            unsigned long value = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 65535, &value))
                 break;
             port = (unsigned) value;
@@ -24292,7 +24292,7 @@ magnus_parse_options(int argc, char **argv)
             if (!resolved_ok) break;
             (memcpy(magnus_uwsgi_root, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_uwsgi_root) - 1)), (magnus_uwsgi_root)[strnlen(argv[index + 1], sizeof(magnus_uwsgi_root) - 1)] = 0);
         } else if (strcmp(argv[index], "--stream-listen") == 0) {
-            unsigned long stream_port;
+            unsigned long stream_port = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 65535,
                                           &stream_port))
                 break;
@@ -24374,7 +24374,7 @@ magnus_parse_options(int argc, char **argv)
                                    upstream.port, upstream.weight) != 0)
                 break;
         } else if (strcmp(argv[index], "--udp-listen") == 0) {
-            unsigned long udp_port;
+            unsigned long udp_port = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 65535, &udp_port))
                 break;
             magnus_udp_port = (unsigned) udp_port;
@@ -24384,7 +24384,7 @@ magnus_parse_options(int argc, char **argv)
             magnus_diag("magnus: --quic-port unsupported in this build (HTTP3=off)\n");
             exit(2);
 #else
-            unsigned long quic_port;
+            unsigned long quic_port = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 65535,
                                           &quic_port))
                 break;
@@ -24410,22 +24410,22 @@ magnus_parse_options(int argc, char **argv)
                 break;
             }
         } else if (strcmp(argv[index], "--udp-session-idle") == 0) {
-            unsigned long seconds;
+            unsigned long seconds = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 3600, &seconds))
                 break;
             magnus_udp_session_idle_seconds = (unsigned) seconds;
         } else if (strcmp(argv[index], "--drain-timeout") == 0) {
-            unsigned long seconds;
+            unsigned long seconds = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 3600, &seconds))
                 break;
             magnus_drain_timeout_seconds = (unsigned) seconds;
         } else if (strcmp(argv[index], "--write-timeout") == 0) {
-            unsigned long seconds;
+            unsigned long seconds = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 3600, &seconds))
                 break;
             magnus_write_timeout_seconds = (unsigned) seconds;
         } else if (strcmp(argv[index], "--udp-max-sessions") == 0) {
-            unsigned long sessions;
+            unsigned long sessions = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1,
                                           MAGNUS_UDP_MAX_SESSIONS_CEILING,
                                           &sessions))
@@ -24471,7 +24471,7 @@ magnus_parse_options(int argc, char **argv)
                 break;
             (memcpy(magnus_inherit_fd_path, argv[index + 1], strnlen(argv[index + 1], sizeof(magnus_inherit_fd_path) - 1)), (magnus_inherit_fd_path)[strnlen(argv[index + 1], sizeof(magnus_inherit_fd_path) - 1)] = 0);
         } else if (strcmp(argv[index], "--ready-fd") == 0) {
-            unsigned long value;
+            unsigned long value = 0;
             if (!magnus_config_parse_uint(argv[index + 1], STDERR_FILENO + 1,
                                           MAGNUS_MAX_FDS - 1, &value))
                 break;
@@ -24526,34 +24526,34 @@ magnus_parse_options(int argc, char **argv)
                 || !magnus_cell_proto_path_valid(path)) break;
             (memcpy(magnus_health_check_path, path, strnlen(path, sizeof(magnus_health_check_path) - 1)), (magnus_health_check_path)[strnlen(path, sizeof(magnus_health_check_path) - 1)] = 0);
         } else if (strcmp(argv[index], "--health-check-expected-status") == 0) {
-            unsigned long status;
+            unsigned long status = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 100, 599, &status))
                 break;
             magnus_health_check_expected_status = (unsigned) status;
         } else if (strcmp(argv[index], "--health-check-interval") == 0) {
-            unsigned long seconds;
+            unsigned long seconds = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 3600, &seconds))
                 break;
             magnus_health_check_interval_seconds = (unsigned) seconds;
         } else if (strcmp(argv[index], "--health-check-timeout") == 0) {
-            unsigned long seconds;
+            unsigned long seconds = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 3600, &seconds))
                 break;
             magnus_health_check_timeout_seconds = (unsigned) seconds;
         } else if (strcmp(argv[index], "--health-check-failure-threshold") == 0) {
-            unsigned long count;
+            unsigned long count = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 1000, &count))
                 break;
             magnus_cluster.failure_threshold = (unsigned) count;
             magnus_grpc_cluster.failure_threshold = (unsigned) count;
         } else if (strcmp(argv[index], "--health-check-cooldown") == 0) {
-            unsigned long seconds;
+            unsigned long seconds = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 86400, &seconds))
                 break;
             magnus_cluster.cooldown_ms = (uint64_t) seconds * 1000;
             magnus_grpc_cluster.cooldown_ms = (uint64_t) seconds * 1000;
         } else if (strcmp(argv[index], "--access-log-sample") == 0) {
-            unsigned long sample;
+            unsigned long sample = 0;
             if (!magnus_config_parse_uint(argv[index + 1], 1, 1000000, &sample))
                 break;
             magnus_access_log_sample = (unsigned) sample;

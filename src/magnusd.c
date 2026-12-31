@@ -21,6 +21,7 @@
 #include "magnus_diag.h"
 #include "magnus_config.h"
 #include "magnus_fdguard.h"
+#include "magnus_strcopy.h"
 #include "magnus_tls_pem.h"
 #include "magnusd_protocol.h"
 
@@ -188,12 +189,16 @@ magnusd_canonical_exec_path(const char *input, char *out, size_t capacity)
     resolved = canonicalize_file_name(input);
     if (resolved == NULL) return false;
     length = strlen(resolved);
-    if (length >= capacity || !magnusd_exec_path_allowed(resolved)) {
+    /* length + 1 <= capacity proved here, and the copy itself
+     * carries the capacity (buffer class, whole flow). */
+    if (length >= capacity || !magnusd_exec_path_allowed(resolved)
+        || !magnus_strcopy(out, capacity, resolved)) {
         free(resolved);
+        resolved = NULL;
         return false;
     }
-    memcpy(out, resolved, length + 1);
     free(resolved);
+    resolved = NULL;
     return true;
 }
 
@@ -204,10 +209,12 @@ magnusd_canonical_exec_path(const char *input, char *out, size_t capacity)
 static bool
 magnusd_exec_arg_allowed(const char *value)
 {
+    size_t length = 0;
     if (value == NULL || value[0] == '\0') return false;
-    for (const unsigned char *p = (const unsigned char *) value;
-         *p != '\0'; p++) {
-        if (*p < 0x20 || *p == 0x7f) return false;
+    length = strlen(value);
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) value[i];
+        if (c < 0x20 || c == 0x7f) return false;
     }
     return true;
 }
@@ -494,23 +501,27 @@ magnusd_audit_format(char *out, size_t capacity, const char *action,
      * own two escapes. */
     if (magnus_diag_sanitize_log(safe_action, sizeof(safe_action),
                                  action) == 0)
-        memcpy(safe_action, "-", sizeof("-"));
+        magnus_strcopy_trunc(safe_action, sizeof(safe_action), "-");
     if (magnus_diag_sanitize_log(safe_result, sizeof(safe_result),
                                  result) == 0)
-        memcpy(safe_result, "-", sizeof("-"));
+        magnus_strcopy_trunc(safe_result, sizeof(safe_result), "-");
     { size_t bounded_length = strnlen(actor, MAGNUSD_AUDIT_FIELD_MAX);
+      if (bounded_length > MAGNUSD_AUDIT_FIELD_MAX)
+          bounded_length = MAGNUSD_AUDIT_FIELD_MAX;
       memcpy(bounded, actor, bounded_length);
       bounded[bounded_length] = 0; }
     if (!magnus_cell_proto_escape_log_field_ctl(bounded, safe_actor,
                                                 sizeof(safe_actor)))
-        memcpy(safe_actor, "unknown", sizeof("unknown"));
+        magnus_strcopy_trunc(safe_actor, sizeof(safe_actor), "unknown");
     if (detail != NULL && detail[0] != '\0') {
         { size_t bounded_length = strnlen(detail, MAGNUSD_AUDIT_FIELD_MAX);
+          if (bounded_length > MAGNUSD_AUDIT_FIELD_MAX)
+              bounded_length = MAGNUSD_AUDIT_FIELD_MAX;
           memcpy(bounded, detail, bounded_length);
           bounded[bounded_length] = 0; }
         if (!magnus_cell_proto_escape_log_field_ctl(bounded, safe_detail,
                                                     sizeof(safe_detail)))
-            memcpy(safe_detail, "-", sizeof("-"));
+            magnus_strcopy_trunc(safe_detail, sizeof(safe_detail), "-");
         n = snprintf(out, capacity,
                      "ts=%lld actor=%.128s action=%s config_hash=%016llx "
                      "result=%s detail=\"%.512s\"\n",
@@ -539,6 +550,7 @@ magnusd_audit_write(int fd, const char *line, size_t length)
 {
     long long started = magnusd_watch_ms();
     size_t sent = 0;
+    if (fd < 0) return false;
     if (line == NULL) return length == 0;
 
     while (sent < length) {
@@ -547,6 +559,10 @@ magnusd_audit_write(int fd, const char *line, size_t length)
         int saved = errno;
         long long now = 0;
         if (written > 0) {
+            /* A write can never take more than was offered; state
+             * the bound so sent can never pass length and wrap the
+             * remaining-length arithmetic below. */
+            if ((size_t) written > length - sent) break;
             sent += (size_t) written;
             continue;
         }
@@ -569,9 +585,11 @@ magnusd_audit_write(int fd, const char *line, size_t length)
     if (sent == length) return true;
     if (sent > 0) {
         ssize_t closed = write(fd, "\n", 1);
-        (void) closed;   /* best effort: a sink that refuses this byte
-                          * leaves a truncated record, never a forged
-                          * one -- the next line starts a new append. */
+        if (closed != 1) {
+            /* Best effort: a sink that refuses this byte leaves a
+             * truncated record, never a forged one -- the next line
+             * starts a new append. */
+        }
     }
     return false;
 }
@@ -625,7 +643,8 @@ magnusd_audit(const char *action, uint64_t config_hash, const char *result,
     if (!magnusd_audit_write(fd, line, length)) {
         magnusd_audit_note_drop(length, "would not take a whole record in "
                                         "time");
-        close(fd);
+        if (fd >= 0 && close(fd) != 0) { /* drop already counted */ }
+        fd = -1;
         return;
     }
     /* The sink took a line, so it is taking bytes again: say what the
@@ -636,7 +655,11 @@ magnusd_audit(const char *action, uint64_t config_hash, const char *result,
         char catch_up[MAGNUSD_AUDIT_LINE_MAX] = {0};
         char why[128] = {0};
         size_t catch_up_length = 0;
-        if (snprintf(why, sizeof(why), "dropped %llu audit line(s) / %llu byte(s) the audit sink " "would not take", magnusd_audit_dropped - magnusd_audit_dropped_reported, magnusd_audit_dropped_bytes) < 0) (why)[0] = 0;
+        magnus_strfmt_trunc(why, sizeof(why),
+                            "dropped %llu audit line(s) / %llu byte(s) the audit sink would not take",
+                            magnusd_audit_dropped
+                                - magnusd_audit_dropped_reported,
+                            magnusd_audit_dropped_bytes);
         catch_up_length = magnusd_audit_format(catch_up, sizeof(catch_up),
                                                "audit", config_hash, "warn",
                                                why);
@@ -644,7 +667,9 @@ magnusd_audit(const char *action, uint64_t config_hash, const char *result,
             && magnusd_audit_write(fd, catch_up, catch_up_length))
             magnusd_audit_dropped_reported = magnusd_audit_dropped;
     }
-    close(fd);
+    if (fd >= 0 && close(fd) != 0)
+        magnus_diag("magnusd: audit log close: %s\n", strerror(errno));
+    fd = -1;
 }
 
 /* The config/rollback snapshot reader, finite since cycle2031 RT-116.
@@ -679,6 +704,7 @@ magnusd_read_file(const char *path)
      * magnus_config_load()'s fail-closed NUL rejection (RT-78 parity). */
     if (length > 0 && memchr(buffer, '\0', length) != NULL) {
         free(buffer);
+        buffer = NULL;
         return NULL;
     }
     return buffer;
@@ -691,9 +717,12 @@ magnusd_write_file_atomic(const char *path, const char *content)
     int fd = -1;
     FILE *file = NULL;
     int tmp_length = 0;
+    bool tmp_created = false;
+    bool ok = false;
     if (path == NULL || path[0] == '\0' || content == NULL) return false;
     tmp_length = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp-XXXXXX", path);
-    if (tmp_length < 0 || tmp_length >= (int) sizeof(tmp_path)) return false;
+    if (tmp_length < 0 || (size_t) tmp_length >= sizeof(tmp_path))
+        return false;
     /* mkostemp(O_CLOEXEC), not mkstemp() (cycle0631 RT-121 CLOEXEC
      * audit): mkstemp() leaves FD_CLOEXEC clear, and this runs in the
      * SUPERVISOR -- the one process in the tree that forks and execs --
@@ -702,26 +731,29 @@ magnusd_write_file_atomic(const char *path, const char *content)
      * the same as safe here. */
     fd = mkostemp(tmp_path, O_CLOEXEC);
     if (fd < 0) return false;
+    tmp_created = true;
     file = fdopen(fd, "w");
-    if (file == NULL) {
-        close(fd);
-        unlink(tmp_path);
-        return false;
+    if (file == NULL) goto done;
+    fd = -1; /* ownership transferred to file: fclose() is the only
+              * close from here, and cleanup closes fd only while it
+              * is still >= 0 (double-close class). */
+    if (fputs(content, file) == EOF || fflush(file) != 0) goto done;
+    if (fclose(file) != 0) {
+        file = NULL;
+        goto done;
     }
-    if (fputs(content, file) == EOF || fflush(file) != 0) {
-        fclose(file);
-        unlink(tmp_path);
-        return false;
-    }
-    if (fclose(file)) {
-        unlink(tmp_path);
-        return false;
-    }
-    if (rename(tmp_path, path) != 0) {
-        unlink(tmp_path);
-        return false;
-    }
-    return true;
+    file = NULL;
+    if (rename(tmp_path, path) != 0) goto done;
+    tmp_created = false;
+    ok = true;
+done:
+    if (file != NULL && fclose(file) != 0) ok = false;
+    file = NULL;
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    fd = -1;
+    if (tmp_created && unlink(tmp_path) != 0 && errno != ENOENT)
+        ok = false;
+    return ok;
 }
 
 static long long magnusd_health_now_ms(void);
@@ -729,11 +761,13 @@ static long long magnusd_health_now_ms(void);
 static bool
 wait_io(int fd, short events, long long deadline)
 {
-    struct pollfd p = { .fd = fd, .events = events };
+    struct pollfd p = { .fd = fd, .events = events, .revents = 0 };
+    if (fd < 0) return false;
     for (;;) {
         if (!magnusd_running) return false;
         long long left = deadline - magnusd_health_now_ms();
         if (left <= 0) return false;
+        if (left > 60000) left = 60000;
         int n = poll(&p, 1, (int)left);
         if (n >= 0 || errno != EINTR) return n > 0;
     }
@@ -742,7 +776,9 @@ wait_io(int fd, short events, long long deadline)
 static bool
 magnusd_check_health_on_fd(const magnus_config_t *cfg, int fd, long long end)
 {
-    static const char request[] =
+    /* Explicit size/length: 61 bytes of request + NUL, no
+     * sizeof(array)-1 idiom at the send site. */
+    static const char request[62] =
         "GET /healthz HTTP/1.1\r\nHost: magnusd\r\nConnection: close\r\n\r\n";
     char line[512] = {0};
     SSL_CTX *ctx = NULL;
@@ -771,13 +807,19 @@ magnusd_check_health_on_fd(const magnus_config_t *cfg, int fd, long long end)
         char *pem = magnus_config_read_file_limited(
             cfg->tls_cert, MAGNUS_TLS_PEM_MATERIAL_MAX, &pem_length, NULL, 0);
         BIO *pem_bio = NULL;
-        if (pem == NULL || pem_length > (size_t) INT_MAX) { free(pem); goto done; }
+        if (pem == NULL || pem_length > (size_t) INT_MAX) {
+            free(pem);
+            pem = NULL;
+            goto done;
+        }
         pem_bio = BIO_new_mem_buf(pem, (int) pem_length);
         if (pem_bio != NULL) {
             leaf = PEM_read_bio_X509(pem_bio, NULL, NULL, NULL);
             BIO_free(pem_bio);
+            pem_bio = NULL;
         }
         free(pem);
+        pem = NULL;
         ctx = SSL_CTX_new(TLS_client_method());
         if (ctx != NULL && leaf != NULL) {
             /* Peer verification ON by default: the configured leaf
@@ -810,16 +852,20 @@ magnusd_check_health_on_fd(const magnus_config_t *cfg, int fd, long long end)
             || SSL_set_alpn_protos(ssl, (const unsigned char *)"\x08http/1.1", 9))
             goto done;
     }
+    if (fd < 0) goto done;
     while (used < sizeof(line) && magnusd_health_now_ms() < end) {
-        bool writing = sent < sizeof(request)-1;
+        bool writing = sent < 61;
         int n = 0;
         ERR_clear_error();
         errno = 0;
         if (handshake) n = SSL_connect(ssl);
         else if (writing) {
-            int left = (int)(sizeof(request)-1-sent);
-            n = ssl ? SSL_write(ssl, request+sent, left)
-                    : (int)send(fd, request+sent, left, MSG_NOSIGNAL);
+            int left = (int) (61 - sent);
+            n = ssl ? SSL_write(ssl, request + sent, left)
+                    : (int) send(fd, request + sent, (size_t) left,
+                                 MSG_NOSIGNAL);
+            /* A write can never take more than was offered. */
+            if (n > left) break;
         } else {
             n = ssl ? SSL_read(ssl, line+used, 1) : (int)recv(fd, line+used, 1, 0);
         }
@@ -834,22 +880,33 @@ magnusd_check_health_on_fd(const magnus_config_t *cfg, int fd, long long end)
             if (!wait_io(fd, event, end)) break;
         } else if (handshake) {
             X509 *peer = SSL_get_peer_certificate(ssl);
-            bool match = peer && X509_cmp(peer, leaf) == 0;
+            bool match = peer != NULL && leaf != NULL
+                && X509_cmp(peer, leaf) == 0;
             X509_free(peer);
+            peer = NULL;
             if (!match) break;
             handshake = false;
-        } else if (writing) sent += (size_t)n;
-        else if (line[used++] == '\n') {
-            ok = used >= 14 && line[used-2] == '\r' &&
-                (used == 14 || line[12] == ' ') &&
-                (!memcmp(line, "HTTP/1.1 200", 12) || !memcmp(line, "HTTP/1.0 200", 12));
+        } else if (writing) {
+            if (sent + (size_t) n > 61) break;
+            sent += (size_t) n;
+        } else if (used < sizeof(line) && line[used] == '\n') {
+            used++;
+            ok = used >= 14 && line[used - 2] == '\r'
+                && (used == 14 || line[12] == ' ')
+                && (memcmp(line, "HTTP/1.1 200", 12) == 0
+                    || memcmp(line, "HTTP/1.0 200", 12) == 0);
             break;
+        } else {
+            used++;
         }
     }
 done:
     X509_free(leaf);
+    leaf = NULL;
     SSL_free(ssl);
+    ssl = NULL;
     SSL_CTX_free(ctx);
+    ctx = NULL;
     /* fd stays the caller's: both callers close it on every path, so
      * ownership never crosses this boundary invisibly. */
     return ok;
@@ -904,12 +961,14 @@ magnusd_check_health(const magnus_config_t *cfg, unsigned port, int timeout_ms)
     if (connect(fd, (struct sockaddr *)&addr, addr_len) &&
         ((errno != EINPROGRESS && errno != EINTR) || !wait_io(fd, POLLOUT, end)
          || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)) {
-        close(fd);
+        if (fd >= 0 && close(fd) != 0) { /* probe already failed */ }
+        fd = -1;
         return false;
     }
     {
         bool ok = magnusd_check_health_on_fd(cfg, fd, end);
-        close(fd);
+        if (fd >= 0 && close(fd) != 0) ok = false;
+        fd = -1;
         return ok;
     }
 }
@@ -930,29 +989,37 @@ magnusd_check_health_unix(const magnus_config_t *cfg, const char *socket_path,
     socklen_t len = sizeof(error);
     int fd = -1;
 
-    if (socket_path == NULL || strlen(socket_path) >= sizeof(addr.sun_path))
+    if (socket_path == NULL || socket_path[0] == '\0'
+        || strlen(socket_path) >= sizeof(addr.sun_path))
         return false;
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, socket_path, strlen(socket_path) + 1);
+    if (!magnus_strcopy(addr.sun_path, sizeof(addr.sun_path), socket_path)) {
+        if (fd >= 0 && close(fd) != 0) { /* already failing */ }
+        fd = -1;
+        return false;
+    }
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
         ((errno != EINPROGRESS && errno != EINTR && errno != EAGAIN)
          || !wait_io(fd, POLLOUT, end)
          || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)) {
-        close(fd);
+        if (fd >= 0 && close(fd) != 0) { /* probe already failed */ }
+        fd = -1;
         return false;
     }
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
         || cred_len != sizeof(cred)
         || cred.uid != geteuid()
         || (expected_pid > 0 && cred.pid != expected_pid)) {
-        close(fd);
+        if (fd >= 0 && close(fd) != 0) { /* probe already failed */ }
+        fd = -1;
         return false;
     }
     {
         bool ok = magnusd_check_health_on_fd(cfg, fd, end);
-        close(fd);
+        if (fd >= 0 && close(fd) != 0) ok = false;
+        fd = -1;
         return ok;
     }
 }
@@ -976,16 +1043,20 @@ static void
 remove_endpoint(pid_t pid)
 {
     char path[MAGNUSD_SUN_PATH_MAX] = {0};
-    int n = snprintf(path, sizeof(path), "%s.%d", magnusd_upgrade_socket_path, (int)pid);
-    if (n > 0 && n < (int)sizeof(path)) unlink(path);
+    int n = snprintf(path, sizeof(path), "%s.%d", magnusd_upgrade_socket_path, (int) pid);
+    if (n > 0 && (size_t) n < sizeof(path)
+        && unlink(path) != 0 && errno != ENOENT)
+        magnus_diag("magnusd: unlink %s: %s\n", path, strerror(errno));
 }
 
 static void
 remove_gate_endpoint(pid_t pid)
 {
     char path[MAGNUSD_SUN_PATH_MAX] = {0};
-    int n = snprintf(path, sizeof(path), "%s.gate.%d", magnusd_socket_path, (int)pid);
-    if (n > 0 && n < (int)sizeof(path)) unlink(path);
+    int n = snprintf(path, sizeof(path), "%s.gate.%d", magnusd_socket_path, (int) pid);
+    if (n > 0 && (size_t) n < sizeof(path)
+        && unlink(path) != 0 && errno != ENOENT)
+        magnus_diag("magnusd: unlink %s: %s\n", path, strerror(errno));
 }
 
 /* Basename of a path, without copying it and without the two mutually
@@ -995,9 +1066,14 @@ static const char *
 magnusd_path_basename(const char *path)
 {
     const char *slash = NULL;
+    size_t length = 0;
     if (path == NULL) return "";
+    length = strlen(path);
     slash = strrchr(path, '/');
-    return slash != NULL ? slash + 1 : path;
+    if (slash == NULL) return path;
+    /* slash + 1 is at most path + length (the terminator). */
+    if ((size_t) (slash - path) + 1 >= length) return "";
+    return slash + 1;
 }
 
 /* Parses the "<pid>" tail of a pid-suffixed endpoint name. Deliberately
@@ -1010,11 +1086,17 @@ static bool
 magnusd_parse_pid_suffix(const char *suffix, pid_t *out_pid)
 {
     long long value = 0;
+    size_t length = 0;
     if (suffix == NULL || out_pid == NULL || suffix[0] == '\0') return false;
-    for (const char *c = suffix; *c != '\0'; c++) {
-        if (!isdigit((unsigned char) *c)) return false;
-        value = value * 10 + (*c - '0');
-        if (value > INT_MAX) return false;
+    length = strlen(suffix);
+    if (length > 10) return false;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) suffix[i];
+        int digit = 0;
+        if (c < '0' || c > '9') return false;
+        digit = c - '0';
+        if (value > (INT_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
     }
     if (value <= 0) return false;
     *out_pid = (pid_t) value;
@@ -1074,13 +1156,13 @@ magnusd_sweep_stale_pid_endpoints(void)
     if (magnusd_socket_path[0] == '\0') return;
     slash = strrchr(magnusd_socket_path, '/');
     if (slash == NULL) {
-        memcpy(directory, ".", sizeof("."));
+        magnus_strcopy_trunc(directory, sizeof(directory), ".");
     } else {
         size_t length = (size_t) (slash - magnusd_socket_path);
         if (length == 0) length = 1; /* "/magnusd.sock" lives in "/" */
         if (length >= sizeof(directory)) return;
-        memcpy(directory, magnusd_socket_path, length);
-        directory[length] = '\0';
+        magnus_strcopy_bounded(directory, sizeof(directory),
+                               magnusd_socket_path, length);
     }
     /* Both prefixes are basenames: magnusd_upgrade_socket_path is
      * "<socket>.upgrade", so both endpoint families live in the one
@@ -1101,9 +1183,13 @@ magnusd_sweep_stale_pid_endpoints(void)
     while ((entry = readdir(handle)) != NULL) {
         for (size_t i = 0; i < 2; i++) {
             size_t length = strlen(prefix[i]);
+            size_t name_length = strlen(entry->d_name);
             char path[MAGNUS_CONFIG_PATH_MAX + 256] = {0};
             struct stat info = {0};
             pid_t pid = -1;
+            /* entry->d_name + length is only formed once length is
+             * proved <= name_length (buffer class). */
+            if (length > name_length) continue;
             if (strncmp(entry->d_name, prefix[i], length) != 0) continue;
             if (!magnusd_parse_pid_suffix(entry->d_name + length, &pid)) break;
             {
@@ -1125,6 +1211,7 @@ magnusd_sweep_stale_pid_endpoints(void)
     }
     if (closedir(handle) != 0)
         magnus_diag("magnusd: closedir %s: %s\n", directory, strerror(errno));
+    handle = NULL;
 }
 
 static bool
@@ -1473,9 +1560,9 @@ magnusd_log_cell_main(const char *path)
     magnusd_ensure_standard_fds();
     if (magnusd_install_signal(SIGPIPE, SIG_IGN) != 0)
         magnus_diag("magnusd: sigaction %d: %s\n", SIGPIPE, strerror(errno));
+    for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++) clients[i] = -1;
     listener = magnus_cell_listen(path);
     if (listener < 0) return errno == ENAMETOOLONG ? 2 : 1;
-    for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++) clients[i] = -1;
     /* cycle1431 RT-111: inside the loop a blocked diagnostic is a
      * blocked cell, so this cell's own stderr output switches to the
      * no-stall contract -- written whole, or dropped whole and counted
@@ -1542,12 +1629,18 @@ magnusd_log_cell_main(const char *path)
         if (ready < 0) {
             if (errno == EINTR) continue;
             for (int i = 0; i < MAGNUSD_LOG_CELL_MAX_CLIENTS; i++) {
-                if (clients[i] >= 0) close(clients[i]);
+                if (clients[i] >= 0 && close(clients[i]) != 0) {
+                    /* already exiting; keep releasing the rest */
+                }
                 clients[i] = -1;
             }
-            if (listener >= 0) close(listener);
+            if (listener >= 0 && close(listener) != 0) {
+                /* already exiting */
+            }
             listener = -1;
-            if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
+            if (magnusd_beat_fd >= 0 && close(magnusd_beat_fd) != 0) {
+                /* already exiting */
+            }
             magnusd_beat_fd = -1;
             return 1;
         }
@@ -1564,8 +1657,10 @@ magnusd_log_cell_main(const char *path)
             if (clients[i] < 0 || poll_fds[i + 1].revents == 0) continue;
             magnusd_beat();
             received = recv(clients[i], buffer, sizeof(buffer), 0);
-            if (received <= 0) {
-                close(clients[i]);
+            if (received <= 0 || (size_t) received > sizeof(buffer)) {
+                if (clients[i] >= 0 && close(clients[i]) != 0) {
+                    /* peer already gone */
+                }
                 clients[i] = -1;
                 continue;
             }
@@ -1696,9 +1791,11 @@ magnusd_log_cell_main(const char *path)
                             refusing_since_ms = -1;
                             continue;
                         }
-                    } else {
+                    } else if (offset < (size_t) received) {
                         taken = magnus_stderr_try_write(
                             buffer + offset, (size_t) received - offset);
+                        if (taken > (size_t) received - offset)
+                            taken = (size_t) received - offset;
                         if (taken > 0) {
                             offset += taken;
                             refusing_since_ms = -1;
@@ -1768,9 +1865,9 @@ magnusd_dns_cell_main(const char *path)
     magnusd_ensure_standard_fds();
     if (magnusd_install_signal(SIGPIPE, SIG_IGN) != 0)
         magnus_diag("magnusd: sigaction %d: %s\n", SIGPIPE, strerror(errno));
+    for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) clients[i] = -1;
     listener = magnus_cell_listen(path);
     if (listener < 0) return errno == ENAMETOOLONG ? 2 : 1;
-    for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) clients[i] = -1;
     /* cycle1431 RT-111: as in the log cell above. */
     magnus_diag("magnusd: dns cell listening on %s\n", path);
     magnus_diag_set_bounded(true);
@@ -1787,12 +1884,18 @@ magnusd_dns_cell_main(const char *path)
         if (ready < 0) {
             if (errno == EINTR) continue;
             for (int i = 0; i < MAGNUSD_DNS_CELL_MAX_CLIENTS; i++) {
-                if (clients[i] >= 0) close(clients[i]);
+                if (clients[i] >= 0 && close(clients[i]) != 0) {
+                    /* already exiting; keep releasing the rest */
+                }
                 clients[i] = -1;
             }
-            if (listener >= 0) close(listener);
+            if (listener >= 0 && close(listener) != 0) {
+                /* already exiting */
+            }
             listener = -1;
-            if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
+            if (magnusd_beat_fd >= 0 && close(magnusd_beat_fd) != 0) {
+                /* already exiting */
+            }
             magnusd_beat_fd = -1;
             return 1;
         }
@@ -1815,7 +1918,9 @@ magnusd_dns_cell_main(const char *path)
             if (received <= 0) {
                 if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
                     continue;
-                close(clients[i]);
+                if (clients[i] >= 0 && close(clients[i]) != 0) {
+                    /* peer already gone */
+                }
                 clients[i] = -1;
                 continue;
             }
@@ -1949,6 +2054,7 @@ magnusd_health_reply(magnusd_health_probe_t *probe, int ok, unsigned status)
                           probe->seq, probe->cluster, probe->index, ok,
                           status);
     if (length > 0 && (size_t) length < sizeof(reply)
+        && probe->client_fd >= 0
         && send(probe->client_fd, reply, (size_t) length,
                 MSG_DONTWAIT | MSG_NOSIGNAL) < 0
         && errno != EAGAIN && errno != EWOULDBLOCK)
@@ -1968,8 +2074,13 @@ magnusd_health_finish(magnusd_health_probe_t *probe, int ok, unsigned status)
 {
     if (probe == NULL) return;
     magnusd_health_reply(probe, ok, status);
-    close(probe->fd);
+    /* Guarded single close: a second finish on the same slot finds
+     * fd == -1 and closes nothing (double-close class). */
+    if (probe->fd >= 0 && close(probe->fd) != 0)
+        magnus_diag("magnusd: health cell probe close: %s\n",
+                    strerror(errno));
     probe->fd = -1;
+    probe->client_fd = -1;
 }
 
 /* Same strict HTTP/1.x status-line rule as magnus.c's
@@ -2000,6 +2111,7 @@ static void
 magnusd_health_probe_advance(magnusd_health_probe_t *probe)
 {
     if (probe == NULL) return;
+    if (probe->fd < 0) return;
     if (probe->request_length > sizeof(probe->request)
         || probe->request_sent > probe->request_length
         || probe->response_length > sizeof(probe->response)) {
@@ -2031,6 +2143,12 @@ magnusd_health_probe_advance(magnusd_health_probe_t *probe)
                 magnusd_health_finish(probe, 0, 0);
                 return;
             }
+            if (written == 0
+                || (size_t) written
+                       > probe->request_length - probe->request_sent) {
+                magnusd_health_finish(probe, 0, 0);
+                return;
+            }
             probe->request_sent += (size_t) written;
         }
         probe->stage = 2;
@@ -2054,6 +2172,11 @@ magnusd_health_probe_advance(magnusd_health_probe_t *probe)
                 return;
             }
             if (received == 0) {
+                magnusd_health_finish(probe, 0, 0);
+                return;
+            }
+            if ((size_t) received
+                > sizeof(probe->response) - probe->response_length) {
                 magnusd_health_finish(probe, 0, 0);
                 return;
             }
@@ -2097,10 +2220,13 @@ magnusd_health_cell_main(const char *path)
     magnusd_ensure_standard_fds();
     if (magnusd_install_signal(SIGPIPE, SIG_IGN) != 0)
         magnus_diag("magnusd: sigaction %d: %s\n", SIGPIPE, strerror(errno));
+    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) clients[i] = -1;
+    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
+        probes[i].fd = -1;
+        probes[i].client_fd = -1;
+    }
     listener = magnus_cell_listen(path);
     if (listener < 0) return errno == ENAMETOOLONG ? 2 : 1;
-    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) clients[i] = -1;
-    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) probes[i].fd = -1;
     /* cycle1431 RT-111: as in the log cell above. */
     magnus_diag("magnusd: health cell listening on %s\n", path);
     magnus_diag_set_bounded(true);
@@ -2114,30 +2240,22 @@ magnusd_health_cell_main(const char *path)
         long long now = magnusd_health_now_ms();
         int timeout_ms = 1000;
 
-        if (poll_count < 0
-            || poll_count >= 1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
-                               + MAGNUSD_HEALTH_CELL_MAX_PROBES) {
-            /* Every exit path releases the listener, clients, probes
-             * and heartbeat fd (resource-leak finding at loop end). */
-            for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
-                if (probes[i].fd >= 0) close(probes[i].fd);
-                probes[i].fd = -1;
-            }
-            for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
-                if (clients[i] >= 0) close(clients[i]);
-                clients[i] = -1;
-            }
-            if (listener >= 0) close(listener);
-            listener = -1;
-            if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
-            magnusd_beat_fd = -1;
-            return 1;
+        /* Capacity is re-proved at every append below (buffer
+         * class): poll_fds holds exactly 1 + clients + probes. */
+        if (poll_count >= 1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
+                              + MAGNUSD_HEALTH_CELL_MAX_PROBES)
+            goto cleanup;
+        poll_fds[poll_count] = (struct pollfd) {
+            .fd = listener, .events = POLLIN, .revents = 0 };
+        poll_count++;
+        for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
+            if (poll_count >= 1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
+                                  + MAGNUSD_HEALTH_CELL_MAX_PROBES)
+                goto cleanup;
+            poll_fds[poll_count] = (struct pollfd) {
+                .fd = clients[i], .events = POLLIN, .revents = 0 };
+            poll_count++;
         }
-        poll_fds[poll_count++] = (struct pollfd) {
-            .fd = listener, .events = POLLIN };
-        for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++)
-            poll_fds[poll_count++] = (struct pollfd) {
-                .fd = clients[i], .events = POLLIN };
         for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
             long long remaining = 0;
             probe_slot[i] = -1;
@@ -2145,30 +2263,23 @@ magnusd_health_cell_main(const char *path)
             remaining = probes[i].deadline_ms - now;
             if (remaining < timeout_ms)
                 timeout_ms = remaining > 0 ? (int) remaining : 0;
+            if (poll_count >= 1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
+                                  + MAGNUSD_HEALTH_CELL_MAX_PROBES)
+                goto cleanup;
             probe_slot[i] = poll_count;
             probe_slot_generation[i] = probe_generation[i];
-            poll_fds[poll_count++] = (struct pollfd) {
+            poll_fds[poll_count] = (struct pollfd) {
                 .fd = probes[i].fd,
-                .events = (short) (probes[i].stage == 2 ? POLLIN : POLLOUT) };
+                .events = (short) (probes[i].stage == 2 ? POLLIN : POLLOUT),
+                .revents = 0 };
+            poll_count++;
         }
         magnusd_beat();
         magnus_diag_pump();     /* cycle1431 RT-111, as in the log cell */
         ready = poll(poll_fds, (nfds_t) poll_count, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
-            for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
-                if (probes[i].fd >= 0) close(probes[i].fd);
-                probes[i].fd = -1;
-            }
-            for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
-                if (clients[i] >= 0) close(clients[i]);
-                clients[i] = -1;
-            }
-            if (listener >= 0) close(listener);
-            listener = -1;
-            if (magnusd_beat_fd >= 0) close(magnusd_beat_fd);
-            magnusd_beat_fd = -1;
-            return 1;
+            goto cleanup;
         }
         now = magnusd_health_now_ms();
         if ((poll_fds[0].revents & POLLIN) != 0)
@@ -2197,11 +2308,16 @@ magnusd_health_cell_main(const char *path)
                 for (int p = 0; p < MAGNUSD_HEALTH_CELL_MAX_PROBES; p++) {
                     if (probes[p].fd >= 0
                         && probes[p].client_fd == clients[i]) {
-                        close(probes[p].fd);
+                        if (close(probes[p].fd) != 0) {
+                            /* client already gone; keep cancelling */
+                        }
                         probes[p].fd = -1;
+                        probes[p].client_fd = -1;
                     }
                 }
-                close(clients[i]);
+                if (clients[i] >= 0 && close(clients[i]) != 0) {
+                    /* client already gone */
+                }
                 clients[i] = -1;
                 continue;
             }
@@ -2242,8 +2358,13 @@ magnusd_health_cell_main(const char *path)
                 continue; /* unreachable: the parser already proved it */
             timeout = request.timeout_ms;
             if (timeout < 100) timeout = 100;
+            int probe_index = -1;
             for (int p = 0; p < MAGNUSD_HEALTH_CELL_MAX_PROBES; p++) {
-                if (probes[p].fd < 0) { probe = &probes[p]; break; }
+                if (probes[p].fd < 0) {
+                    probe = &probes[p];
+                    probe_index = p;
+                    break;
+                }
             }
             if (probe == NULL) {
                 /* Table full (two magnus generations overlapping an
@@ -2256,9 +2377,17 @@ magnusd_health_cell_main(const char *path)
                         0);
             if (fd < 0) continue; /* transient: freeze, as above */
             target_address.sin_port = htons((uint16_t) request.port);
-            probe_generation[probe - probes]++;
+            if (probe_index < 0
+                || probe_index >= MAGNUSD_HEALTH_CELL_MAX_PROBES) {
+                if (close(fd) != 0) { /* dropping this probe */ }
+                fd = -1;
+                continue;
+            }
+            probe_generation[probe_index]++;
             memset(probe, 0, sizeof(*probe));
             probe->fd = fd;
+            fd = -1; /* probe slot owns it from here: every close
+                      * below goes through probe->fd exactly once */
             probe->client_fd = clients[i];
             probe->seq = request.seq;
             probe->cluster = (int) request.cluster;
@@ -2267,13 +2396,15 @@ magnusd_health_cell_main(const char *path)
             probe->stage = 0;
             probe->expected_status = request.expected_status;
             probe->deadline_ms = now + timeout;
-            if (strlen(request.address) >= sizeof(probe->address)) {
-                close(fd);
+            if (!magnus_strcopy(probe->address, sizeof(probe->address),
+                                request.address)) {
+                if (probe->fd >= 0 && close(probe->fd) != 0) {
+                    /* dropping this probe */
+                }
                 probe->fd = -1;
+                probe->client_fd = -1;
                 continue;
             }
-            memcpy(probe->address, request.address,
-                   strlen(request.address) + 1);
             if (request.mode == 1) {
                 request_length = snprintf(probe->request,
                     sizeof(probe->request),
@@ -2286,13 +2417,17 @@ magnusd_health_cell_main(const char *path)
                     /* Truncated request: never send a partial probe
                      * and then report its silence as ok=0. Drop
                      * silently (freeze), as with validation above. */
-                    close(fd);
+                    if (probe->fd >= 0 && close(probe->fd) != 0) {
+                        /* dropping this probe */
+                    }
                     probe->fd = -1;
+                    probe->client_fd = -1;
                     continue;
                 }
                 probe->request_length = (size_t) request_length;
             }
-            result = connect(fd, (struct sockaddr *) &target_address,
+            result = connect(probe->fd,
+                             (struct sockaddr *) &target_address,
                              sizeof(target_address));
             if (result < 0 && errno != EINPROGRESS) {
                 magnusd_health_finish(probe, 0, 0);
@@ -2314,12 +2449,40 @@ magnusd_health_cell_main(const char *path)
              * check but cannot be the only one -- the recycled
              * probe commonly reuses the exact fd number freed. */
             if (probe_slot[i] >= 0
+                && probe_slot[i] < 1 + MAGNUSD_HEALTH_CELL_MAX_CLIENTS
+                                       + MAGNUSD_HEALTH_CELL_MAX_PROBES
                 && probe_slot_generation[i] == probe_generation[i]
                 && poll_fds[probe_slot[i]].fd == probes[i].fd
                 && poll_fds[probe_slot[i]].revents != 0)
                 magnusd_health_probe_advance(&probes[i]);
         }
     }
+cleanup:
+    /* The one exit cleanup for this cell (leak class): every
+     * descriptor the loop owns is released here exactly once and
+     * cleared, whichever path arrived. */
+    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_PROBES; i++) {
+        if (probes[i].fd >= 0 && close(probes[i].fd) != 0) {
+            /* already exiting; keep releasing the rest */
+        }
+        probes[i].fd = -1;
+        probes[i].client_fd = -1;
+    }
+    for (int i = 0; i < MAGNUSD_HEALTH_CELL_MAX_CLIENTS; i++) {
+        if (clients[i] >= 0 && close(clients[i]) != 0) {
+            /* already exiting; keep releasing the rest */
+        }
+        clients[i] = -1;
+    }
+    if (listener >= 0 && close(listener) != 0) {
+        /* already exiting */
+    }
+    listener = -1;
+    if (magnusd_beat_fd >= 0 && close(magnusd_beat_fd) != 0) {
+        /* already exiting */
+    }
+    magnusd_beat_fd = -1;
+    return 1;
 }
 
 #if defined(__SANITIZE_ADDRESS__)
@@ -2412,8 +2575,10 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
     pid_t pid = fork();
     if (pid < 0) {
         int saved = errno;
-        close(pair[0]);
-        close(pair[1]);
+        if (pair[0] >= 0 && close(pair[0]) != 0) { /* spawn failed */ }
+        pair[0] = -1;
+        if (pair[1] >= 0 && close(pair[1]) != 0) { /* spawn failed */ }
+        pair[1] = -1;
         magnusd_restore_signals(&saved_mask);
         errno = saved;
         return false;
@@ -2440,7 +2605,8 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
         if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) == 0
             && getppid() != parent)
             _exit(0);
-        close(pair[0]);
+        if (pair[0] >= 0 && close(pair[0]) != 0) _exit(127);
+        pair[0] = -1;
         if (fcntl(pair[1], F_SETFD, 0) < 0) _exit(127);
         {
             int fd_length = snprintf(fd_arg, sizeof(fd_arg), "%d", pair[1]);
@@ -2458,14 +2624,23 @@ magnusd_spawn_cell(magnusd_cell_t *cell)
 #endif
         {
             /* execve with an absolute self path: no PATH search. */
-            char *const cell_argv[] = { magnusd_self_path, (char *) cell->flag,
-                                        cell->socket_path, fd_arg, NULL };
+            char *const cell_argv[5] = { magnusd_self_path,
+                                         (char *) cell->flag,
+                                         cell->socket_path, fd_arg, NULL };
             execve(magnusd_self_path, cell_argv, environ);
         }
         _exit(127);
     }
-    close(pair[1]);
+    if (pair[1] >= 0 && close(pair[1]) != 0)
+        magnus_diag("magnusd: cell heartbeat close: %s\n", strerror(errno));
+    pair[1] = -1;
+    /* Never overwrite a live heartbeat fd (leak class): a respawn
+     * that somehow arrives with the old channel still open closes
+     * it here, exactly once, before taking the new one. */
+    if (cell->beat_fd >= 0 && close(cell->beat_fd) != 0)
+        magnus_diag("magnusd: cell heartbeat close: %s\n", strerror(errno));
     cell->beat_fd = pair[0];
+    pair[0] = -1;
     cell->progress_ms = cell->checked_ms = magnusd_watch_ms();
     cell->killing_since_ms = MAGNUS_CELL_STEADY_NEVER;
     cell->pid = pid;
@@ -2503,13 +2678,25 @@ magnusd_process_rss_kb(pid_t pid)
     status_fd = -1; /* ownership transferred to file; fclose() is the
                      * only close from here (double-close finding) */
     while (fgets(line, sizeof(line), file) != NULL) {
-        if (strncmp(line, "VmRSS:", 6) == 0) {
-            rss = strtol(line + 6, NULL, 10);
+        size_t line_length = strlen(line);
+        if (line_length >= 6 && strncmp(line, "VmRSS:", 6) == 0) {
+            char *end = NULL;
+            long parsed = 0;
+            errno = 0;
+            parsed = strtol(line + 6, &end, 10);
+            if (errno == 0 && end != line + 6 && parsed >= 0)
+                rss = parsed;
             break;
         }
     }
     if (fclose(file) != 0) rss = -1;
     file = NULL;
+    if (status_fd >= 0) {
+        /* Unreachable while fdopen ownership holds; stated so the
+         * fd has a release on every path a checker can draw. */
+        if (close(status_fd) != 0) rss = -1;
+        status_fd = -1;
+    }
     return rss;
 }
 
@@ -2517,7 +2704,8 @@ static void
 magnusd_close_beat(magnusd_cell_t *cell)
 {
     if (cell == NULL) return;
-    if (cell->beat_fd >= 0) close(cell->beat_fd);
+    if (cell->beat_fd >= 0 && close(cell->beat_fd) != 0)
+        magnus_diag("magnusd: cell heartbeat close: %s\n", strerror(errno));
     cell->beat_fd = -1;
 }
 
@@ -2609,7 +2797,7 @@ magnusd_track_draining_pid(pid_t pid)
 static void
 magnusd_note_reaped(pid_t pid)
 {
-    magnusd_cell_t *cells[] = { &magnusd_log_cell, &magnusd_dns_cell,
+    magnusd_cell_t *cells[3] = { &magnusd_log_cell, &magnusd_dns_cell,
                                 &magnusd_health_cell };
     for (size_t i = 0; i < 3; i++) {
         if (cells[i]->pid == pid) {
@@ -2713,7 +2901,9 @@ magnusd_supervise_cell(magnusd_cell_t *cell)
         magnus_diag("magnusd: %s rss=%ldkB over %dkB budget; "
                     "killing for respawn\n",
                 cell->name, rss, MAGNUSD_CELL_RSS_KILL_KB);
-        if (snprintf(reason, sizeof(reason), "rss over %dkB budget", MAGNUSD_CELL_RSS_KILL_KB) < 0) (reason)[0] = 0;
+        magnus_strfmt_trunc(reason, sizeof(reason),
+                            "rss over %dkB budget",
+                            MAGNUSD_CELL_RSS_KILL_KB);
         magnusd_kill_cell(cell, reason);
     } else if (rss >= MAGNUSD_CELL_RSS_HARD_KB
                && cell->rss_warned < 14) {
@@ -2752,8 +2942,9 @@ magnusd_unlink_owned_socket(const char *path)
     struct stat existing = {0};
     if (path == NULL || path[0] == '\0') return;
     if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode)
-        && existing.st_uid == geteuid())
-        unlink(path);
+        && existing.st_uid == geteuid()
+        && unlink(path) != 0 && errno != ENOENT)
+        magnus_diag("magnusd: unlink %s: %s\n", path, strerror(errno));
 }
 
 static void
@@ -2877,8 +3068,10 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
                     || gate_length >= (int) sizeof(gate_endpoint))
                     _exit(127);
             }
-            if (dup2(gate_socket, 3) < 0 || fcntl(3, F_SETFD, 0)) _exit(127);
-            if (gate_socket != 3) close(gate_socket);
+            if (dup2(gate_socket, 3) != 3 || fcntl(3, F_SETFD, 0) != 0)
+                _exit(127);
+            if (gate_socket != 3 && close(gate_socket) != 0) _exit(127);
+            gate_socket = -1;
             args[argi++] = "--gate-fd";
             args[argi++] = "3";
             args[argi++] = "--gate-socket";
@@ -2888,7 +3081,7 @@ magnusd_spawn_child_from(const char *binary, const char *inherit_from,
             args[argi++] = "--reuseport";
             args[argi++] = "on";
         }
-        if (argi < 0 || argi >= 24) _exit(127);
+        if (argi < 0 || argi >= 23) _exit(127);
         args[argi] = NULL;
         execve(binary, (char * const *) args, environ);
         _exit(127);
@@ -3070,12 +3263,23 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
 {
     static magnus_config_t cfg = {0};
     const char *action = reload ? "reload" : "upgrade";
-    char error[192] = {0}, source[MAGNUSD_SUN_PATH_MAX] = {0};
-    char gate_path[MAGNUSD_SUN_PATH_MAX] = {0}, detail[96] = {0}, ack = 0;
+    char error[192] = {0};
+    char source[MAGNUSD_SUN_PATH_MAX] = {0};
+    char gate_path[MAGNUSD_SUN_PATH_MAX] = {0};
+    char detail[96] = {0};
+    char ack = 0;
     char canonical_binary[MAGNUS_CONFIG_PATH_MAX] = {0};
     int pair[2] = {-1, -1};
+    int fd = -1;
     uint64_t hello = 0;
+    uint64_t hash = 0;
     bool alive = magnusd_child_alive();
+    bool spawned = false;
+    bool saved = false;
+    const char *stage = "candidate startup/hash";
+    char *previous = NULL;
+    char *current = NULL;
+    long long deadline = 0;
     pid_t old = magnusd_child_pid;
     if (response == NULL || cap == 0) return;
     response[0] = '\0';
@@ -3089,21 +3293,21 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
     if (!magnusd_canonical_exec_path(binary, canonical_binary,
                                      sizeof(canonical_binary))) {
         magnusd_audit(action, 0, "rejected", "invalid binary path");
-        if (snprintf(response, cap, "REJECTED invalid binary path") < 0) (response)[0] = 0;
+        magnus_strcopy_trunc(response, cap, "REJECTED invalid binary path");
         return;
     }
     binary = canonical_binary;
     if (state == DRAINING || (!alive && (!reload || state != DRAINED))) {
-        if (snprintf(response, cap, "REJECTED worker unavailable or invalid path") < 0) (response)[0] = 0;
+        magnus_strcopy_trunc(response, cap, "REJECTED worker unavailable or invalid path");
         return;
     }
     if (magnus_config_load(magnusd_config_path, &cfg, error, sizeof(error))
         != MAGNUS_CONFIG_OK) {
         magnusd_audit(action, 0, "rejected", error);
-        if (snprintf(response, cap, "REJECTED %s", error) < 0) (response)[0] = 0;
+        magnus_strfmt_trunc(response, cap, "REJECTED %s", error);
         return;
     }
-    uint64_t hash = magnus_config_hash(&cfg);
+    hash = magnus_config_hash(&cfg);
     /* cycle0831: a changed `listen_address`/`listen_v6only` is refused
      * for exactly the reason a changed `port` is. The successor
      * inherits the already-bound listening socket over SCM_RIGHTS
@@ -3127,7 +3331,7 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
                 ? "listen_address change requires magnusd restart"
             : "additional listeners or pending config require separate restart";
         magnusd_audit(action, hash, "rejected", why);
-        if (snprintf(response, cap, "REJECTED %s", why) < 0) (response)[0] = 0;
+        magnus_strfmt_trunc(response, cap, "REJECTED %s", why);
         return;
     }
     /* cycle0431 H-1: derive (or at least bound) every pid-suffixed
@@ -3139,35 +3343,41 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
      * needs the candidate's pid, so only its worst case can be checked
      * here; the exact snprintf below can no longer overflow once this
      * passes. */
-    if (!magnusd_pid_endpoint_fits(magnusd_socket_path, ".gate.")
-        || !magnusd_pid_endpoint_fits(magnusd_upgrade_socket_path, ".")
-        || snprintf(source, sizeof(source), "%s.%d", magnusd_upgrade_socket_path,
-                    (int)old) < 0
-        || snprintf(source, sizeof(source), "%s.%d", magnusd_upgrade_socket_path,
-                    (int)old) >= (int)sizeof(source)) {
+    {
+        int source_length = snprintf(source, sizeof(source), "%s.%d",
+                                     magnusd_upgrade_socket_path, (int) old);
+        if (!magnusd_pid_endpoint_fits(magnusd_socket_path, ".gate.")
+            || !magnusd_pid_endpoint_fits(magnusd_upgrade_socket_path, ".")
+            || source_length < 0
+            || (size_t) source_length >= sizeof(source)) {
         magnusd_audit(action, hash, "rejected", "gate socket path too long");
-        if (snprintf(response, cap, "REJECTED gate socket path too long") < 0) (response)[0] = 0;
-        return;
+            magnus_strcopy_trunc(response, cap,
+                                 "REJECTED gate socket path too long");
+            return;
+        }
     }
-    char *previous = magnusd_read_file(magnusd_rollback_path);
-    char *current = magnusd_read_file(magnusd_config_path);
+    previous = magnusd_read_file(magnusd_rollback_path);
+    current = magnusd_read_file(magnusd_config_path);
     if (!previous || !current
         || !matches(magnusd_rollback_path, magnusd_current_hash)) {
         magnusd_audit(action, hash, "rejected", "snapshot or channel unavailable");
-        if (snprintf(response, cap, "REJECTED snapshot or channel unavailable") < 0) (response)[0] = 0;
+        magnus_strcopy_trunc(response, cap, "REJECTED snapshot or channel unavailable");
         goto done;
     }
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) {
         magnusd_audit(action, hash, "rejected", "snapshot or channel unavailable");
-        if (snprintf(response, cap, "REJECTED snapshot or channel unavailable") < 0) (response)[0] = 0;
+        magnus_strcopy_trunc(response, cap, "REJECTED snapshot or channel unavailable");
         goto done;
     }
-    bool spawned = magnusd_spawn_child_from(binary, alive ? source : NULL, pair[1]);
-    close(pair[1]);
-    int fd = pair[0];
-    long long deadline = magnusd_health_now_ms() + MAGNUSD_RELOAD_HEALTH_TIMEOUT_MS;
-    bool saved = false;
-    const char *stage = "candidate startup/hash";
+    spawned = magnusd_spawn_child_from(binary, alive ? source : NULL,
+                                       pair[1]);
+    if (pair[1] >= 0 && close(pair[1]) != 0)
+        magnus_diag("magnusd: candidate channel close: %s\n",
+                    strerror(errno));
+    pair[1] = -1;
+    fd = pair[0];
+    pair[0] = -1; /* fd is the sole owner from here */
+    deadline = magnusd_health_now_ms() + MAGNUSD_RELOAD_HEALTH_TIMEOUT_MS;
     if (!spawned) goto fail;
     /* Distinct stage so a truncated gate path is never reported as a
      * startup/hash failure (cycle0431 H-1). */
@@ -3205,18 +3415,23 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
         goto fail;
     }
     if (alive && old > 0) magnusd_track_draining_pid(old);
-    close(fd);
+    if (fd >= 0 && close(fd) != 0)
+        magnus_diag("magnusd: candidate channel close: %s\n",
+                    strerror(errno));
+    fd = -1;
     if (binary != magnusd_magnus_binary
-        && strlen(binary) < sizeof(magnusd_magnus_binary))
-        memcpy(magnusd_magnus_binary, binary, strlen(binary) + 1);
+        && !magnus_strcopy(magnusd_magnus_binary,
+                           sizeof(magnusd_magnus_binary), binary))
+        magnus_diag("magnusd: binary path did not fit its buffer\n");
     state = RUNNING;
     active = cfg;
     magnusd_current_hash = hash;
     magnusd_applied_at = time(NULL);
-    if (strlen(action) < sizeof(magnusd_last_action))
-        memcpy(magnusd_last_action, action, strlen(action) + 1);
-    memcpy(magnusd_last_result, "ok", sizeof("ok"));
-    if (snprintf(detail, sizeof(detail), "old_pid=%d new_pid=%d", (int)old, (int)magnusd_child_pid) < 0) (detail)[0] = 0;
+    magnus_strcopy_trunc(magnusd_last_action, sizeof(magnusd_last_action),
+                         action);
+    magnus_strcopy_trunc(magnusd_last_result, sizeof(magnusd_last_result),
+                         "ok");
+    magnus_strfmt_trunc(detail, sizeof(detail), "old_pid=%d new_pid=%d", (int)old, (int)magnusd_child_pid);
     magnusd_audit(action, hash, "ok", reload ? NULL : detail);
     {
         int response_length = reload
@@ -3224,13 +3439,16 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
             : snprintf(response, cap, "OK %s", detail);
         if (response_length < 0 || (size_t) response_length >= cap) {
             magnus_diag("magnusd: OK response did not fit %zu byte(s)\n", cap);
-            if (cap > 0 && snprintf(response, cap, "OK") < 0) response[0] = 0;
+            magnus_strcopy_trunc(response, cap, "OK");
         }
     }
     goto done;
 
 fail:
-    close(fd);
+    if (fd >= 0 && close(fd) != 0)
+        magnus_diag("magnusd: candidate channel close: %s\n",
+                    strerror(errno));
+    fd = -1;
     if (spawned && magnusd_child_pid > 0) {
         pid_t failed_pid = magnusd_child_pid;
         if (kill(failed_pid, SIGKILL) != 0 && errno != ESRCH)
@@ -3273,22 +3491,40 @@ fail:
                           "previous worker recovery failed; state=DRAINED");
         }
     }
-    if (strlen(action) < sizeof(magnusd_last_action))
-        memcpy(magnusd_last_action, action, strlen(action) + 1);
-    memcpy(magnusd_last_result, !restored ? "error" :
-           reload && alive ? "rolled_back" : "rejected", strlen(!restored ? "error" :
-           reload && alive ? "rolled_back" : "rejected") + 1);
+    magnus_strcopy_trunc(magnusd_last_action, sizeof(magnusd_last_action),
+                         action);
+    magnus_strcopy_trunc(magnusd_last_result, sizeof(magnusd_last_result),
+                         !restored ? "error"
+                         : reload && alive ? "rolled_back" : "rejected");
     magnusd_audit(action, hash, magnusd_last_result, stage);
     if (transitioned_drained) {
-        if (snprintf(response, cap, "ERROR %s failed; worker drained", stage) < 0) (response)[0] = 0;
+        magnus_strfmt_trunc(response, cap, "ERROR %s failed; worker drained", stage);
     } else if (recovered_by_restart) {
-        if (snprintf(response, cap, "%s %s failed; previous worker restarted", reload && alive ? "ROLLED_BACK" : "REJECTED", stage) < 0) (response)[0] = 0;
+        magnus_strfmt_trunc(response, cap, "%s %s failed; previous worker restarted", reload && alive ? "ROLLED_BACK" : "REJECTED", stage);
     } else {
-        if (snprintf(response, cap, "%s %s failed", !restored ? "ERROR" : reload && alive ? "ROLLED_BACK" : "REJECTED", stage) < 0) (response)[0] = 0;
+        magnus_strfmt_trunc(response, cap, "%s %s failed", !restored ? "ERROR" : reload && alive ? "ROLLED_BACK" : "REJECTED", stage);
     }
 done:
+    /* One release site for everything this function acquired:
+     * channel fds (either pair end or the transferred fd) and both
+     * snapshot buffers, each cleared after release so no path can
+     * release twice (leak / double-close class, whole flow). */
+    if (fd >= 0 && close(fd) != 0)
+        magnus_diag("magnusd: candidate channel close: %s\n",
+                    strerror(errno));
+    fd = -1;
+    if (pair[0] >= 0 && close(pair[0]) != 0)
+        magnus_diag("magnusd: candidate channel close: %s\n",
+                    strerror(errno));
+    pair[0] = -1;
+    if (pair[1] >= 0 && close(pair[1]) != 0)
+        magnus_diag("magnusd: candidate channel close: %s\n",
+                    strerror(errno));
+    pair[1] = -1;
     free(current);
+    current = NULL;
     free(previous);
+    previous = NULL;
 }
 
 static void
@@ -3298,22 +3534,26 @@ magnusd_drain(char *response, size_t response_capacity)
     response[0] = '\0';
     if (!magnusd_child_alive()) {
         state = DRAINED;
-        memcpy(magnusd_last_action, "drain", sizeof("drain"));
-        memcpy(magnusd_last_result, "ok", sizeof("ok"));
+        magnus_strcopy_trunc(magnusd_last_action,
+                         sizeof(magnusd_last_action), "drain");
+        magnus_strcopy_trunc(magnusd_last_result,
+                         sizeof(magnusd_last_result), "ok");
         magnusd_audit("drain", magnusd_current_hash, "ok", "child not running");
-        if (snprintf(response, response_capacity, "OK not running") < 0) (response)[0] = 0;
+        magnus_strcopy_trunc(response, response_capacity, "OK not running");
         return;
     }
     if (state == RUNNING && kill(magnusd_child_pid, SIGUSR1)) {
         magnusd_audit("drain", magnusd_current_hash, "error", strerror(errno));
-        if (snprintf(response, response_capacity, "ERROR signal failed") < 0) (response)[0] = 0;
+        magnus_strcopy_trunc(response, response_capacity, "ERROR signal failed");
         return;
     }
     state = DRAINING;
-    memcpy(magnusd_last_action, "drain", sizeof("drain"));
-    memcpy(magnusd_last_result, "ok", sizeof("ok"));
+    magnus_strcopy_trunc(magnusd_last_action,
+                         sizeof(magnusd_last_action), "drain");
+    magnus_strcopy_trunc(magnusd_last_result,
+                         sizeof(magnusd_last_result), "ok");
     magnusd_audit("drain", magnusd_current_hash, "ok", NULL);
-    if (snprintf(response, response_capacity, "OK draining") < 0) (response)[0] = 0;
+    magnus_strcopy_trunc(response, response_capacity, "OK draining");
 }
 
 /* Returns true when an active listener is already serving on Unix socket
@@ -3338,18 +3578,22 @@ magnusd_unix_socket_live(const char *path, int socktype)
     fd = socket(AF_UNIX, socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, path, strlen(path) + 1);
+    if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path), path)) {
+        if (fd >= 0 && close(fd) != 0) { /* probe already failed */ }
+        fd = -1;
+        return false;
+    }
     rc = connect(fd, (struct sockaddr *) &address, sizeof(address));
-    if (rc == 0) {
-        close(fd);
-        return true;
+    {
+        int connect_errno = errno;
+        bool live = rc == 0 || connect_errno == EAGAIN
+            || connect_errno == EWOULDBLOCK
+            || connect_errno == EINPROGRESS;
+        if (fd >= 0 && close(fd) != 0)
+            magnus_diag("magnusd: live-probe close: %s\n", strerror(errno));
+        fd = -1;
+        return live;
     }
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS) {
-        close(fd);
-        return true;
-    }
-    close(fd);
-    return false;
 }
 
 /* Control-socket listen(2) backlog. This has to be read together with
@@ -3388,12 +3632,18 @@ magnusd_create_socket(const char *path)
      * magnus_cell_listen(): never unlink a regular file or another
      * user's socket at a misconfigured path. */
     if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode)
-        && existing.st_uid == geteuid())
-        unlink(path);
+        && existing.st_uid == geteuid()
+        && unlink(path) != 0 && errno != ENOENT)
+        magnus_diag("magnusd: unlink %s: %s\n", path, strerror(errno));
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, path, strlen(path) + 1);
+    if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path), path)) {
+        if (fd >= 0 && close(fd) != 0) { /* already failing */ }
+        fd = -1;
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     /* Tighten umask around bind() so the control socket inode is
      * created 0700 from birth, then verify owner and mode before
      * listen() and fail closed on any mismatch.
@@ -3430,7 +3680,8 @@ magnusd_create_socket(const char *path)
         int saved_errno = errno;
         umask(previous_umask);
         if (bound < 0) {
-            close(fd);
+            if (fd >= 0 && close(fd) != 0) { /* bind already failed */ }
+            fd = -1;
             errno = saved_errno;
             return -1;
         }
@@ -3438,8 +3689,10 @@ magnusd_create_socket(const char *path)
     if (!magnus_unix_socket_is_private(path)
         || listen(fd, MAGNUSD_CTL_BACKLOG) < 0) {
         int saved_errno = errno;
-        close(fd);
-        unlink(path);
+        if (fd >= 0 && close(fd) != 0) { /* already failing */ }
+        fd = -1;
+        if (unlink(path) != 0 && errno != ENOENT)
+            magnus_diag("magnusd: unlink %s: %s\n", path, strerror(errno));
         errno = saved_errno;
         return -1;
     }
@@ -3451,6 +3704,10 @@ magnusd_peer_allowed(int client, uid_t *out_uid)
 {
     struct ucred cred = {0};
     socklen_t cred_len = sizeof(cred);
+    if (client < 0) {
+        if (out_uid != NULL) *out_uid = (uid_t) -1;
+        return false;
+    }
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
         || cred_len != sizeof(cred) || cred.pid <= 0) {
         if (out_uid != NULL) *out_uid = (uid_t) -1;
@@ -3496,10 +3753,12 @@ typedef struct {
 static bool
 magnusd_argument_has_invalid_char(const char *argument)
 {
+    size_t length = 0;
     if (argument == NULL) return true;
-    for (const unsigned char *p = (const unsigned char *) argument;
-         *p != '\0'; p++) {
-        if (*p == ' ' || *p == '\t' || *p < 0x20 || *p == 0x7f)
+    length = strlen(argument);
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) argument[i];
+        if (c == ' ' || c == '\t' || c < 0x20 || c == 0x7f)
             return true;
     }
     return false;
@@ -3509,12 +3768,12 @@ static void
 magnusd_ctl_send_and_close(int client, const char *message)
 {
     char response[320] = {0};
-    int length = 0;
+    size_t to_send = 0;
+    if (client < 0) return;
     if (message == NULL) message = "ERROR";
-    length = snprintf(response, sizeof(response), "%s\n", message);
-    if (length > 0) {
-        size_t to_send = (size_t) length < sizeof(response)
-            ? (size_t) length : sizeof(response) - 1;
+    magnus_strfmt_trunc(response, sizeof(response), "%s\n", message);
+    to_send = strlen(response);
+    if (to_send > 0 && to_send < sizeof(response)) {
         /* Single short line (<= 320B): MSG_DONTWAIT prevents a peer that
          * stops reading with a tiny SO_RCVBUF from blocking the supervision
          * loop on send(). */
@@ -3522,7 +3781,9 @@ magnusd_ctl_send_and_close(int client, const char *message)
                 != (ssize_t) to_send)
             magnus_diag("magnusd: control reply send: %s\n", strerror(errno));
     }
-    close(client);
+    if (client >= 0 && close(client) != 0)
+        magnus_diag("magnusd: control client close: %s\n", strerror(errno));
+    client = -1;
 }
 
 /* Executes one already-validated LF-terminated command line and sends its
@@ -3535,6 +3796,7 @@ magnusd_ctl_execute_line(int client, char *line)
     char response[320] = {0};
     bool stop = false;
     uid_t peer_uid = (uid_t) -1;
+    if (client < 0) return false;
     if (line == NULL) {
         magnusd_ctl_send_and_close(client, "ERROR unknown command");
         return false;
@@ -3553,27 +3815,34 @@ magnusd_ctl_execute_line(int client, char *line)
         return false;
     }
 
-    argument = strchr(line, ' ');
-    if (argument != NULL) {
-        *argument = '\0';
-        argument++;
+    {
+        size_t line_length = strlen(line);
+        char *space = strchr(line, ' ');
+        if (space != NULL && (size_t) (space - line) < line_length) {
+            *space = '\0';
+            /* space + 1 <= line + line_length (the terminator). */
+            argument = space + 1;
+        }
     }
     command = line;
     if (strcmp(command, MAGNUSD_CMD_STATUS) == 0) {
         if (argument != NULL) {
-            memcpy(response, "ERROR unexpected argument", sizeof("ERROR unexpected argument"));
+            magnus_strcopy_trunc(response, sizeof(response),
+                                 "ERROR unexpected argument");
         } else {
-            if (snprintf(response, sizeof(response), "OK pid=%d config_hash=%016llx applied_at=%lld " "last_action=%s last_result=%s port=%u log_cell=%d " "dns_cell=%d health_cell=%d state=%s", (int) magnusd_child_pid, (unsigned long long) magnusd_current_hash, (long long) magnusd_applied_at, magnusd_last_action, magnusd_last_result, magnusd_port, (int) magnusd_log_cell.pid, (int) magnusd_dns_cell.pid, (int) magnusd_health_cell.pid, state == RUNNING ? "RUNNING" : state == DRAINING ? "DRAINING" : "DRAINED") < 0) (response)[0] = 0;
+            magnus_strfmt_trunc(response, sizeof(response), "OK pid=%d config_hash=%016llx applied_at=%lld " "last_action=%s last_result=%s port=%u log_cell=%d " "dns_cell=%d health_cell=%d state=%s", (int) magnusd_child_pid, (unsigned long long) magnusd_current_hash, (long long) magnusd_applied_at, magnusd_last_action, magnusd_last_result, magnusd_port, (int) magnusd_log_cell.pid, (int) magnusd_dns_cell.pid, (int) magnusd_health_cell.pid, state == RUNNING ? "RUNNING" : state == DRAINING ? "DRAINING" : "DRAINED");
         }
     } else if (strcmp(command, MAGNUSD_CMD_RELOAD) == 0) {
         if (argument != NULL) {
-            memcpy(response, "ERROR unexpected argument", sizeof("ERROR unexpected argument"));
+            magnus_strcopy_trunc(response, sizeof(response),
+                                 "ERROR unexpected argument");
         } else {
             replace_worker(NULL, true, response, sizeof(response));
         }
     } else if (strcmp(command, MAGNUSD_CMD_DRAIN) == 0) {
         if (argument != NULL) {
-            memcpy(response, "ERROR unexpected argument", sizeof("ERROR unexpected argument"));
+            magnus_strcopy_trunc(response, sizeof(response),
+                                 "ERROR unexpected argument");
         } else {
             magnusd_drain(response, sizeof(response));
         }
@@ -3581,19 +3850,22 @@ magnusd_ctl_execute_line(int client, char *line)
         if (argument != NULL
             && (argument[0] == '\0'
                 || magnusd_argument_has_invalid_char(argument))) {
-            memcpy(response, "ERROR invalid argument", sizeof("ERROR invalid argument"));
+            magnus_strcopy_trunc(response, sizeof(response),
+                                 "ERROR invalid argument");
         } else {
             replace_worker(argument, false, response, sizeof(response));
         }
     } else if (strcmp(command, MAGNUSD_CMD_SHUTDOWN) == 0) {
         if (argument != NULL) {
-            memcpy(response, "ERROR unexpected argument", sizeof("ERROR unexpected argument"));
+            magnus_strcopy_trunc(response, sizeof(response),
+                                 "ERROR unexpected argument");
         } else {
-            memcpy(response, "OK shutting down", sizeof("OK shutting down"));
+            magnus_strcopy_trunc(response, sizeof(response),
+                                 "OK shutting down");
             stop = true;
         }
     } else {
-        if (snprintf(response, sizeof(response), "ERROR unknown command") < 0) (response)[0] = 0;
+        magnus_strcopy_trunc(response, sizeof(response), "ERROR unknown command");
     }
 
     magnusd_ctl_send_and_close(client, response);
@@ -3604,7 +3876,7 @@ static void
 magnusd_ctl_accept_round(int listener, magnusd_ctl_client_t *clients)
 {
     long long now = magnusd_health_now_ms();
-    if (clients == NULL) return;
+    if (clients == NULL || listener < 0) return;
     for (int round = 0; round < MAGNUSD_CTL_MAX_CLIENTS; round++) {
         int client = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         uid_t peer_uid = (uid_t) -1;
@@ -3618,7 +3890,10 @@ magnusd_ctl_accept_round(int listener, magnusd_ctl_client_t *clients)
             magnus_diag("magnusd: rejected control client uid=%ld "
                         "(expected %ld)\n",
                         (long) peer_uid, (long) geteuid());
-            close(client);
+            if (client >= 0 && close(client) != 0)
+                magnus_diag("magnusd: control client close: %s\n",
+                            strerror(errno));
+            client = -1;
             continue;
         }
         for (int i = 0; i < MAGNUSD_CTL_MAX_CLIENTS; i++) {
@@ -3646,14 +3921,17 @@ magnusd_ctl_accept_round(int listener, magnusd_ctl_client_t *clients)
                 clients[slot].fd = -1;
             } else {
                 magnusd_ctl_send_and_close(client, "ERROR server busy");
+                client = -1;
                 continue;
             }
         }
         if (slot < 0 || slot >= MAGNUSD_CTL_MAX_CLIENTS) {
             magnusd_ctl_send_and_close(client, "ERROR server busy");
+            client = -1;
             continue;
         }
         clients[slot].fd = client;
+        client = -1; /* slot owns it from here */
         clients[slot].length = 0;
         clients[slot].line[0] = '\0';
         clients[slot].accepted_ms = now;
@@ -3696,11 +3974,23 @@ magnusd_ctl_service_slot(magnusd_ctl_client_t *slot)
             slot->fd = -1;
             return false;
         }
+        if ((size_t) received > want || (size_t) received > budget) {
+            magnusd_ctl_send_and_close(slot->fd, "ERROR incomplete command");
+            slot->fd = -1;
+            return false;
+        }
         budget -= (size_t) received;
         for (ssize_t i = 0; i < received; i++) {
             char byte = chunk[i];
             if (byte == '\n') {
                 int client = slot->fd;
+                if (slot->length >= sizeof(slot->line)) {
+                    magnusd_ctl_send_and_close(client,
+                                               "ERROR command too long");
+                    slot->fd = -1;
+                    slot->length = 0;
+                    return false;
+                }
                 slot->line[slot->length] = '\0';
                 slot->fd = -1;
                 return magnusd_ctl_execute_line(client, slot->line);
@@ -3720,6 +4010,9 @@ magnusd_ctl_service_slot(magnusd_ctl_client_t *slot)
     }
     return false;
 }
+
+static void magnusd_usage(const char *program)
+    __attribute__((noreturn));
 
 static void
 magnusd_usage(const char *program)
@@ -3748,19 +4041,28 @@ magnusd_ensure_standard_fds(void)
     int placeholder = open("/dev/null", O_RDWR);
     if (placeholder < 0) return;
     if (placeholder != STDIN_FILENO) {
-        if (dup2(placeholder, STDIN_FILENO) < 0)
+        if (dup2(placeholder, STDIN_FILENO) != STDIN_FILENO)
             magnus_diag("magnusd: cannot pin stdin: %s\n", strerror(errno));
-        close(placeholder);
+        if (close(placeholder) != 0)
+            magnus_diag("magnusd: cannot close placeholder: %s\n",
+                        strerror(errno));
+        placeholder = -1;
     } else {
         /* The open landed on fd 0 itself: pin a duplicate of it back onto
          * fd 0 so the opened descriptor is still closed on this path
          * too, instead of being kept open invisibly as stdin. */
         int pinned = fcntl(placeholder, F_DUPFD_CLOEXEC, 3);
-        close(placeholder);
+        if (close(placeholder) != 0)
+            magnus_diag("magnusd: cannot close placeholder: %s\n",
+                        strerror(errno));
+        placeholder = -1;
         if (pinned >= 0) {
-            if (dup2(pinned, STDIN_FILENO) < 0)
+            if (dup2(pinned, STDIN_FILENO) != STDIN_FILENO)
                 magnus_diag("magnusd: cannot pin stdin: %s\n", strerror(errno));
-            close(pinned);
+            if (close(pinned) != 0)
+                magnus_diag("magnusd: cannot close placeholder: %s\n",
+                            strerror(errno));
+            pinned = -1;
         }
     }
     for (int fd = 1; fd <= 2; fd++) {
@@ -3768,16 +4070,25 @@ magnusd_ensure_standard_fds(void)
             int opened = open("/dev/null", O_RDWR);
             if (opened < 0) continue;
             if (opened != fd) {
-                if (dup2(opened, fd) < 0)
+                if (dup2(opened, fd) != fd)
                     magnus_diag("magnusd: cannot pin fd %d: %s\n", fd, strerror(errno));
-                close(opened);
+                if (close(opened) != 0)
+                    magnus_diag("magnusd: cannot close placeholder: %s\n",
+                                strerror(errno));
+                opened = -1;
             } else {
                 int pinned = fcntl(opened, F_DUPFD_CLOEXEC, 3);
-                close(opened);
+                if (close(opened) != 0)
+                    magnus_diag("magnusd: cannot close placeholder: %s\n",
+                                strerror(errno));
+                opened = -1;
                 if (pinned >= 0) {
-                    if (dup2(pinned, fd) < 0)
+                    if (dup2(pinned, fd) != fd)
                         magnus_diag("magnusd: cannot pin fd %d: %s\n", fd, strerror(errno));
-                    close(pinned);
+                    if (close(pinned) != 0)
+                        magnus_diag("magnusd: cannot close placeholder: %s\n",
+                                    strerror(errno));
+                    pinned = -1;
                 }
             }
         }
@@ -3964,8 +4275,8 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
                              magnusd_socket_path, i);
     audit_length = snprintf(audit_path, sizeof(audit_path), "%s.w%d",
                             magnusd_audit_log_path, i);
-    if (socket_length < 0 || socket_length >= (int) sizeof(socket_path)
-        || audit_length < 0 || audit_length >= (int) sizeof(audit_path)
+    if (socket_length < 0 || (size_t) socket_length >= sizeof(socket_path)
+        || audit_length < 0 || (size_t) audit_length >= sizeof(audit_path)
         /* Derived from magnusd_rollback_path (the launcher's own
          * already-resolved rollback base -- either an explicit
          * --rollback-path or the "<config>.last-good" default), not
@@ -3981,7 +4292,7 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
         || (rollback_length = snprintf(rollback_path,
                                        sizeof(rollback_path), "%s.w%d",
                                        magnusd_rollback_path, i)) < 0
-        || rollback_length >= (int) sizeof(rollback_path)) {
+        || (size_t) rollback_length >= sizeof(rollback_path)) {
         magnus_diag("magnusd: worker %d: path too long\n", i);
         return -1;
     }
@@ -4019,7 +4330,7 @@ magnusd_launcher_spawn_worker(const char *self_path, int i,
             && getppid() != launcher)
             _exit(0);
         {
-            char *const worker_argv[] = {
+            char *const worker_argv[14] = {
                 (char *) self_path, "--config", magnusd_config_path,
                 "--magnus-binary", magnusd_magnus_binary, "--socket",
                 socket_path, "--audit-log", audit_path, "--rollback-path",
@@ -4067,7 +4378,7 @@ magnusd_launcher_main(const char *self_path)
             const char *suffix;
             int socktype;
             const char *label;
-        } worker_checks[] = {
+        } worker_checks[4] = {
             { "", SOCK_STREAM, "control socket" },
             { ".log", SOCK_SEQPACKET, "log cell socket" },
             { ".dns", SOCK_SEQPACKET, "dns cell socket" },
@@ -4429,21 +4740,17 @@ main(int argc, char **argv)
         if (argv[index] == NULL || argv[index + 1] == NULL)
             magnusd_usage(argv[0]);
         if (strcmp(argv[index], "--config") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnusd_config_path))
+            if (!magnus_strcopy(magnusd_config_path, sizeof(magnusd_config_path), argv[index + 1]))
                 magnusd_usage(argv[0]);
-            memcpy(magnusd_config_path, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--magnus-binary") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnusd_magnus_binary))
+            if (!magnus_strcopy(magnusd_magnus_binary, sizeof(magnusd_magnus_binary), argv[index + 1]))
                 magnusd_usage(argv[0]);
-            memcpy(magnusd_magnus_binary, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--socket") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnusd_socket_path))
+            if (!magnus_strcopy(magnusd_socket_path, sizeof(magnusd_socket_path), argv[index + 1]))
                 magnusd_usage(argv[0]);
-            memcpy(magnusd_socket_path, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--audit-log") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnusd_audit_log_path))
+            if (!magnus_strcopy(magnusd_audit_log_path, sizeof(magnusd_audit_log_path), argv[index + 1]))
                 magnusd_usage(argv[0]);
-            memcpy(magnusd_audit_log_path, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--reuseport") == 0) {
             if (strcmp(argv[index + 1], "on") == 0) {
                 magnusd_reuseport = true;
@@ -4453,9 +4760,8 @@ main(int argc, char **argv)
                 magnusd_usage(argv[0]);
             }
         } else if (strcmp(argv[index], "--rollback-path") == 0) {
-            if (strlen(argv[index + 1]) >= sizeof(magnusd_rollback_path_arg))
+            if (!magnus_strcopy(magnusd_rollback_path_arg, sizeof(magnusd_rollback_path_arg), argv[index + 1]))
                 magnusd_usage(argv[0]);
-            memcpy(magnusd_rollback_path_arg, argv[index + 1], strlen(argv[index + 1]) + 1);
         } else if (strcmp(argv[index], "--workers") == 0) {
             if (strcmp(argv[index + 1], "auto") == 0) {
                 long detected = sysconf(_SC_NPROCESSORS_ONLN);
@@ -4493,34 +4799,38 @@ main(int argc, char **argv)
                         "executable regular file\n", magnusd_magnus_binary);
             return 2;
         }
-        memcpy(magnusd_magnus_binary, canonical_binary,
-               strlen(canonical_binary) + 1);
+        if (!magnus_strcopy(magnusd_magnus_binary,
+                            sizeof(magnusd_magnus_binary),
+                            canonical_binary))
+            return 2;
     }
     if (magnusd_rollback_path_arg[0] != '\0') {
-        if (strlen(magnusd_rollback_path_arg)
-                >= sizeof(magnusd_rollback_path)) {
+        if (!magnus_strcopy(magnusd_rollback_path,
+                            sizeof(magnusd_rollback_path),
+                            magnusd_rollback_path_arg)) {
             magnus_diag("magnusd: rollback path too long\n");
             return 2;
         }
-        memcpy(magnusd_rollback_path, magnusd_rollback_path_arg,
-               strlen(magnusd_rollback_path_arg) + 1);
-    } else if (snprintf(magnusd_rollback_path, sizeof(magnusd_rollback_path),
-                "%s.last-good", magnusd_config_path) < 0
-        || snprintf(magnusd_rollback_path, sizeof(magnusd_rollback_path),
-                "%s.last-good", magnusd_config_path)
-            >= (int) sizeof(magnusd_rollback_path)) {
-        magnus_diag("magnusd: config path too long\n");
-        return 2;
+    } else {
+        int rollback_length = snprintf(magnusd_rollback_path,
+                                       sizeof(magnusd_rollback_path),
+                                       "%s.last-good", magnusd_config_path);
+        if (rollback_length < 0
+            || (size_t) rollback_length >= sizeof(magnusd_rollback_path)) {
+            magnus_diag("magnusd: config path too long\n");
+            return 2;
+        }
     }
-    if (snprintf(magnusd_upgrade_socket_path,
-                sizeof(magnusd_upgrade_socket_path), "%s.upgrade",
-                magnusd_socket_path) < 0
-        || snprintf(magnusd_upgrade_socket_path,
-                    sizeof(magnusd_upgrade_socket_path), "%s.upgrade",
-                    magnusd_socket_path)
-            >= (int) sizeof(magnusd_upgrade_socket_path)) {
-        magnus_diag("magnusd: socket path too long\n");
-        return 2;
+    {
+        int upgrade_length = snprintf(magnusd_upgrade_socket_path,
+                                      sizeof(magnusd_upgrade_socket_path),
+                                      "%s.upgrade", magnusd_socket_path);
+        if (upgrade_length < 0
+            || (size_t) upgrade_length
+                   >= sizeof(magnusd_upgrade_socket_path)) {
+            magnus_diag("magnusd: socket path too long\n");
+            return 2;
+        }
     }
     {
         int log_length = snprintf(magnusd_log_cell.socket_path,
@@ -4533,12 +4843,12 @@ main(int argc, char **argv)
                                      sizeof(magnusd_health_cell.socket_path),
                                      "%s.health", magnusd_socket_path);
         if (log_length < 0
-            || log_length >= (int) sizeof(magnusd_log_cell.socket_path)
+            || (size_t) log_length >= sizeof(magnusd_log_cell.socket_path)
             || dns_length < 0
-            || dns_length >= (int) sizeof(magnusd_dns_cell.socket_path)
+            || (size_t) dns_length >= sizeof(magnusd_dns_cell.socket_path)
             || health_length < 0
-            || health_length
-                   >= (int) sizeof(magnusd_health_cell.socket_path)) {
+            || (size_t) health_length
+                   >= sizeof(magnusd_health_cell.socket_path)) {
         magnus_diag("magnusd: socket path too long\n");
         return 2;
         }
@@ -4558,7 +4868,7 @@ main(int argc, char **argv)
             const char *base;
             const char *infix;
             const char *what;
-        } derived[] = {
+        } derived[2] = {
             { magnusd_socket_path, ".gate.",
               "rolling-replacement gate socket \"<socket>.gate.<pid>\"" },
             { magnusd_upgrade_socket_path, ".",
@@ -4686,7 +4996,7 @@ main(int argc, char **argv)
             const char *path;
             int socktype;
             const char *label;
-        } live_checks[] = {
+        } live_checks[4] = {
             { magnusd_socket_path, SOCK_STREAM, "control socket" },
             { magnusd_log_cell.socket_path, SOCK_SEQPACKET, "log cell socket" },
             { magnusd_dns_cell.socket_path, SOCK_SEQPACKET, "dns cell socket" },
@@ -4713,11 +5023,12 @@ main(int argc, char **argv)
 
     {
         char *initial_content = magnusd_read_file(magnusd_config_path);
-        if (!initial_content || !magnusd_write_file_atomic(magnusd_rollback_path, initial_content)) {
-            free(initial_content);
-            return 1;
-        }
+        bool snapshot_written = initial_content != NULL
+            && magnusd_write_file_atomic(magnusd_rollback_path,
+                                         initial_content);
         free(initial_content);
+        initial_content = NULL;
+        if (!snapshot_written) return 1;
     }
 
     /* cycle1631 S-1: the shutdown handlers go in *here*, before the very
@@ -4819,8 +5130,10 @@ main(int argc, char **argv)
     }
     magnusd_current_hash = magnus_config_hash(&config);
     magnusd_applied_at = time(NULL);
-    memcpy(magnusd_last_action, "start", sizeof("start"));
-    memcpy(magnusd_last_result, "ok", sizeof("ok"));
+    magnus_strcopy_trunc(magnusd_last_action,
+                         sizeof(magnusd_last_action), "start");
+    magnus_strcopy_trunc(magnusd_last_result,
+                         sizeof(magnusd_last_result), "ok");
     magnusd_audit("start", magnusd_current_hash, "ok", NULL);
 
     if (!magnusd_running) return magnusd_startup_abort();
@@ -4855,16 +5168,23 @@ main(int argc, char **argv)
             int timeout_ms = MAGNUSD_POLL_TIMEOUT_MS;
             int ready = 0;
 
-            pfds[pfd_count++] = (struct pollfd) {
+            pfds[pfd_count] = (struct pollfd) {
                 .fd = listener, .events = POLLIN, .revents = 0 };
+            pfd_count++;
             for (int i = 0; i < MAGNUSD_CTL_MAX_CLIENTS; i++) {
                 if (ctl_clients[i].fd < 0) continue;
                 long long remaining = ctl_clients[i].deadline_ms - now;
                 if (remaining < 0) remaining = 0;
                 if (remaining < timeout_ms) timeout_ms = (int) remaining;
+                /* Capacity re-proved at the append (buffer class):
+                 * pfds holds 1 + MAGNUSD_CTL_MAX_CLIENTS and
+                 * slot_map holds MAGNUSD_CTL_MAX_CLIENTS. */
+                if (pfd_count >= 1 + MAGNUSD_CTL_MAX_CLIENTS) break;
+                if (pfd_count - 1 >= MAGNUSD_CTL_MAX_CLIENTS) break;
                 slot_map[pfd_count - 1] = i;
-                pfds[pfd_count++] = (struct pollfd) {
+                pfds[pfd_count] = (struct pollfd) {
                     .fd = ctl_clients[i].fd, .events = POLLIN, .revents = 0 };
+                pfd_count++;
             }
 
             /* cycle1431 RT-111: as in the cells -- finish a cut
@@ -4922,6 +5242,7 @@ main(int argc, char **argv)
                         && magnusd_write_file_atomic(magnusd_config_path, last_good)
                         && matches(magnusd_config_path, magnusd_current_hash);
                     free(last_good);
+                    last_good = NULL;
                     if (!magnusd_running) break;
                     if (valid && magnusd_spawn_child()
                         && magnusd_wait_healthy(MAGNUSD_STARTUP_HEALTH_TIMEOUT_MS)) {
@@ -4940,16 +5261,22 @@ main(int argc, char **argv)
         }
 
         for (int i = 0; i < MAGNUSD_CTL_MAX_CLIENTS; i++) {
-            if (ctl_clients[i].fd >= 0) {
-                close(ctl_clients[i].fd);
-                ctl_clients[i].fd = -1;
-            }
+            if (ctl_clients[i].fd >= 0
+                && close(ctl_clients[i].fd) != 0)
+                magnus_diag("magnusd: control client close: %s\n",
+                            strerror(errno));
+            ctl_clients[i].fd = -1;
         }
     }
 
     magnusd_stop_all();
-    close(listener);
-    unlink(magnusd_socket_path);
+    if (listener >= 0 && close(listener) != 0)
+        magnus_diag("magnusd: control listener close: %s\n",
+                    strerror(errno));
+    listener = -1;
+    if (unlink(magnusd_socket_path) != 0 && errno != ENOENT)
+        magnus_diag("magnusd: unlink %s: %s\n", magnusd_socket_path,
+                    strerror(errno));
     magnus_diag("magnusd: stopped\n");
     return 0;
 }

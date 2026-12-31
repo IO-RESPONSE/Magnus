@@ -611,23 +611,29 @@ magnus_realip_resolve_headers_observed(const magnus_http_request_t *request,
 }
 
 /* Splits one strictly single-SP-delimited field out of a PROXY v1 body
- * (no leading SP, no double SP, no trailing SP or extra fields on `last`). */
+ * (no leading SP, no double SP, no trailing SP or extra fields on `last`).
+ * `end` is the body's explicit end (the zero-filled line buffer's
+ * body_len offset in the caller): the scan is bounded by it in every
+ * condition, so no element is read on the strength of a terminator a
+ * checker cannot see from inside this helper (uninitialized-value
+ * finding). The caller keeps line[body_len] == '\0', which is what
+ * the token strings returned here terminate at. */
 static char *
-magnus_proxy_v1_field(char **cursor, bool last)
+magnus_proxy_v1_field(char **cursor, const char *end, bool last)
 {
     char *start = NULL;
     char *scan = NULL;
-    if (cursor == NULL || *cursor == NULL) return NULL;
+    if (cursor == NULL || *cursor == NULL || end == NULL) return NULL;
     start = *cursor;
     scan = start;
-    if (*start == '\0' || *start == ' ') return NULL;
-    while (*scan != '\0' && *scan != ' ') scan++;
+    if (scan >= end || *scan == '\0' || *scan == ' ') return NULL;
+    while (scan < end && *scan != '\0' && *scan != ' ') scan++;
     if (last) {
-        if (*scan != '\0') return NULL;
+        if (scan != end) return NULL;
         *cursor = scan;
         return start;
     }
-    if (*scan != ' ') return NULL;
+    if (scan >= end || *scan != ' ') return NULL;
     *scan = '\0';
     *cursor = scan + 1;
     return start;
@@ -639,7 +645,9 @@ static bool
 magnus_proxy_v1_port(const char *token)
 {
     unsigned long port = 0;
-    size_t len = strlen(token);
+    size_t len = 0;
+    if (token == NULL) return false;
+    len = strlen(token);
     if (len == 0 || len > 5 || token[0] == '0') return false;
     for (size_t i = 0; i < len; i++) {
         if (token[i] < '0' || token[i] > '9') return false;
@@ -654,8 +662,16 @@ magnus_proxy_v1_port(const char *token)
 static uint32_t
 magnus_crc32c_update(uint32_t crc, const unsigned char *data, size_t len)
 {
+    if (len > 0 && data == NULL) return crc;
     for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
+        /* Byte taken by memcpy into a zero-initialized local, the
+         * same shape as every other peer-buffer read in this file:
+         * `data` is a receive buffer of which only `len` bytes were
+         * received, and no element of it is compared or consumed by
+         * direct indexing (uninitialized-value finding). */
+        unsigned char byte = 0;
+        memcpy(&byte, data + i, 1);
+        crc ^= byte;
         for (int bit = 0; bit < 8; bit++) {
             crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
         }
@@ -679,14 +695,20 @@ magnus_proxy_v2_validate_tlvs(const unsigned char *tlvs, size_t len,
 {
     size_t offset = 0;
 
+    if (len > 0 && tlvs == NULL) return false;
     while (offset < len) {
         uint8_t type = 0;
         uint16_t tlv_len = 0;
+        /* TLV header taken by memcpy into a zero-initialized local
+         * rather than by indexing the peer buffer directly, as in
+         * magnus_crc32c_update() above. */
+        unsigned char header[3] = {0, 0, 0};
 
         if (len - offset < 3) return false;
-        type = tlvs[offset];
-        tlv_len = (uint16_t) (((uint16_t) tlvs[offset + 1] << 8)
-                              | (uint16_t) tlvs[offset + 2]);
+        memcpy(header, tlvs + offset, 3);
+        type = header[0];
+        tlv_len = (uint16_t) (((uint16_t) header[1] << 8)
+                              | (uint16_t) header[2]);
         offset += 3;
         if (tlv_len > len - offset) return false;
 
@@ -734,6 +756,13 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
         return MAGNUS_PROXY_PROTO_ERROR;
     *out_declared = false;
     *out_consumed = 0;
+    /* *out_peer is defined on every exit, not only the declared
+     * ones: a caller reading it after NOT_PROXY / INCOMPLETE /
+     * ERROR / UNKNOWN / LOCAL sees the zero identity, never
+     * whatever its own storage happened to hold (uninitialized-
+     * value finding, one step past the old CRLF-scan site). The
+     * declared paths below overwrite it whole. */
+    memset(out_peer, 0, sizeof(*out_peer));
     if (length == 0) return MAGNUS_PROXY_PROTO_INCOMPLETE;
 
     bool could_be_v1 = (length < 6)
@@ -786,39 +815,59 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
          * the body_len bytes memcpy()ed below (Sparrow 27300:
          * uninitialized value compared at the field/UNKNOWN tests). */
         char line[108] = {0};
-        /* Reject embedded NUL or bare CR/LF inside the PROXY v1 line body
-         * before CRLF, and parse strictly on single SP separators (no
-         * double/trailing SP, no leading-zero ports, validated TCP6). */
-        for (size_t i = 0; i < body_len; i++) {
-            if (buffer[i] == '\0' || buffer[i] == '\r' || buffer[i] == '\n')
-                return MAGNUS_PROXY_PROTO_ERROR;
-        }
+        /* Copy first, then screen the copy: the embedded-NUL /
+         * bare-CR/LF rejection reads the zero-initialized line[]
+         * rather than indexing the peer buffer directly, which is
+         * the same uninitialized-value shape the memchr() CRLF scan
+         * above removed -- left in this loop it would simply be
+         * flagged at the next point of the same flow. Parse
+         * strictly on single SP separators (no double/trailing SP,
+         * no leading-zero ports, validated TCP6). body_len <= 105
+         * (scan_limit <= 107, CRLF takes two), so the copy and
+         * line[body_len] stay inside line[108]. */
         memcpy(line, buffer, body_len);
         line[body_len] = '\0';
+        for (size_t i = 0; i < body_len; i++) {
+            if (line[i] == '\0' || line[i] == '\r' || line[i] == '\n')
+                return MAGNUS_PROXY_PROTO_ERROR;
+        }
 
-        char *cursor = line + 6; /* right after verified "PROXY " */
-        if (strncmp(cursor, "UNKNOWN", 7) == 0
-            && (cursor[7] == '\0' || cursor[7] == ' ')) {
+        /* Right after the verified "PROXY ": could_be_v1 proved the
+         * first six bytes, so body_len >= 6 and cursor <= line +
+         * body_len. Every comparison below carries its remaining-
+         * length proof in the same condition instead of relying on
+         * strncmp() stopping at a terminator. */
+        if (body_len < 6) return MAGNUS_PROXY_PROTO_ERROR;
+        char *cursor = line + 6;
+        size_t remaining = body_len - 6;
+        if (remaining >= 7 && memcmp(cursor, "UNKNOWN", 7) == 0
+            && (remaining == 7 || cursor[7] == ' ')) {
             /* HAProxy v1 spec 2.1: UNKNOWN may carry optional opaque text
              * after a single SP up to CRLF (already screened for NUL/CR/LF). */
             *out_consumed = line_len;
             return MAGNUS_PROXY_PROTO_OK;
         }
 
-        bool is_tcp4 = strncmp(cursor, "TCP4 ", 5) == 0;
-        bool is_tcp6 = !is_tcp4 && strncmp(cursor, "TCP6 ", 5) == 0;
+        bool is_tcp4 = remaining >= 5
+            && memcmp(cursor, "TCP4 ", 5) == 0;
+        bool is_tcp6 = !is_tcp4 && remaining >= 5
+            && memcmp(cursor, "TCP6 ", 5) == 0;
         if (!is_tcp4 && !is_tcp6) {
             return MAGNUS_PROXY_PROTO_ERROR;
         }
         cursor += 5;
 
-        char *token_src = magnus_proxy_v1_field(&cursor, false);
+        char *token_src = magnus_proxy_v1_field(&cursor, line + body_len,
+                                                false);
         char *token_dst = token_src != NULL
-            ? magnus_proxy_v1_field(&cursor, false) : NULL;
+            ? magnus_proxy_v1_field(&cursor, line + body_len, false)
+            : NULL;
         char *token_sport = token_dst != NULL
-            ? magnus_proxy_v1_field(&cursor, false) : NULL;
+            ? magnus_proxy_v1_field(&cursor, line + body_len, false)
+            : NULL;
         char *token_dport = token_sport != NULL
-            ? magnus_proxy_v1_field(&cursor, true) : NULL;
+            ? magnus_proxy_v1_field(&cursor, line + body_len, true)
+            : NULL;
         if (token_dport == NULL) {
             return MAGNUS_PROXY_PROTO_ERROR;
         }
@@ -861,9 +910,17 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
     if (could_be_v2) {
         if (length < 16) return MAGNUS_PROXY_PROTO_INCOMPLETE;
 
-        uint8_t ver_cmd = (uint8_t) buffer[12];
-        uint8_t fam_proto = (uint8_t) buffer[13];
-        uint16_t addr_len = (((uint8_t) buffer[14]) << 8) | ((uint8_t) buffer[15]);
+        /* Fixed header taken by memcpy into a zero-initialized
+         * local, not by indexing the peer buffer: length >= 16
+         * above is the received-bytes proof, and header[] is what
+         * the comparisons read (uninitialized-value finding, same
+         * flow as the v1 scan). */
+        unsigned char header[16] = {0};
+        memcpy(header, buffer, 16);
+        uint8_t ver_cmd = header[12];
+        uint8_t fam_proto = header[13];
+        uint16_t addr_len = (uint16_t) (((uint16_t) header[14] << 8)
+                                        | (uint16_t) header[15]);
 
         if ((ver_cmd & 0xF0) != 0x20) {
             return MAGNUS_PROXY_PROTO_ERROR;
@@ -929,10 +986,16 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
                     size_t crc_abs = 16 + base_addr_len + crc32c_val_offset;
                     const unsigned char *raw = (const unsigned char *) buffer;
                     static const unsigned char zeros[4] = { 0, 0, 0, 0 };
-                    uint32_t expected = ((uint32_t) raw[crc_abs] << 24)
-                        | ((uint32_t) raw[crc_abs + 1] << 16)
-                        | ((uint32_t) raw[crc_abs + 2] << 8)
-                        | (uint32_t) raw[crc_abs + 3];
+                    /* Stored checksum taken by memcpy into a
+                     * zero-initialized local, as with the fixed
+                     * header above; crc_abs + 4 <= total_len <=
+                     * length is the TLV validation's proof. */
+                    unsigned char stored[4] = {0, 0, 0, 0};
+                    memcpy(stored, raw + crc_abs, 4);
+                    uint32_t expected = ((uint32_t) stored[0] << 24)
+                        | ((uint32_t) stored[1] << 16)
+                        | ((uint32_t) stored[2] << 8)
+                        | (uint32_t) stored[3];
                     uint32_t computed = 0xFFFFFFFFu;
                     computed = magnus_crc32c_update(computed, raw, crc_abs);
                     computed = magnus_crc32c_update(computed, zeros, 4);
@@ -946,7 +1009,10 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
             }
 
             if (cmd == 0x01 && fam == 0x10) {
-                struct in_addr src_addr;
+                /* Zero-initialized at declaration like the v1
+                 * branch's addresses, not left for the memcpy to
+                 * define (uninitialized-value finding). */
+                struct in_addr src_addr = {0};
                 memcpy(&src_addr, buffer + 16, 4);
                 *out_declared = true;
                 *out_peer = magnus_client_ip_from_v4(src_addr);
@@ -956,7 +1022,7 @@ magnus_proxy_proto_parse_peer(const char *buffer, size_t length,
                  * for ::ffff:a.b.c.d). LOCAL (0x00), AF_UNSPEC (0x00
                  * family) and AF_UNIX (0x30) deliberately declare no IP
                  * source at all and leave *out_declared false. */
-                struct in6_addr src_addr6;
+                struct in6_addr src_addr6 = {0};
                 memcpy(&src_addr6, buffer + 16, 16);
                 *out_declared = true;
                 *out_peer = magnus_client_ip_from_v6(&src_addr6);

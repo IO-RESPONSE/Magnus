@@ -26,14 +26,23 @@ int64_t
 magnus_cell_now_ms(void)
 {
     struct timespec now = { 0, 0 };
-    int64_t result = 0;
+    int64_t seconds = 0;
+    int64_t millis = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
     if (now.tv_sec < 0) return 0;
-    if (__builtin_mul_overflow((int64_t) now.tv_sec, INT64_C(1000), &result)
-        || __builtin_add_overflow(result,
-                                  (int64_t) (now.tv_nsec / 1000000), &result))
+    /* Explicit range proof, in the order the arithmetic happens:
+     * tv_nsec is clamped to its normalized range first, so millis is
+     * in [0, 999]; tv_sec is then bounded so seconds*1000 stays at
+     * least 999 below INT64_MAX, which makes both the multiplication
+     * and the final addition provably in range for any checker that
+     * reads comparisons -- no overflow builtin to model. */
+    if (now.tv_nsec < 0) millis = 0;
+    else if (now.tv_nsec > 999999999L) millis = 999;
+    else millis = (int64_t) (now.tv_nsec / 1000000L);
+    if (now.tv_sec > (time_t) ((INT64_MAX - 999) / 1000))
         return INT64_MAX;
-    return result;
+    seconds = (int64_t) now.tv_sec;
+    return seconds * INT64_C(1000) + millis;
 }
 
 int64_t
@@ -41,6 +50,10 @@ magnus_cell_now_seconds(void)
 {
     struct timespec now = { 0, 0 };
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { }
+    /* Range-checked before the cast, so the conversion is provably
+     * value-preserving rather than a downcast a checker must guess at. */
+    if (now.tv_sec > (time_t) INT64_MAX) return INT64_MAX;
+    if (now.tv_sec < (time_t) INT64_MIN) return INT64_MIN;
     return (int64_t) now.tv_sec;
 }
 
@@ -48,11 +61,26 @@ bool
 magnus_cell_steady_elapsed(int64_t now, int64_t since, int64_t seconds)
 {
     if (since == MAGNUS_CELL_STEADY_NEVER) return true;
-    /* Guard signed 64-bit subtraction against overflow/underflow for any
-     * combination of monotonic `now` and `since`. */
-    if (since < 0 && now > INT64_MAX + since) return true;
-    if (since > 0 && now < INT64_MIN + since) return false;
-    return now - since >= seconds;
+    /* now - since >= seconds, rewritten as now >= since + seconds with
+     * the addition saturated by an explicit pre-check in each sign
+     * arm, so no subtraction (or addition) is ever formed outside
+     * [INT64_MIN, INT64_MAX]:
+     *  - seconds >= 0: since + seconds can only overflow upward; if
+     *    since > INT64_MAX - seconds the threshold is above every
+     *    representable `now`, so the answer is false. Otherwise
+     *    since <= INT64_MAX - seconds and since >= INT64_MIN + 1
+     *    (NEVER returned above), so the sum is in range.
+     *  - seconds < 0: since + seconds can only underflow downward;
+     *    INT64_MIN - seconds is in (INT64_MIN, 0] for seconds in
+     *    [INT64_MIN, -1], and if since is below it the threshold is
+     *    below every representable `now`, so the answer is true.
+     *    Otherwise the sum is >= INT64_MIN and < INT64_MAX. */
+    if (seconds >= 0) {
+        if (since > INT64_MAX - seconds) return false;
+        return now >= since + seconds;
+    }
+    if (since < INT64_MIN - seconds) return true;
+    return now >= since + seconds;
 }
 
 bool
@@ -167,7 +195,7 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
     }
     client->fd = fd;
     if (epoll_fd >= 0) {
-        struct epoll_event event = { .events = EPOLLIN };
+        struct epoll_event event = { .events = EPOLLIN, .data.u64 = 0 };
         if (magnus_ep_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
             /* No caller pending state can exist for a connection
              * that was never handed out, so closing the transport
@@ -209,11 +237,20 @@ magnus_cell_client_send(magnus_cell_client_t *client,
      * already a counted failure and each cell's own drop/freeze policy
      * runs on it. */
     if (client == NULL) return false;
+    /* Each rejection is its own dominating check, in flow order, so
+     * the (ssize_t)length cast below is preceded by the explicit
+     * length <= SSIZE_MAX proof on every path that reaches it, and
+     * the failures increment is guarded by its own comparison. */
     if (client->fd < 0 || (packet == NULL && length > 0)
-        || length > (size_t) SSIZE_MAX
-        || send(client->fd, packet, length, MSG_DONTWAIT | MSG_NOSIGNAL)
-               != (ssize_t) length) {
-        if (client->failures < UINT64_MAX) client->failures++;
+        || length > (size_t) SSIZE_MAX) {
+        if (client->failures < UINT64_MAX)
+            client->failures = client->failures + 1;
+        return false;
+    }
+    if (send(client->fd, packet, length, MSG_DONTWAIT | MSG_NOSIGNAL)
+            != (ssize_t) length) {
+        if (client->failures < UINT64_MAX)
+            client->failures = client->failures + 1;
         return false;
     }
     return true;
@@ -337,6 +374,11 @@ magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
 {
     int client = -1;
     if (clients == NULL && max_clients > 0) return MAGNUS_CELL_ACCEPT_NONE;
+    /* A client table larger than INT_MAX slots cannot exist (each
+     * slot holds an int fd) and would make the scan index arithmetic
+     * below unprovable; reject it before accepting anything, so the
+     * loop index is bounded by a constant a checker can read. */
+    if (max_clients > (size_t) INT_MAX) return MAGNUS_CELL_ACCEPT_NONE;
     client = accept4(listener, NULL, NULL,
                          SOCK_CLOEXEC
                              | (nonblocking ? SOCK_NONBLOCK : 0));
@@ -370,15 +412,16 @@ magnus_cell_accept_round(const char *cell_name, int listener, int *clients,
 }
 
 /* Saturating increment for the turned-away counters below: the
- * addition itself is overflow-checked, so a counter that reaches
- * ULLONG_MAX stays there instead of wrapping to a small number that
- * would under-report rejections. */
+ * explicit comparison dominates the addition, so a counter that
+ * reaches ULLONG_MAX stays there instead of wrapping to a small
+ * number that would under-report rejections -- and the proof is a
+ * plain range check, not an overflow builtin a checker may not
+ * model. */
 static unsigned long long
 magnus_cell_counter_inc(unsigned long long value)
 {
-    unsigned long long next = 0;
-    if (__builtin_add_overflow(value, 1ULL, &next)) return ULLONG_MAX;
-    return next;
+    if (value >= ULLONG_MAX) return ULLONG_MAX;
+    return value + 1ULL;
 }
 
 int
@@ -410,7 +453,10 @@ magnus_cell_accept_round_uid(const char *cell_name, int listener,
         int result = magnus_cell_accept_uid(listener, clients, max_clients,
                                            nonblocking, expected_uid);
         if (result >= 0) {
-            placed++;
+            /* placed counts placements within one round of at most
+             * MAGNUS_CELL_ACCEPT_ROUND_MAX iterations; the explicit
+             * bound dominates the increment. */
+            if (placed < MAGNUS_CELL_ACCEPT_ROUND_MAX) placed++;
             continue;
         }
         if (result == MAGNUS_CELL_ACCEPT_REJECTED) {

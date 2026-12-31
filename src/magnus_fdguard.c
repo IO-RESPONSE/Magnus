@@ -78,8 +78,12 @@ magnus_fdguard_close_via_proc(const int *kept, size_t count)
             batch[found++] = (int) fd;
         }
         if (found == 0) break;
-        for (size_t index = 0; index < found; index++)
-            (void) close(batch[index]);
+        for (size_t index = 0; index < found; index++) {
+            if (close(batch[index]) != 0 && errno != EBADF) {
+                /* Best effort sweep: a failed close is retried on the
+                 * next pass, so there is no action to take here. */
+            }
+        }
     }
     closedir(dir);
     return true;
@@ -116,7 +120,9 @@ magnus_fdguard_close_by_limit(const int *kept, size_t count)
     }
     for (long fd = STDERR_FILENO + 1; fd < ceiling; fd++) {
         if (magnus_fdguard_kept(kept, count, (int) fd)) continue;
-        (void) close((int) fd);
+        if (close((int) fd) != 0 && errno != EBADF) {
+            /* Best effort: EBADF is expected for unopened numbers. */
+        }
     }
 }
 

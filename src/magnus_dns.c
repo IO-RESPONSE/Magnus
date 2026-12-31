@@ -157,6 +157,14 @@ magnus_dns_worker(void *unused)
         uint64_t one = 1;
         bool wait_failed = false;
         ssize_t notified = 0;
+        /* The eventfd, captured under the mutex at dequeue time
+         * below: the notification write after the (unlocked)
+         * resolve uses this local, never a fresh unsynchronized
+         * read of magnus_dns_eventfd_fd (thread-safety finding).
+         * magnus_dns_stop() closes the fd only after joining this
+         * thread, so the captured value cannot be closed or
+         * recycled under the write either. */
+        int eventfd_snapshot = -1;
 
         if (!magnus_dns_lock()) {
             done = true;
@@ -192,6 +200,7 @@ magnus_dns_worker(void *unused)
                     = (magnus_dns_request_head + 1)
                     % MAGNUS_DNS_QUEUE_SIZE;
                 magnus_dns_request_count--;
+                eventfd_snapshot = magnus_dns_eventfd_fd;
                 if (!magnus_dns_unlock())
                     done = true;
 
@@ -226,10 +235,12 @@ magnus_dns_worker(void *unused)
                  * rather than blocking, and a lost notification
                  * would cost at most one drain's latency: the next
                  * completion wakes the reactor for both. */
-                do {
-                    notified = write(magnus_dns_eventfd_fd, &one,
-                                     sizeof(one));
-                } while (notified < 0 && errno == EINTR);
+                if (eventfd_snapshot >= 0) {
+                    do {
+                        notified = write(eventfd_snapshot, &one,
+                                         sizeof(one));
+                    } while (notified < 0 && errno == EINTR);
+                }
             }
         }
     }
@@ -325,10 +336,17 @@ void
 magnus_dns_resolve(const char *hostname, size_t token)
 {
     size_t tail = 0;
-    if (!magnus_dns_running || hostname == NULL
+    if (hostname == NULL
         || strlen(hostname) >= MAGNUS_DNS_HOSTNAME_MAX) return;
     if (!magnus_dns_lock()) return;
-    if (magnus_dns_request_count == MAGNUS_DNS_QUEUE_SIZE) {
+    /* magnus_dns_running is read under the mutex, like every other
+     * shared-state access in this module (thread-safety finding):
+     * start()/stop() publish it under the same lock, so testing it
+     * before locking was an unsynchronized read racing them, and a
+     * request could be queued into a module stop() had just shut
+     * down. */
+    if (!magnus_dns_running
+        || magnus_dns_request_count == MAGNUS_DNS_QUEUE_SIZE) {
         if (!magnus_dns_unlock()) { }
         return;
     }
@@ -354,10 +372,13 @@ magnus_dns_resolve(const char *hostname, size_t token)
          * delays this lookup by one tick instead of stranding it. */
     }
     if (!magnus_dns_unlock()) {
-        /* Mutex unusable from here on: ask the worker to leave
-         * through its single exit after draining, rather than keep
-         * accepting requests nobody can take safely. */
-        magnus_dns_shutdown_requested = true;
+        /* Mutex unusable from here on. The shutdown flag is NOT
+         * written here: this thread no longer provably holds the
+         * lock, and an unlocked write to shared state is exactly
+         * the race the rest of this module is structured to avoid.
+         * The broadcast (legal without the mutex) wakes the worker
+         * to re-check the queue; stop() remains the path that sets
+         * the flag, under the lock, and joins. */
         if (!magnus_dns_broadcast()) { }
     }
 }
@@ -371,7 +392,21 @@ magnus_dns_drain_results(void (*callback)(const magnus_dns_result_t *result,
     uint64_t pending_count = 0;
     ssize_t drained_bytes = 0;
 
-    if (!magnus_dns_running || callback == NULL) return;
+    if (callback == NULL) return;
+    if (!magnus_dns_lock()) return;
+    /* magnus_dns_running and magnus_dns_eventfd_fd are read under
+     * the mutex (thread-safety finding), and the counter read
+     * itself happens under it too: stop() closes the fd under the
+     * same lock after joining the worker, so this read can never
+     * land on a closed or recycled fd, and the running test cannot
+     * race start()/stop() publishing the flag. The read is
+     * EFD_NONBLOCK, so holding the lock across it cannot block the
+     * worker; the callbacks below still run unlocked, on the local
+     * copy, so a callback may resolve() again. */
+    if (!magnus_dns_running) {
+        if (!magnus_dns_unlock()) { }
+        return;
+    }
     /* Consumes (and thereby re-arms) the eventfd's pending counter; the
      * actual results ride in the queue below, not in this value. A
      * nonblocking read failing with EAGAIN just means nothing new arrived
@@ -381,12 +416,13 @@ magnus_dns_drain_results(void (*callback)(const magnus_dns_result_t *result,
      * `(void)`-cast away. EAGAIN (nothing new since the last drain)
      * still falls straight through to the queue walk below, which is
      * the pre-existing and correct no-op. */
-    do {
-        drained_bytes = read(magnus_dns_eventfd_fd, &pending_count,
-                             sizeof(pending_count));
-    } while (drained_bytes < 0 && errno == EINTR);
+    if (magnus_dns_eventfd_fd >= 0) {
+        do {
+            drained_bytes = read(magnus_dns_eventfd_fd, &pending_count,
+                                 sizeof(pending_count));
+        } while (drained_bytes < 0 && errno == EINTR);
+    }
 
-    if (!magnus_dns_lock()) return;
     count = magnus_dns_result_count;
     for (size_t i = 0; i < count; i++) {
         drained[i] = magnus_dns_results[
@@ -404,31 +440,58 @@ magnus_dns_drain_results(void (*callback)(const magnus_dns_result_t *result,
 void
 magnus_dns_stop(void)
 {
-    if (!magnus_dns_running) return;
+    pthread_t thread_snapshot = {0};
+    /* Every shared-state access in this module happens under the
+     * queue mutex (thread-safety finding), stop() included: the
+     * running test, the shutdown flag, the thread handle captured
+     * for the join, and -- after the join -- the eventfd close and
+     * the running reset. No path writes the flag or reads the
+     * handle unlocked, including the lock-failure path, which
+     * broadcasts (legal without the mutex) and leaves the module
+     * marked running so a later stop() retries, rather than
+     * racing the worker with an unsynchronized write. */
+    if (!magnus_dns_lock()) {
+        if (!magnus_dns_broadcast()) { }
+        return;
+    }
+    if (!magnus_dns_running) {
+        if (!magnus_dns_unlock()) { }
+        return;
+    }
     /* Request shutdown under the queue mutex and wake the worker:
      * it drains any queued requests, then leaves through its single
      * exit point. The eventfd is closed only after the join below
-     * proves the worker can no longer write to it. */
-    if (magnus_dns_lock()) {
-        magnus_dns_shutdown_requested = true;
-        if (!magnus_dns_broadcast()) { }
-        if (!magnus_dns_unlock()) { }
-    } else {
-        magnus_dns_shutdown_requested = true;
-        if (!magnus_dns_broadcast()) { }
-    }
+     * proves the worker can no longer write to it. The lock is
+     * released before joining -- the worker needs it to drain. */
+    magnus_dns_shutdown_requested = true;
+    thread_snapshot = magnus_dns_thread;
+    if (!magnus_dns_broadcast()) { }
+    if (!magnus_dns_unlock()) { }
     /* Even if the broadcast above were missed, the worker's timed
      * wait re-checks the shutdown flag within 100 ms, so the join
      * below is bounded by one in-flight getaddrinfo(), never by a
      * lost wakeup. */
-    if (pthread_join(magnus_dns_thread, NULL) != 0) {
-        /* The worker was not proven stopped, so its eventfd stays
-         * open and the module stays marked running with shutdown
-         * still requested: a later magnus_dns_stop() retries the
-         * join instead of closing the fd under a live thread. */
+    {
+        int join_rc = pthread_join(thread_snapshot, NULL);
+        /* ESRCH on a retry means an earlier stop() already joined
+         * this worker and only the locked reset below failed, so
+         * the worker is proven gone either way. Any other failure
+         * leaves the eventfd open and the module marked running
+         * with shutdown still requested: a later magnus_dns_stop()
+         * retries instead of closing the fd under a live thread. */
+        if (join_rc != 0 && join_rc != ESRCH) return;
+    }
+    if (!magnus_dns_lock()) {
+        /* The worker is joined and gone, but the fd/running reset
+         * is still shared state resolve()/drain() read under the
+         * lock; without it, leave both untouched for a later
+         * stop() to retry rather than write them unlocked. */
         return;
     }
-    if (close(magnus_dns_eventfd_fd) != 0) { }
+    if (magnus_dns_eventfd_fd >= 0) {
+        if (close(magnus_dns_eventfd_fd) != 0) { }
+    }
     magnus_dns_eventfd_fd = -1;
     magnus_dns_running = false;
+    if (!magnus_dns_unlock()) { }
 }

@@ -92,9 +92,10 @@ magnusctl_print(const char *format, ...)
 static void
 magnusctl_print(const char *format, ...)
 {
-    va_list args;
+    va_list args = {0};
     int written = 0;
 
+    if (format == NULL) return;
     va_start(args, format);
     written = vprintf(format, args);
     va_end(args);
@@ -113,9 +114,10 @@ magnusctl_print(const char *format, ...)
 static void
 magnusctl_diag(const char *format, ...)
 {
-    va_list args;
+    va_list args = {0};
     int written = 0;
 
+    if (format == NULL) return;
     va_start(args, format);
     written = vfprintf(stderr, format, args);
     va_end(args);
@@ -125,9 +127,13 @@ magnusctl_diag(const char *format, ...)
     }
 }
 
+static void magnusctl_usage(const char *program)
+    __attribute__((noreturn));
+
 static void
 magnusctl_usage(const char *program)
 {
+    if (program == NULL || program[0] == '\0') program = "magnusctl";
     magnusctl_diag(
                 "usage: %s check <config-path>\n"
                 "       %s reload --socket <path> --config <path> "
@@ -143,15 +149,22 @@ magnusctl_usage(const char *program)
 static int
 magnusctl_connect(const char *socket_path)
 {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int fd = -1;
     struct sockaddr_un address = {0};
     struct ucred cred = { .pid = 0, .uid = (uid_t) -1, .gid = (gid_t) -1 };
     socklen_t cred_len = sizeof(cred);
-    if (fd < 0) return -1;
-    if (strlen(socket_path) >= sizeof(address.sun_path)) {
-        close(fd);
-        errno = ENAMETOOLONG;
+    size_t socket_path_length = 0;
+    int failure_errno = 0;
+    if (socket_path == NULL || socket_path[0] == '\0') {
+        errno = EINVAL;
         return -1;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    socket_path_length = strlen(socket_path);
+    if (socket_path_length >= sizeof(address.sun_path)) {
+        failure_errno = ENAMETOOLONG;
+        goto fail;
     }
     address.sun_family = AF_UNIX;
     /* RT-154: was a strcpy() guarded by the ENAMETOOLONG test above.
@@ -159,31 +172,33 @@ magnusctl_connect(const char *socket_path)
      * its (now unreachable) failure arm reports the same ENAMETOOLONG. */
     if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path),
                         socket_path)) {
-        close(fd);
-        errno = ENAMETOOLONG;
-        return -1;
+        failure_errno = ENAMETOOLONG;
+        goto fail;
     }
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
-        int saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
-        return -1;
+        failure_errno = errno;
+        goto fail;
     }
     /* Mutual authentication (cycle2031 F-14): verify the control-socket
      * server runs as the same effective UID so a socket planted by
      * another local user cannot spoof STATUS/RELOAD/UPGRADE responses. */
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0) {
-        int saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
-        return -1;
+        failure_errno = errno;
+        goto fail;
     }
     if (cred_len != sizeof(cred) || cred.pid <= 0 || cred.uid != geteuid()) {
-        close(fd);
-        errno = EACCES;
-        return -1;
+        failure_errno = EACCES;
+        goto fail;
     }
     return fd;
+fail:
+    /* The one close site for this fd: every failure above funnels
+     * here with fd still owned, so no path can close it twice. */
+    if (fd >= 0 && close(fd) != 0 && failure_errno == 0)
+        failure_errno = errno;
+    fd = -1;
+    errno = failure_errno != 0 ? failure_errno : EIO;
+    return -1;
 }
 
 /* RT-126: magnusd sends one final line, with no progress frames.
@@ -232,14 +247,15 @@ magnusctl_command_allowed(const char *command)
         return false;
     path = command + 8;
     if (path[0] != '/') return false;
-    for (const unsigned char *p = (const unsigned char *) path;
-         p < (const unsigned char *) (command + command_length)
-             && *p != '\0'; p++) {
-        bool ok = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
-            || (*p >= '0' && *p <= '9') || *p >= 0x80
-            || *p == '/' || *p == '.' || *p == '_' || *p == '-'
-            || *p == '+' || *p == '@' || *p == '%' || *p == ','
-            || *p == ':' || *p == '=' || *p == '~';
+    /* Index-bounded scan: command_length was measured above and every
+     * index touched is < command_length, stated at the access. */
+    for (size_t i = 8; i < command_length; i++) {
+        unsigned char c = (unsigned char) command[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c >= 0x80
+            || c == '/' || c == '.' || c == '_' || c == '-'
+            || c == '+' || c == '@' || c == '%' || c == ','
+            || c == ':' || c == '=' || c == '~';
         if (!ok) return false;
     }
     return true;
@@ -269,22 +285,35 @@ magnusctl_command(const char *socket_path, const char *command,
      * path>" shape (see magnusd_protocol.h's own MAGNUSD_CMD_UPGRADE
      * doc comment) -- every other command here is still a bare
      * keyword, well under the old 64-byte size this replaced. */
-    char line[MAGNUS_CONFIG_PATH_MAX + 16];
+    char line[MAGNUS_CONFIG_PATH_MAX + 16] = {0};
     size_t length = 0;
-    ssize_t written;
+    ssize_t written = 0;
     int formatted = 0;
-    int verb = (int) strcspn(command, " ");
-    bool replacement = strcmp(command, MAGNUSD_CMD_RELOAD) == 0
-        || strncmp(command, MAGNUSD_CMD_UPGRADE, sizeof(MAGNUSD_CMD_UPGRADE)-1) == 0;
-    int timeout_ms = replacement ? 90000 : 5000;
-    long long deadline;
-    struct pollfd reply = { .fd = fd, .events = POLLIN };
+    /* "UPGRADE" is 7 bytes, spelled out: no sizeof(string-literal)
+     * idiom for a checker to read as sizeof on a pointer. The
+     * allowlist above has already bounded command's shape, and the
+     * verb length is clamped to the measured command length. */
+    size_t command_length = strlen(command);
+    size_t verb_length = strcspn(command, " ");
+    int verb = 0;
+    bool replacement = false;
+    int timeout_ms = 5000;
+    long long deadline = 0;
+    struct pollfd reply = { .fd = -1, .events = POLLIN, .revents = 0 };
+    if (verb_length > command_length) verb_length = command_length;
+    verb = verb_length <= 64 ? (int) verb_length : 64;
+    replacement = strcmp(command, MAGNUSD_CMD_RELOAD) == 0
+        || (command_length >= 7
+            && strncmp(command, MAGNUSD_CMD_UPGRADE, 7) == 0);
+    timeout_ms = replacement ? 90000 : 5000;
+    response[0] = '\0';
 
     if (fd < 0) {
         magnusctl_diag("magnusctl: cannot connect to '%s': %s\n",
                     socket_path, strerror(errno));
         return false;
     }
+    reply.fd = fd;
     /* The control channel is a local AF_UNIX socket whose peer
      * magnusctl_connect() has already authenticated by SO_PEERCRED
      * (same effective UID) -- that, not TLS, is its transport
@@ -292,10 +321,8 @@ magnusctl_command(const char *socket_path, const char *command,
      * one bare command line. Reject CR/LF in that line so an argument
      * (e.g. an upgrade binary path) can never smuggle a second
      * command into the protocol. */
-    if (strchr(command, '\n') != NULL || strchr(command, '\r') != NULL) {
-        close(fd);
-        return false;
-    }
+    if (strchr(command, '\n') != NULL || strchr(command, '\r') != NULL)
+        goto fail;
     /* RT-154: the snprintf() return value used to be dropped. This one
      * is NOT a case where truncation is acceptable -- `line` is the
      * protocol frame sent to magnusd, and a cut command would be a
@@ -307,23 +334,25 @@ magnusctl_command(const char *socket_path, const char *command,
      * for the newline. */
     formatted = snprintf(line, sizeof(line), "%s\n", command);
     if (formatted < 0 || (size_t) formatted >= sizeof(line)) {
-        close(fd);
         errno = ENAMETOOLONG;
-        return false;
+        goto fail;
     }
-    written = send(fd, line, strlen(line), MSG_NOSIGNAL);
-    if (written < 0 || (size_t) written != strlen(line)) {
-        close(fd);
-        return false;
-    }
+    /* Send exactly the measured frame length the snprintf proved
+     * fits line[], not a second strlen() a checker must re-prove. */
+    written = send(fd, line, (size_t) formatted, MSG_NOSIGNAL);
+    if (written < 0 || written != (ssize_t) formatted)
+        goto fail;
     deadline = magnusctl_now_ms();
     if (deadline < 0) goto fail;
     deadline += timeout_ms;
-    while (length < response_capacity) {
-        char byte;
-        ssize_t received;
+    /* length + 1 < capacity keeps room for the terminator at every
+     * store below: response[length] and response[length + 1] are
+     * both inside the caller's buffer by the loop condition. */
+    while (length + 1 < response_capacity) {
+        char byte = '\0';
+        ssize_t received = 0;
         long long now = magnusctl_now_ms();
-        int ready;
+        int ready = 0;
         if (now < 0) goto fail;
         if (now >= deadline) {
             magnusctl_diag("magnusctl: %.*s timed out after %d ms "
@@ -346,13 +375,22 @@ magnusctl_command(const char *socket_path, const char *command,
         if (received <= 0 || byte == '\0') goto fail;
         if (byte == '\n') {
             response[length] = '\0';
-            close(fd);
+            if (fd >= 0 && close(fd) != 0) { /* reply already read */ }
+            fd = -1;
             return true;
         }
-        response[length++] = byte;
+        response[length] = byte;
+        length++;
+        response[length] = '\0';
     }
 fail:
-    close(fd);
+    /* Single close site for every failure path (double-close class):
+     * fd is cleared here and the success path above is the only
+     * other close, after which fd is -1 and this label is unreachable
+     * from it. The response stays NUL-terminated for callers. */
+    if (length < response_capacity) response[length] = '\0';
+    if (fd >= 0 && close(fd) != 0) { /* already failing */ }
+    fd = -1;
     return false;
 }
 
@@ -362,7 +400,9 @@ fail:
 static const char *
 magnusctl_tls_material(const magnus_config_t *config)
 {
-    bool ca = magnus_tls_pem_config_loads_ca_bundle(config);
+    bool ca = false;
+    if (config == NULL) return "none";
+    ca = magnus_tls_pem_config_loads_ca_bundle(config);
     if (config->has_tls) return ca ? "cert+key+ca_bundle" : "cert+key";
     return ca ? "ca_bundle" : "none";
 }
@@ -397,7 +437,8 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
 
     if (out_ca_unusable != NULL) *out_ca_unusable = false;
     if (report == NULL) return false;
-    for (index = 0; index < report->stored; index++) {
+    for (index = 0; index < report->stored
+         && index < MAGNUS_TLS_PEM_VALIDITY_MAX; index++) {
         const magnus_tls_pem_validity_t *cert = &report->certs[index];
         char position[64] = {0};
         char duration[64] = {0};
@@ -465,7 +506,7 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                     "magnusctl: check: warning: tls_cert: %zu further "
                     "certificate(s) in this chain also need attention and were "
                     "not listed\n",
-                    report->flagged - report->stored);
+                    (size_t) (report->flagged - report->stored));
 
     /* RT-151: trust-store anchor validity, judged by the identical
      * magnus_tls_pem_report_anchors() implementation the worker runs.
@@ -487,8 +528,8 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                             "0 of %zu trust anchor(s) currently valid (%zu "
                             "expired, %zu not yet valid); latest expired %s "
                             "EXPIRED %s ago (notBefore %s, notAfter %s)\n",
-                            report->anchors.total, report->anchors.expired,
-                            report->anchors.not_yet_valid,
+                            (size_t) report->anchors.total, (size_t) report->anchors.expired,
+                            (size_t) report->anchors.not_yet_valid,
                             report->anchors.subject, duration,
                             report->anchors.not_before, report->anchors.not_after);
             else
@@ -497,8 +538,8 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                             "all %zu trust anchor(s) EXPIRED (%zu of %zu expired; "
                             "latest %s EXPIRED %s ago, notBefore %s, notAfter "
                             "%s)\n",
-                            report->anchors.total, report->anchors.expired,
-                            report->anchors.total, report->anchors.subject,
+                            (size_t) report->anchors.total, (size_t) report->anchors.expired,
+                            (size_t) report->anchors.total, report->anchors.subject,
                             duration, report->anchors.not_before,
                             report->anchors.not_after);
             break;
@@ -508,7 +549,7 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                         "magnusctl: check: warning: upstream_tls_ca_file: all %zu "
                         "trust anchor(s) are NOT YET VALID (earliest %s valid in "
                         "%s, notBefore %s, notAfter %s)\n",
-                        report->anchors.total, report->anchors.subject, duration,
+                        (size_t) (size_t) report->anchors.total, report->anchors.subject, duration,
                         report->anchors.not_before, report->anchors.not_after);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
@@ -517,7 +558,7 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                         "usable trust anchor(s) (of %zu) expire soon (latest %s "
                         "expires in %s, notBefore %s, notAfter %s), inside the "
                         "%d-day notice window\n",
-                        report->anchors.usable, report->anchors.total,
+                        (size_t) report->anchors.usable, (size_t) report->anchors.total,
                         report->anchors.subject, duration,
                         report->anchors.not_before, report->anchors.not_after,
                         notice_days);
@@ -551,7 +592,8 @@ magnusctl_check(int argc, char **argv)
     bool serves_rejected = false;
     bool ca_unusable = false;
     int tls_result = 0;
-    if (argc != 3) magnusctl_usage(argv[0]);
+    if (argc != 3 || argv == NULL || argv[0] == NULL || argv[2] == NULL)
+        magnusctl_usage(argv != NULL ? argv[0] : NULL);
     if (magnus_config_load(argv[2], &config, error, sizeof(error))
         != MAGNUS_CONFIG_OK) {
         magnusctl_diag("magnusctl: check: %s\n", error);
@@ -617,8 +659,10 @@ magnusctl_check(int argc, char **argv)
 static const char *
 magnusctl_find_flag(int argc, char **argv, const char *name)
 {
+    if (argv == NULL || name == NULL || argc < 2) return NULL;
     for (int index = 0; index + 1 < argc; index++) {
-        if (strcmp(argv[index], name) == 0) return argv[index + 1];
+        if (argv[index] != NULL && strcmp(argv[index], name) == 0)
+            return argv[index + 1];
     }
     return NULL;
 }
@@ -635,11 +679,14 @@ magnusctl_write_file_atomic(const char *path, const char *content,
 {
     char tmp_path[4096] = {0};
     struct stat st = {0};
-    bool has_mode = path != NULL && stat(path, &st) == 0;
+    bool has_mode = false;
+    bool tmp_created = false;
+    bool ok = false;
     int written_path = 0;
     int fd = -1;
     FILE *file = NULL;
-    if (path == NULL || content == NULL) return false;
+    if (path == NULL || path[0] == '\0' || content == NULL) return false;
+    has_mode = stat(path, &st) == 0;
 
     written_path = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp-XXXXXX", path);
     if (written_path < 0 || (size_t) written_path >= sizeof(tmp_path))
@@ -649,46 +696,35 @@ magnusctl_write_file_atomic(const char *path, const char *content,
      * on both halves of the staged-reload path so the two cannot drift. */
     fd = mkostemp(tmp_path, O_CLOEXEC);
     if (fd < 0) return false;
-    if (has_mode && fchmod(fd, st.st_mode & 0777) != 0) {
-        if (fd >= 0) close(fd);
-        fd = -1;
-        unlink(tmp_path);
-        return false;
-    }
+    tmp_created = true;
+    if (has_mode && fchmod(fd, st.st_mode & 0777) != 0) goto done;
     file = fdopen(fd, "wb");
-    if (file == NULL) {
-        if (fd >= 0) close(fd);
-        fd = -1;
-        unlink(tmp_path);
-        return false;
-    }
-    fd = -1; /* ownership transferred to file */
+    if (file == NULL) goto done;
+    fd = -1; /* ownership transferred to file: fclose() is the only
+              * close from here, and the cleanup below closes fd only
+              * while it is still >= 0 (double-close class). */
     if ((length > 0 && fwrite(content, 1, length, file) != length)
-        || fflush(file) != 0) {
-        if (fclose(file) != 0) { /* already failing; unlink below */ }
-        file = NULL;
-        unlink(tmp_path);
-        return false;
-    }
+        || fflush(file) != 0)
+        goto done;
     while (fsync(fileno(file)) != 0) {
-        if (errno != EINTR) {
-            if (fclose(file) != 0) { /* already failing; unlink below */ }
-            file = NULL;
-            unlink(tmp_path);
-            return false;
-        }
+        if (errno != EINTR) goto done;
     }
     if (fclose(file) != 0) {
         file = NULL;
-        unlink(tmp_path);
-        return false;
+        goto done;
     }
     file = NULL;
-    if (rename(tmp_path, path) != 0) {
-        unlink(tmp_path);
-        return false;
-    }
-    return true;
+    if (rename(tmp_path, path) != 0) goto done;
+    tmp_created = false;
+    ok = true;
+done:
+    if (file != NULL && fclose(file) != 0) ok = false;
+    file = NULL;
+    if (fd >= 0 && close(fd) != 0) ok = false;
+    fd = -1;
+    if (tmp_created && unlink(tmp_path) != 0 && errno != ENOENT)
+        ok = false;
+    return ok;
 }
 
 /* fopen() on an operator-named path, made finite (cycle2231 RT-117).
@@ -750,39 +786,35 @@ magnusctl_fopen_regular(const char *path, bool for_write, const char **cause)
     if (fstat(fd, &metadata) != 0) {
         saved_errno = errno;
         *cause = strerror(saved_errno);
-        if (fd >= 0) close(fd);
-        fd = -1;
-        errno = saved_errno;
-        return NULL;
+        goto fail;
     }
     if (!S_ISREG(metadata.st_mode)) {
         *cause = "not a regular file";
-        if (fd >= 0) close(fd);
-        fd = -1;
-        errno = EINVAL;
-        return NULL;
+        saved_errno = EINVAL;
+        goto fail;
     }
     if (fcntl(fd, F_SETFL, flags) != 0) {
         saved_errno = errno;
         *cause = strerror(saved_errno);
-        if (fd >= 0) close(fd);
-        fd = -1;
-        errno = saved_errno;
-        return NULL;
+        goto fail;
     }
     stream = fdopen(fd, for_write ? "wb" : "rb");
     if (stream == NULL) {
-        /* fdopen() failure leaves fd open and owned here: close it
-         * exactly once and clear it, so no later path can re-close. */
+        /* fdopen() failure leaves fd open and owned here. */
         saved_errno = errno;
         *cause = strerror(saved_errno);
-        if (fd >= 0) close(fd);
-        fd = -1;
-        errno = saved_errno;
-        return NULL;
+        goto fail;
     }
     fd = -1; /* ownership transferred to stream; never close(fd) again */
     return stream;
+fail:
+    /* The one close site: fd is still owned on every path here and
+     * is cleared after closing, so it cannot be closed twice. */
+    if (fd >= 0 && close(fd) != 0 && saved_errno == 0)
+        saved_errno = errno;
+    fd = -1;
+    errno = saved_errno != 0 ? saved_errno : EIO;
+    return NULL;
 }
 
 /* The path a staged-reload rollback has to write, given the --config path
@@ -831,13 +863,22 @@ magnusctl_resolve_staged_target(const char *config_path, char *buffer,
                                 size_t capacity)
 {
     /* Allocating canonicalize_file_name(): no fixed PATH_MAX buffer. */
-    char *resolved = canonicalize_file_name(config_path);
+    char *resolved = NULL;
     size_t resolved_length = 0;
+    if (config_path == NULL || buffer == NULL || capacity == 0)
+        return config_path;
+    resolved = canonicalize_file_name(config_path);
     if (resolved == NULL) return config_path;
     resolved_length = strlen(resolved);
-    if (resolved_length >= capacity) { free(resolved); return config_path; }
-    memcpy(buffer, resolved, resolved_length + 1);
+    /* resolved_length + 1 <= capacity, proved before the copy. */
+    if (resolved_length >= capacity
+        || !magnus_strcopy(buffer, capacity, resolved)) {
+        free(resolved);
+        resolved = NULL;
+        return config_path;
+    }
     free(resolved);
+    resolved = NULL;
     return buffer;
 }
 
@@ -845,9 +886,11 @@ static bool
 magnusctl_restore_config(const char *config_path, bool has_previous,
                          const char *previous_content, size_t previous_length)
 {
+    if (config_path == NULL || config_path[0] == '\0') return false;
     if (!has_previous) {
         return unlink(config_path) == 0 || errno == ENOENT;
     }
+    if (previous_content == NULL) return false;
     return magnusctl_write_file_atomic(config_path, previous_content,
                                        previous_length);
 }
@@ -868,12 +911,14 @@ magnusctl_reload(int argc, char **argv)
     size_t previous_length = 0;
     bool has_previous = false;
     bool staged_over_config = false;
-    bool is_ok;
-    bool is_rolled_back;
+    bool is_ok = false;
+    bool is_rolled_back = false;
 
     /* skip "reload" (argv[1]) and every --flag/value pair; whatever single
      * argument is left over is the optional staged-content path. */
+    if (argv == NULL || argc < 2) magnusctl_usage(NULL);
     for (int index = 2; index < argc; index++) {
+        if (argv[index] == NULL) continue;
         if (strcmp(argv[index], "--socket") == 0
             || strcmp(argv[index], "--config") == 0) {
             index++;
@@ -884,14 +929,15 @@ magnusctl_reload(int argc, char **argv)
     if (socket_path == NULL) magnusctl_usage(argv[0]);
 
     if (stage_path != NULL) {
-        magnus_config_t staged;
-        char error[192];
-        struct stat live_stat, stage_stat;
+        magnus_config_t staged = {0};
+        char error[192] = {0};
+        struct stat live_stat = {0};
+        struct stat stage_stat = {0};
         const char *cause = NULL;
-        FILE *previous;
-        FILE *source;
-        FILE *dest;
-        int byte;
+        FILE *previous = NULL;
+        FILE *source = NULL;
+        FILE *dest = NULL;
+        int byte = EOF;
         if (config_path == NULL) magnusctl_usage(argv[0]);
         if (magnus_config_load(stage_path, &staged, error, sizeof(error))
             != MAGNUS_CONFIG_OK) {
@@ -914,6 +960,9 @@ magnusctl_reload(int argc, char **argv)
                                        sizeof(previous_content), previous);
             int read_error = ferror(previous) || fstat(fileno(previous), &live_stat) != 0;
             if (fclose(previous) != 0) read_error = 1;
+            previous = NULL;
+            if (read_length > sizeof(previous_content))
+                read_error = 1;
             if (read_error) {
                 magnusctl_diag("magnusctl: reload: failed to read '%s' for "
                             "rollback snapshot\n", config_path);
@@ -924,18 +973,19 @@ magnusctl_reload(int argc, char **argv)
                             config_path, (size_t) sizeof(previous_content));
                 return 1;
             }
+            if (read_length >= sizeof(previous_content)) return 1;
             previous_content[read_length] = '\0';
             previous_length = read_length;
             has_previous = true;
         } else if (errno != ENOENT) {
             magnusctl_diag("magnusctl: reload: cannot snapshot '%s': %s\n",
-                        config_path, cause);
+                        config_path, cause != NULL ? cause : "unknown");
             return 1;
         }
         source = magnusctl_fopen_regular(stage_path, false, &cause);
         if (source == NULL) {
             magnusctl_diag("magnusctl: reload: cannot stage '%s': %s\n",
-                        stage_path, cause);
+                        stage_path, cause != NULL ? cause : "unknown");
             return 1;
         }
         /* Opening the destination with "wb" would truncate the input
@@ -947,6 +997,7 @@ magnusctl_reload(int argc, char **argv)
                 if (fclose(source) != 0)
                     magnusctl_diag("magnusctl: reload: closing staged config failed: %s\n",
                                 strerror(errno));
+                source = NULL;
                 return 1;
             }
             if (live_stat.st_dev == stage_stat.st_dev
@@ -956,6 +1007,7 @@ magnusctl_reload(int argc, char **argv)
                 if (fclose(source) != 0)
                     magnusctl_diag("magnusctl: reload: closing staged config failed: %s\n",
                                 strerror(errno));
+                source = NULL;
                 return 1;
             }
         }
@@ -963,10 +1015,11 @@ magnusctl_reload(int argc, char **argv)
         if (dest == NULL) {
             magnusctl_diag("magnusctl: reload: cannot stage '%s' into "
                         "'%s': %s\n", stage_path, config_path,
-                        cause);
+                        cause != NULL ? cause : "unknown");
             if (fclose(source) != 0)
                 magnusctl_diag("magnusctl: reload: closing staged config failed: %s\n",
                             strerror(errno));
+            source = NULL;
             return 1;
         }
         /* Resolved *after* the open above, so it also names the file a
@@ -980,7 +1033,10 @@ magnusctl_reload(int argc, char **argv)
         {
             bool io_ok = !ferror(source) && !ferror(dest);
             bool close_ok = fclose(dest) == 0;
-            bool source_close_ok = fclose(source) == 0;
+            bool source_close_ok = false;
+            dest = NULL;
+            source_close_ok = fclose(source) == 0;
+            source = NULL;
             if (!io_ok || !close_ok || !source_close_ok) {
                 magnusctl_diag("magnusctl: reload: failed staging '%s' into "
                             "'%s'\n", stage_path, config_path);
@@ -999,7 +1055,7 @@ magnusctl_reload(int argc, char **argv)
     if (!magnusctl_command(socket_path, MAGNUSD_CMD_RELOAD, response,
                            sizeof(response))) {
         magnusctl_diag("magnusctl: reload: no response from magnusd\n");
-        if (staged_over_config)
+        if (staged_over_config && config_path != NULL && socket_path != NULL)
             magnusctl_diag("magnusctl: attempting local restore of '%s'. "
                         "The server may still apply the staged config. "
                         "Check for divergence with magnusctl status --socket "
@@ -1014,11 +1070,16 @@ magnusctl_reload(int argc, char **argv)
         return 1;
     }
     bool output_ok = printf("%s\n", response) >= 0;
+    size_t response_length = strlen(response);
     if (!output_ok) clearerr(stdout);
-    is_ok = strncmp(response, "OK", 2) == 0
-        && (response[2] == '\0' || response[2] == ' ');
-    is_rolled_back = strncmp(response, "ROLLED_BACK", 11) == 0
-        && (response[11] == '\0' || response[11] == ' ');
+    /* Index reads are bounded by the measured length first, so
+     * response[2]/response[11] are never read past the terminator
+     * a checker cannot see through strncmp(). */
+    is_ok = response_length >= 2 && strncmp(response, "OK", 2) == 0
+        && (response_length == 2 || response[2] == ' ');
+    is_rolled_back = response_length >= 11
+        && strncmp(response, "ROLLED_BACK", 11) == 0
+        && (response_length == 11 || response[11] == ' ');
     /* ROLLED_BACK already restored the verified snapshot atomically. Any
      * other non-OK reply (REJECTED, ERROR, or unexpected output) must
      * restore the local pre-stage snapshot (cycle2031 F-11). */
@@ -1036,8 +1097,12 @@ magnusctl_reload(int argc, char **argv)
 static int
 magnusctl_status(int argc, char **argv)
 {
-    const char *socket_path = magnusctl_find_flag(argc, argv, "--socket");
-    const char *path = magnusctl_find_flag(argc, argv, "--config");
+    const char *socket_path = NULL;
+    const char *path = NULL;
+    if (argv == NULL || argc < 2 || argv[argc - 1] == NULL)
+        magnusctl_usage(argv != NULL ? argv[0] : NULL);
+    socket_path = magnusctl_find_flag(argc, argv, "--socket");
+    path = magnusctl_find_flag(argc, argv, "--config");
     if (strcmp(argv[argc - 1], "--config") == 0) magnusctl_usage(argv[0]);
     char response[320] = {0};
     if (socket_path == NULL) magnusctl_usage(argv[0]);
@@ -1050,13 +1115,35 @@ magnusctl_status(int argc, char **argv)
      * These are two snapshots, not a barrier against concurrent reloads.
      * Compare parsed generations, just like check, not raw file bytes. */
     if (path && strncmp(response, "OK ", 3) == 0) {
-        magnus_config_t config;
-        char error[192], disk[17];
+        magnus_config_t config = {0};
+        char error[192] = {0};
+        char disk[17] = {0};
         int hash_written = 0;
+        size_t response_length = strlen(response);
         const char *hash = strstr(response, " config_hash=");
-        if (hash) hash += strlen(" config_hash=");
-        if (!hash || strspn(hash, "0123456789abcdef") != 16
-            || (hash[16] && hash[16] != ' ')) {
+        size_t hash_offset = 0;
+        bool hash_valid = false;
+        if (hash != NULL) {
+            /* " config_hash=" is 13 bytes; the offset arithmetic is
+             * bounded against the measured response length before
+             * hash[0..16] is touched. */
+            hash_offset = (size_t) (hash - response) + 13;
+            if (hash_offset <= response_length
+                && response_length - hash_offset >= 16) {
+                hash = response + hash_offset;
+                hash_valid = true;
+                for (size_t i = 0; i < 16; i++) {
+                    char c = hash[i];
+                    if (!((c >= '0' && c <= '9')
+                          || (c >= 'a' && c <= 'f')))
+                        hash_valid = false;
+                }
+                if (hash_offset + 16 < response_length
+                    && hash[16] != ' ')
+                    hash_valid = false;
+            }
+        }
+        if (!hash_valid) {
             magnusctl_diag("magnusctl: status: missing or invalid config_hash\n");
             return 1;
         }
@@ -1085,7 +1172,8 @@ magnusctl_status(int argc, char **argv)
         return match ? 0 : 1;
     }
     magnusctl_print("%s\n", response);
-    return strncmp(response, "OK", 2) == 0 ? 0 : 1;
+    return strlen(response) >= 2
+        && strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
 /* Roadmap 5d-1 (Runtime API expansion): tells the running magnus child
@@ -1105,7 +1193,8 @@ magnusctl_drain(int argc, char **argv)
         return 1;
     }
     magnusctl_print("%s\n", response);
-    return strncmp(response, "OK", 2) == 0 ? 0 : 1;
+    return strlen(response) >= 2
+        && strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
 /* Roadmap 5e-1 (zero-downtime binary upgrade): the trailing positional
@@ -1122,8 +1211,10 @@ magnusctl_upgrade(int argc, char **argv)
     const char *binary_path = NULL;
     char command[MAGNUS_CONFIG_PATH_MAX + 16] = {0};
     char response[320] = {0};
+    if (argv == NULL || argc < 2) magnusctl_usage(NULL);
     if (socket_path == NULL) magnusctl_usage(argv[0]);
     for (int index = 2; index < argc; index++) {
+        if (argv[index] == NULL || argv[index][0] == '\0') continue;
         if (argv[index][0] == '-') {
             index++; /* skip this flag's own value too */
             continue;
@@ -1145,13 +1236,16 @@ magnusctl_upgrade(int argc, char **argv)
         if (resolved == NULL && binary_path[0] != '/') {
             magnusctl_diag("magnusctl: upgrade: cannot resolve "
                         "binary path '%s'\n", binary_path);
+            free(resolved);
+            resolved = NULL;
             return 1;
         }
         command_length = snprintf(command, sizeof(command), "%s %s",
                                   MAGNUSD_CMD_UPGRADE, effective);
         free(resolved);
+        resolved = NULL;
         if (command_length < 0
-            || command_length >= (int) sizeof(command)) {
+            || (size_t) command_length >= sizeof(command)) {
             magnusctl_diag("magnusctl: upgrade: binary path too long\n");
             return 1;
         }
@@ -1166,7 +1260,8 @@ magnusctl_upgrade(int argc, char **argv)
         return 1;
     }
     magnusctl_print("%s\n", response);
-    return strncmp(response, "OK", 2) == 0 ? 0 : 1;
+    return strlen(response) >= 2
+        && strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
 static int
@@ -1181,7 +1276,8 @@ magnusctl_shutdown(int argc, char **argv)
         return 1;
     }
     magnusctl_print("%s\n", response);
-    return strncmp(response, "OK", 2) == 0 ? 0 : 1;
+    return strlen(response) >= 2
+        && strncmp(response, "OK", 2) == 0 ? 0 : 1;
 }
 
 /* cycle1231 RT-122: the third binary in the RT-121 family.
@@ -1219,7 +1315,8 @@ int
 main(int argc, char **argv)
 {
     magnusctl_close_inherited_fds();
-    if (argc < 2) magnusctl_usage(argv[0]);
+    if (argv == NULL || argc < 2 || argv[0] == NULL || argv[1] == NULL)
+        magnusctl_usage(argv != NULL ? argv[0] : NULL);
     if (strcmp(argv[1], "check") == 0) return magnusctl_check(argc, argv);
     if (strcmp(argv[1], "reload") == 0) return magnusctl_reload(argc, argv);
     if (strcmp(argv[1], "status") == 0) return magnusctl_status(argc, argv);

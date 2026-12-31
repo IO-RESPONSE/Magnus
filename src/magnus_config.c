@@ -307,6 +307,15 @@ magnus_config_read_file_limited(const char *path, size_t limit,
      * below ever re-checks it. limit <= SIZE_MAX - 2 was checked at
      * entry, so limit + 2 cannot wrap. */
     if (capacity > limit + 2) capacity = limit + 2;
+    /* capacity >= 2 (one probe byte plus the NUL) is what every
+     * `capacity - 1` below relies on; state it as a check the checker
+     * can follow instead of a consequence of the clamps above it has
+     * to re-derive at each use. Unreachable: limit + 2 >= 2. */
+    if (capacity < 2) {
+        magnus_strcopy_trunc(reason, reason_capacity, "out of memory");
+        close(fd);
+        return NULL;
+    }
     buffer = malloc(capacity);
     if (buffer == NULL) {
         magnus_strcopy_trunc(reason, reason_capacity, "out of memory");
@@ -315,6 +324,18 @@ magnus_config_read_file_limited(const char *path, size_t limit,
     }
     for (;;) {
         ssize_t n = 0;
+        /* Re-proved at the loop head, where the back edge arrives:
+         * buffer is the checked malloc() above or the checked
+         * realloc() below, and no path frees it without returning,
+         * but a checker following the loop cannot carry that proof
+         * around the back edge on its own (null-dereference finding).
+         * The same check bounds capacity so `capacity - 1` cannot
+         * wrap on any iteration. */
+        if (buffer == NULL || capacity < 2) {
+            free(buffer);
+            close(fd);
+            return NULL;
+        }
         if (used >= capacity - 1) {
             char *grown = NULL;
             size_t wanted = 0;
@@ -350,6 +371,15 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                 close(fd);
                 return NULL;
             }
+            /* buffer non-NULL proved again at this use: the
+             * free-and-return branches above are the only frees, so
+             * reaching realloc() means the allocation is still live. */
+            if (buffer == NULL) {
+                magnus_strcopy_trunc(reason, reason_capacity,
+                                     "out of memory");
+                close(fd);
+                return NULL;
+            }
             grown = realloc(buffer, wanted);
             if (grown == NULL) {
                 magnus_strcopy_trunc(reason, reason_capacity,
@@ -361,7 +391,12 @@ magnus_config_read_file_limited(const char *path, size_t limit,
             buffer = grown;
             capacity = wanted;
         }
-        if (used >= capacity - 1) {
+        /* The read() destination proof, in one place immediately
+         * before the call: buffer non-NULL, capacity >= 2, and
+         * used < capacity - 1, so buffer + used is inside the
+         * allocation and capacity - 1 - used is a positive length
+         * that cannot wrap. */
+        if (buffer == NULL || capacity < 2 || used >= capacity - 1) {
             free(buffer);
             close(fd);
             return NULL;
@@ -392,11 +427,13 @@ magnus_config_read_file_limited(const char *path, size_t limit,
     }
     if (fd >= 0) close(fd);
     fd = -1;
-    /* NULL proved impossible here, at the dereference itself
-     * (null-dereference finding): every allocation failure above
-     * returns, and no path assigns buffer = NULL after freeing. */
-    if (buffer == NULL) return NULL;
-    if (used >= capacity) {
+    /* NULL and bounds proved impossible here, at the dereference
+     * itself (null-dereference finding), in the same single guard
+     * shape as the read() proof above: every allocation failure
+     * returns, no path assigns buffer = NULL after freeing, and
+     * used < capacity - 1 held at the last read() with used only
+     * growing by bytes that read() placed inside the allocation. */
+    if (buffer == NULL || capacity < 2 || used >= capacity) {
         free(buffer);
         return NULL;
     }

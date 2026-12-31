@@ -7,6 +7,23 @@
 #include <limits.h>
 #include <string.h>
 
+/* Every wire struct the parsers below fill is smaller than one
+ * packet, which is what lets magnus_cell_proto_begin() cap its
+ * memset size at MAGNUS_CELL_PROTO_PACKET_MAX without ever
+ * rejecting a real caller. */
+_Static_assert(sizeof(magnus_cell_proto_dns_request_t)
+                   <= MAGNUS_CELL_PROTO_PACKET_MAX,
+               "dns request struct exceeds packet max");
+_Static_assert(sizeof(magnus_cell_proto_dns_reply_t)
+                   <= MAGNUS_CELL_PROTO_PACKET_MAX,
+               "dns reply struct exceeds packet max");
+_Static_assert(sizeof(magnus_cell_proto_health_request_t)
+                   <= MAGNUS_CELL_PROTO_PACKET_MAX,
+               "health request struct exceeds packet max");
+_Static_assert(sizeof(magnus_cell_proto_health_reply_t)
+                   <= MAGNUS_CELL_PROTO_PACKET_MAX,
+               "health reply struct exceeds packet max");
+
 /* Field walker. The packet is length-delimited, so a NUL byte is an
  * ordinary (always invalid) field byte rather than a terminator. */
 /* Offset/length rather than cursor/limit pointers: every field access
@@ -26,11 +43,19 @@ magnus_cell_proto_scan_init(magnus_cell_proto_scan_t *scan,
 {
     if (scan == NULL) return;
     scan->buffer = buffer;
-    /* length is bounded by magnus_cell_proto_begin() before this runs;
-     * a NULL buffer scans as empty (length 0) rather than being read. */
-    scan->length = buffer == NULL ? 0 : length;
+    /* The bound is enforced here, at the point the length enters the
+     * scan state, not only by magnus_cell_proto_begin() upstream:
+     * a NULL buffer or an over-packet length scans as failed/empty
+     * rather than being read, so every offset/cursor computation
+     * below starts from length <= MAGNUS_CELL_PROTO_PACKET_MAX. */
+    if (buffer == NULL || length > MAGNUS_CELL_PROTO_PACKET_MAX) {
+        scan->length = 0;
+        scan->failed = true;
+    } else {
+        scan->length = length;
+        scan->failed = false;
+    }
     scan->offset = 0;
-    scan->failed = false;
     scan->separator_pending = false;
 }
 
@@ -47,14 +72,24 @@ magnus_cell_proto_field(magnus_cell_proto_scan_t *scan, const char **out,
     if (scan == NULL || out == NULL || out_length == NULL) return false;
     *out = NULL;
     *out_length = 0;
-    if (scan->failed || scan->buffer == NULL
+    if (scan->failed || scan->buffer == NULL) {
+        scan->failed = true;
+        return false;
+    }
+    if (scan->length > MAGNUS_CELL_PROTO_PACKET_MAX
         || scan->offset > scan->length) {
         scan->failed = true;
         return false;
     }
     start = scan->offset;
     cursor = start;
-    while (cursor < scan->length && scan->buffer[cursor] != ' ') cursor++;
+    /* cursor only advances while cursor < length <= PACKET_MAX, so
+     * cursor++ and the cursor + 1 separator step below are bounded
+     * by a constant, and buffer[cursor] is always inside the packet. */
+    while (cursor < scan->length) {
+        if (scan->buffer[cursor] == ' ') break;
+        cursor++;
+    }
     if (cursor == start) {
         scan->failed = true;
         return false;
@@ -100,10 +135,12 @@ magnus_cell_proto_uint(const char *field, size_t length,
     if (length > 1 && field[0] == '0') return false;
     for (i = 0; i < length; i++) {
         unsigned char byte = (unsigned char) field[i];
-        unsigned digit = 0;
+        unsigned long long digit = 0;
         if (byte < '0' || byte > '9') return false;
-        digit = (unsigned) (byte - '0');
-        if (digit > 9u) return false;
+        /* byte is in ['0', '9'] here, so the subtraction is in
+         * [0, 9] and the widening cast is exact. */
+        digit = (unsigned long long) (byte - '0');
+        if (digit > 9ULL) return false;
         /* Overflow check with no subtraction and no multiplication
          * before the bound is proven: value*10+digit fits exactly when
          * value is below ULLONG_MAX/10, or equal to it with a digit no
@@ -111,9 +148,9 @@ magnus_cell_proto_uint(const char *field, size_t length,
          * callers pass max == ULLONG_MAX (the seq fields) safely. */
         if (value > ULLONG_MAX / 10ULL
             || (value == ULLONG_MAX / 10ULL
-                && (unsigned long long) digit > ULLONG_MAX % 10ULL))
+                && digit > ULLONG_MAX % 10ULL))
             return false;
-        value = value * 10ULL + (unsigned long long) digit;
+        value = value * 10ULL + digit;
     }
     if (value > max) return false;
     *out = value;
@@ -128,7 +165,10 @@ magnus_cell_proto_copy(const char *field, size_t length, char *out,
 {
     size_t i = 0;
     if (field == NULL || out == NULL || capacity == 0) return false;
-    if (length == 0 || length >= capacity) return false;
+    if (length == 0) return false;
+    /* length < capacity dominates both the memcpy and the
+     * out[length] terminator write below. */
+    if (length >= capacity) return false;
     for (i = 0; i < length; i++)
         if (field[i] == '\0') return false;
     memcpy(out, field, length);
@@ -143,11 +183,15 @@ magnus_cell_proto_copy(const char *field, size_t length, char *out,
 bool
 magnus_cell_proto_hostname_valid(const char *hostname)
 {
-    const char *c = NULL;
+    size_t length = 0;
+    size_t i = 0;
     if (hostname == NULL || hostname[0] == '\0') return false;
-    if (strlen(hostname) >= MAGNUS_CELL_PROTO_HOSTNAME_MAX) return false;
-    for (c = hostname; *c != '\0'; c++) {
-        unsigned char byte = (unsigned char) *c;
+    length = strlen(hostname);
+    if (length >= MAGNUS_CELL_PROTO_HOSTNAME_MAX) return false;
+    /* Index walk bounded by the checked length, not pointer
+     * arithmetic a checker must relate back to the strlen. */
+    for (i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char) hostname[i];
         bool alnum = (byte >= '0' && byte <= '9')
                      || (byte >= 'A' && byte <= 'Z')
                      || (byte >= 'a' && byte <= 'z');
@@ -173,11 +217,13 @@ magnus_cell_proto_address_valid(const char *address)
 bool
 magnus_cell_proto_path_valid(const char *path)
 {
-    const char *c = NULL;
+    size_t length = 0;
+    size_t i = 0;
     if (path == NULL || path[0] != '/') return false;
-    if (strlen(path) >= MAGNUS_CELL_PROTO_PATH_MAX) return false;
-    for (c = path; *c != '\0'; c++) {
-        unsigned char byte = (unsigned char) *c;
+    length = strlen(path);
+    if (length >= MAGNUS_CELL_PROTO_PATH_MAX) return false;
+    for (i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char) path[i];
         /* No SP (it would split the field and the probe's request
          * line), no C0 control and no DEL: the path is interpolated
          * straight into "GET %s HTTP/1.1\r\n", and a bare control byte
@@ -198,6 +244,10 @@ magnus_cell_proto_begin(const char *buffer, size_t length, void *out,
                         magnus_cell_proto_scan_t *scan)
 {
     if (out == NULL || scan == NULL || out_size == 0) return false;
+    /* Cap the memset size at one packet: every real out struct is
+     * statically asserted smaller above, so this only rejects a
+     * caller passing a size no wire struct has. */
+    if (out_size > MAGNUS_CELL_PROTO_PACKET_MAX) return false;
     memset(out, 0, out_size);
     memset(scan, 0, sizeof(*scan));
     if (buffer == NULL || length == 0 || length > max_length) return false;
@@ -232,10 +282,19 @@ magnus_cell_proto_parse_dns_request(const char *buffer, size_t length,
         return false;
     if (!magnus_cell_proto_scan_done(&scan))
         return false;
-    out->seq = seq;
-    out->token = (size_t) token;
-    memcpy(out->hostname, hostname,
-           strnlen(hostname, sizeof(hostname) - 1) + 1);
+    /* Range re-proven at each cast/copy site: token was bounded by
+     * MAGNUS_CELL_PROTO_INDEX_MAX inside magnus_cell_proto_uint(),
+     * and the copy length is a named variable checked against the
+     * destination field size before the + 1 terminator byte. */
+    if (token > (unsigned long long) MAGNUS_CELL_PROTO_INDEX_MAX)
+        return false;
+    {
+        size_t hostname_length = strnlen(hostname, sizeof(hostname) - 1);
+        if (hostname_length >= sizeof(out->hostname)) return false;
+        out->seq = seq;
+        out->token = (size_t) token;
+        memcpy(out->hostname, hostname, hostname_length + 1);
+    }
     return true;
 }
 
@@ -281,11 +340,22 @@ magnus_cell_proto_parse_dns_reply(const char *buffer, size_t length,
         memset(out, 0, sizeof(*out));
         return false;
     }
-    out->seq = seq;
-    out->token = (size_t) token;
-    out->ok = ok != 0;
-    memcpy(out->address, address,
-           strnlen(address, sizeof(address) - 1) + 1);
+    if (token > (unsigned long long) MAGNUS_CELL_PROTO_INDEX_MAX
+        || ok > 1ULL) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    {
+        size_t address_length = strnlen(address, sizeof(address) - 1);
+        if (address_length >= sizeof(out->address)) {
+            memset(out, 0, sizeof(*out));
+            return false;
+        }
+        out->seq = seq;
+        out->token = (size_t) token;
+        out->ok = ok != 0;
+        memcpy(out->address, address, address_length + 1);
+    }
     return true;
 }
 
@@ -360,16 +430,31 @@ magnus_cell_proto_parse_health_request(const char *buffer, size_t length,
     }
     if (!magnus_cell_proto_scan_done(&scan))
         return false;
-    out->seq = seq;
-    out->cluster = (unsigned) cluster;
-    out->index = (size_t) index;
-    out->mode = (unsigned) mode;
-    memcpy(out->address, address,
-           strnlen(address, sizeof(address) - 1) + 1);
-    out->port = (unsigned) port;
-    out->timeout_ms = (unsigned) timeout;
-    out->expected_status = (unsigned) expected;
-    memcpy(out->path, path, strnlen(path, sizeof(path) - 1) + 1);
+    /* Every narrowing cast below is preceded by its own explicit
+     * range check against the same bound magnus_cell_proto_uint()
+     * enforced, so the proof sits at the cast site instead of
+     * depending on tracing the max argument through the helper. */
+    if (cluster > (unsigned long long) MAGNUS_CELL_PROTO_CLUSTER_MAX
+        || index > (unsigned long long) MAGNUS_CELL_PROTO_INDEX_MAX
+        || mode > 1ULL || port > 65535ULL
+        || timeout > (unsigned long long) MAGNUS_CELL_PROTO_TIMEOUT_MS_MAX
+        || expected > 599ULL)
+        return false;
+    {
+        size_t address_length = strnlen(address, sizeof(address) - 1);
+        size_t path_length = strnlen(path, sizeof(path) - 1);
+        if (address_length >= sizeof(out->address)) return false;
+        if (path_length >= sizeof(out->path)) return false;
+        out->seq = seq;
+        out->cluster = (unsigned) cluster;
+        out->index = (size_t) index;
+        out->mode = (unsigned) mode;
+        memcpy(out->address, address, address_length + 1);
+        out->port = (unsigned) port;
+        out->timeout_ms = (unsigned) timeout;
+        out->expected_status = (unsigned) expected;
+        memcpy(out->path, path, path_length + 1);
+    }
     return true;
 }
 
@@ -406,6 +491,12 @@ magnus_cell_proto_parse_health_reply(const char *buffer, size_t length,
         || !magnus_cell_proto_uint(field, field_length, 999, &status))
         return false;
     if (!magnus_cell_proto_scan_done(&scan)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    if (cluster > (unsigned long long) MAGNUS_CELL_PROTO_CLUSTER_MAX
+        || index > (unsigned long long) MAGNUS_CELL_PROTO_INDEX_MAX
+        || ok > 1ULL || status > 999ULL) {
         memset(out, 0, sizeof(*out));
         return false;
     }
@@ -448,9 +539,12 @@ magnus_cell_proto_utf8_length(const unsigned char *p, size_t avail)
         return 0; /* 0x80..0xC1 (continuation or overlong), 0xF5..0xFF */
     }
     if (avail < need) return 0;
+    if (avail < 2) return 0; /* need >= 2 above; p[1] proof is local */
     if (p[1] < low2 || p[1] > high2) return 0;
-    for (size_t i = 2; i < need; i++)
+    for (size_t i = 2; i < need; i++) {
+        if (i >= avail) return 0;
         if (p[i] < 0x80 || p[i] > 0xBF) return 0;
+    }
     return need;
 }
 
@@ -477,9 +571,9 @@ magnus_cell_proto_check_log_batch(const char *buffer, size_t length)
 {
     const unsigned char *bytes = (const unsigned char *) buffer;
     size_t i = 0;
-    if (buffer == NULL || length == 0
-        || length > MAGNUS_CELL_PROTO_LOG_BATCH_MAX)
-        return false;
+    if (buffer == NULL) return false;
+    if (length == 0) return false;
+    if (length > MAGNUS_CELL_PROTO_LOG_BATCH_MAX) return false;
     /* cycle1031 RT-109: an unterminated batch splices the next batch
      * onto its own last record -- see the final-LF block in
      * magnus_cell_proto.h for the forged line this produced. */
@@ -502,7 +596,10 @@ magnus_cell_proto_check_log_batch(const char *buffer, size_t length)
          * cannot be banned wholesale -- but it is now read in UTF-8
          * terms rather than byte terms, which is exactly what tells a
          * legitimate continuation byte from a lone C1 one. */
+        /* i < length <= LOG_BATCH_MAX here, so length - i cannot
+         * underflow and bytes + i stays inside the batch. */
         sequence = magnus_cell_proto_utf8_length(bytes + i, length - i);
+        if (sequence > length - i) return false;
         if (sequence == 0) {
             /* Not the start of a well-formed sequence: this byte
              * stands alone, so a 0x80..0x9F here is an 8-bit C1
@@ -517,7 +614,7 @@ magnus_cell_proto_check_log_batch(const char *buffer, size_t length)
             continue;
         }
         if (magnus_cell_proto_is_c1(bytes + i, sequence)) return false;
-        i += sequence;
+        i += sequence; /* sequence <= length - i, checked above */
     }
     return true;
 }
@@ -539,6 +636,9 @@ magnus_cell_proto_escape_walk(const char *in, char *out, size_t capacity,
         size_t sequence = bytes[i] < 0x80
             ? 1 : magnus_cell_proto_utf8_length(bytes + i, length - i);
         size_t width = sequence == 0 ? 1 : sequence;
+        /* width <= length - i dominates every bytes[i + k] access
+         * and the i += width step below. */
+        if (width > length - i) return false;
         /* Identical walk to magnus_cell_proto_check_log_batch(): whole
          * well-formed sequences are copied verbatim, a byte that
          * starts no sequence advances one. That is what makes the two
@@ -555,19 +655,22 @@ magnus_cell_proto_escape_walk(const char *in, char *out, size_t capacity,
             || (escape_c0 && width == 1
                 && (bytes[i] < 0x20 || bytes[i] == 0x7f))) {
             for (size_t k = 0; k < width; k++) {
-                if (capacity < 4 || used >= capacity - 3) return false;
-                out[used++] = '%';
-                out[used++] = hex[bytes[i + k] >> 4];
-                out[used++] = hex[bytes[i + k] & 0x0F];
+                if (capacity < 4) return false;
+                if (used >= capacity - 3) return false;
+                out[used] = '%';
+                out[used + 1] = hex[(bytes[i + k] >> 4) & 0x0F];
+                out[used + 2] = hex[bytes[i + k] & 0x0F];
+                used += 3;
             }
         } else {
-            if (width >= capacity || used >= capacity - width)
-                return false;
+            if (width >= capacity) return false;
+            if (used >= capacity - width) return false;
             memcpy(out + used, bytes + i, width);
-            used += width;
+            used += width; /* used + width < capacity, checked above */
         }
-        i += width;
+        i += width; /* width <= length - i, checked above */
     }
+    if (used >= capacity) return false;
     out[used] = '\0';
     return true;
 }
