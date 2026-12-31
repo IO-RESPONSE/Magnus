@@ -652,8 +652,8 @@ typedef struct {
      * Neither framing mode returns the upstream socket to the pool. */
     bool proxy_upstream_poolable;
     bool proxy_has_response_length;
-    unsigned long proxy_response_length = 0;
-    unsigned long proxy_response_received = 0;
+    unsigned long proxy_response_length;
+    unsigned long proxy_response_received;
     /* Carried over from a pooled connection at checkout (0 for a freshly
      * connected one) so magnus_proxy_flush() can decide, once this
      * response completes, whether the connection has already done its
@@ -8444,8 +8444,8 @@ struct magnus_h2_stream {
      * eligible again. */
     bool deferred;
     bool has_response_length;
-    unsigned long response_length = 0;
-    unsigned long response_received = 0;
+    unsigned long response_length;
+    unsigned long response_received;
     bool upstream_poolable;
 
     /* -- gRPC dispatch (roadmap 2c-1, streaming since 2c-2): client h2
