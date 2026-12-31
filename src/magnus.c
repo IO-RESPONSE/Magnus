@@ -18118,11 +18118,11 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
     magnus_phase_request_credential(&request,
                                     magnus_http_has_credential(parsed));
     if (magnus_phase_engine.needs_context) {
+        const char *route_label = decision.route_name;
         magnus_phase_request_context(&request, parsed->host,
                                      connection->client_address,
                                      decision.route_index,
-                                     decision.route_name != NULL
-                                         ? decision.route_name : "");
+                                     route_label != NULL ? route_label : "");
     }
     if (!magnus_phase_admit(MAGNUS_PHASE_AUTH, &request)) {
         magnus_phase_denial_t denial = {0};
