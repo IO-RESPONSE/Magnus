@@ -1,15 +1,10 @@
 #include "magnus_h2.h"
 
-/* Deliberately not `SSL_select_next_proto()`: that function's contract
- * for a client list nghttp2/OpenSSL considers malformed or empty has
- * shifted across versions and was itself the subject of a real CVE
- * (CVE-2024-5535) in the not-too-distant past. With exactly one
- * candidate protocol to look for, a direct, bounded scan of the
- * (length-prefixed, RFC 7301 wire format) client list avoids depending
- * on that function's edge-case behavior at all. Malformed input (a
- * length byte that would run past the end of the buffer) is handled by
- * simply stopping the scan and reporting no match -- never reading past
- * `inlen`. */
+#include <string.h>
+
+/* RFC 7301 section 3.2. Validate every entry, prefer h2 in either
+ * order and send no_application_protocol on an empty intersection.
+ * Without the extension OpenSSL skips this callback (HTTP/1.1). */
 int
 magnus_h2_alpn_select_callback(SSL *ssl, const unsigned char **out,
                                unsigned char *outlen, const unsigned char *in,
@@ -18,21 +13,31 @@ magnus_h2_alpn_select_callback(SSL *ssl, const unsigned char **out,
     unsigned int offset = 0;
     (void) ssl;
     (void) arg;
+    const unsigned char *selected = NULL;
+    unsigned char length = 0;
+    if (in == NULL || out == NULL || outlen == NULL)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
     while (offset < inlen) {
-        unsigned char entry_length = in[offset];
-        if (offset + 1 + (unsigned int) entry_length > inlen) break;
-        if (entry_length == 2 && in[offset + 1] == 'h' && in[offset + 2] == '2') {
-            *out = in + offset + 1;
-            *outlen = entry_length;
-            return SSL_TLSEXT_ERR_OK;
+        unsigned char n = in[offset++];
+        if (n == 0 || n > inlen - offset)
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        if ((n == 2 && memcmp(in + offset, "h2", 2) == 0)
+            || (selected == NULL && n == 8
+                && memcmp(in + offset, "http/1.1", 8) == 0)) {
+            selected = in + offset;
+            length = n;
         }
-        offset += 1 + entry_length;
+        offset += n;
     }
-    return SSL_TLSEXT_ERR_NOACK;
+    if (selected == NULL) return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = selected;
+    *outlen = length;
+    return SSL_TLSEXT_ERR_OK;
 }
 
 void
 magnus_h2_configure_alpn(SSL_CTX *ctx)
 {
+    if (ctx == NULL) return;
     SSL_CTX_set_alpn_select_cb(ctx, magnus_h2_alpn_select_callback, NULL);
 }

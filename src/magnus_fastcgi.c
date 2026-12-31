@@ -169,7 +169,8 @@ magnus_fastcgi_is_hop_by_hop(const char *name)
 int
 magnus_fastcgi_translate_headers_ex(const char *header_text,
                                  size_t header_text_length,
-                                 size_t body_length, bool close_connection,
+                                 size_t body_length, bool head_request,
+                                 bool close_connection,
                                  const char *affinity_cookie_value,
                                  bool affinity_cookie_secure,
                                  const char *via,
@@ -177,28 +178,31 @@ magnus_fastcgi_translate_headers_ex(const char *header_text,
                                  unsigned *out_status)
 {
     char scratch[8192];
-    magnus_http_header_lines_t lines;
-    char *line;
+    magnus_http_header_lines_t lines = {0};
+    char *line = NULL;
     unsigned status = 200;
     char reason[64] = "OK";
     size_t total = 0;
-    int written;
+    int written = 0;
+    bool content_length_seen = false;
+    size_t declared_content_length = 0;
+    size_t response_content_length = body_length;
 
+    if (header_text == NULL || via == NULL || out == NULL) return -1;
     if (header_text_length >= sizeof(scratch)) return -1;
     memcpy(scratch, header_text, header_text_length);
     scratch[header_text_length] = '\0';
 
-    /* First pass: just look for a Status: line, so the real status
-     * line can be written first, in the conventional position, without
-     * a second copy of the whole scratch buffer (strtok_r would
-     * otherwise need one, since it mutates in place and this same
-     * buffer is walked a second time below for the pass-through
-     * headers). */
+    /* First pass: look for a Status: line (RFC 3875 6.3.3) and a
+     * Location: header (RFC 3875 6.2.3), so the real status line can be
+     * written first, in the conventional position, without mutating
+     * scratch before the second pass. */
     {
         char probe[8192];
-        magnus_http_header_lines_t probe_lines;
-        char *probe_line;
+        magnus_http_header_lines_t probe_lines = {0};
+        char *probe_line = NULL;
         bool status_seen = false;
+        bool location_seen = false;
         memcpy(probe, scratch, header_text_length + 1);
         magnus_http_header_lines_init(&probe_lines, probe, header_text_length,
                                       true);
@@ -207,8 +211,8 @@ magnus_fastcgi_translate_headers_ex(const char *header_text,
              probe_line = magnus_http_header_lines_next(&probe_lines)) {
             if (strncasecmp(probe_line, "status:", 7) == 0) {
                 char *value = probe_line + 7;
-                char *end;
-                unsigned parsed;
+                char *end = NULL;
+                unsigned parsed = 0;
                 /* RFC 3875 6.3.3: at most one Status header field; a second
                  * Status line (conflicting or malformed) fails closed. */
                 if (status_seen) return -1;
@@ -243,9 +247,19 @@ magnus_fastcgi_translate_headers_ex(const char *header_text,
                 } else if (!magnus_strcopy(reason, sizeof(reason), "OK")) {
                     return -1;
                 }
+            } else if (strncasecmp(probe_line, "location:", 9) == 0) {
+                /* RFC 3875 6.2.3 (RT-161): a non-empty Location header
+                 * without an explicit Status header implies 302 Found. */
+                const char *val = probe_line + 9;
+                while (*val == ' ' || *val == '\t') val++;
+                if (*val != '\0') location_seen = true;
             }
         }
         if (magnus_http_header_lines_malformed(&probe_lines)) return -1;
+        if (!status_seen && location_seen) {
+            status = 302;
+            if (!magnus_strcopy(reason, sizeof(reason), "Found")) return -1;
+        }
     }
 
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
@@ -266,8 +280,8 @@ magnus_fastcgi_translate_headers_ex(const char *header_text,
     magnus_http_header_lines_init(&lines, scratch, header_text_length, true);
     for (line = magnus_http_header_lines_next(&lines); line != NULL;
          line = magnus_http_header_lines_next(&lines)) {
-        char *colon;
-        size_t name_length;
+        char *colon = NULL;
+        size_t name_length = 0;
         char name[64];
         if (line[0] == '\0') continue;
         colon = strchr(line, ':');
@@ -288,8 +302,19 @@ magnus_fastcgi_translate_headers_ex(const char *header_text,
             if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
         }
         if (strcasecmp(name, "transfer-encoding") == 0) return -1;
+        /* RT-161: validate application Content-Length instead of silently
+         * dropping it. Duplicate (identical or conflicting) or malformed
+         * Content-Length fails closed (-1 -> 502). */
+        if (strcasecmp(name, "content-length") == 0) {
+            size_t parsed_cl = 0;
+            if (content_length_seen) return -1;
+            if (!magnus_http_parse_content_length(colon + 1, &parsed_cl))
+                return -1;
+            content_length_seen = true;
+            declared_content_length = parsed_cl;
+            continue;
+        }
         if (strcasecmp(name, "status") == 0
-            || strcasecmp(name, "content-length") == 0
             || magnus_fastcgi_is_hop_by_hop(name))
             continue;
         written = snprintf(out + total, out_capacity - total, "%s\r\n", line);
@@ -298,10 +323,24 @@ magnus_fastcgi_translate_headers_ex(const char *header_text,
     }
     if (magnus_http_header_lines_malformed(&lines)) return -1;
 
+    /* RT-161: enforce declared Content-Length against the actual body
+     * received. HEAD and 304 responses may legally declare a non-zero
+     * representation Content-Length while omitting the message body
+     * (RFC 9110 8.6); every other mismatch (truncation or excess bytes)
+     * fails closed (-1 -> 502). */
+    if (content_length_seen) {
+        if (body_length == 0 && (head_request || status == 304)) {
+            response_content_length = declared_content_length;
+        } else if (declared_content_length != body_length) {
+            return -1;
+        }
+    }
+
     written = snprintf(out + total, out_capacity - total,
                        "Content-Length: %zu\r\nConnection: %s\r\n"
                        "X-Magnus-Via: %s\r\n",
-                       body_length, close_connection ? "close" : "keep-alive",
+                       response_content_length,
+                       close_connection ? "close" : "keep-alive",
                        via);
     if (written < 0 || (size_t) written >= out_capacity - total) return -1;
     total += (size_t) written;
@@ -332,14 +371,16 @@ magnus_fastcgi_translate_headers_ex(const char *header_text,
 int
 magnus_fastcgi_translate_headers(bool client_tls, const char *header_text,
                                  size_t header_text_length,
-                                 size_t body_length, bool close_connection,
+                                 size_t body_length, bool head_request,
+                                 bool close_connection,
                                  const char *affinity_cookie_value,
                                  const char *via,
                                  char *out, size_t out_capacity,
                                  unsigned *out_status)
 {
     return magnus_fastcgi_translate_headers_ex(
-        header_text, header_text_length, body_length, close_connection,
+        header_text, header_text_length, body_length, head_request,
+        close_connection,
         affinity_cookie_value, client_tls, via, out, out_capacity,
         out_status);
 }

@@ -293,6 +293,25 @@ magnus_rate_init(magnus_rate_limit_t *limit, double rate, double burst,
     limit->updated_ms = now_ms;
 }
 
+/* RFC 9110 delay-seconds, from the same post-refill snapshot that
+ * denied admission. Round up and saturate before converting to integer.
+ * A legacy burst below one can never admit a whole token. */
+uint32_t
+magnus_rate_retry_seconds(const magnus_rate_limit_t *limit)
+{
+    if (limit == NULL || !(limit->burst >= 1.0) || !(limit->rate > 0.0)
+        || !(limit->tokens >= 0.0))
+        return UINT32_MAX;
+    if (limit->tokens >= 1.0) return 0;
+    double deficit = 1.0 - limit->tokens;
+    if (deficit <= limit->rate) return 1;
+    if (limit->rate <= deficit / UINT32_MAX) return UINT32_MAX;
+    double wait = deficit / limit->rate;
+    if (!(wait < UINT32_MAX)) return UINT32_MAX;
+    uint32_t whole = (uint32_t) wait;
+    return whole < wait ? whole + 1u : whole;
+}
+
 bool
 magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms)
 {

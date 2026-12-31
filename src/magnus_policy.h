@@ -140,7 +140,7 @@ void magnus_cluster_result(magnus_cluster_t *cluster, size_t endpoint,
 void magnus_cluster_endpoint_begin(magnus_cluster_t *cluster, size_t endpoint);
 void magnus_cluster_endpoint_end(magnus_cluster_t *cluster, size_t endpoint);
 /* Token bucket admission. `now_ms` must come from a *monotonic* clock
- * (magnus.c's magnus_steady_seconds() x 1000 since cycle0831): the
+ * (magnus.c's magnus_now_ms()): the
  * refill is a duration, and a wall-clock reading an NTP step moves
  * either grants a whole burst at once (step forward) or, because the
  * subtraction is unsigned, grants one on every single call (step back).
@@ -150,6 +150,7 @@ void magnus_cluster_endpoint_end(magnus_cluster_t *cluster, size_t endpoint);
 void magnus_rate_init(magnus_rate_limit_t *limit, double rate, double burst,
                       uint64_t now_ms);
 bool magnus_rate_allow(magnus_rate_limit_t *limit, uint64_t now_ms);
+uint32_t magnus_rate_retry_seconds(const magnus_rate_limit_t *limit);
 
 /* Write-progress deadline tracker (RT-141, slow-read DoS defence).
  *

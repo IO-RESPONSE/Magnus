@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "magnus_http.h"
 
@@ -105,10 +106,13 @@ typedef struct {
      * session state to another -- see magnus_cache.h's own top
      * comment). */
     bool has_set_cookie;
+    uint64_t age;
     char cache_control[256];
     char expires[64];
     char etag[128];
     char last_modified[64];
+    bool can_encode;
+    bool no_transform;
     char vary[128];
     /* Proxy dispatch response compression (roadmap 2a-2) -- captured the
      * same "already walking every header anyway" way as the fields just
@@ -166,8 +170,7 @@ magnus_proxy_interim(const magnus_proxy_response_info_t *info, unsigned count)
  * caller that just wants the upstream's own response relayed as-is (the
  * only mode that existed before this parameter) -- any other value asks
  * this call to instead emit `Content-Length: <that value>\r\nContent-
- * Encoding: <compressed_content_encoding>\r\nVary: Accept-Encoding\r\n`
- * in place of the upstream's own (verbatim, unmodified) Content-Length
+ * Encoding: <compressed_content_encoding> in place of the upstream length
  * line, for a caller that has already compressed the body itself and
  * knows its real length. `compressed_content_encoding` (roadmap 2a-5;
  * e.g. `"gzip"` or `"zstd"`, `magnus_encoding_name()` in

@@ -107,6 +107,8 @@ bool magnus_stderr_dead(void);
  * the kernel actually took (0 .. length). The caller owns whatever is
  * left: park it (access log, RT-107) or drop and count it (diagnostics). */
 size_t magnus_stderr_try_write(const void *data, size_t length);
+/* RT-174: report EFBIG per write. A truncated file can recover. */
+size_t magnus_stderr_write_log(const void *data, size_t length, bool *limited);
 
 /* printf(3)-style diagnostic. See the contract above. errno is
  * preserved across the call, so `magnus_diag(...); perror-ish use of

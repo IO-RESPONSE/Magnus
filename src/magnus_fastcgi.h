@@ -104,17 +104,25 @@ const char *magnus_fastcgi_find_body(const char *data, size_t length,
  * above) into a real HTTP/1.1 response header block written to `out`
  * (capacity `out_capacity`). An application-supplied "Status: NNN
  * [reason]" line (RFC 3875 6.3.3) sets the real status/reason;
- * omitted entirely, the response is 200 OK, matching CGI's own
- * documented default. `Content-Length` is always `body_length` (the
- * real, already-known accumulated body size -- never whatever, if
- * anything, the application itself claimed, which this far upstream
- * of the real client cannot be trusted to match what was actually
- * sent) and `Connection` is `close_connection ? "close" : "keep-alive"`,
- * the same client-preference-driven decision every other response in
- * this codebase makes; any Status:/Content-Length/Connection header
- * line the application sent is consumed, not passed through
- * (superseded by what this function itself decides). `affinity_cookie_
- * value`, if non-NULL (roadmap 5a-5), appends a `Set-Cookie:
+ * omitted entirely, a non-empty "Location:" header defaults to
+ * 302 Found (RFC 3875 6.2.3, RT-161), and otherwise the response is
+ * 200 OK, matching CGI's own documented default. If the application
+ * supplies a `Content-Length` header, RT-161 validates it strictly
+ * (at most one field, decimal digits only without overflow) and
+ * requires it to equal `body_length` -- except when `body_length == 0`
+ * on a `HEAD` request (`head_request == true`) or a `304 Not Modified`
+ * response (RFC 9110 8.6), where the validated declared length is
+ * preserved as the outgoing `Content-Length`; any duplicate, malformed,
+ * or mismatched `Content-Length` fails closed (-1 -> 502) so truncated
+ * or framing-ambiguous upstream responses are never relayed as 200 OK.
+ * When no `Content-Length` was supplied by the application, the
+ * outgoing `Content-Length` is `body_length`. `Connection` is
+ * `close_connection ? "close" : "keep-alive"`, the same
+ * client-preference-driven decision every other response in this
+ * codebase makes; any Status:/Content-Length/Connection header line
+ * the application sent is consumed, not passed through (superseded by
+ * what this function itself decides). `affinity_cookie_value`, if
+ * non-NULL (roadmap 5a-5), appends a `Set-Cookie:
  * MAGNUS_AFFINITY=<value>; Path=/; HttpOnly; SameSite=Lax` line --
  * identical format to magnus_proxy_sanitize_response_headers()'s own,
  * so a client that bounces between action=proxy and action=fastcgi
@@ -127,13 +135,13 @@ const char *magnus_fastcgi_find_body(const char *data, size_t length,
  * hardcode one of their names regardless of which actually served the
  * request -- the caller passes its own ("magnus-fastcgi/0.1" or
  * "magnus-scgi/0.1"). Returns the number of bytes written to `out`
- * (excluding the NUL terminator), or -1 if a Status: line's own
- * numeric code is malformed, or `out` is too small. `*out_status` is
- * set to the real status code decided (200 when no Status: line was
- * present) whenever a non-negative value is returned -- the caller's
- * own access-log line needs the real code, not just the bytes written,
- * and re-deriving it a second time from `out` would mean re-parsing
- * what this function already parsed once. */
+ * (excluding the NUL terminator), or -1 if a Status:/Content-Length/
+ * header line is malformed or mismatched, or `out` is too small.
+ * `*out_status` is set to the real status code decided whenever a
+ * non-negative value is returned -- the caller's own access-log line
+ * needs the real code, not just the bytes written, and re-deriving it
+ * a second time from `out` would mean re-parsing what this function
+ * already parsed once. */
 /* Same as magnus_fastcgi_translate_headers(), plus an explicit
  * `affinity_cookie_secure`: when true the affinity Set-Cookie carries
  * Secure. The client_tls form below forwards client_tls as
@@ -142,7 +150,7 @@ const char *magnus_fastcgi_find_body(const char *data, size_t length,
  * dropped by browsers, so plaintext legs must not carry it. */
 int magnus_fastcgi_translate_headers_ex(const char *header_text,
                                      size_t header_text_length,
-                                     size_t body_length,
+                                     size_t body_length, bool head_request,
                                      bool close_connection,
                                      const char *affinity_cookie_value,
                                      bool affinity_cookie_secure,
@@ -152,7 +160,8 @@ int magnus_fastcgi_translate_headers_ex(const char *header_text,
 
 int magnus_fastcgi_translate_headers(bool client_tls, const char *header_text,
                                      size_t header_text_length,
-                                     size_t body_length, bool close_connection,
+                                     size_t body_length, bool head_request,
+                                     bool close_connection,
                                      const char *affinity_cookie_value,
                                      const char *via,
                                      char *out, size_t out_capacity,

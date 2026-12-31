@@ -402,6 +402,9 @@ magnus_http_cgi_meta_name(const char *field_name, size_t field_name_length,
     /* "HTTP_" (5) + name + NUL must fit: explicit upper bound. */
     if (out_capacity < 7 || field_name_length > out_capacity - 6)
         return 0;
+    /* RT-173: never turn a client Proxy field into the outbound proxy
+     * setting HTTP_PROXY (httpoxy), regardless of field name casing. */
+    if (magnus_equal_ci(field_name, field_name_length, "proxy")) return 0;
     /* CONTENT_LENGTH/CONTENT_TYPE are RFC 3875 4.1.2/4.1.3's prefix-free
      * names; each caller emits them from the value it already has (the
      * recomputed body length, the single validated Content-Type), so a
@@ -636,13 +639,9 @@ magnus_list_has_token(const char *value, size_t value_length, const char *token)
  *     (host, target) alone -- magnus_cache_normalize_key(), with no
  *     secondary key at all -- so an encoding-dependent body would be
  *     stored under a key that does not mention the encoding and replayed
- *     to clients that negotiated nothing. That is exactly the coupling
- *     cycle1831 RT-125 (F4) closed from the response side
- *     (magnus_cache_vary_ok() refuses to store ANY response declaring a
- *     `Vary`), and its own comment names this request side as the thing
- *     that must not change underneath it. Keeping `Accept-Encoding` on
- *     the gateway keeps the stored body identity-coded by construction
- *     rather than by an upstream's good manners.
+ *     to clients that negotiated nothing. RT-164 depends on stripping
+ *     this field for every upstream request. Only identity responses
+ *     may enter the cache and each client negotiates its own coding.
  *
  * (3) CLIENT-FORGEABLE FORWARDING CHAIN. `Forwarded`, `Via`,
  *     `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`,
@@ -686,11 +685,9 @@ magnus_list_has_token(const char *value, size_t value_length, const char *token)
  *     by MAGNUS_HTTP_MAX_HEADERS (48, 431 past it); the forwarded block
  *     is bounded by sizeof(proxy_fields) (4 KiB) with `Cookie` getting
  *     its own 2 KiB proxy_cookie, and a block that does not fit fails
- *     closed to proxy_invalid -> 400 rather than being relayed
- *     truncated. 4 KiB + 2 KiB + the request line and gateway-owned
- *     fields stay inside the 8 KiB proxy_request buffers all three
- *     protocols build into, so a request that fits here always fits
- *     there.
+ *     closed with fields_overflow (431). H1 and H2 reserve the target
+ *     budget separately from the 8 KiB relay and framing allowance.
+ *     H3 sizes its outbound request from the measured fields.
  *
  * CACHE INTERACTION. `Range` and the five conditional request fields are
  * forwarded, and a request carrying any of them now bypasses the
@@ -767,6 +764,7 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
          * controls (0x80..0x9f), and non-ASCII/Unicode whitespace (>= 0x80,
          * e.g. UTF-8 NBSP U+00A0 or ideographic space U+3000) fail closed. */
         if (len > sizeof(r->proxy_fields) - 18) {
+            r->fields_overflow = true;
             has_invalid = true;
         }
         for (size_t i = 0; !has_invalid && i < len; i++) {
@@ -797,6 +795,7 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
             /* "Authorization: " (15) + value + CRLF (2) + NUL (1). */
             if (used >= cap || cap - used < 18
                 || len > cap - used - 18 || len > (size_t) INT_MAX) {
+                r->fields_overflow = true;
                 r->proxy_invalid = true;
                 return;
             }
@@ -875,6 +874,7 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
                 || __builtin_add_overflow(needed, len, &needed)
                 || __builtin_add_overflow(needed, (size_t) 2, &needed)
                 || needed >= cap - at) {
+                r->fields_overflow = true;
                 r->proxy_invalid = true;
                 return;
             }
@@ -921,6 +921,7 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
         || len > (size_t) INT_MAX
         || (len > 0 && (memchr(v, 0, len) || memchr(v, '\r', len)
                         || memchr(v, '\n', len)))) {
+        if (used >= cap || len >= cap) r->fields_overflow = true;
         r->proxy_invalid = true;
         return;
     }
@@ -930,6 +931,7 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
         || prefix_length > cap - 1 - used
         || len > cap - 1 - used - prefix_length
         || suffix_length > cap - 1 - used - prefix_length - len) {
+        r->fields_overflow = true;
         r->proxy_invalid = true;
         return;
     }
@@ -1018,9 +1020,14 @@ magnus_http_path_traversal_safe(const char *target)
     return true;
 }
 
-bool
-magnus_http_normalize_target(const char *target, char *out,
-                             size_t out_capacity)
+typedef struct {
+    bool ambiguous_separator;
+    bool crossed_mount;
+} proxy_path_checks_t;
+
+static bool
+normalize_target(const char *target, char *out, size_t out_capacity,
+                 proxy_path_checks_t *checks)
 {
     char decoded[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
     size_t decoded_length = 0;
@@ -1129,8 +1136,10 @@ magnus_http_normalize_target(const char *target, char *out,
             low = magnus_hex_value((unsigned char) target[index + 2]);
             if (high < 0 || low < 0) return false;
             byte = (unsigned char) ((high << 4) | low);
+            if (checks != NULL && byte == '/') checks->ambiguous_separator = true;
             index += 2;
         }
+        if (checks != NULL && byte == '\\') checks->ambiguous_separator = true;
         if (byte < 0x20 || byte == 0x7f) return false;
         if (byte == '\\') byte = '/';
         if (decoded_length > sizeof(decoded) - 2) return false;
@@ -1168,6 +1177,8 @@ magnus_http_normalize_target(const char *target, char *out,
              * meaning to fall back on, so the whole target is
              * rejected -- nginx's own answer to "/../x" too. */
             if (used <= 1) return false;
+            if (checks != NULL && used == 6 && memcmp(out, "/proxy", 6) == 0)
+                checks->crossed_mount = true;
             scan = used;
             while (scan > 0 && out[scan - 1] != '/') scan--;
             used = scan > 1 ? scan - 1 : 1;
@@ -1213,6 +1224,12 @@ magnus_http_normalize_target(const char *target, char *out,
 }
 
 bool
+magnus_http_normalize_target(const char *target, char *out, size_t out_capacity)
+{
+    return normalize_target(target, out, out_capacity, NULL);
+}
+
+bool
 magnus_http_target_is_canonical(const char *target)
 {
     char normalized[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
@@ -1236,91 +1253,40 @@ magnus_http_target_is_canonical(const char *target)
     }
 }
 
+/* RT-171. Keep conservative separator folding for ACLs and static
+ * admission. Never send an ambiguous separator to an origin whose
+ * decoder may disagree. Record it even in discarded segments. Only
+ * the built-in mount strips a prefix and forbids popping that mount. */
 bool
-magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
+magnus_http_proxy_target(const char *target, bool explicit_route,
+                         bool *selected, char *out, size_t capacity)
 {
     static const char hex[] = "0123456789ABCDEF";
     char full[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
-    char suffix[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
-    char remainder[MAGNUS_HTTP_NORMALIZED_MAX] = {0};
-    const char *raw = NULL;
-    const char *query = NULL;
-    size_t query_length = 0;
-    const char *suffix_source = NULL;
+    proxy_path_checks_t checks = {0};
     size_t used = 0;
-    /* target must actually carry the 6-byte "/proxy" mount before any
-     * pointer arithmetic past it. */
-    if (target == NULL || out == NULL || capacity == 0) return false;
-    if (strnlen(target, 7) < 6 || memcmp(target, "/proxy", 6) != 0)
+    if (target == NULL || selected == NULL || out == NULL || capacity == 0)
         return false;
-    raw = target + 6;
-    query = raw + strcspn(raw, "?");
-    query_length = strnlen(query, 4096);
-    if (query_length >= 4096) return false;
-
-    /* The remainder past the mount is normalized on its own, and
-     * magnus_http_normalize_target() demands a leading '/' *before* its
-     * own pass-1 backslash fold (cycle1831 RT-124) can turn one into
-     * the separator it already is everywhere else in a path. So the
-     * mount boundary's own separator is folded here, in the one place
-     * that hands this function a path fragment rather than a whole
-     * request target -- "/proxy\\foo" is "/proxy/foo", exactly as the
-     * full normalization below already reads it. */
-    if (*raw == '\0' || *raw == '?') {
-        suffix_source = "/";
-    } else if (*raw == '\\') {
-        size_t raw_length = strnlen(raw, sizeof(remainder));
-        if (raw_length >= sizeof(remainder)) return false;
-        /* remainder[0]='/' plus raw[1..raw_length] incl. NUL. */
-        if (raw_length > sizeof(remainder) - 1) return false;
-        remainder[0] = '/';
-        if (raw_length > 0)
-            memcpy(remainder + 1, raw + 1, raw_length);  /* NUL included */
-        suffix_source = remainder;
-    } else {
-        suffix_source = raw;
+    if (!normalize_target(target, full, sizeof(full), &checks)) return false;
+    const char *query = target + strcspn(target, "?");
+    size_t query_length = strnlen(query, sizeof(full));
+    size_t total = strnlen(full, sizeof(full));
+    if (total >= sizeof(full) || query_length > total) return false;
+    size_t length = total - query_length;
+    const char *path = full;
+    if (!explicit_route) {
+        if (checks.crossed_mount) return false;
+        if (length < 6 || memcmp(full, "/proxy", 6) != 0
+            || (length > 6 && full[6] != '/')) {
+            *selected = false;
+            return true;
+        }
+        path = length == 6 ? "/" : full + 6;
+        length = length == 6 ? 1 : length - 6;
     }
-
-    /* A pop across the mount point is invalid even if later segments
-     * rebuild /proxy. Check the suffix independently before stripping
-     * the mount from the canonical route subject. The query rides along
-     * verbatim in both normalizations, so compare path parts only: a
-     * bare "/proxy?x=1" has an empty remainder whose canonical forward
-     * path is "/" plus the query, never an empty request-target. */
-    if (!magnus_http_normalize_target(suffix_source, suffix, sizeof(suffix))
-        || !magnus_http_normalize_target(target, full, sizeof(full)))
-        return false;
-    if (strnlen(full, sizeof(full)) >= sizeof(full)
-        || strnlen(suffix, sizeof(suffix)) >= sizeof(suffix)
-        || strnlen(full, 7) < 6 || memcmp(full, "/proxy", 6) != 0
-        || (full[6] != '\0' && full[6] != '/' && full[6] != '?'))
-        return false;
-    const char *path = full[6] == '/' ? full + 6 : "/";
-    size_t path_length = strnlen(path, sizeof(full));
-    size_t suffix_total = strnlen(suffix, sizeof(suffix));
-    if (path_length >= sizeof(full) || suffix_total >= sizeof(suffix))
-        return false;
-    if (full[6] == '/'
-        && (path_length < query_length || suffix_total < query_length))
-        return false;
-    if (full[6] != '/' && suffix_total < 1) return false;
-    /* Both normalizations end with the verbatim query, so the path
-     * length is what remains after subtracting it -- a decoded %3F in
-     * the path is data, not the query delimiter, and must survive. */
-    size_t length = full[6] == '/' ? path_length - query_length : 1;
-    size_t suffix_length = suffix_total - (full[6] == '/' ? query_length : 0);
-    if (length > sizeof(full) || length > sizeof(suffix)
-        || length != suffix_length
-        || (length > 0 && memcmp(path, suffix, length) != 0))
-        return false;
-
-    /* Serialize path data safely. Only the original query is a query,
-     * even if the decoded path itself contains a '?' or a '%'. The
-     * backslash row of this table is unreachable since cycle1831
-     * RT-124 made '\\' fold to '/' in pass 1 above -- a canonical path
-     * no longer contains one -- and is kept because the invariant it
-     * states is the point: no upstream may read a separator the route
-     * decision never saw. */
+    if (checks.ambiguous_separator) return false;
+    *selected = true;
+    /* Escape decoded path data before appending the original query. */
     for (size_t i = 0; i < length; i++) {
         unsigned char c = 0;
         if (i >= sizeof(full)) return false;
@@ -1341,6 +1307,14 @@ magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
         return false;
     memcpy(out + used, query, query_length + 1);
     return true;
+}
+
+bool
+magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity)
+{
+    bool selected = false;
+    return magnus_http_proxy_target(target, false, &selected, out, capacity)
+        && selected;
 }
 
 bool
@@ -1603,6 +1577,11 @@ magnus_http_collect_field(magnus_http_request_t *request, const char *name,
     if (request == NULL || (value == NULL && value_length > 0)
         || (name == NULL && name_length > 0))
         return false;
+    if (magnus_equal_ci(name, name_length, "accept-encoding")) {
+        if (value_length > 0 && memchr(value, 0, value_length) != NULL) return false;
+        magnus_encoding_collect(&request->encoding_weights, value, value_length);
+        return true;
+    }
     if (magnus_equal_ci(name, name_length, "x-forwarded-for"))
         return magnus_http_append_list_field(request->x_forwarded_for,
                                              sizeof(request->x_forwarded_for),
@@ -1795,8 +1774,6 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
     for (size_t i = 0; i < field_length; i++)
         if ((unsigned char) cursor[i] < 0x20 || cursor[i] == 0x7f)
             return MAGNUS_HTTP_BAD_REQUEST;
-    if (field_length > sizeof(request->target) - 1)
-        return MAGNUS_HTTP_URI_TOO_LONG;
     memcpy(request->target, cursor, field_length);
     request->target[field_length] = '\0';
 
@@ -1880,6 +1857,7 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
             value_end--;
         magnus_proxy_field(request, cursor, name_length, value,
                            (size_t) (line_end - value));
+        if (request->fields_overflow) return MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE;
         /* Cycle1031 H-2: the whole value of Cookie/X-Forwarded-For/
          * Forwarded, every occurrence joined, independent of the
          * 191-byte slot below -- and fail closed rather than keep a
@@ -2572,4 +2550,29 @@ magnus_cached_304(char *block, size_t length)
     if (used > 0) memmove(block + n, block, used);
     if (n > 0) memcpy(block, prefix, n);
     return n + used;
+}
+
+bool
+magnus_http_parse_content_length(const char *value, size_t *out_length)
+{
+    const char *start = value;
+    const char *end = NULL;
+    size_t acc = 0;
+
+    if (value == NULL || out_length == NULL) return false;
+    while (*start == ' ' || *start == '\t') start++;
+    end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (start == end) return false;
+
+    for (const char *p = start; p < end; p++) {
+        unsigned char c = (unsigned char) *p;
+        size_t digit = 0;
+        if (c < '0' || c > '9') return false;
+        digit = (size_t) (c - '0');
+        if (acc > (SIZE_MAX - digit) / 10) return false;
+        acc = acc * 10 + digit;
+    }
+    *out_length = acc;
+    return true;
 }

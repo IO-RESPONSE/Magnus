@@ -25,6 +25,8 @@ struct magnus_cache_entry {
 
     uint64_t stored_at_ms;
     uint64_t expires_at_ms;
+    bool can_encode;
+    uint64_t initial_age;
 
     struct magnus_cache_entry *lru_prev;
     struct magnus_cache_entry *lru_next;
@@ -430,6 +432,12 @@ magnus_cache_lookup(const char *host, const char *target)
 }
 
 bool
+magnus_cache_entry_can_encode(const magnus_cache_entry_t *entry)
+{
+    return entry != NULL && entry->can_encode;
+}
+
+bool
 magnus_cache_entry_is_fresh(const magnus_cache_entry_t *entry, uint64_t now_ms)
 {
     return entry != NULL && now_ms < entry->expires_at_ms;
@@ -446,6 +454,18 @@ unsigned
 magnus_cache_entry_status(const magnus_cache_entry_t *entry)
 {
     return entry == NULL ? 0 : entry->status;
+}
+
+/* RT-176: a 304 establishes a new age baseline just like a fill.
+ * Only whole monotonic seconds resident in this cache are added. */
+uint64_t
+magnus_cache_age(const magnus_cache_entry_t *entry, uint64_t now_ms)
+{
+    if (entry == NULL) return 0;
+    uint64_t elapsed = now_ms > entry->stored_at_ms
+        ? (now_ms - entry->stored_at_ms) / 1000 : 0;
+    return elapsed > UINT64_MAX - entry->initial_age
+        ? UINT64_MAX : entry->initial_age + elapsed;
 }
 
 uint64_t
@@ -517,6 +537,11 @@ magnus_cache_strip_content_length(const char *in, size_t in_length,
             free(out);
             out = NULL;
             return NULL;
+        }
+        /* Age is synthesized on every reuse, never replayed verbatim. */
+        if (line_length >= 4 && strncasecmp(in + line_start, "age:", 4) == 0) {
+            read_index = line_start + line_length;
+            continue;
         }
         if (line_length < strlen("content-length:")
             || strncasecmp(in + line_start, "content-length:",
@@ -657,7 +682,9 @@ magnus_cache_store_normalized(const char *host, const char *target,
     magnus_strcopy_trunc(entry->etag, sizeof(entry->etag), etag);
     magnus_strcopy_trunc(entry->last_modified, sizeof(entry->last_modified),
                          last_modified);
+    entry->initial_age = freshness->initial_age;
     entry->stored_at_ms = magnus_cache_now_ms();
+    entry->can_encode = freshness->can_encode;
     entry->expires_at_ms = freshness->expires_at_ms;
     if (__builtin_add_overflow(magnus_cache_used_bytes, total_bytes,
                                &magnus_cache_used_bytes))
@@ -688,6 +715,9 @@ magnus_cache_revalidated(magnus_cache_entry_t *entry,
                          const magnus_cache_freshness_t *freshness)
 {
     if (entry == NULL || freshness == NULL) return;
+    /* Preserve eligibility on ordinary 304s. Only a new fill may undo a refusal. */
+    if (freshness->no_transform) entry->can_encode = false;
+    entry->initial_age = freshness->initial_age;
     entry->stored_at_ms = magnus_cache_now_ms();
     entry->expires_at_ms = freshness->cacheable ? freshness->expires_at_ms
                                                 : entry->stored_at_ms;
@@ -941,54 +971,8 @@ magnus_cache_parse_http_date(const char *value, time_t *out)
     return false;
 }
 
-/* True only if `vary` names no variation axis at all -- it is NULL,
- * empty, or (after trimming) a list of nothing but separators. ANY
- * named field, including "*" and including "Accept-Encoding", makes the
- * response uncacheable.
- *
- * cycle1831 RT-125 (F4). This cache's key is exactly (normalized host,
- * normalized target) -- magnus_cache_normalize_key() above -- and has no
- * variant dimension whatsoever. RFC 9111 4.1 only permits reusing a
- * stored response for a request whose listed header fields match those
- * of the request the response was stored for; with no secondary key
- * there is nothing to match on, so storing a response that *declares* a
- * variation axis and then serving it to every later request on that same
- * primary key is incorrect by construction, whichever axis it is.
- *
- * "Accept-Encoding" used to be admitted here on the argument that
- * magnus_proxy_pick_and_start()'s outbound request never sends an
- * Accept-Encoding, so only the identity variant can ever be stored and
- * the axis is therefore degenerate. Measured on 2.68.0 the stored body
- * was indeed always identity -- but the premise is an invariant of a
- * *different* module, which the cache cannot see and does not re-check,
- * and the stored entry still replays the upstream's own
- * `Vary: Accept-Encoding` to clients that negotiated nothing. That is
- * the defect as filed: this cache hands a downstream shared cache a
- * response keyed on an axis Magnus itself never keyed on, and the day
- * the proxy starts negotiating an upstream encoding the degenerate axis
- * silently stops being degenerate while nothing here changes. Failing
- * closed on every axis removes both the cross-module coupling and the
- * inconsistency in one rule.
- *
- * Deliberately a pure tightening, so nothing that already fails closed
- * can be loosened by it:
- *
- *   - `Vary: *` (RFC 9111 4.1: never matches) stayed uncacheable, and
- *     still is -- it is just no longer a special case, only a field name
- *     like any other.
- *   - CACHE-04 (`Cache-Control: private`, `Vary: Authorization`,
- *     `Vary: Cookie` never cached; tests/test-pentest.sh) is reached by
- *     exactly the same `return` as before, on the same inputs.
- *   - magnus_proxy_sanitize_response()'s overflow policy (a Vary value
- *     longer than the 127-byte field fails closed to the literal "*")
- *     keeps working unchanged, since "*" is still refused.
- *
- * Note the one Vary Magnus emits itself -- `Vary: Accept-Encoding`
- * alongside Content-Encoding when it compresses a response -- is written
- * *after* magnus_proxy_sanitize_response()'s cacheable prefix ends and
- * is never part of a stored entry (a compressed response is never stored
- * at all; see magnus_proxy.h's own out_cacheable_prefix_length
- * contract), so this rule only ever sees an upstream-supplied Vary. */
+/* Unknown axes stay uncacheable. RT-164 resolves the fixed upstream
+ * Accept-Encoding axis in magnus_proxy_cache_identity before this call. */
 static bool
 magnus_cache_vary_ok(const char *vary)
 {
@@ -1017,6 +1001,9 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
 
     if (out == NULL) return;
     out->cacheable = false;
+    out->initial_age = 0;
+    out->can_encode = false;
+    out->no_transform = false;
     out->expires_at_ms = 0;
 
     if (has_set_cookie) return;

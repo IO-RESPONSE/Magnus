@@ -2,6 +2,7 @@
 #define MAGNUS_PHASE_H
 
 #include "magnus_ipaddr.h"
+#include "magnus_http.h"
 
 #include <netinet/in.h>
 #include <stdbool.h>
@@ -114,7 +115,7 @@ typedef enum {
  * request without any protocol-specific conversion. */
 typedef struct {
     char method[8];
-    char path[256];
+    char path[MAGNUS_HTTP_TARGET_MAX + 1];
     char request_id[33];
     unsigned status;
     /* Bits 0..MAGNUS_PHASE_COUNT-1: this phase ran to completion (every
@@ -199,6 +200,7 @@ typedef struct {
      * bytes. Seeded by magnus_phase_request_context(); "" everywhere
      * else. */
     char route_name[MAGNUS_PHASE_ROUTE_NAME_MAX];
+    bool allow_relay_methods;
 } magnus_request_t;
 
 /* Where magnus_phase_admit_once()'s "attempted" bits start. 16 rather

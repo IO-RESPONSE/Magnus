@@ -1,4 +1,5 @@
 #include "magnus_proxy.h"
+#include "magnus_compression.h"
 #include "magnus_http.h"
 #include "magnus_strcopy.h"
 
@@ -8,6 +9,42 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+/* RT-164. Normalize only the wire field. Keep raw upstream axes for
+ * cache admission. On overflow the conservative wire value is "*". */
+static bool
+magnus_proxy_vary(char *vary, bool add_encoding, char *out, size_t cap)
+{
+    size_t used = 0;
+    bool encoding = add_encoding;
+    char *state = NULL;
+    if (vary == NULL || out == NULL || cap == 0) return false;
+    out[0] = 0;
+    for (char *token = strtok_r(vary, ", \t", &state); token != NULL;
+         token = strtok_r(NULL, ", \t", &state)) {
+        if (strcmp(token, "*") == 0) return magnus_strcopy(out, cap, "*");
+        if (strcasecmp(token, "Accept-Encoding") == 0) {
+            encoding = true;
+            continue;
+        }
+        bool seen = false;
+        for (const char *field = out; *field != 0; ) {
+            size_t n = strcspn(field, ",");
+            if (strlen(token) == n && strncasecmp(field, token, n) == 0) {
+                seen = true;
+                break;
+            }
+            field += n;
+            if (*field == ',') field += 2;
+        }
+        if (seen) continue;
+        int n = snprintf(out + used, cap - used, "%s%s", used ? ", " : "", token);
+        if (n < 0 || (size_t)n >= cap - used) return false;
+        used += (size_t)n;
+    }
+    return !encoding || magnus_strcopy(out + used, cap - used,
+        used ? ", Accept-Encoding" : "Accept-Encoding");
+}
 
 static const char *const magnus_proxy_hop_by_hop_headers[] = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -83,10 +120,26 @@ magnus_proxy_trailer_relayable(const char *name)
  * Cache-Control header (e.g. `private, no-store, ext2="`) can never close an
  * earlier header's unterminated quote and swallow directives in between. */
 static bool
-magnus_proxy_has_unclosed_quote(const char *value)
+magnus_proxy_has_unclosed_quote(const char *value, bool *no_transform)
 {
+    /* RT-180: inspect every directive before merging. Commas inside
+     * quoted extension values do not start a new directive. */
+    if (value == NULL || no_transform == NULL) return true;
+    bool first = true;
     bool in_quotes = false;
     for (const char *p = value; *p != '\0'; p++) {
+        if (!in_quotes && *p == ',') {
+            first = true;
+            continue;
+        }
+        if (first) {
+            if (*p == ' ' || *p == '\t') continue;
+            first = false;
+            if (strncasecmp(p, "no-transform", 12) == 0
+                && (p[12] == '\0' || p[12] == ',' || p[12] == '='
+                    || p[12] == ' ' || p[12] == '\t'))
+                *no_transform = true;
+        }
         if (in_quotes) {
             if (*p == '\\' && p[1] != '\0') {
                 p++;
@@ -346,7 +399,10 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
     char content_type[sizeof(info->content_type)] = "";
     char connection_options[sizeof(info->connection_options)] = "";
     char trailer_declaration[sizeof(info->trailer_declared)] = "";
+    bool age_seen = false;
+    uint64_t age = 0;
     bool cache_control_overflow = false;
+    bool no_transform = false;
     bool vary_overflow = false;
     bool connection_options_overflow = false;
     bool trailer_declaration_overflow = false;
@@ -373,6 +429,7 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
     if (written < 0 || (size_t) written >= out_capacity) return -1;
     total = (size_t) written;
+    size_t status_length = total;
 
     for (line = magnus_http_header_lines_next(&lines); line != NULL;
          line = magnus_http_header_lines_next(&lines)) {
@@ -453,8 +510,20 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
              * just never stored in a shared cache entry other clients
              * would also receive it from. */
             has_set_cookie = true;
+        } else if (!age_seen && strcasecmp(name, "age") == 0) {
+            /* RFC 9111 section 5.1: only the first list member counts. */
+            const char *scan = value;
+            age_seen = true;
+            while (*scan >= '0' && *scan <= '9') {
+                unsigned digit = (unsigned)(*scan - '0');
+                age = age > (UINT64_MAX - digit) / 10
+                    ? UINT64_MAX : age * 10 + digit;
+                scan++;
+            }
+            while (*scan == ' ' || *scan == '\t') scan++;
+            if (*scan != '\0' && *scan != ',') age = 0;
         } else if (strcasecmp(name, "cache-control") == 0) {
-            if (magnus_proxy_has_unclosed_quote(value)) {
+            if (magnus_proxy_has_unclosed_quote(value, &no_transform)) {
                 cache_control_overflow = true;
             } else {
                 magnus_proxy_merge_header(cache_control, sizeof(cache_control),
@@ -469,6 +538,7 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
         } else if (strcasecmp(name, "vary") == 0) {
             magnus_proxy_merge_header(vary, sizeof(vary), value,
                                       &vary_overflow);
+            continue;
         } else if (strcasecmp(name, "content-type") == 0) {
             magnus_strcopy_trunc(content_type, sizeof(content_type), value);
         } else if (strcasecmp(name, "trailer") == 0) {
@@ -515,6 +585,28 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
 
     if (content_length_seen && !content_length_valid) return -1;
 
+    size_t fields_end = total;
+    char axes[128] = "";
+    char wire_vary[288] = "";
+    if (info == NULL) return -1;
+    info->no_transform = no_transform || cache_control_overflow;
+    bool can_encode = !info->no_transform && status == 200 && !has_content_encoding
+        && content_length_seen && !transfer_encoding_seen
+        && content_length >= MAGNUS_COMPRESSION_MIN_SIZE
+        && magnus_content_type_compressible(content_type);
+    if (vary_overflow || !magnus_strcopy(axes, sizeof(axes), vary)
+        || !magnus_proxy_vary(axes, compressing || can_encode,
+                              wire_vary, sizeof(wire_vary))) {
+        vary_overflow = true;
+        magnus_strcopy_trunc(wire_vary, sizeof(wire_vary), "*");
+    }
+    if (wire_vary[0] != 0) {
+        written = snprintf(out + total, out_capacity - total, "Vary: %s\r\n", wire_vary);
+        if (written < 0 || (size_t)written >= out_capacity - total) return -1;
+        total += (size_t)written;
+    }
+    info->can_encode = can_encode;
+
     /* Everything above this point -- status line plus every pass-through
      * header field -- is what a cache entry may store; everything below
      * (the affinity Set-Cookie, then Connection/X-Magnus-Via) is specific
@@ -523,33 +615,38 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
      * out_cacheable_prefix_length. */
     if (out_cacheable_prefix_length != NULL) *out_cacheable_prefix_length = total;
 
-    /* Roadmap 2a-2: the real, compressed Content-Length -- the upstream's
-     * own line was dropped, not forwarded, above. A second, separate
-     * `Vary: Accept-Encoding` line is emitted unconditionally rather than
-     * merged into an upstream-supplied Vary value that may have already
-     * passed through above -- two Vary header fields are semantically
-     * equivalent to one comma-joined line (RFC 9110 5.3), just not as
-     * tidy; narrowed for a later increment, not a correctness gap. */
     if (compressing && streaming_chunked) {
         written = snprintf(out + total, out_capacity - total,
-                           "Content-Encoding: %s\r\nVary: Accept-Encoding\r\n"
+                           "Content-Encoding: %s\r\n"
                            "Transfer-Encoding: chunked\r\n",
                            compressed_content_encoding);
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     } else if (compressing && streaming_compressed) {
         written = snprintf(out + total, out_capacity - total,
-                           "Content-Encoding: %s\r\nVary: Accept-Encoding\r\n",
+                           "Content-Encoding: %s\r\n",
                            compressed_content_encoding);
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
     } else if (compressing) {
         written = snprintf(out + total, out_capacity - total,
-                           "Content-Length: %zu\r\nContent-Encoding: %s\r\n"
-                           "Vary: Accept-Encoding\r\n", compressed_content_length,
+                           "Content-Length: %zu\r\nContent-Encoding: %s\r\n",
+                           compressed_content_length,
                            compressed_content_encoding);
         if (written < 0 || (size_t) written >= out_capacity - total) return -1;
         total += (size_t) written;
+    }
+
+    /* Keep Vary and coding/framing inside the bounded H2/H3 field
+     * lists even when the origin supplied many optional fields. */
+    if (total > fields_end && fields_end > status_length) {
+        char generated[512] = {0};
+        size_t n = total - fields_end;
+        if (n > sizeof(generated) || total >= out_capacity) return -1;
+        memcpy(generated, out + fields_end, n);
+        memmove(out + status_length + n, out + status_length,
+                fields_end - status_length);
+        memcpy(out + status_length, generated, n);
     }
 
     if (affinity_cookie_value != NULL) {
@@ -571,6 +668,7 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
         magnus_strcopy_trunc(cache_control, sizeof(cache_control), "no-store");
     if (vary_overflow) magnus_strcopy_trunc(vary, sizeof(vary), "*");
 
+    info->age = magnus_proxy_header_has_token(connection_options, "age") ? 0 : age;
     info->status = status;
     memcpy(info->connection_options, connection_options,
            sizeof(info->connection_options));

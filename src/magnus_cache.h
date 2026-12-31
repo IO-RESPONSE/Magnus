@@ -25,14 +25,10 @@
  * `Expires` for this shared cache per RFC 9111 5.2.2.10, `max-age`, or
  * `Expires`), `no-store`/`private`/a
  * response carrying `Set-Cookie` excluded outright (a shared cache must
- * never serve one client's own session state to another), ANY non-empty
- * `Vary` excluded (cycle1831 RT-125 F4: this cache's key is the primary
- * key alone -- see magnus_cache_normalize_key() -- so it has no secondary
- * key to match a variation axis against, and RFC 9111 4.1 permits reuse
- * only for a request whose listed fields match; `Accept-Encoding` used to
- * be admitted as a degenerate axis and no longer is, which only ever
- * *removes* entries -- `Vary: *` and `Vary: Authorization`/`Cookie` were
- * refused before and still are), and conditional-GET revalidation
+ * never serve one client's own session state to another),
+ * unresolved Vary axes excluded. RT-164 resolves Accept-Encoding only
+ * for identity responses behind the proxy's fixed upstream request.
+ * Other axes and wildcard remain excluded, and conditional-GET revalidation
  * (`If-None-Match`/`If-Modified-Since`) once a stored entry expires but
  * still carries an `ETag`/`Last-Modified` validator. */
 
@@ -74,6 +70,9 @@ typedef struct {
      * stale-with-validator entry revalidates instead of being an outright
      * miss. */
     uint64_t expires_at_ms;
+    bool can_encode;
+    bool no_transform; /* A 304 may revoke encoding of the stored body. */
+    uint64_t initial_age;
 } magnus_cache_freshness_t;
 
 /* Parses an upstream response's Cache-Control/Expires/Vary header values
@@ -204,10 +203,12 @@ magnus_cache_entry_t *magnus_cache_lookup_normalized(const char *host,
 magnus_cache_entry_t *magnus_cache_lookup(const char *host,
                                           const char *target);
 
+bool magnus_cache_entry_can_encode(const magnus_cache_entry_t *entry);
 bool magnus_cache_entry_is_fresh(const magnus_cache_entry_t *entry,
                                  uint64_t now_ms);
 bool magnus_cache_entry_has_validator(const magnus_cache_entry_t *entry);
 unsigned magnus_cache_entry_status(const magnus_cache_entry_t *entry);
+uint64_t magnus_cache_age(const magnus_cache_entry_t *entry, uint64_t now_ms);
 uint64_t magnus_cache_entry_stored_at_ms(const magnus_cache_entry_t *entry);
 
 /* Every pointer/length pair below points directly at the entry's own

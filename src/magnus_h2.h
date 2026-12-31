@@ -12,12 +12,8 @@
  * hands it, so it has no such dependency and is easy to reason about
  * and test in isolation. */
 
-/* Registers the ALPN callback that offers "h2" on `ctx`. Every TLS
- * context magnus creates (initial load and every config reload) must
- * call this for HTTP/2 to be reachable at all; a client that does not
- * offer "h2" negotiates nothing, and its connection proceeds exactly as
- * any ordinary HTTP/1.1-over-TLS connection always has -- ALPN is
- * additive, not a mode switch on the listener itself. */
+/* Prefer h2, then http/1.1. Only clients omitting ALPN entirely
+ * fall back to HTTP/1.1 without negotiation. */
 void magnus_h2_configure_alpn(SSL_CTX *ctx);
 
 /* The callback itself, exposed only so tests/test-h2.c can exercise its

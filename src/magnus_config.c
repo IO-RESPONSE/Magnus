@@ -1,4 +1,5 @@
 #include "magnus_config.h"
+#include "magnus_diag.h"
 #include "magnus_format.h"
 
 #include "magnus_strcopy.h"
@@ -16,6 +17,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Read-only cleanup must preserve the read/openat result and errno.
+ * Never retry close on Linux: the descriptor may already be reused. */
+static void
+magnus_config_close_fd(int fd)
+{
+    int saved_errno = errno;
+    if (fd < 0) return;
+    if (close(fd) != 0) {
+        int close_errno = errno;
+        magnus_diag("magnus_config: close fd %d failed (errno %d)\n",
+                    fd, close_errno);
+    }
+    errno = saved_errno;
+}
 
 static void
 magnus_config_set_error(char *error, size_t error_capacity, int line_number,
@@ -276,19 +291,19 @@ magnus_config_read_file_limited(const char *path, size_t limit,
     }
     if (fstat(fd, &metadata) != 0) {
         magnus_strcopy_trunc(reason, reason_capacity, strerror(errno));
-        close(fd);
+        magnus_config_close_fd(fd);
         return NULL;
     }
     if (!S_ISREG(metadata.st_mode)) {
         magnus_strcopy_trunc(reason, reason_capacity, "not a regular file");
-        close(fd);
+        magnus_config_close_fd(fd);
         return NULL;
     }
     if (metadata.st_size < 0
         || (unsigned long long) metadata.st_size > (unsigned long long) limit) {
         magnus_strfmt_trunc(reason, reason_capacity, "larger than %lu bytes",
                             (unsigned long) limit);
-        close(fd);
+        magnus_config_close_fd(fd);
         return NULL;
     }
     /* st_size is a hint, not a contract -- the file may grow between
@@ -310,7 +325,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
     buffer = malloc(capacity);
     if (buffer == NULL) {
         magnus_strcopy_trunc(reason, reason_capacity, "out of memory");
-        close(fd);
+        magnus_config_close_fd(fd);
         return NULL;
     }
     for (;;) {
@@ -337,7 +352,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                                     (unsigned long) limit);
                 free(buffer);
                 buffer = NULL;
-                close(fd);
+                magnus_config_close_fd(fd);
                 return NULL;
             }
             if (__builtin_mul_overflow(capacity, (size_t) 2, &wanted)
@@ -348,7 +363,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                     if (snprintf(reason, reason_capacity, "larger than %lu bytes", (unsigned long) limit) < 0) (reason)[0] = 0;
                 free(buffer);
                 buffer = NULL;
-                close(fd);
+                magnus_config_close_fd(fd);
                 return NULL;
             }
             grown = realloc(buffer, wanted);
@@ -357,7 +372,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                                      "out of memory");
                 free(buffer);
                 buffer = NULL;
-                close(fd);
+                magnus_config_close_fd(fd);
                 return NULL;
             }
             buffer = grown;
@@ -366,7 +381,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
         if (used >= capacity - 1) {
             free(buffer);
             buffer = NULL;
-            close(fd);
+            magnus_config_close_fd(fd);
             return NULL;
         }
         n = read(fd, buffer + used, capacity - 1 - used);
@@ -381,7 +396,7 @@ magnus_config_read_file_limited(const char *path, size_t limit,
                     if (snprintf(reason, reason_capacity, "larger than %lu bytes", (unsigned long) limit) < 0) (reason)[0] = 0;
                 free(buffer);
                 buffer = NULL;
-                close(fd);
+                magnus_config_close_fd(fd);
                 return NULL;
             }
             continue;
@@ -391,10 +406,10 @@ magnus_config_read_file_limited(const char *path, size_t limit,
         magnus_strcopy_trunc(reason, reason_capacity, strerror(errno));
         free(buffer);
         buffer = NULL;
-        close(fd);
+        magnus_config_close_fd(fd);
         return NULL;
     }
-    close(fd);
+    magnus_config_close_fd(fd);
     buffer[used] = '\0';
     if (out_length != NULL) *out_length = used;
     return buffer;
@@ -519,7 +534,7 @@ magnus_config_open_root_dir(const char *path)
         while (*cursor != '\0' && *cursor != '/') cursor++;
         seg_len = (size_t) (cursor - seg_start);
         if (seg_len == 0 || seg_len >= sizeof(segment)) {
-            close(dir_fd);
+            magnus_config_close_fd(dir_fd);
             errno = EINVAL;
             return -1;
         }
@@ -528,13 +543,13 @@ magnus_config_open_root_dir(const char *path)
          * from climbing back out of a traversed subtree. */
         if ((seg_len == 1 && seg_start[0] == '.')
             || (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.')) {
-            close(dir_fd);
+            magnus_config_close_fd(dir_fd);
             errno = EINVAL;
             return -1;
         }
         if (!magnus_config_copy_span_bounded(segment, sizeof(segment),
                                              seg_start, seg_len)) {
-            close(dir_fd);
+            magnus_config_close_fd(dir_fd);
             errno = EINVAL;
             return -1;
         }
@@ -552,13 +567,13 @@ magnus_config_open_root_dir(const char *path)
         flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 #endif
         next_fd = openat(dir_fd, segment, flags);
-        close(dir_fd);
+        magnus_config_close_fd(dir_fd);
         if (next_fd < 0) return -1;
         dir_fd = next_fd;
         if (segments < SIZE_MAX) segments++;
     }
     if (segments == 0) {
-        close(dir_fd);
+        magnus_config_close_fd(dir_fd);
         errno = EINVAL;
         return -1;
     }
@@ -570,7 +585,7 @@ magnus_config_route_root_valid(const char *path)
 {
     int fd = magnus_config_open_root_dir(path);
     if (fd < 0) return false;
-    close(fd);
+    magnus_config_close_fd(fd);
     return true;
 }
 

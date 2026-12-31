@@ -245,6 +245,13 @@ magnus_stderr_dead(void)
 size_t
 magnus_stderr_try_write(const void *data, size_t length)
 {
+    return magnus_stderr_write_log(data, length, NULL);
+}
+
+size_t
+magnus_stderr_write_log(const void *data, size_t length, bool *limited)
+{
+    if (limited != NULL) *limited = false;
     const char *bytes = (const char *) data;
     ssize_t written = 0;
     size_t sent = 0;
@@ -264,6 +271,7 @@ magnus_stderr_try_write(const void *data, size_t length)
         return written > 0 ? (size_t) written : 0;
     case MAGNUS_STDERR_REGULAR:
         written = write(STDERR_FILENO, bytes, length);
+        if (written < 0 && errno == EFBIG && limited != NULL) *limited = true;
         if (written < 0 && errno == EBADF) stderr_mode = MAGNUS_STDERR_DEAD;
         errno = saved;
         return written > 0 ? (size_t) written : 0;
@@ -426,9 +434,9 @@ diag_emit_bounded(const char *bytes, size_t length)
         return;
     }
     if (sent < length) {
-        /* Only reachable on a SOCK_STREAM stderr (a pipe cannot short-
+        /* Possible on a stream or at a file size limit (a pipe cannot short-
          * write a <= PIPE_BUF buffer poll admitted, a seqpacket socket
-         * is all-or-nothing, a regular file does not come up short).
+         * is all-or-nothing).
          * The remainder is owed, not lost: it is finished by the next
          * pump, and until then further messages are dropped and counted
          * rather than glued onto it. */

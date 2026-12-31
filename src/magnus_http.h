@@ -1,9 +1,16 @@
 #ifndef MAGNUS_HTTP_H
 #define MAGNUS_HTTP_H
 
+#define MAGNUS_RELAY_METHODS "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "magnus_encoding_weights.h"
+
+/* RT-166: reserve half the 8 KiB H1 head budget for framing and fields.
+ * The same byte limit applies to :path on H2 and H3. */
+#define MAGNUS_HTTP_TARGET_MAX 4096
 
 /* Name of the cookie magnus_http_parse() looks for to carry a client's
  * cluster session-affinity key, and that the gateway issues via Set-Cookie
@@ -71,7 +78,7 @@ typedef struct {
 
 typedef struct {
     char method[8];
-    char target[256];
+    char target[MAGNUS_HTTP_TARGET_MAX + 1];
     bool http_11;
     bool close_connection;
     bool head_only;
@@ -122,6 +129,7 @@ typedef struct {
      * magnus_http_header_next(). */
     magnus_http_header_t headers[MAGNUS_HTTP_MAX_HEADERS];
     size_t header_count;
+    magnus_encoding_weights_t encoding_weights;
     /* Full-fidelity combined values (cycle1031 H-2) for the three fields
      * whose *whole* value this gateway has to see, independent of both
      * the 191-byte headers[].value slot and of which occurrence came
@@ -149,6 +157,7 @@ typedef struct {
     bool forwarded_seen, xff_seen, forwarded_invalid;
     char cookie[MAGNUS_HTTP_COOKIE_MAX];
     char proxy_fields[4096], proxy_cookie[2048];
+    bool fields_overflow; /* Relay capacity exhausted (431), distinct from syntax (400). */
     bool proxy_invalid, has_auth, has_type, has_cookie;
     /* Refined Authorization state for MAGNUS_PHASE_AUTH's has_credential view:
      * `has_auth` alone remains true for ANY Authorization occurrence (including
@@ -165,6 +174,13 @@ typedef struct {
     bool request_cache_bypass;
     bool absolute_http, absolute_https;
 } magnus_http_request_t;
+
+static inline magnus_encoding_t
+magnus_http_encoding(const magnus_http_request_t *request)
+{
+    return request == NULL ? MAGNUS_ENCODING_NONE
+                           : magnus_encoding_select(&request->encoding_weights);
+}
 
 void magnus_proxy_field(magnus_http_request_t *, const char *, size_t,
                         const char *, size_t);
@@ -225,7 +241,7 @@ void magnus_http_proxy_drop_upgrade_fields(magnus_http_request_t *request);
  * magnus_http_cgi_meta_name() writes `HTTP_` + `field_name` upper-cased
  * with `-` mapped to `_` into `out` and returns its length, or 0 when the
  * name does not fit, is empty, carries a character this mapping refuses,
- * or is one of CONTENT_TYPE/CONTENT_LENGTH (RFC 3875 4.1.2/4.1.3's two
+ * is Proxy (httpoxy), or is one of CONTENT_TYPE/CONTENT_LENGTH (RFC 3875 4.1.2/4.1.3's two
  * prefix-free names, which each caller emits itself).
  *
  * magnus_http_cgi_http_meta() calls `emit` once per distinct forwarded
@@ -307,7 +323,8 @@ magnus_http_header_next(const magnus_http_request_t *request,
 
 /* Accumulates one occurrence of a header field into the request's
  * combined Cookie/X-Forwarded-For/Forwarded buffers (cycle1031 H-2),
- * joining it to whatever earlier occurrences already landed there. Called
+ * joining earlier occurrences. Accept-Encoding is folded directly into
+ * weights, equivalent to joining with commas before parsing. Called
  * once per field, for every field, by each protocol's own header parser
  * (magnus_http_parse() for HTTP/1.1, magnus_h2_on_header() for HTTP/2,
  * magnus_quic_http_recv_header() for HTTP/3) -- a name this function does
@@ -355,16 +372,8 @@ bool magnus_http_extract_cookie(const char *value, size_t value_length,
                                 const char *name, char *out,
                                 size_t out_capacity);
 
-/* Upper bound on what magnus_http_normalize_target() writes (including
- * the NUL): a request target is itself capped at sizeof(((
- * magnus_http_request_t *) 0)->target) == 256 bytes on every protocol
- * (HTTP/1.1 rejects longer with 414; h2/h3 set their own path_overflow
- * flags), and normalization only ever *shrinks* the path portion
- * (percent-escapes collapse 3 bytes to 1, duplicate separators and
- * "."/".." segments disappear) while copying the query string through
- * verbatim -- so 512 is comfortable headroom rather than a tight fit,
- * and callers can size one stack buffer with it and never check again. */
-#define MAGNUS_HTTP_NORMALIZED_MAX 512
+/* Normalization never expands the target. Include the terminating NUL. */
+#define MAGNUS_HTTP_NORMALIZED_MAX (MAGNUS_HTTP_TARGET_MAX + 1)
 
 /* True if `target`'s *path* portion (everything before the first '?')
  * is free of every construct this codebase treats as a path-traversal
@@ -488,23 +497,10 @@ bool magnus_http_normalize_target(const char *target, char *out,
  *     (F3) that was closed for the fragment spelling, pointed the other
  *     way. It would also split the key off from route matching, so the
  *     cache and the matcher would no longer agree about what a path is.
- *   - Normalize the UPSTREAM target instead, so the origin sees the
- *     canonical form. That keeps every spelling cacheable, but the
- *     canonical form is percent-DECODED: forwarding it needs the
- *     re-encoding table magnus_http_literal_proxy_target() carries, it
- *     changes the resource the origin is asked for on every proxy route
- *     (cached or not, all three protocols) -- `/a%2fb` becomes `/a/b`,
- *     which RFC 3986 3.3 makes a different resource -- and it rewrites
- *     the request-target of traffic that has nothing to do with caching.
- *     A cache defect may not be paid for by changing what every origin is
- *     asked.
- *
- * So a non-canonical target is a cache BYPASS: it is relayed to the origin
- * verbatim, exactly as before, and is neither answered from nor stored in
- * the cache. It is the fail-closed direction -- the gateway declines to key
- * a response it cannot name -- and an attacker can force a bypass, but a
- * bypass is an ordinary miss, so what bounds origin load is the per-IP rate
- * limiter, not the cache.
+ *   - RT-171 now serializes the normalized path for both proxy modes,
+ *     rejecting ambiguous separators instead of translating them.
+ *     Keep RT-134 bypass on the original spelling as well as the wire
+ *     form. A non-canonical input cannot read or populate an entry.
  *
  * The cost is a hit-rate loss, and it is worth being concrete about which
  * traffic pays it, because "any percent-escape at all" is a wider net than
@@ -530,8 +526,27 @@ bool magnus_http_normalize_target(const char *target, char *out,
  * the key is. */
 bool magnus_http_target_is_canonical(const char *target);
 
+bool magnus_http_proxy_target(const char *target, bool explicit_route,
+                              bool *selected, char *out, size_t capacity);
+
 /* For literal /proxy or /proxy/... only, after explicit route selection. */
 bool magnus_http_literal_proxy_target(const char *target, char *out, size_t capacity);
+
+/* RT-170: RFC 9110 5.5, 9113 8.2.1 and 9114 4.2. Inspect decoded
+ * bytes before field collection, including embedded NUL. Internal HTAB
+ * and opaque obs-text (80-ff) pass this control check. Leading/trailing
+ * SP or HTAB are outside field-value grammar and remain subject to the
+ * protocol libraries' separate whitespace handling. */
+static inline bool
+magnus_http_field_controls_valid(const uint8_t *value, size_t length)
+{
+    if (value == NULL) return length == 0;
+    for (size_t i = 0; i < length; ++i) {
+        if ((value[i] < 0x20 && value[i] != 0x09) || value[i] == 0x7f)
+            return false;
+    }
+    return true;
+}
 
 /* True when every byte of an HTTP/2 or HTTP/3 pseudo-header value
  * (:method, :path, :authority, :scheme, ...) is free of forbidden
@@ -881,5 +896,13 @@ bool magnus_if_range_matches(const magnus_http_request_t *request,
 
 /* Rewrites a private cached header block in place. Reserve 96 extra bytes. */
 size_t magnus_cached_304(char *block, size_t length);
+
+/* Parses one HTTP Content-Length field value (RFC 9110 8.6, RT-161):
+ * optional leading and trailing OWS (SP / HTAB), then one or more ASCII
+ * decimal digits that fit in size_t without overflow. Rejects empty
+ * values, signs (+/-), commas, internal whitespace, non-digits, and
+ * overflow. Shared across the FastCGI/SCGI and uWSGI response header
+ * translators. */
+bool magnus_http_parse_content_length(const char *value, size_t *out_length);
 
 #endif
