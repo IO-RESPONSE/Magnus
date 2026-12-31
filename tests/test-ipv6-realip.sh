@@ -171,11 +171,11 @@ if mode == "h2":
     # TLS verification ON by default: fixture CA via
     # MAGNUS_TEST_CA_FILE; unverified only on explicit
     # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+    if os.environ.get("MAGNUS_TEST_INSECURE") == "1":
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-        context.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    elif os.environ.get("MAGNUS_TEST_CA_FILE"):
+        context.load_verify_locations(cafile=os.environ["MAGNUS_TEST_CA_FILE"])
     else:
         context.load_default_certs()
     context.set_alpn_protocols(["h2"])

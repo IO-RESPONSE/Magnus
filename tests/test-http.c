@@ -281,15 +281,11 @@ main(void)
         FORWARDS_TO("/proxy/foo", "/foo");
         FORWARDS_TO("/proxy/x/../admin", "/admin");
         FORWARDS_TO("/proxy/x/../a%20b%3F?q=%2f", "/a%20b%3F?q=%2f");
-        /* cycle1831 RT-124 (F2): '\\' now folds to '/' in pass 1 of
-         * normalization, so the literal mount forwards the canonical
-         * separator rather than re-escaping a byte the route decision
-         * read as ordinary path data. This is the one forwarding path
-         * where gateway and origin are made to agree outright, because
-         * it is the one path that forwards a RE-SERIALIZED target. */
-        FORWARDS_TO("/proxy/a%5cb", "/a/b");
-        FORWARDS_TO("/proxy/a\\b", "/a/b");
-        FORWARDS_TO("/proxy\\foo", "/foo");
+        assert(!magnus_http_literal_proxy_target("/proxy/a%5cb", out, sizeof(out)));
+        assert(!magnus_http_literal_proxy_target("/proxy/a\\b", out, sizeof(out)));
+        assert(!magnus_http_literal_proxy_target("/proxy\\foo", out, sizeof(out)));
+        assert(!magnus_http_literal_proxy_target("/proxy/a%2Fb", out, sizeof(out)));
+        FORWARDS_TO("/x/../%70roxy/foo", "/foo");
         /* ...and a pop across the mount written with backslashes is
          * refused just like the slash spelling. */
         assert(!magnus_http_literal_proxy_target("/proxy/..\\admin",
@@ -1534,6 +1530,13 @@ main(void)
         assert(magnus_http_cgi_meta_name("a", 1, name, sizeof(name)) == 6);
         assert(strcmp(name, "HTTP_A") == 0);
 
+        /* RT-173: exact field only, independent of case. */
+        assert(magnus_http_cgi_meta_name("proxy", 5, name, sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("PROXY", 5, name, sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("PrOxY", 5, name, sizeof(name)) == 0);
+        assert(magnus_http_cgi_meta_name("Proxy-X", 7, name, sizeof(name)) == 12);
+        assert(strcmp(name, "HTTP_PROXY_X") == 0);
+
         /* 4.1.2/4.1.3: the two prefix-free names are never also emitted
          * HTTP_-prefixed -- each caller writes them from the value it
          * already decided (the recomputed body length, the single
@@ -1672,6 +1675,23 @@ main(void)
         /* Idempotent, like every other drop helper here. */
         magnus_http_proxy_drop_upgrade_fields(&request);
         assert(strstr(request.proxy_fields, "sec-websocket-protocol") != NULL);
+    }
+    {
+        /* RT-161: strict Content-Length decimal parser boundaries. */
+        size_t len = 999;
+        assert(magnus_http_parse_content_length("0", &len) && len == 0);
+        assert(magnus_http_parse_content_length(" 42\t ", &len) && len == 42);
+        assert(magnus_http_parse_content_length("007", &len) && len == 7);
+        assert(!magnus_http_parse_content_length(NULL, &len));
+        assert(!magnus_http_parse_content_length("5", NULL));
+        assert(!magnus_http_parse_content_length("", &len));
+        assert(!magnus_http_parse_content_length(" \t ", &len));
+        assert(!magnus_http_parse_content_length("-1", &len));
+        assert(!magnus_http_parse_content_length("+1", &len));
+        assert(!magnus_http_parse_content_length("5, 5", &len));
+        assert(!magnus_http_parse_content_length("5 5", &len));
+        assert(!magnus_http_parse_content_length("12abc", &len));
+        assert(!magnus_http_parse_content_length("99999999999999999999999999", &len));
     }
     return 0;
 }
