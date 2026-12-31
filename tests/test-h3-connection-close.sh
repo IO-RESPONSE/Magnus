@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
-# Cycle1431 held item (b): a libnghttp3 CONNECTION-level error on an
-# HTTP/3 request stream now sends the peer an RFC 9114 application
-# CONNECTION_CLOSE instead of silently dropping the connection.
+# Cycle1431 held item (b) + RT-168 (RFC 9114 §4.1.2):
+#   1. True connection-level libnghttp3 errors (e.g. closing a critical
+#      stream -> H3_CLOSED_CRITICAL_STREAM 0x0104, duplicate control stream
+#      -> H3_STREAM_CREATION_ERROR 0x0103, bad QPACK block ->
+#      QPACK_DECOMPRESSION_FAILED 0x0200) emit an RFC 9114 application
+#      CONNECTION_CLOSE promptly with fixed reason "h3 stream error" and
+#      emit ZERO phantom access logs for a clean sibling in the same UDP
+#      datagram.
+#   2. Per RT-168 (RFC 9114 §4.1.2), Content-Length vs DATA mismatches
+#      (NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING) on a client request stream
+#      are handled as per-stream H3_MESSAGE_ERROR (0x010e) resets instead
+#      of closing the QUIC connection: a clean same-packet sibling and
+#      subsequent requests on the SAME connection keep succeeding, with
+#      ZERO phantom access logs for the malformed stream.
 #
 # What was wrong
 # --------------
@@ -148,46 +159,89 @@ done
 deadline=20
 budget_ms=2000
 
-expect_close() { # expect_close <label> <env...>
-  local label="$1"; shift
+expect_close_probe() { # expect_close_probe <label> <probe> <hex_code>
+  local label="$1" probe="$2" code="$3"
   local started elapsed_ms out
   started=$(date +%s%N)
-  out=$(env "$@" QUIC_DEADLINE_SECONDS="$deadline" \
-          QUIC_EXPECT_CLOSE_AFTER_REQUEST=0x10e \
+  out=$(QUIC_INSECURE=1 QUIC_RAW_H3_PROBE="$probe" \
+          QUIC_DEADLINE_SECONDS="$deadline" \
+          QUIC_EXPECT_CLOSE_APP="$code" \
           "$h3_client" 127.0.0.1 "$udp_port" /hello.txt 2>&1) \
-    || fail "$label: expected CONNECTION_CLOSE 0x10e, client said: $out"
+    || fail "$label: expected CONNECTION_CLOSE $code, client said: $out"
   elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
-  printf '%s\n' "$out" | grep -qx 'closed: app 0x10e' \
-    || fail "$label: missing 'closed: app 0x10e' in: $out"
+  printf '%s\n' "$out" | grep -qx "closed: app $code" \
+    || fail "$label: missing 'closed: app $code' in: $out"
   printf '%s\n' "$out" | grep -qx 'reason: h3 stream error' \
     || fail "$label: missing fixed reason phrase in: $out"
   [ "$elapsed_ms" -lt "$budget_ms" ] \
     || fail "$label: close took ${elapsed_ms}ms, budget ${budget_ms}ms \
 (deadline was ${deadline}s -- a timeout, not a close)"
-  echo "  A/$label: app 0x10e in ${elapsed_ms}ms"
+  echo "  A/$label: app $code in ${elapsed_ms}ms"
 }
 
-expect_close 'HEADERS(CL=5,FIN) no body' \
+expect_stream_reset() { # expect_stream_reset <label> <env...>
+  local label="$1"; shift
+  local started elapsed_ms out
+  started=$(date +%s%N)
+  out=$(env "$@" QUIC_INSECURE=1 QUIC_DEADLINE_SECONDS="$deadline" \
+          QUIC_EXPECT_STREAM_RESET=0x10e \
+          QUIC_AFTER_GET_PATH=/hello.txt \
+          "$h3_client" 127.0.0.1 "$udp_port" /hello.txt 2>&1) \
+    || fail "$label: expected stream reset 0x10e + after 200, client said: $out"
+  elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
+  printf '%s\n' "$out" | grep -qx 'stream-reset: 0x10e' \
+    || fail "$label: missing 'stream-reset: 0x10e' in: $out"
+  printf '%s\n' "$out" | grep -qx 'after-status: 200' \
+    || fail "$label: connection did not survive for follow-up 200 in: $out"
+  [ "$elapsed_ms" -lt "$budget_ms" ] \
+    || fail "$label: stream reset took ${elapsed_ms}ms, budget ${budget_ms}ms"
+  echo "  A/$label: stream reset 0x10e + after 200 in ${elapsed_ms}ms"
+}
+
+# True connection-level libnghttp3 errors -> prompt application CONNECTION_CLOSE
+expect_close_probe 'reset control stream' reset_control_stream 0x104
+expect_close_probe 'duplicate control stream' dup_control_stream 0x103
+expect_close_probe 'bad QPACK static index' qpack_bad_header 0x200
+
+# RT-168: CL mismatch -> per-stream H3_MESSAGE_ERROR (0x10e), connection stays alive
+expect_stream_reset 'HEADERS(CL=5,FIN) no body' \
   QUIC_METHOD=GET QUIC_CONTENT_LENGTH=5
-expect_close 'vec4 CL=5 + 2B(FIN)' \
+expect_stream_reset 'vec4 CL=5 + 2B(FIN)' \
   QUIC_METHOD=GET QUIC_CONTENT_LENGTH=5 QUIC_BODY=hi QUIC_VEC4=1
-expect_close 'vec4 CL=5 + 8B(FIN)' \
+expect_stream_reset 'vec4 CL=5 + 8B(FIN)' \
   QUIC_METHOD=GET QUIC_CONTENT_LENGTH=5 QUIC_BODY=12345678 QUIC_VEC4=1
 
 # ---------------------------------------------------------------------
-# C) clean sibling stream in the SAME UDP datagram -> still 0x010e, and
-#    still zero access-log entries for that sibling.
+# C) clean sibling stream in the SAME UDP datagram:
+#    - with connection-fatal reset_control_with_sibling -> 0x104 close,
+#      ZERO phantom access logs for the sibling.
+#    - with stream-level CL mismatch (QUIC_SAME_PKT_SIBLING=1) ->
+#      stream reset 0x10e on bad stream, sibling answers 200, follow-up
+#      answers 200, ZERO phantom 400 logs.
 # ---------------------------------------------------------------------
+sleep 1
 before_hello=$(grep -c 'target=/hello.txt' "$log" || true)
-expect_close 'same-UDP-packet clean sibling' \
-  QUIC_METHOD=GET QUIC_CONTENT_LENGTH=5 QUIC_SAME_PKT_SIBLING=1
+expect_close_probe 'same-UDP-packet sibling + control reset' \
+  reset_control_with_sibling 0x104
 sleep 1
 after_hello=$(grep -c 'target=/hello.txt' "$log" || true)
 [ "$before_hello" = "$after_hello" ] \
-  || fail "C: phantom access log for the clean sibling \
+  || fail "C: phantom access log for the clean sibling on connection close \
 ($before_hello -> $after_hello entries for /hello.txt)"
-echo "  C/no phantom access log for the same-packet sibling (still \
-$after_hello entries)"
+echo "  C/no phantom access log on connection-fatal sibling (still $after_hello)"
+
+out=$(QUIC_INSECURE=1 QUIC_METHOD=GET QUIC_CONTENT_LENGTH=5 \
+      QUIC_SAME_PKT_SIBLING=1 QUIC_EXPECT_STREAM_RESET=0x10e \
+      QUIC_AFTER_GET_PATH=/hello.txt QUIC_DEADLINE_SECONDS="$deadline" \
+      "$h3_client" 127.0.0.1 "$udp_port" /hello.txt 2>&1) \
+  || fail "C/RT-168 same-packet sibling failed: $out"
+printf '%s\n' "$out" | grep -qx 'stream-reset: 0x10e' \
+  || fail "C/RT-168 missing stream-reset: 0x10e in: $out"
+printf '%s\n' "$out" | grep -qx 'sibling-status: 200' \
+  || fail "C/RT-168 sibling did not answer 200 in: $out"
+printf '%s\n' "$out" | grep -qx 'after-status: 200' \
+  || fail "C/RT-168 follow-up did not answer 200 in: $out"
+echo "  C/RT-168 same-packet sibling 200 + bad stream reset 0x10e + after 200"
 
 # ---------------------------------------------------------------------
 # D) Rapid-Reset budget still closes with its own code, not a libnghttp3 one
@@ -220,14 +274,17 @@ printf '%s\n' "$out" | grep -qx 'after-status: 200' \
 echo "  E/clean GET 200; split-packet 400 then 200 on the same connection"
 
 # ---------------------------------------------------------------------
-# F) one libnghttp3 diagnostic per event, reason phrase not duplicated
+# F) one libnghttp3 diagnostic per event, reason phrase not duplicated,
+#    and zero connection closes for per-stream CL mismatches.
 # ---------------------------------------------------------------------
 sleep 1
 diag=$(grep -c 'nghttp3_conn_read_stream: ERR_MALFORMED_HTTP_MESSAGING' "$log" \
        || true)
-closes=$(grep -c 'closing connection: h3 stream error (0x10e)' "$log" || true)
+closes_conn=$(grep -c 'closing connection: h3 stream error (' "$log" || true)
+closes_10e=$(grep -c 'closing connection: h3 stream error (0x10e)' "$log" || true)
 [ "$diag" = 4 ] || fail "F: expected 4 read_stream diagnostics, got $diag"
-[ "$closes" = 4 ] || fail "F: expected 4 h3-stream-error closes, got $closes"
+[ "$closes_conn" = 4 ] || fail "F: expected 4 connection-level closes, got $closes_conn"
+[ "$closes_10e" = 0 ] || fail "F: expected 0 connection closes for 0x10e CL mismatch, got $closes_10e"
 total=$(grep -c 'ERR_MALFORMED_HTTP_MESSAGING' "$log" || true)
 [ "$total" = 4 ] \
   || fail "F: the libnghttp3 symbol appears $total times for 4 events -- \
@@ -235,7 +292,7 @@ the close reason phrase must not repeat it"
 ! grep -q 'read_pkt: ERR_CALLBACK_FAILURE' "$log" \
   || fail "F: a connection-level nghttp3 error still fell through to the \
 silent read_pkt branch"
-echo "  F/4 events, 4 diagnostics, 4 closes, no silent read_pkt fallthrough"
+echo "  F/4 CL stream resets (0x10e, 0 conn closes), 4 conn-level closes, no silent read_pkt fallthrough"
 
-echo "h3-connection-close: application CONNECTION_CLOSE ok \
-(4x H3_MESSAGE_ERROR 0x010e, 1x H3_EXCESSIVE_LOAD 0x0107, 3 controls)"
+echo "h3-connection-close: ok \
+(4x conn-level CONNECTION_CLOSE, 4x per-stream H3_MESSAGE_ERROR 0x010e, 1x H3_EXCESSIVE_LOAD 0x0107, 3 controls)"

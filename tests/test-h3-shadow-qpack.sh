@@ -136,6 +136,7 @@ test "${code:-}" = 200 \
   || { echo "magnus did not become ready on $tls_port" >&2; exit 1; }
 
 deny_path=/phase-deny-auth-peer/x.txt
+python3 "$project_dir/tests/rt170.py" "$tls_port" "$quic_port" "$h3_client"
 
 metric() {
   curl --insecure --silent "https://127.0.0.1:$tls_port/metrics" \
@@ -204,6 +205,19 @@ leading-sp     \x20for="[2001:db8::1]"
 trailing-sp    for="[2001:db8::1]"\x20
 leading-htab   \tfor=198.51.100.1
 trailing-htab  for=198.51.100.1\t
+CASES
+
+# RT-170: forbidden controls terminate the stream before Real-IP.
+expect_reset() {
+  local result
+  result=$(env QUIC_AUTHORITY=localhost QUIC_HDR_ESCAPES=1 \
+    QUIC_REPORT_RESET=1 QUIC_DEADLINE_SECONDS=5 "$@" \
+    "$h3_client" 127.0.0.1 "$quic_port" "$deny_path" - - - 203.0.113.9 -)
+  grep -qx 'reset-code: 270' <<<"$result"
+}
+while read -r label value; do
+  expect_reset "QUIC_FORWARDED=$value"
+done <<'CASES'
 ctl-nul        for=198.51.100.1\x00
 ctl-vt         \x0b
 ctl-ff         \x0c
@@ -219,9 +233,7 @@ CASES
 expect "split Forwarded valid+invalid" 200 \
   "$(h3 "$deny_path" 'QUIC_FORWARDED=for=198.51.100.1' \
         'QUIC_FORWARDED_2=\x20\t\x20' XFF=203.0.113.9)"
-expect "split Forwarded invalid+valid" 200 \
-  "$(h3 "$deny_path" 'QUIC_FORWARDED=\x0b' \
-        'QUIC_FORWARDED_2=for=198.51.100.1' XFF=203.0.113.9)"
+expect_reset 'QUIC_FORWARDED=\x0b' 'QUIC_FORWARDED_2=for=198.51.100.1'
 
 # POSITIVE CONTROLS for section 1. The oracle itself has to be able to
 # say 403, or every assertion above would pass on a broken server.

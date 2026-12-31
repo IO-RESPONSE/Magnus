@@ -6,8 +6,8 @@
 int
 main(void)
 {
-    const unsigned char *out;
-    unsigned char outlen;
+    const unsigned char *out = NULL;
+    unsigned char outlen = 0;
 
     /* Client offers exactly h2: matched. */
     {
@@ -20,8 +20,7 @@ main(void)
     }
 
     /* Client offers http/1.1 then h2: still matched (order in the
-     * client's list does not matter -- magnus only ever has one
-     * candidate, so there is no server-side preference to apply). */
+     * client's list does not matter -- magnus prefers h2). */
     {
         const unsigned char list[] = {8, 'h','t','t','p','/','1','.','1', 2,'h','2'};
         assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, list,
@@ -31,17 +30,18 @@ main(void)
         assert(memcmp(out, "h2", 2) == 0);
     }
 
-    /* Client offers only http/1.1: no match. */
+    /* Client offers only http/1.1. */
     {
         const unsigned char list[] = {8, 'h','t','t','p','/','1','.','1'};
         assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, list,
                                               sizeof(list), NULL)
-               == SSL_TLSEXT_ERR_NOACK);
+               == SSL_TLSEXT_ERR_OK);
+        assert(outlen == 8 && memcmp(out, "http/1.1", 8) == 0);
     }
 
     /* Empty list: no match, no crash. */
     assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, NULL, 0, NULL)
-           == SSL_TLSEXT_ERR_NOACK);
+           == SSL_TLSEXT_ERR_ALERT_FATAL);
 
     /* A 2-byte entry that merely contains "h2" as a substring of a
      * longer name must not match -- length-prefixed comparison, not a
@@ -64,17 +64,22 @@ main(void)
         const unsigned char list[] = {200, 'h', '2'};
         assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, list,
                                               sizeof(list), NULL)
-               == SSL_TLSEXT_ERR_NOACK);
+               == SSL_TLSEXT_ERR_ALERT_FATAL);
     }
 
-    /* A zero-length entry followed by a real match: the zero-length
-     * entry must not desync the scan. */
     {
-        const unsigned char list[] = {0, 2, 'h', '2'};
-        assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, list,
-                                              sizeof(list), NULL)
-               == SSL_TLSEXT_ERR_OK);
+        const unsigned char unknown[] = {3, 'x', 'h', '2'};
+        const unsigned char empty[] = {0, 2, 'h', '2'};
+        const unsigned char truncated[] = {2, 'h', '2', 1};
+        assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, unknown,
+                                              sizeof(unknown), NULL)
+               == SSL_TLSEXT_ERR_ALERT_FATAL);
+        assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, empty,
+                                              sizeof(empty), NULL)
+               == SSL_TLSEXT_ERR_ALERT_FATAL);
+        assert(magnus_h2_alpn_select_callback(NULL, &out, &outlen, truncated,
+                                              sizeof(truncated), NULL)
+               == SSL_TLSEXT_ERR_ALERT_FATAL);
     }
-
     return 0;
 }

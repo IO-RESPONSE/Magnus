@@ -121,7 +121,8 @@ main(void)
         /* (deliberately not using the bogus Status: 999 above -- build a
          * clean no-Status block instead, tested separately below) */
         const char *clean = "Content-Type: text/html\r\nX-App: yes\r\n";
-        n = magnus_fastcgi_translate_headers(false, clean, strlen(clean), 42, false,
+        n = magnus_fastcgi_translate_headers(false, clean, strlen(clean), 42,
+                                             false, false,
                                              NULL, "magnus-fastcgi/0.1", out,
                                              sizeof(out), &status);
         assert(n > 0);
@@ -148,7 +149,7 @@ main(void)
         char out[1024];
         unsigned status = 0;
         int n = magnus_fastcgi_translate_headers(false, clean, strlen(clean), 0,
-                                                 false, NULL,
+                                                 false, false, NULL,
                                                  "magnus-scgi/0.1", out,
                                                  sizeof(out), &status);
         assert(n > 0);
@@ -164,7 +165,7 @@ main(void)
         char out[1024];
         unsigned status = 0;
         int n = magnus_fastcgi_translate_headers(false, clean, strlen(clean), 0,
-                                                 false, "05-abc123",
+                                                 false, false, "05-abc123",
                                                  "magnus-fastcgi/0.1", out,
                                                  sizeof(out), &status);
         assert(n > 0);
@@ -175,23 +176,24 @@ main(void)
 
     /* Header translation: an explicit Status: line sets the real status
      * and reason, and is itself never passed through as an ordinary
-     * header. Content-Length/Connection headers the application sent
-     * are dropped in favor of the real, computed ones. */
+     * header. A matching Content-Length is validated and canonicalized,
+     * and Connection headers the application sent are replaced with the
+     * gateway's client-driven decision. */
     {
         const char *hdrs =
             "Status: 201 Created\r\n"
-            "Content-Length: 999\r\n"
+            "Content-Length: 3\r\n"
             "Connection: keep-alive\r\n"
             "X-App: yes\r\n";
         char out[1024];
         unsigned status = 0;
-        int n = magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 3, true,
-                                                  NULL, "magnus-fastcgi/0.1",
-                                                  out, sizeof(out), &status);
+        int n = magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 3,
+                                                 false, true,
+                                                 NULL, "magnus-fastcgi/0.1",
+                                                 out, sizeof(out), &status);
         assert(n > 0);
         assert(status == 201);
         assert(strncmp(out, "HTTP/1.1 201 Created\r\n", 22) == 0);
-        assert(strstr(out, "Content-Length: 999") == NULL);
         assert(strstr(out, "Content-Length: 3\r\n") != NULL);
         assert(strstr(out, "Connection: close\r\n") != NULL);
         assert(strstr(out, "X-App: yes\r\n") != NULL);
@@ -202,9 +204,10 @@ main(void)
         const char *hdrs = "Status: 404\r\n";
         char out[1024];
         unsigned status = 0;
-        int n = magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0, false,
-                                                  NULL, "magnus-fastcgi/0.1",
-                                                  out, sizeof(out), &status);
+        int n = magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0,
+                                                 false, false,
+                                                 NULL, "magnus-fastcgi/0.1",
+                                                 out, sizeof(out), &status);
         assert(n > 0);
         assert(status == 404);
         assert(strncmp(out, "HTTP/1.1 404 OK\r\n", 17) == 0);
@@ -215,10 +218,11 @@ main(void)
         const char *hdrs = "Status: not-a-number\r\n";
         char out[1024];
         unsigned status = 0;
-        assert(magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0, false,
-                                                 NULL, "magnus-fastcgi/0.1",
-                                                 out, sizeof(out),
-                                                 &status) == -1);
+        assert(magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0,
+                                                false, false,
+                                                NULL, "magnus-fastcgi/0.1",
+                                                out, sizeof(out),
+                                                &status) == -1);
     }
 
     /* Too-small an output buffer fails cleanly. */
@@ -226,10 +230,11 @@ main(void)
         const char *hdrs = "X-App: yes\r\n";
         char out[8];
         unsigned status = 0;
-        assert(magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0, false,
-                                                 NULL, "magnus-fastcgi/0.1",
-                                                 out, sizeof(out),
-                                                 &status) == -1);
+        assert(magnus_fastcgi_translate_headers(false, hdrs, strlen(hdrs), 0,
+                                                false, false,
+                                                NULL, "magnus-fastcgi/0.1",
+                                                out, sizeof(out),
+                                                &status) == -1);
     }
 
     /* Cycle 2040, vulnerability 1-3: this translator split its header
@@ -250,9 +255,9 @@ main(void)
         const char *lf_only = "Status: 200 OK\nContent-Type: text/html\n"
                               "X-App: yes";
         int n = magnus_fastcgi_translate_headers(false, lf_only, strlen(lf_only), 5,
-                                                  false, NULL,
-                                                  "magnus-fastcgi/0.1", out,
-                                                  sizeof(out), &status);
+                                                 false, false, NULL,
+                                                 "magnus-fastcgi/0.1", out,
+                                                 sizeof(out), &status);
         assert(n > 0);
         assert(status == 200);
         assert(strstr(out, "Content-Type: text/html\r\n") != NULL);
@@ -266,8 +271,8 @@ main(void)
                 "Set-Cookie: session=attacker\n";
             out[0] = '\0';
             assert(magnus_fastcgi_translate_headers(false, cr_injected,
-                strlen(cr_injected), 5, false, NULL, "magnus-fastcgi/0.1",
-                out, sizeof(out), &status) == -1);
+                strlen(cr_injected), 5, false, false, NULL,
+                "magnus-fastcgi/0.1", out, sizeof(out), &status) == -1);
             assert(strstr(out, "session=attacker") == NULL);
         }
 
@@ -280,9 +285,9 @@ main(void)
                                 "X-App: yes\n";
             size_t index;
             n = magnus_fastcgi_translate_headers(false, mixed, strlen(mixed), 5,
-                                                  false, NULL,
-                                                  "magnus-fastcgi/0.1", out,
-                                                  sizeof(out), &status);
+                                                 false, false, NULL,
+                                                 "magnus-fastcgi/0.1", out,
+                                                 sizeof(out), &status);
             assert(n > 0);
             for (index = 0; index < (size_t) n; index++) {
                 if (out[index] == '\r')
@@ -311,14 +316,14 @@ main(void)
         for (size_t i = 0; te_hdrs[i] != NULL; i++) {
             out[0] = '\0';
             assert(magnus_fastcgi_translate_headers(false, te_hdrs[i],
-                strlen(te_hdrs[i]), 5, false, NULL, "magnus-fastcgi/0.1",
+                strlen(te_hdrs[i]), 5, false, false, NULL, "magnus-fastcgi/0.1",
                 out, sizeof(out), &status) == -1);
             assert(strstr(out, "Transfer-Encoding") == NULL);
             assert(strstr(out, "transfer-encoding") == NULL);
             /* Same translator serves SCGI too. */
             out[0] = '\0';
             assert(magnus_fastcgi_translate_headers(false, te_hdrs[i],
-                strlen(te_hdrs[i]), 5, false, NULL, "magnus-scgi/0.1",
+                strlen(te_hdrs[i]), 5, false, false, NULL, "magnus-scgi/0.1",
                 out, sizeof(out), &status) == -1);
         }
 
@@ -334,7 +339,7 @@ main(void)
                 "Proxy-Connection: keep-alive\r\n"
                 "X-App: preserved\r\n";
             int n = magnus_fastcgi_translate_headers(false, hop, strlen(hop), 5,
-                                                     false, NULL,
+                                                     false, false, NULL,
                                                      "magnus-fastcgi/0.1", out,
                                                      sizeof(out), &status);
             assert(n > 0);
@@ -378,17 +383,119 @@ main(void)
         };
         for (size_t i = 0; bad_hdrs[i] != NULL; i++) {
             assert(magnus_fastcgi_translate_headers(false, bad_hdrs[i],
-                strlen(bad_hdrs[i]), 5, false, NULL, "magnus-fastcgi/0.1",
+                strlen(bad_hdrs[i]), 5, false, false, NULL, "magnus-fastcgi/0.1",
                 out, sizeof(out), &status) == -1);
             assert(magnus_fastcgi_translate_headers(false, bad_hdrs[i],
-                strlen(bad_hdrs[i]), 5, false, NULL, "magnus-scgi/0.1",
+                strlen(bad_hdrs[i]), 5, false, false, NULL, "magnus-scgi/0.1",
                 out, sizeof(out), &status) == -1);
         }
         {
             const char nul_hdr[] = "Status: 200 OK\r\nX-A: ok\0evil\r\n";
             assert(magnus_fastcgi_translate_headers(false, nul_hdr,
-                sizeof(nul_hdr) - 1, 5, false, NULL, "magnus-fastcgi/0.1",
+                sizeof(nul_hdr) - 1, 5, false, false, NULL, "magnus-fastcgi/0.1",
                 out, sizeof(out), &status) == -1);
+        }
+    }
+
+    /* RT-161: RFC 3875 6.2.3 Location-only redirect (302 Found) and strict
+     * Content-Length validation on both FastCGI and SCGI. */
+    {
+        char out[1024];
+        unsigned status = 0;
+        const char *loc_only = "Location: https://example.test/next\r\n";
+        const char *loc_with_hdr = "X-App: yes\r\nLocation: /relative\r\n";
+        const char *loc_with_status =
+            "Location: https://example.test/perm\r\n"
+            "Status: 301 Moved Permanently\r\n";
+        const char *loc_empty = "Location:   \r\n";
+        const char *cl_ows = "Status: 200 OK\r\nContent-Length:  5 \t\r\n";
+        const char *cl_head = "Status: 200 OK\r\nContent-Length: 42\r\n";
+        const char *cl_304 = "Status: 304 Not Modified\r\nContent-Length: 42\r\n";
+        const char *bad_cl_hdrs[] = {
+            /* Short / truncated (CL > body_length=5) */
+            "Status: 200 OK\r\nContent-Length: 100\r\n",
+            /* Excess bytes (CL < body_length=5) */
+            "Status: 200 OK\r\nContent-Length: 2\r\n",
+            /* Conflicting duplicate CL */
+            "Status: 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n",
+            /* Identical duplicate CL */
+            "Status: 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n",
+            /* Comma-separated CL list */
+            "Status: 200 OK\r\nContent-Length: 5, 10\r\n",
+            "Status: 200 OK\r\nContent-Length: 5, 5\r\n",
+            /* Malformed / signed / empty / overflow */
+            "Status: 200 OK\r\nContent-Length: abc\r\n",
+            "Status: 200 OK\r\nContent-Length: -5\r\n",
+            "Status: 200 OK\r\nContent-Length: +5\r\n",
+            "Status: 200 OK\r\nContent-Length: \r\n",
+            "Status: 200 OK\r\nContent-Length: 99999999999999999999999999\r\n",
+            NULL
+        };
+
+        /* Location alone without Status -> 302 Found on both FastCGI & SCGI. */
+        assert(magnus_fastcgi_translate_headers(false, loc_only,
+            strlen(loc_only), 0, false, false, NULL, "magnus-fastcgi/0.1",
+            out, sizeof(out), &status) > 0);
+        assert(status == 302);
+        assert(strncmp(out, "HTTP/1.1 302 Found\r\n", 20) == 0);
+        assert(strstr(out, "Location: https://example.test/next\r\n") != NULL);
+
+        assert(magnus_fastcgi_translate_headers(false, loc_only,
+            strlen(loc_only), 0, false, false, NULL, "magnus-scgi/0.1",
+            out, sizeof(out), &status) > 0);
+        assert(status == 302);
+        assert(strncmp(out, "HTTP/1.1 302 Found\r\n", 20) == 0);
+
+        /* Location + extra header without Status -> 302 Found. */
+        assert(magnus_fastcgi_translate_headers(false, loc_with_hdr,
+            strlen(loc_with_hdr), 0, false, false, NULL, "magnus-fastcgi/0.1",
+            out, sizeof(out), &status) > 0);
+        assert(status == 302);
+
+        /* Explicit Status overrides Location default regardless of order. */
+        assert(magnus_fastcgi_translate_headers(false, loc_with_status,
+            strlen(loc_with_status), 0, false, false, NULL, "magnus-fastcgi/0.1",
+            out, sizeof(out), &status) > 0);
+        assert(status == 301);
+        assert(strncmp(out, "HTTP/1.1 301 Moved Permanently\r\n", 32) == 0);
+
+        /* Empty Location does not promote to 302. */
+        assert(magnus_fastcgi_translate_headers(false, loc_empty,
+            strlen(loc_empty), 0, false, false, NULL, "magnus-fastcgi/0.1",
+            out, sizeof(out), &status) > 0);
+        assert(status == 200);
+
+        /* Matching Content-Length with OWS succeeds. */
+        assert(magnus_fastcgi_translate_headers(false, cl_ows, strlen(cl_ows),
+            5, false, false, NULL, "magnus-fastcgi/0.1", out, sizeof(out),
+            &status) > 0);
+        assert(status == 200);
+        assert(strstr(out, "Content-Length: 5\r\n") != NULL);
+
+        /* RFC 9110 8.6: zero-body HEAD and 304 preserve declared CL;
+         * non-zero mismatched HEAD still fails closed. */
+        assert(magnus_fastcgi_translate_headers(false, cl_head, strlen(cl_head),
+            0, true, false, NULL, "magnus-fastcgi/0.1", out, sizeof(out),
+            &status) > 0);
+        assert(status == 200);
+        assert(strstr(out, "Content-Length: 42\r\n") != NULL);
+        assert(magnus_fastcgi_translate_headers(false, cl_head, strlen(cl_head),
+            5, true, false, NULL, "magnus-fastcgi/0.1", out, sizeof(out),
+            &status) == -1);
+        assert(magnus_fastcgi_translate_headers(false, cl_304, strlen(cl_304),
+            0, false, false, NULL, "magnus-fastcgi/0.1", out, sizeof(out),
+            &status) > 0);
+        assert(status == 304);
+        assert(strstr(out, "Content-Length: 42\r\n") != NULL);
+
+        /* All malformed / duplicate / mismatched CL inputs fail closed (-1). */
+        for (size_t i = 0; bad_cl_hdrs[i] != NULL; i++) {
+            assert(magnus_fastcgi_translate_headers(false, bad_cl_hdrs[i],
+                strlen(bad_cl_hdrs[i]), 5, false, false, NULL,
+                "magnus-fastcgi/0.1", out, sizeof(out), &status) == -1);
+            assert(magnus_fastcgi_translate_headers(false, bad_cl_hdrs[i],
+                strlen(bad_cl_hdrs[i]), 5, false, false, NULL,
+                "magnus-scgi/0.1", out, sizeof(out), &status) == -1);
         }
     }
 

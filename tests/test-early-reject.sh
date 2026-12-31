@@ -86,13 +86,13 @@ stop_all() {
 
 set_quic_args "$h3_udp_port"
 # ---- 1) H2 (TLS+ALPN) & H3 (QUIC) rate-limit, observability, stream isolation ----
-# Shared server with rate-limit 4 req/s + access-log on (both TLS/H2 and QUIC/H3
+# Shared server with rate-limit 1 req/s, burst 4 + access-log on (both TLS/H2 and QUIC/H3
 # share the exact same per-IP rate-limit table and metrics counters).
 : >"$log_rl"
 "$plain_binary" --port "$h2_tls_port" --root "$work_dir" \
   --tls-cert "$work_dir/server.crt" --tls-key "$work_dir/server.key" \
   "${quic_args[@]}" --upstream 127.0.0.1:1 \
-  --rate-limit 4 --access-log on 2>"$log_rl" &
+  --rate-limit 1:4 --access-log on 2>"$log_rl" &
 pids+=($!)
 wait_http "https://127.0.0.1:$h2_tls_port/healthz" "-k"
 
@@ -184,11 +184,11 @@ class H2Conn:
             # TLS verification ON by default: fixture CA via
             # MAGNUS_TEST_CA_FILE; unverified only on explicit
             # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-            if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+            if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-            elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-                ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+            elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+                ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
             else:
                 ctx.load_default_certs()
             ctx.set_alpn_protocols(["h2"])
@@ -370,14 +370,10 @@ class H2Conn:
     def close(self):
         self.sock.close()
 
-def align_window():
-    # Wait for the start of a fresh second so all requests land in one
-    # rate-limit window. The bucket itself refills in milliseconds off
-    # CLOCK_MONOTONIC (magnus_rate_allow_client_steady(); cycle1031
-    # removed the last wall-clock caller), so the boundary this aligns
-    # to only has to be *a* second boundary, not the bucket's own.
-    now = time.time()
-    time.sleep(1.05 - (now - int(now)))
+def refill_bucket():
+    # RT-169: an integer second boundary no longer restores the burst.
+    # Allow four full tokens between phases and 1 s for each burst.
+    time.sleep(4.05)
 
 def fetch_metrics(h2conn):
     st, _, body = h2conn.request([
@@ -429,7 +425,6 @@ http3 = os.environ["MAGNUS_TEST_HTTP3"] == "on"
 
 # ---- Phase A: H2 single-connection stream-level early rejections + rate limit ----
 h2 = H2Conn(tls_port, use_tls=True)
-align_window()
 before = fetch_metrics(h2)  # /metrics is exempt from rate-limit, counts as 1 request
 # Note: /metrics itself adds 1 to magnus_requests_total (200)
 
@@ -446,7 +441,7 @@ recorded.append((st, rid))
 # 2. 414 path overflow on SAME connection (proves stream-level isolation!)
 st, rid, _ = h2.request([
     (":method", "GET"), (":scheme", "https"),
-    (":authority", "localhost"), (":path", "/" + "a" * 300),
+    (":authority", "localhost"), (":path", "/" + "a" * 4096),
 ])
 assert st == 414 and HEX32.match(rid), f"H2 #2 414 failed: {st} {rid}"
 recorded.append((st, rid))
@@ -504,7 +499,7 @@ assert after_h2["magnus_rate_limited_total"] - before["magnus_rate_limited_total
 
 if http3:
     # ---- Phase B: H3 early rejections (431, 414, 405, 400) + rate-limit (429) ----
-    align_window()
+    refill_bucket()
     before_h3 = fetch_metrics(h2)
 
     # 1. H3 431 header overflow on /healthz (must NOT bypass rate-limit)
@@ -513,7 +508,7 @@ if http3:
     recorded.append((st, rid))
 
     # 2. H3 414 path overflow
-    st, rid = run_h3("/" + "b" * 300)
+    st, rid = run_h3("/" + "b" * 4096)
     assert st == 414 and HEX32.match(rid), f"H3 #2 414 failed: {st} {rid}"
     recorded.append((st, rid))
 
@@ -545,7 +540,7 @@ if http3:
     # ---- Phase C: H3 single-connection multi-stream 431 -> 429 isolation ----
     # Proves a single QUIC connection stays alive across stream-level 431s and
     # transitions cleanly from 431 (streams 1..4) to 429 (streams 5..6).
-    align_window()
+    refill_bucket()
     before_h3_multi = fetch_metrics(h2)
 
     env = os.environ.copy()
@@ -573,7 +568,7 @@ if http3:
 
 # ---- Phase D: H2 cookie-overflow (431), HEADERS(no END_STREAM)+DATA(END_STREAM)
 #      no-double-count, and H2/H3 proxy_invalid (400) + rate-limit (429) ----
-align_window()
+refill_bucket()
 before_d = fetch_metrics(h2)
 
 # 1. H2 combined Cookie overflow -> 431

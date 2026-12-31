@@ -163,9 +163,9 @@ if use_tls:
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     context = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     context.set_alpn_protocols(["http/1.1"])
     s = context.wrap_socket(s, server_hostname="localhost")
 s.settimeout(10)

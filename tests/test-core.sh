@@ -196,6 +196,21 @@ curl --fail --silent "${keepalive_urls[@]}" >/dev/null
 keepalive_elapsed=$(( $(date +%s%3N) - keepalive_start ))
 test "$keepalive_elapsed" -lt 400
 
+# RT-167: no automatic aliases for an index with its own route policy.
+mkdir "$web_root/manual" "$web_root/no-index" "$web_root/.private"
+printf 'manual page' > "$web_root/manual/index.html"
+ln -s manual "$web_root/manual-link"
+ln -s ../manual/index.html "$web_root/no-index/index.html"
+for path in manual manual/ 'manual/?v=1' no-index/; do
+  test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    "http://127.0.0.1:$port/$path")" = 403
+done
+test "$(curl --fail --silent "http://127.0.0.1:$port/manual/index.html")" = 'manual page'
+for path in manual-link/ no-index/index.html .private/ manual/index.html/; do
+  test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    "http://127.0.0.1:$port/$path")" = 404
+done
+
 test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:$port/missing")" = 404
 test "$(curl --silent --request POST --output /dev/null --write-out '%{http_code}' \
@@ -497,49 +512,10 @@ fi
 # identical --rate-limit 0.5:2 shape so that a protocol divergence shows
 # up as a divergence from one established baseline.
 #
-# The product's bucket is fed a CLOCK_MONOTONIC *second*
-# (magnus_rate_check() in src/magnus.c hands magnus_rate_allow() in
-# src/magnus_policy.c a `now` of whole seconds), so it refills in
-# one-second steps of `rate` tokens rather than smoothly: at 0.5:2 every
-# monotonic second boundary that falls inside a burst credits 0.5 of a
-# token back. One boundary is harmless -- 0.5 < 1, so the third request
-# of a burst-of-2 is still refused -- but two hand a whole token back and
-# turn the expected 429 into a 200. Two boundaries need a window that
-# spans a full second, which is exactly what a loaded host does to a
-# burst issued as three separate curl spawns (the h2 block paid a fresh
-# TLS handshake per spawn on top, and its cross-protocol check sat five
-# spawns past the burst). cycle0431 reproduced both blocks as a hard
-# failure by stalling every curl spawn: 0.9 s/spawn failed M4 10/10 at
-# `test 200 = 429`, and 0.3 s/spawn failed the h2 block 3/5 at its
-# HTTP/1.1 cross-protocol 429.
-#
-# Nothing below relaxes an assertion. Instead:
-#   1. magnus_rl_second_edge() parks until just past a monotonic second
-#      boundary, so a burst starts with a nearly full second of
-#      boundary-free budget (two boundaries now need a ~2 s window),
-#   2. each burst is handed to curl as ONE invocation -- several URLs in
-#      one transfer set, and `--next` where a request needs different
-#      options (a different protocol, or a body to keep) -- so the whole
-#      sequence goes out back-to-back from a single process (~10 ms,
-#      versus ~200 ms of per-spawn process and handshake setup, and
-#      versus a host stall that can land between two spawns), and every
-#      status code of the sequence is compared in a single assertion
-#      instead of one at a time, and
-#   3. magnus_rl_probe() brackets the burst with the same integer
-#      monotonic seconds the server itself reads, and only treats a
-#      MISMATCH as a failure when at most one boundary fell inside that
-#      window -- the regime in which the expected sequence is mandatory.
-#      A window that really was stretched across two boundaries is not
-#      evidence either way, so it is retried from a refilled bucket, and
-#      a run that never gets a usable window fails rather than passing.
-# A match is always accepted immediately: boundaries only ever *add*
-# tokens, so a stretched window can turn an expected 429 into a 200 but
-# can never manufacture one -- the retry can excuse a stalled host, never
-# a server that stopped rate limiting.
-
-# Parks until just past the next CLOCK_MONOTONIC second boundary and
-# prints the integer second it landed in -- the same value
-# magnus_steady_seconds() would hand the bucket at that instant.
+# RT-169: refill is continuous at millisecond precision. At 0.5:2 it
+# takes 2 s to earn a token. The original conservative bracket still
+# works: crossing at most one integer boundary guarantees elapsed < 2 s.
+# Align just past a boundary to maximize that window under load.
 magnus_rl_second_edge() {
   python3 -c '
 import time
@@ -626,6 +602,45 @@ test "$(curl --fail --silent "http://127.0.0.1:$port_rl/metrics" \
 kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=
+
+# RT-169: both successes must fit within ONE monotonic second, so a
+# whole-second refill cannot pass. Retry only if scheduling spoiled timing.
+"$binary" --port "$port_rl" --root "$web_root" --rate-limit 4:1 2>>"$log" &
+server_pid=$!
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent "http://127.0.0.1:$port_rl/healthz" >/dev/null && break
+  sleep 1
+done
+python3 - "$port_rl" <<'PY'
+import http.client, sys, time
+
+def fetch():
+    conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+    try:
+        conn.request("GET", "/hello.txt")
+        with conn.getresponse() as response:
+            return response.status, response.headers.get_all("Retry-After")
+    finally:
+        conn.close()
+
+for attempt in range(5):
+    time.sleep(1.05 - time.monotonic() % 1)
+    start = time.monotonic()
+    first, second = fetch(), fetch()
+    if time.monotonic() - start >= .24:
+        continue
+    time.sleep(.30)
+    third = fetch()
+    if int(start) == int(time.monotonic()):
+        assert (first, second, third) == ((200, None), (429, ["1"]), (200, None)), (first, second, third)
+        break
+else:
+    raise RuntimeError("no usable subsecond rate-limit window")
+PY
+kill -TERM "$server_pid"
+wait "$server_pid"
+server_pid=
+echo "RT-169: subsecond refill and Retry-After ok"
 
 # M6: admin channel isolation -- /metrics is withdrawn from the main (TCP)
 # listener once --admin-socket is configured, but /healthz stays; the
@@ -722,18 +737,21 @@ import socket, time
 s = socket.create_connection(('127.0.0.1', $port_slowbody), timeout=45)
 s.sendall(b'POST /hello.txt HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n'
           b'Connection: keep-alive\r\n\r\n')
+import select
 sent = 0
-closed_at = None
-start = time.time()
-try:
-    for _ in range(6):
-        time.sleep(8)
-        s.sendall(b'x')
-        sent += 1
-except (BrokenPipeError, ConnectionResetError, OSError):
-    closed_at = time.time() - start
+start = time.monotonic()
+for _ in range(6):
+    if select.select([s], [], [], 8)[0]:
+        break
+    s.sendall(b'x')
+    sent += 1
+response = s.makefile('rb').read()
+closed_at = time.monotonic() - start
+assert response.startswith(b'HTTP/1.1 408 Request Timeout\r\n'), response
+assert b'Connection: close\r\n' in response
 print('sent=%d closed_at=%s' % (sent, closed_at))
-"  > "$web_root/slowbody-response.txt" 2>&1 || true
+"  > "$web_root/slowbody-response.txt" 2>&1
+grep -q 'request timeout phase=body .*408=sent' "$log"
 cat "$web_root/slowbody-response.txt"
 slowbody_elapsed=$(( $(date +%s) - slowbody_start ))
 # Must have been cut off well before all 6 trickled bytes (48s of
@@ -769,7 +787,7 @@ for byte in line:
     time.sleep(0.3)
 try:
     s.settimeout(15)
-    remaining = s.recv(4096)
+    remaining = s.makefile('rb').read()
 except socket.timeout:
     remaining = b''
 s.close()
@@ -781,7 +799,10 @@ slowloris_elapsed=$(( $(date +%s) - slowloris_start ))
 # under the 30s idle timeout, proving the header-phase deadline -- not
 # idle expiry -- is what ended it.
 test "$slowloris_elapsed" -lt 20
-test ! -s "$web_root/slowloris-response.txt"
+grep -q '^HTTP/1.1 408 Request Timeout' "$web_root/slowloris-response.txt"
+grep -q '^Connection: close' "$web_root/slowloris-response.txt"
+grep -q '^Content-Length: 0' "$web_root/slowloris-response.txt"
+grep -q 'request timeout phase=header .*408=sent' "$log"
 kill -TERM "$server_pid"
 wait "$server_pid"
 server_pid=
@@ -912,6 +933,44 @@ for attempt in 1 2 3 4 5; do
 done
 test "$(curl --tls-max 1.2 --tlsv1.2 --insecure --fail --silent \
   "https://127.0.0.1:$tls_port/hello.txt")" = 'magnus static file'
+# RT-166: use real TLS and a known file so an accepted long query must
+# survive parsing and routing. The X-Test relay costs 10 bytes plus NUL.
+python3 - "$tls_port" <<'RT166'
+import socket, ssl, sys
+address = ("127.0.0.1", int(sys.argv[1]))
+def probe(protocols, expected, size=11, field=1, status=200):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if protocols:
+        ctx.set_alpn_protocols(protocols)
+    with socket.create_connection(address, timeout=5) as raw, ctx.wrap_socket(raw) as tls:
+        assert tls.selected_alpn_protocol() == expected
+        if expected == "h2":
+            return
+        target = b"/hello.txt?" + b"a" * (size - 11)
+        tls.sendall(b"GET " + target + b" HTTP/1.1\r\nHost: localhost\r\nX-Test: "
+                    + b"a" * field + b"\r\nConnection: close\r\n\r\n")
+        with tls.makefile("rb") as response:
+            line = response.readline(512)
+            assert line.startswith(f"HTTP/1.1 {status} ".encode()), (size, field, line)
+
+probe([], None)
+probe(["http/1.1", "h2"], "h2")
+probe(["unknown", "http/1.1"], "http/1.1", size=4096)
+probe(["http/1.1"], "http/1.1", size=4097, status=414)
+probe([], None, size=9000, status=414)
+probe([], None, field=4085)
+probe([], None, field=4086, status=431)
+probe([], None, field=5000, status=431)
+try:
+    probe(["unknown"], None)
+except ssl.SSLError as error:
+    assert ("no application protocol" in str(error).lower().replace("_", " ")
+            or "alert number 120" in str(error)), error
+else:
+    raise AssertionError("unsupported ALPN accepted")
+RT166
 if curl --tls-max 1.1 --insecure --silent \
   "https://127.0.0.1:$tls_port/healthz" >/dev/null 2>&1; then
   exit 1
@@ -1840,11 +1899,11 @@ def connect():
     # TLS verification ON by default: fixture CA via
     # MAGNUS_TEST_CA_FILE; unverified only on explicit
     # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+    if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+        ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
     else:
         ctx.load_default_certs()
     ctx.set_alpn_protocols(['h2'])
@@ -1964,11 +2023,11 @@ ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 # TLS verification ON by default: fixture CA via
 # MAGNUS_TEST_CA_FILE; unverified only on explicit
 # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-    ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+    ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
 else:
     ctx.load_default_certs()
 ctx.set_alpn_protocols(['h2'])
@@ -2565,11 +2624,11 @@ def open_h2_tls(port, win_bytes=4 * 1024 * 1024, timeout=15.0):
     # TLS verification ON by default: fixture CA via
     # MAGNUS_TEST_CA_FILE; unverified only on explicit
     # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+    if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+        ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
     else:
         ctx.load_default_certs()
     ctx.set_alpn_protocols(["h2"])
@@ -2676,11 +2735,11 @@ def run_healthz_probe(port, ready_evt, start_evt, stop_evt, samples, errors,
         # TLS verification ON by default: fixture CA via
         # MAGNUS_TEST_CA_FILE; unverified only on explicit
         # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-        if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-        elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-            ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+        elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+            ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
         else:
             ctx.load_default_certs()
         ctx.set_alpn_protocols(["http/1.1"])
@@ -2907,11 +2966,11 @@ def fetch_h1_chunked_gzip(b):
     # TLS verification ON by default: fixture CA via
     # MAGNUS_TEST_CA_FILE; unverified only on explicit
     # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+    if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+        ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
     else:
         ctx.load_default_certs()
     ctx.set_alpn_protocols(["http/1.1"])
@@ -4237,33 +4296,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'ok')
         elif self.path in (
-            # cycle0431 RT-134: the non-canonical spellings below used to
-            # be answered from the canonical entry's cache slot and so
-            # never reached an origin at all. They are cache BYPASSES now
-            # -- relayed verbatim -- so the origin has to have an answer
-            # for each, and the body is the raw target it received, which
-            # is what makes 'the key named the URI that was fetched'
-            # measurable from the client side.
-            # NOTE: a LEADING '//' cannot appear in this list, because
-            # http.server resolves self.path with urlsplit(), which reads
-            # `//a/./x` as an authority and reports it as `/a/./x`. That is
-            # this fixture's URL parser, not magnus's relay -- the wire-
-            # verbatim claim for that spelling is carried by
-            # tests/test-pentest.sh RT-134, whose origin is a raw socket.
-            # `/a/./x?k=1` below is what this origin reports for the
-            # `//a/./x?k=1` probe.
-            '/a/../a/x?k=1', '/%61/x?k=1', '/a//x?k=1', '/a%2fx?k=1',
-            '/a/./x?k=1',
-            '/dir/.', '/dir/sub/..',
-            '/a/%2e%2e/x', '/a/./%252e%252e/x', '/%2561//x',
-        ):
-            payload = b'raw:' + self.path.encode()
-            self.send_response(200)
-            self.send_header('Cache-Control', 'max-age=60')
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-        elif self.path in (
             '/a/x?k=1', '/a/x?k=2', '/dir/', '/dir',
             '/a%3Fb', '/a?b', '/x', '/a/%252e%252e/x', '/%2561/x',
         ):
@@ -4362,7 +4394,7 @@ test "$(wc -c < "$hits_file")" = "$hits_after_first"
 # origin as `/evil/../x` and stored under the key for `/x`, then served to
 # the next client who asked for `/x` as an `X-Cache: HIT` -- 12 of 12
 # probes poisoned on H1, cleartext h2, TLS h2 and H3. A non-canonical
-# target is therefore relayed verbatim, is never answered from the cache,
+# target is therefore normalized for forwarding, is never answered from the cache,
 # and is never stored in it, so the key can only ever name the URI that
 # was fetched. Normalization itself is untouched (the key FORM, including
 # the single-pass decode and the %3F unit separator, is pinned by
@@ -4394,11 +4426,11 @@ test "$(cat "$norm_body")" = "ax-k1"
 test "$(wc -c < "$hits_file")" = "$norm_hits"
 
 # RT-134: each non-canonical spelling of that very resource reaches the
-# origin as itself (the body echoes the raw target), carries no X-Cache at
+# origin in canonical form, carries no X-Cache at
 # all, and is not stored either -- a second identical request is a second
 # origin fetch, not a hit on the first.
 variant_hits=$norm_hits
-for variant in '/a/../a/x?k=1' '/%61/x?k=1' '/a//x?k=1' '/a%2fx?k=1'; do
+for variant in '/a/../a/x?k=1' '/%61/x?k=1' '/a//x?k=1'; do
   for proto in h1 h2; do
     if [ "$proto" = h1 ]; then
       curl --path-as-is --silent -H "Host: example.test:8080" \
@@ -4411,25 +4443,18 @@ for variant in '/a/../a/x?k=1' '/%61/x?k=1' '/a//x?k=1' '/a%2fx?k=1'; do
         "http://127.0.0.1:$port_cache$variant"
     fi
     ! grep -qi '^X-Cache:' "$norm_hdrs"
-    test "$(cat "$norm_body")" = "raw:$variant"
+    test "$(cat "$norm_body")" = "ax-k1"
     variant_hits=$((variant_hits + 1))
     test "$(wc -c < "$hits_file")" = "$variant_hits"
   done
 done
 
-# A LEADING duplicate slash is the same rule, kept as its own probe
-# because this fixture's origin cannot echo it: http.server's urlsplit()
-# reads `//a/./x` as an authority and reports `/a/./x`, so the body names
-# the folded spelling. What is still decisive here is the pair that does
-# not depend on the origin's URL parser -- no X-Cache at all, and one more
-# origin fetch -- i.e. it was relayed rather than answered from the
-# canonical entry. tests/test-pentest.sh RT-134 carries the byte-verbatim
-# half of this family against a raw-socket origin.
+# Leading duplicates also bypass cache and reach the canonical resource.
 curl --path-as-is --silent -H "Host: example.test:8080" \
   --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache//a/./x?k=1"
 ! grep -qi '^X-Cache:' "$norm_hdrs"
-test "$(cat "$norm_body")" = "raw:/a/./x?k=1"
+test "$(cat "$norm_body")" = "ax-k1"
 variant_hits=$((variant_hits + 1))
 test "$(wc -c < "$hits_file")" = "$variant_hits"
 
@@ -4464,7 +4489,7 @@ for variant in '/dir/.' '/dir/sub/..'; do
   curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
     "http://127.0.0.1:$port_cache$variant"
   ! grep -qi '^X-Cache:' "$norm_hdrs"
-  test "$(cat "$norm_body")" = "raw:$variant"
+  test "$(cat "$norm_body")" = "dir-slash"
   dir_hits=$((dir_hits + 1))
   test "$(wc -c < "$hits_file")" = "$dir_hits"
 done
@@ -4497,7 +4522,7 @@ test "$(cat "$norm_body")" = "real-query"
 # collapses into `/x` -- that key form is pinned byte-exactly by
 # tests/test-cache.c. From the wire, RT-134 makes the whole family a
 # bypass: a path carrying ANY percent-escape is non-canonical by
-# definition, so each spelling reaches the origin as itself and nothing in
+# definition. Only the canonical wire spelling reaches the origin. Nothing in
 # this family is served from or stored in the cache. That is the same
 # conclusion the single-decode rule reached (no collapse into `/x`),
 # reached one layer earlier and without a cache slot in between -- and it
@@ -4511,7 +4536,7 @@ dbl_hits=$(wc -c < "$hits_file")
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/a/%2e%2e/x"
 ! grep -qi '^X-Cache:' "$norm_hdrs"
-test "$(cat "$norm_body")" = "raw:/a/%2e%2e/x"
+test "$(cat "$norm_body")" = "root-x"
 dbl_hits=$((dbl_hits + 1))
 test "$(wc -c < "$hits_file")" = "$dbl_hits"
 
@@ -4526,7 +4551,7 @@ curl --http2-prior-knowledge --path-as-is --silent \
   --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/a/./%252e%252e/x"
 ! grep -qi '^x-cache:' "$norm_hdrs"
-test "$(cat "$norm_body")" = "raw:/a/./%252e%252e/x"
+test "$(cat "$norm_body")" = "double-enc-dotdot"
 dbl_hits2=$((dbl_hits2 + 1))
 test "$(wc -c < "$hits_file")" = "$dbl_hits2"
 
@@ -4538,7 +4563,7 @@ dbl_hits3=$(wc -c < "$hits_file")
 curl --path-as-is --silent --dump-header "$norm_hdrs" --output "$norm_body" \
   "http://127.0.0.1:$port_cache/%2561//x"
 ! grep -qi '^X-Cache:' "$norm_hdrs"
-test "$(cat "$norm_body")" = "raw:/%2561//x"
+test "$(cat "$norm_body")" = "double-enc-a"
 dbl_hits3=$((dbl_hits3 + 1))
 test "$(wc -c < "$hits_file")" = "$dbl_hits3"
 
@@ -5190,11 +5215,11 @@ def capture_clienthello(hostname):
     # TLS verification ON by default: fixture CA via
     # MAGNUS_TEST_CA_FILE; unverified only on explicit
     # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+    if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+        ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
     else:
         ctx.load_default_certs()
     raw = socket.create_connection(('127.0.0.1', captured['port']), timeout=3)
@@ -5418,11 +5443,11 @@ def capture_clienthello(hostname):
     # TLS verification ON by default: fixture CA via
     # MAGNUS_TEST_CA_FILE; unverified only on explicit
     # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-    if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+    if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-        ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+    elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+        ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
     else:
         ctx.load_default_certs()
     raw = socket.create_connection(('127.0.0.1', captured['port']), timeout=3)
@@ -6246,6 +6271,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == '/quic-encoding':
+            data = b'gateway test ' * 159 + b'end\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Vary', 'Accept-Encoding')
+            self.send_header('Cache-Control', 'max-age=60')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif self.path == '/quic-no-store':
             self.send_response(200)
             self.send_header('Cache-Control', 'no-store')
@@ -6287,24 +6321,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', '2')
             self.end_headers()
             self.wfile.write(b'ok')
-        elif self.path in (
-            # cycle0431 RT-134, HTTP/3's half: a non-canonical spelling is
-            # a cache bypass, so the origin is asked for it verbatim and
-            # answers with the raw target it received.
-            # A LEADING '//' is absent on purpose: http.server's urlsplit()
-            # reports `//quic-cacheable` as `/quic-cacheable`, so this
-            # origin cannot echo that spelling. The probe below therefore
-            # asserts the two things that do not depend on the fixture's
-            # URL parser (no X-Cache, one more origin fetch).
-            '/%71uic-cacheable', '/x/../quic-cacheable',
-            '/x/../quic-cacheable?k=1', '/a/./%252e%252e/quic-cacheable',
-        ):
-            payload = b'raw:' + self.path.encode()
-            self.send_response(200)
-            self.send_header('Cache-Control', 'max-age=60')
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
         elif self.path in (
             '/quic-cacheable?k=1', '/quic-cacheable?k=2',
             '/a/%252e%252e/quic-cacheable',
@@ -6356,6 +6372,18 @@ for attempt in 1 2 3 4 5; do
   sleep 1
 done
 
+# RT-164: warm identity, then negotiate gzip on an H3 cache hit.
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  /quic-encoding - > "$web_root/encoding-miss"
+grep -qiE '^vary: Accept-Encoding$' "$web_root/encoding-miss"
+! grep -q '^x-cache:' "$web_root/encoding-miss"
+"$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
+  /quic-encoding gzip > "$web_root/encoding-hit"
+grep -qE '^x-cache: HIT$' "$web_root/encoding-hit"
+grep -qiE '^vary: Accept-Encoding$' "$web_root/encoding-hit"
+grep -qE '^content-encoding: gzip$' "$web_root/encoding-hit"
+tail -n +6 "$web_root/encoding-hit" | gzip -dc | cmp - <(tail -c 2071 "$web_root/encoding-miss")
+
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
   /quic-cacheable > "$web_root/quic-cache-out1"
 grep -qE '^status: 200$' "$web_root/quic-cache-out1"
@@ -6387,8 +6415,7 @@ test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 # across H3/H1/H2 (Host is case-insensitive, RFC 9110 4.2.3), query strings
 # and double-encoded paths stay distinct, a non-normalizable target still
 # 400s -- and cycle0431 RT-134's gate holds on this protocol too: a path
-# spelling normalization would have to change is relayed to the origin
-# verbatim rather than answered from the canonical entry's slot, because
+# changed spelling is forwarded in canonical form rather than answered from the canonical entry's slot, because
 # the key would otherwise have named a URI this gateway never fetched.
 quic_norm_hits=$quic_cache_hits_after_first
 for h3_variant in '/%71uic-cacheable' '/x/../quic-cacheable'; do
@@ -6396,7 +6423,7 @@ for h3_variant in '/%71uic-cacheable' '/x/../quic-cacheable'; do
     "$h3_variant" > "$web_root/quic-cache-norm-out"
   grep -qE '^status: 200$' "$web_root/quic-cache-norm-out"
   ! grep -q '^x-cache:' "$web_root/quic-cache-norm-out"
-  test "$(tail -1 "$web_root/quic-cache-norm-out")" = "raw:$h3_variant"
+  test "$(tail -1 "$web_root/quic-cache-norm-out")" = "hello-v1"
   quic_norm_hits=$((quic_norm_hits + 1))
   test "$(wc -c < "$quic_cache_hits_file")" = "$quic_norm_hits"
 done
@@ -6441,7 +6468,7 @@ curl -k --http1.1 --path-as-is --fail --silent -H "Host: LOCALHOST" \
   --dump-header "$web_root/quic-cache-h1-bypass" --output "$web_root/quic-cache-h1-bb" \
   "https://127.0.0.1:$port_quic_cache/x/../quic-cacheable"
 ! grep -qi '^X-Cache:' "$web_root/quic-cache-h1-bypass"
-test "$(cat "$web_root/quic-cache-h1-bb")" = "raw:/x/../quic-cacheable"
+test "$(cat "$web_root/quic-cache-h1-bb")" = "hello-v1"
 quic_cache_hits_after_first=$((quic_cache_hits_after_first + 1))
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 
@@ -6449,7 +6476,7 @@ curl -k --http2 --path-as-is --fail --silent -H "Host: LOCALHOST" \
   --dump-header "$web_root/quic-cache-h2-bypass" --output "$web_root/quic-cache-h2-bb" \
   "https://127.0.0.1:$port_quic_cache/%71uic-cacheable"
 ! grep -qi '^x-cache:' "$web_root/quic-cache-h2-bypass"
-test "$(cat "$web_root/quic-cache-h2-bb")" = "raw:/%71uic-cacheable"
+test "$(cat "$web_root/quic-cache-h2-bb")" = "hello-v1"
 quic_cache_hits_after_first=$((quic_cache_hits_after_first + 1))
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_cache_hits_after_first"
 
@@ -6464,7 +6491,7 @@ quic_q1_hits=$(wc -c < "$quic_cache_hits_file")
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
   '/x/../quic-cacheable?k=1' > "$web_root/quic-cache-q1-hit"
 ! grep -q '^x-cache:' "$web_root/quic-cache-q1-hit"
-test "$(tail -1 "$web_root/quic-cache-q1-hit")" = "raw:/x/../quic-cacheable?k=1"
+test "$(tail -1 "$web_root/quic-cache-q1-hit")" = "quic-q1"
 quic_q1_hits=$((quic_q1_hits + 1))
 test "$(wc -c < "$quic_cache_hits_file")" = "$quic_q1_hits"
 
@@ -6488,7 +6515,7 @@ quic_dbl_hits=$(wc -c < "$quic_cache_hits_file")
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
   '/a/./%252e%252e/quic-cacheable' > "$web_root/quic-cache-dbl2"
 ! grep -q '^x-cache:' "$web_root/quic-cache-dbl2"
-test "$(tail -1 "$web_root/quic-cache-dbl2")" = "raw:/a/./%252e%252e/quic-cacheable"
+test "$(tail -1 "$web_root/quic-cache-dbl2")" = "quic-double-enc"
 test "$(wc -c < "$quic_cache_hits_file")" = "$((quic_dbl_hits + 1))"
 
 "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_quic_cache_udp" \
@@ -6774,7 +6801,8 @@ tail -n +6 "$web_root/quic-compress-proxy-gzip-out" | gunzip \
   > "$web_root/quic-compress-proxy-plain-out"
 grep -qE '^status: 200$' "$web_root/quic-compress-proxy-plain-out"
 ! grep -q '^content-encoding:' "$web_root/quic-compress-proxy-plain-out"
-tail -n +4 "$web_root/quic-compress-proxy-plain-out" \
+grep -qiE '^vary: Accept-Encoding$' "$web_root/quic-compress-proxy-plain-out"
+tail -n +5 "$web_root/quic-compress-proxy-plain-out" \
   | diff - "$compress_proxy_root/page.html"
 
 "$project_dir/build/quic-handshake-check" 127.0.0.1 \
@@ -7172,7 +7200,7 @@ grep -qE '^status: 403$' "$web_root/h3-deny-healthz"
 # checks above" refill, but those checks target /metrics and /healthz,
 # which are rate-limit EXEMPT -- the exemption is evaluated before the
 # limiter, so an action=deny 403 on either path costs no token and there
-# was nothing to refill. (b) The limiter is fed a whole monotonic second
+# was nothing to refill. (b) The old limiter was fed a whole monotonic second
 # (magnus_steady_seconds() * 1000 -> magnus_rate_allow(),
 # src/magnus_policy.c), so the bucket gains `rps` tokens whenever a
 # CLOCK_MONOTONIC second boundary falls between two requests. At 1 rps one
@@ -7210,9 +7238,9 @@ checker = sys.argv[4]
 # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
 # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
 ctx = (ssl._create_unverified_context()
-       if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+       if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
        else ssl.create_default_context(
-           cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+           cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
 raw = socket.create_connection(("127.0.0.1", tcp_port), timeout=5)
 tls_sock = ctx.wrap_socket(raw, server_hostname="localhost")
 tls_sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
@@ -7479,7 +7507,7 @@ for bad in '/../etc/passwd' '/%2e%2e/etc/passwd' '/a/../../etc/passwd' \
 done
 
 # Permissive half: ordinary traffic is untouched. A normal static file, a
-# normal proxied request (raw target forwarded through unmodified, query
+# normal proxied request (canonical path forwarded, query
 # string and percent-escapes intact), and the "//"/"/./"/inside-the-root
 # "/../" spellings of that same proxy route -- all of which normalize to
 # "/api/..." and therefore still match it rather than being refused.
@@ -7493,13 +7521,13 @@ curl -k --path-as-is --http1.1 --fail --silent \
   | grep -q '^upstream-saw path=/api/a%20b$'
 curl -k --path-as-is --http1.1 --fail --silent \
   "https://127.0.0.1:$port_pathsec/api//foo" \
-  | grep -q '^upstream-saw path=/api//foo$'
+  | grep -q '^upstream-saw path=/api/foo$'
 curl -k --path-as-is --http1.1 --fail --silent \
   "https://127.0.0.1:$port_pathsec/api/./foo" \
-  | grep -q '^upstream-saw path=/api/./foo$'
+  | grep -q '^upstream-saw path=/api/foo$'
 curl -k --path-as-is --http1.1 --fail --silent \
   "https://127.0.0.1:$port_pathsec/api/x/../foo" \
-  | grep -q '^upstream-saw path=/api/x/../foo$'
+  | grep -q '^upstream-saw path=/api/foo$'
 # A query string is exempt from the whole policy -- it never becomes a
 # path, and "//" or "../" inside a query *value* is ordinary traffic.
 curl -k --path-as-is --http1.1 --fail --silent \
@@ -7568,7 +7596,13 @@ pathsec_check /proxy 200 /
 pathsec_check '/proxy?x=1' 200 '/?x=1'
 pathsec_check /proxy/foo 200 /foo
 pathsec_check '/proxy/x/../a%20b%3F?q=%2f' 200 '/a%20b%3F?q=%2f'
-pathsec_check /proxy/raw/./foo 200 /proxy/raw/./foo
+pathsec_check /proxy/raw/./foo 200 /proxy/raw/foo
+pathsec_check '/x/../%70roxy/foo' 200 /foo
+pathsec_check '/api/x/../a%3Fb?q=%2F' 200 '/api/a%3Fb?q=%2F'
+for prefix in /proxy /api; do
+  pathsec_check "$prefix/echo%2f..%2fother" 400
+  pathsec_check "$prefix/a%5Cb" 400
+done
 
 kill -TERM "$server_pid"
 wait "$server_pid"
@@ -8480,8 +8514,8 @@ tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
 upstream = 127.0.0.1:$port_f5_up
 access_log = on
-# cycle0231: 0.001 rps / burst=4 instead of 1 rps / burst=3. The limiter
-# is fed a whole monotonic second (magnus_steady_seconds() * 1000 ->
+# cycle0231: 0.001 rps / burst=4 instead of 1 rps / burst=3. The old limiter
+# was fed a whole monotonic second (magnus_steady_seconds() * 1000 ->
 # magnus_rate_allow(), src/magnus_policy.c), so the bucket gains rps
 # tokens whenever a CLOCK_MONOTONIC second boundary falls between two
 # requests. At 1 rps that single crossing refilled the whole burst, so
@@ -8571,23 +8605,10 @@ echo "h2-observability (F-5): H2 200/403/429/404/proxy all increment counters ex
 # record access log lines across HTTP/1.1, HTTP/2, and HTTP/3 while keeping
 # 400 rejection semantics intact.
 #
-# cycle0231: this block used to run as two bursts separated by `sleep 5`,
-# at rate_limit_rps=0.5/burst=2, relying on the second burst finding a
-# refilled bucket. The limiter is fed a WHOLE monotonic second
-# (magnus_rate_allow_client_steady() -> magnus_steady_seconds() * 1000 ->
-# magnus_rate_allow(), src/magnus_policy.c), so the bucket gains `rps`
-# tokens every time a CLOCK_MONOTONIC second boundary happens to fall
-# between two requests -- regardless of where the burst starts. "The
-# third request of a burst is denied" therefore held only while no second
-# boundary landed inside the burst, which across three TLS handshakes is
-# a coin flip under suite load. When one did land, the third request was
-# admitted with 400 instead of 429 and only the 429/rate-limit assertions
-# failed (4xx stayed 6 either way, which is why the symptom read as flaky
-# rather than broken).
+# RT-169: keep the existing single-window test across all protocols.
 # The sequence is now a SINGLE no-refill window: burst=4 admits the four
 # gate-400 requests and every later request in the window is denied. At
-# 0.001 rps a second boundary credits 0.001 tokens, so ~1000 of them
-# (~1000 s) would have to pass before the bucket hands back one -- how
+# 0.001 rps ~1000 seconds would have to pass before the bucket hands back one -- how
 # long the burst takes, and where it falls relative to a tick, no longer
 # change any outcome. That also makes the shared-bucket claim stronger
 # than the old shape could: the H1, H2 and H3 admissions are what exhaust
@@ -8606,7 +8627,7 @@ tls_cert = $web_root/quic-server.crt
 tls_key = $web_root/quic-server.key
 $(quic_config "$port_f6_udp")
 access_log = on
-# 0.001 rps = one token per ~1000 whole-second ticks, i.e. no refill
+# 0.001 rps = one token per ~1000 seconds, i.e. no refill
 # within any plausible runtime of this block; burst=4 is what the four
 # admissions below spend.
 # /healthz and /metrics are rate-limit exempt, so the readiness probe
@@ -8665,9 +8686,15 @@ test "$(curl -k --http2 --path-as-is --silent --dump-header "$web_root/f6-h2-2.h
   "https://127.0.0.1:$port_f6_srv/%zz")" = '429'
 grep -qiE '^x-magnus-request-id: [0-9a-f]{32}' "$web_root/f6-h2-2.hdr"
 
+for hdr in f6-h1-3 f6-h2-2; do
+  test "$(grep -ic '^retry-after:' "$web_root/$hdr.hdr")" = 1
+  grep -qiE '^retry-after: (9[0-9]{2}|1000)[[:space:]]*$' "$web_root/$hdr.hdr"
+done
 if http3_enabled; then
-  "$project_dir/build/quic-handshake-check" 127.0.0.1 "$port_f6_udp" \
-    '/%zz' | grep -qE '^status: 429$'
+  QUIC_PRINT_RETRY_AFTER=1 "$project_dir/build/quic-handshake-check" \
+    127.0.0.1 "$port_f6_udp" '/%zz' > "$web_root/f6-h3-2.hdr"
+  grep -qE '^status: 429$' "$web_root/f6-h3-2.hdr"
+  grep -qE '^retry-after: (9[0-9]{2}|1000)$' "$web_root/f6-h3-2.hdr"
 else
   test "$(curl -k --http2 --path-as-is --silent --output /dev/null \
     --write-out '%{http_code}' "https://127.0.0.1:$port_f6_srv/%zz")" = '429'
@@ -9362,9 +9389,9 @@ def send_h1_raw(req):
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     ctx = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -9387,9 +9414,9 @@ def send_h1(path, host_value):
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     ctx = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -9414,9 +9441,9 @@ def send_h2(headers):
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     ctx = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     ctx.set_alpn_protocols(["h2"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -9762,11 +9789,7 @@ echo "authority-parity (H-2+M-4, cycle1031 H-2+H-3): 256B authority/Host 400, :a
 #   - M-2: H3 and H2 both forward Host: magnus-upstream (never Host: localhost)
 #          when both :authority and host are absent.
 #   - M-4: Multiple Cache-Control / Vary headers are merged (never overwritten)
-#          and capture-buffer overflow fails closed (uncacheable). Since
-#          cycle1831 RT-125 the merged-Vary row is asserted as UNCACHEABLE
-#          rather than cacheable -- any non-empty Vary now excludes a
-#          response, Accept-Encoding included -- and the merged-Cache-Control
-#          positive control moved to /c1031-cache/multi-ok-novary.
+#          and overflow fails closed. RT-164 accepts only the encoding axis.
 #   - M-5: SCGI / uWSGI response translators fail closed (502) on
 #          Transfer-Encoding and strip other hop-by-hop headers.
 # ---------------------------------------------------------------------------
@@ -9891,10 +9914,7 @@ def handle_http(conn):
             ).encode("ascii") + body
             conn.sendall(resp)
         elif path == "/c1031-cache/multi-ok-novary":
-            # cycle1831 RT-125: the Cache-Control half of M-4's merge, with
-            # no Vary at all -- this is now the positive control for "a
-            # valid merged Cache-Control still caches", since any non-empty
-            # Vary (Accept-Encoding included) makes a response uncacheable.
+            # Positive control without Vary.
             n = bump(path)
             body = f"novary-{n}".encode("ascii")
             resp = (
@@ -10131,9 +10151,9 @@ def send_h2(headers):
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     ctx = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     ctx.set_alpn_protocols(["h2"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10193,9 +10213,9 @@ def send_h1(path, raw_request=None):
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     ctx = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10289,11 +10309,7 @@ for uncacheable in (
     assert "x-cache: hit" not in h2.lower(), (uncacheable, h2)
     assert b1.endswith("-1") and b2.endswith("-2"), (uncacheable, b1, b2)
 
-# A valid merged Cache-Control (public + max-age=60) still caches -- with no
-# Vary at all. cycle1831 RT-125 moved the positive control onto this path:
-# the cache now stores nothing that declares a variation axis, because it
-# keys on (host, target) alone and has no secondary key to match one
-# against (RFC 9111 4.1).
+# A valid merged Cache-Control still caches.
 st1, h1, b1 = send_h1("/c1031-cache/multi-ok-novary")
 st2, h2, b2 = send_h1("/c1031-cache/multi-ok-novary")
 assert st1 == 200 and st2 == 200, (st1, st2)
@@ -10301,21 +10317,13 @@ assert "x-cache: hit" in h2.lower(), h2
 assert b1 == "novary-1" and b2 == "novary-1", (b1, b2)
 
 # ...and the same merged Cache-Control alongside a duplicate
-# `Vary: Accept-Encoding` is NOT cached (cycle1831 RT-125 / F4). Until
-# 2.68.0 Accept-Encoding was admitted here as a degenerate axis, on the
-# strength of magnus_proxy_pick_and_start()'s own fixed outbound request
-# never negotiating an encoding -- an invariant of a different module that
-# the cache can neither see nor re-check, while the stored entry still
-# replayed `Vary: Accept-Encoding` to clients that negotiated nothing.
-# M-4's own property is unchanged and still asserted by this line: the two
-# Vary field lines are merged rather than overwritten, so the response is
-# refused on the axis they name instead of being stored.
+# RT-164 stores identity and merges duplicate Accept-Encoding fields.
 st1, h1, b1 = send_h1("/c1031-cache/multi-ok")
 st2, h2, b2 = send_h1("/c1031-cache/multi-ok")
 assert st1 == 200 and st2 == 200, (st1, st2)
-assert "x-cache: hit" not in h2.lower(), h2
-assert b1 == "ok-1" and b2 == "ok-2", (b1, b2)
-assert "vary: accept-encoding" in h1.lower(), h1
+assert "x-cache: hit" in h2.lower(), h2
+assert b1 == "ok-1" and b2 == "ok-1", (b1, b2)
+assert h1.lower().count("vary: accept-encoding") == 1, h1
 
 # M-5: SCGI and uWSGI Transfer-Encoding responses fail closed with 502;
 # other hop-by-hop headers (Keep-Alive, Upgrade) are stripped.
@@ -10696,9 +10704,9 @@ def send_h2(req_headers):
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     ctx = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     ctx.set_alpn_protocols(["h2"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10733,9 +10741,9 @@ def send_h1(raw_req):
     # TLS verification ON by default (see MAGNUS_TEST_CA_FILE /
     # MAGNUS_TEST_INSECURE=1 explicit-exception convention).
     ctx = (ssl._create_unverified_context()
-           if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1"
+           if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1'
            else ssl.create_default_context(
-               cafile=__import__("os").environ.get("MAGNUS_TEST_CA_FILE") or None))
+               cafile=__import__('os').environ.get('MAGNUS_TEST_CA_FILE') or None))
     ctx.set_alpn_protocols(["http/1.1"])
     raw = socket.create_connection(("127.0.0.1", tls_port), timeout=5)
     sock = ctx.wrap_socket(raw, server_hostname="localhost")
@@ -10896,7 +10904,7 @@ def raw_h1(payload):
         s.close()
 
 # cycle0231: no clock alignment any more. The alignment this used to do
-# was aimed at a real effect -- the bucket is fed whole CLOCK_MONOTONIC
+# was aimed at a real effect -- the bucket was fed whole CLOCK_MONOTONIC
 # seconds (magnus_rate_allow_client_steady(); cycle1031 removed the last
 # wall-clock caller), so starting just after a tick bought the burst most
 # of a second before the next one credited 5 fresh tokens -- but it only
@@ -10910,7 +10918,7 @@ def raw_h1(payload):
 st, rid = raw_h1(b"BAD\r\n\r\n")
 assert st == 400 and len(rid) == 32, (st, rid)
 # 2. 414 URI Too Long
-st, rid = raw_h1(b"GET /" + b"a" * 300 + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+st, rid = raw_h1(b"GET /" + b"a" * 4096 + b" HTTP/1.1\r\nHost: x\r\n\r\n")
 assert st == 414 and len(rid) == 32, (st, rid)
 # 3. 505 HTTP Version Not Supported
 st, rid = raw_h1(b"GET / HTTP/2.0\r\nHost: x\r\n\r\n")
