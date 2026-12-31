@@ -18117,8 +18117,8 @@ magnus_dispatch_request(int epoll_fd, magnus_connection_t *connection,
      * tests/test-auth-view.sh pin. */
     magnus_phase_request_credential(&request,
                                     magnus_http_has_credential(parsed));
+    const char *route_label = decision.route_name;
     if (magnus_phase_engine.needs_context) {
-        const char *route_label = decision.route_name;
         magnus_phase_request_context(&request, parsed->host,
                                      connection->client_address,
                                      decision.route_index,
