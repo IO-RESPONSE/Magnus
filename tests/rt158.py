@@ -1,4 +1,5 @@
 """RT-158 listener regression. Times are seconds to first read and EOF."""
+import rt159
 import contextlib, functools, http.server, socket, ssl, subprocess, tempfile, threading, time
 from pathlib import Path
 
@@ -45,13 +46,14 @@ def check(tls, upstream, root):
                         attrs = cookies[0].split(b'; ')[1:]
                         assert attrs == [b'Path=/', b'HttpOnly', b'SameSite=Lax'] + ([b'Secure'] if tls else [])
                     print(tls, malformed, data[:20], first, elapsed, [x.split(b';')[1:] for x in cookies], flush=True)
+            rt159.check(addr, ctx if tls else None)
         finally:
             if server.poll() is None:
                 server.terminate()
 
 
 with tempfile.TemporaryDirectory() as root, http.server.HTTPServer(
-        ('127.0.0.1', 0), functools.partial(http.server.SimpleHTTPRequestHandler,
+        ('127.0.0.1', 0), functools.partial(rt159.Echo,
                                           directory=root+'/public')) as backend:
     public = Path(root) / 'public'
     public.mkdir()

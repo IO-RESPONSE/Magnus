@@ -42,6 +42,8 @@ static const char *const magnus_fuzz_response_seeds[] = {
     "Status:\r\n\r\n",
     "Status:200\r\n\r\n",                                  /* no space */
     ":\r\n\r\n",                                            /* empty name */
+    "Location: https://example.test/next\r\n\r\n",
+    "Content-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
     "\r\n\r\n\r\n\r\n",
 };
 
@@ -150,12 +152,14 @@ main(void)
             body = magnus_fastcgi_find_body(buffer, length, &header_text_length);
             if (body != NULL) {
                 size_t body_length = length - (size_t) (body - buffer);
+                bool head_request = (magnus_fuzz_rand() % 4) == 0;
                 bool close_connection = (magnus_fuzz_rand() % 2) == 0;
                 const char *affinity = (magnus_fuzz_rand() % 2) == 0
                     ? NULL : "05-abc123";
                 (void) magnus_fastcgi_translate_headers(false, buffer,
-                    header_text_length, body_length, close_connection,
-                    affinity, "magnus-fuzz/0.1", out, out_capacity, &status);
+                    header_text_length, body_length, head_request,
+                    close_connection, affinity, "magnus-fuzz/0.1", out,
+                    out_capacity, &status);
             }
         } else {
             unsigned char header[MAGNUS_FASTCGI_HEADER_LEN];

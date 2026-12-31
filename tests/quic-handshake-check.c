@@ -113,6 +113,12 @@ static size_t g_no_fin_body_sent;
 static const char *g_request_content_length;
 static const char *g_override_method;
 static int64_t g_primary_stream_id = -1;
+static int64_t g_sibling_stream_id = -1;
+static char g_sibling_status[8];
+static bool g_sibling_done;
+static bool g_expect_stream_reset;
+static bool g_primary_reset_received;
+static uint64_t g_primary_reset_code;
 static bool g_split_body_hold;
 static unsigned long g_split_body_ms;
 static bool g_split_sibling_fatal;
@@ -121,6 +127,7 @@ static char g_response_content_encoding[32]; /* roadmap 4e */
 static char g_response_vary[32]; /* roadmap 4e */
 static char g_response_set_cookie[128]; /* roadmap 4h */
 static char g_response_x_cache[32]; /* roadmap 4i */
+static char g_retry_after[11];
 static char g_response_request_id[64]; /* cycle1431 */
 /* cycle2031 RT-129: the three response headers a byte-range answer is
  * made of, so the HTTP/3 half of that case can be measured the same way
@@ -157,6 +164,23 @@ static const char *g_reset_followup_path;
 static bool g_reset_pending;
 static bool g_reset_issued;
 static bool g_response_done;
+
+static int
+report_reset(ngtcp2_conn *conn, int64_t id, uint64_t size, uint64_t code,
+             void *user, void *stream)
+{
+    (void) conn;
+    (void) size;
+    (void) user;
+    (void) stream;
+    if (id == g_primary_stream_id) {
+        if (printf("reset-code: %llu\n", (unsigned long long) code) < 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        g_response_done = true;
+    }
+    return 0;
+}
+
 static bool g_draining;
 static bool g_skip_initial_request;
 static const char *g_raw_h3_probe;
@@ -275,6 +299,25 @@ extend_max_stream_data_cb(ngtcp2_conn *conn, int64_t stream_id,
 }
 
 static int
+ngtcp2_stream_reset_cb(ngtcp2_conn *conn, int64_t stream_id,
+                       uint64_t final_size, uint64_t app_error_code,
+                       void *user_data, void *stream_user_data)
+{
+    (void) conn;
+    (void) final_size;
+    (void) user_data;
+    (void) stream_user_data;
+    if (stream_id == g_primary_stream_id && !g_primary_reset_received) {
+        g_primary_reset_received = true;
+        g_primary_reset_code = app_error_code;
+    }
+    if (g_httpconn) {
+        (void) nghttp3_conn_shutdown_stream_read(g_httpconn, stream_id);
+    }
+    return 0;
+}
+
+static int
 ngtcp2_stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
                        uint64_t app_error_code, void *user_data,
                        void *stream_user_data)
@@ -282,6 +325,12 @@ ngtcp2_stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
     (void) conn;
     (void) user_data;
     (void) stream_user_data;
+    if (stream_id == g_primary_stream_id
+        && (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) != 0
+        && !g_primary_reset_received) {
+        g_primary_reset_received = true;
+        g_primary_reset_code = app_error_code;
+    }
     if (g_httpconn) {
         if ((flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) == 0)
             app_error_code = NGHTTP3_H3_NO_ERROR;
@@ -386,10 +435,20 @@ http_recv_header_cb(nghttp3_conn *conn, int64_t stream_id, int32_t token,
                     void *conn_user_data, void *stream_user_data)
 {
     (void) conn;
-    (void) stream_id;
     (void) flags;
     (void) conn_user_data;
     (void) stream_user_data;
+    if (g_expect_stream_reset && g_sibling_stream_id >= 0
+        && stream_id == g_sibling_stream_id) {
+        if (token == NGHTTP3_QPACK_TOKEN__STATUS) {
+            nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+            size_t length = v.len < sizeof(g_sibling_status) - 1
+                ? v.len : sizeof(g_sibling_status) - 1;
+            memcpy(g_sibling_status, v.base, length);
+            g_sibling_status[length] = '\0';
+        }
+        return 0;
+    }
     if (token == NGHTTP3_QPACK_TOKEN__STATUS) {
         nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
         size_t length = v.len < sizeof(g_response_status) - 1
@@ -450,6 +509,14 @@ http_recv_header_cb(nghttp3_conn *conn, int64_t stream_id, int32_t token,
                 ? v.len : sizeof(g_response_content_range) - 1;
             memcpy(g_response_content_range, v.base, length);
             g_response_content_range[length] = '\0';
+        } else if (n.len == 11 && n.base != NULL
+                   && memcmp(n.base, "retry-after", 11) == 0
+                   && secure_getenv("QUIC_PRINT_RETRY_AFTER") != NULL) {
+            nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+            if (v.base == NULL || v.len == 0 || v.len >= sizeof(g_retry_after)
+                || g_retry_after[0] != '\0') return NGHTTP3_ERR_CALLBACK_FAILURE;
+            memcpy(g_retry_after, v.base, v.len);
+            g_retry_after[v.len] = '\0';
         } else if (n.len == 19
                    && strncasecmp((const char *) n.base,
                                   "x-magnus-request-id", 19) == 0) {
@@ -480,9 +547,13 @@ http_end_stream_cb(nghttp3_conn *conn, int64_t stream_id, void *conn_user_data,
                    void *stream_user_data)
 {
     (void) conn;
-    (void) stream_id;
     (void) conn_user_data;
     (void) stream_user_data;
+    if (g_expect_stream_reset && g_sibling_stream_id >= 0
+        && stream_id == g_sibling_stream_id) {
+        g_sibling_done = true;
+        return 0;
+    }
     g_response_done = true;
     return 0;
 }
@@ -987,9 +1058,20 @@ setup_httpconn(void)
     }
 
     if (g_skip_initial_request) return 0;
-    if (secure_getenv("QUIC_SAME_PKT_SIBLING") != NULL) {
-        int64_t sibling_sid = -1;
-        if (submit_request_get_sid(&sibling_sid) != 0) return -1;
+    {
+        const char *sib_env = secure_getenv("QUIC_SAME_PKT_SIBLING");
+        if (sib_env != NULL && strcmp(sib_env, "after") == 0) {
+            int64_t sibling_sid = -1;
+            if (submit_request() != 0) return -1;
+            if (submit_request_get_sid(&sibling_sid) != 0) return -1;
+            g_sibling_stream_id = sibling_sid;
+            return 0;
+        }
+        if (sib_env != NULL) {
+            int64_t sibling_sid = -1;
+            if (submit_request_get_sid(&sibling_sid) != 0) return -1;
+            g_sibling_stream_id = sibling_sid;
+        }
     }
     return submit_request();
 }
@@ -1071,6 +1153,10 @@ static bool
 phase1_done(void)
 {
     if (g_draining) return true;
+    if (g_expect_stream_reset) {
+        return g_handshake_confirmed && g_primary_reset_received
+            && (g_sibling_stream_id < 0 || g_sibling_done);
+    }
     return g_handshake_confirmed
         && (!g_request_path || g_skip_initial_request || g_response_done
             /* cycle0031 RT-147: the initial request is driven by THIS
@@ -1352,6 +1438,7 @@ reset_response_state(void)
     g_response_vary[0] = '\0';
     g_response_set_cookie[0] = '\0';
     g_response_x_cache[0] = '\0';
+    g_retry_after[0] = '\0';
     g_response_request_id[0] = '\0';
     g_response_content_type[0] = '\0';
     g_response_content_range[0] = '\0';
@@ -1590,6 +1677,8 @@ main(int argc, char **argv)
      * deadline, if a real response arrives first, or if the code differs. */
     const char *expect_close_after_env =
         secure_getenv("QUIC_EXPECT_CLOSE_AFTER_REQUEST");
+    const char *expect_stream_reset_env =
+        secure_getenv("QUIC_EXPECT_STREAM_RESET");
     unsigned long repeat_count = repeat_env ? strtoul(repeat_env, NULL, 10) : 0;
     unsigned long pause_at = pause_at_env ? strtoul(pause_at_env, NULL, 10) : 0;
     unsigned long pause_ms = pause_ms_env ? strtoul(pause_ms_env, NULL, 10) : 0;
@@ -1604,6 +1693,11 @@ main(int argc, char **argv)
         && expect_close_after_env[0] != '\0';
     uint64_t expected_close_after_code = expect_close_after
         ? (uint64_t) strtoull(expect_close_after_env, NULL, 0) : 0;
+    uint64_t expected_stream_reset_code =
+        (expect_stream_reset_env != NULL && expect_stream_reset_env[0] != '\0')
+        ? (uint64_t) strtoull(expect_stream_reset_env, NULL, 0) : 0;
+    g_expect_stream_reset =
+        (expect_stream_reset_env != NULL && expect_stream_reset_env[0] != '\0');
     int fd;
     struct sockaddr_in address;
     SSL_CTX *ssl_ctx;
@@ -1841,10 +1935,13 @@ main(int argc, char **argv)
     callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
     callbacks.recv_stream_data = recv_stream_data_cb;
     callbacks.acked_stream_data_offset = acked_stream_data_offset_cb;
+    callbacks.stream_reset = ngtcp2_stream_reset_cb;
     callbacks.stream_close = ngtcp2_stream_close_cb;
     callbacks.extend_max_stream_data = extend_max_stream_data_cb;
     callbacks.recv_rx_key = recv_rx_key_cb;
     callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
+    if (secure_getenv("QUIC_REPORT_RESET") != NULL)
+        callbacks.stream_reset = report_reset;
     callbacks.rand = rand_cb;
     callbacks.get_new_connection_id = get_new_connection_id_cb;
     callbacks.update_key = ngtcp2_crypto_update_key_cb;
@@ -2716,6 +2813,81 @@ main(int argc, char **argv)
         }
     }
 
+    if (g_expect_stream_reset) {
+        const char *after_path = secure_getenv("QUIC_AFTER_GET_PATH");
+        char after_status[8] = "";
+        if (g_draining) {
+            const ngtcp2_ccerr *cc = ngtcp2_conn_get_ccerr(g_conn);
+            if (fprintf(stderr,
+                    "quic-handshake-check: expected stream reset 0x%llx "
+                    "but got CONNECTION_CLOSE type=%d code=0x%llx\n",
+                    (unsigned long long) expected_stream_reset_code,
+                    (int) cc->type,
+                    (unsigned long long) cc->error_code) < 0) abort();
+            return 1;
+        }
+        if (g_response_done) {
+            if (fprintf(stderr, "quic-handshake-check: expected stream reset "
+                            "0x%llx but got response status %s\n",
+                    (unsigned long long) expected_stream_reset_code,
+                    g_response_status) < 0) abort();
+            return 1;
+        }
+        if (!g_primary_reset_received) {
+            if (fprintf(stderr, "quic-handshake-check: expected stream reset "
+                            "0x%llx for '%s', none arrived within %d seconds\n",
+                    (unsigned long long) expected_stream_reset_code,
+                    g_request_path, deadline_seconds) < 0) abort();
+            return 1;
+        }
+        if (g_primary_reset_code != expected_stream_reset_code) {
+            if (fprintf(stderr, "quic-handshake-check: unexpected stream reset "
+                            "code 0x%llx (wanted 0x%llx)\n",
+                    (unsigned long long) g_primary_reset_code,
+                    (unsigned long long) expected_stream_reset_code) < 0) abort();
+            return 1;
+        }
+        if (g_sibling_stream_id >= 0 && !g_sibling_done) {
+            if (fprintf(stderr, "quic-handshake-check: same-packet sibling "
+                            "stream did not complete\n") < 0) abort();
+            return 1;
+        }
+        if (after_path != NULL && after_path[0] != '\0') {
+            g_expect_stream_reset = false;
+            g_request_path = after_path;
+            g_override_method = "GET";
+            g_send_request_body = false;
+            g_no_fin_body = false;
+            g_request_content_length = NULL;
+            g_response_done = false;
+            g_response_body_len = 0;
+            g_response_status[0] = '\0';
+            if (submit_request() != 0) return 1;
+            flush(fd);
+            deadline = now_ns()
+                + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
+            if (run_event_loop(fd, &path, deadline, phase2_done) != 0)
+                return 1;
+            if (g_draining || !g_response_done) {
+                if (fprintf(stderr, "quic-handshake-check: follow-up GET to '%s' "
+                                "after stream reset failed (draining=%d)\n",
+                        after_path, (int) g_draining) < 0) abort();
+                return 1;
+            }
+            memcpy(after_status, g_response_status, sizeof(after_status));
+        }
+        send_connection_close(fd, &path);
+        if (printf("stream-reset: 0x%llx\n",
+                   (unsigned long long) g_primary_reset_code) < 0) abort();
+        if (g_sibling_stream_id >= 0) {
+            if (printf("sibling-status: %s\n", g_sibling_status) < 0) abort();
+        }
+        if (after_status[0] != '\0') {
+            if (printf("after-status: %s\n", after_status) < 0) abort();
+        }
+        return 0;
+    }
+
     if (repeat_count > 1) {
         unsigned long done = g_skip_initial_request ? 0 : 1;
         bool print_each = secure_getenv("QUIC_PRINT_EACH_STATUS") != NULL;
@@ -3070,6 +3242,8 @@ main(int argc, char **argv)
     /* roadmap 4i -- same convention again. */
     if (g_response_x_cache[0] != '\0')
         if (printf("x-cache: %s\n", g_response_x_cache) < 0) abort();
+    if (secure_getenv("QUIC_PRINT_RETRY_AFTER") != NULL
+        && printf("retry-after: %s\n", g_retry_after) < 0) abort();
     /* cycle1431: opt-in so existing callers' stdout line counts stay intact. */
     if (secure_getenv("QUIC_PRINT_REQUEST_ID") != NULL
         && g_response_request_id[0] != '\0')

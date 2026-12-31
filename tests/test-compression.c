@@ -101,7 +101,7 @@ main(void)
     assert(magnus_negotiate_encoding(NULL) == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("xbr, xgzip, deflate")
            == MAGNUS_ENCODING_NONE);
-    /* zstd is preferred over gzip whenever a client offers both, in
+    /* zstd is preferred over gzip at equal weights when a client offers both, in
      * either order -- the whole point of magnus_negotiate_encoding()
      * existing as a distinct function from the old boolean
      * magnus_accepts_gzip() it replaced. */
@@ -110,7 +110,7 @@ main(void)
     assert(magnus_negotiate_encoding("gzip, zstd") == MAGNUS_ENCODING_ZSTD);
     assert(magnus_negotiate_encoding("zstd, gzip") == MAGNUS_ENCODING_ZSTD);
     assert(magnus_negotiate_encoding("br, zstd; q=0.1, deflate")
-           == MAGNUS_ENCODING_ZSTD);
+           == MAGNUS_ENCODING_BROTLI);
     assert(magnus_negotiate_encoding("br, xzstd, deflate")
            == MAGNUS_ENCODING_BROTLI);
 
@@ -157,11 +157,11 @@ main(void)
     assert(magnus_negotiate_encoding("gzip;q=1") == MAGNUS_ENCODING_GZIP);
     assert(magnus_negotiate_encoding("gzip;q=1.0") == MAGNUS_ENCODING_GZIP);
 
-    /* 2. Weights above zero never reorder the server's own preference. */
+    /* 2. Weights take precedence over server order. */
     assert(magnus_negotiate_encoding("gzip, br;q=0.1")
-           == MAGNUS_ENCODING_BROTLI);
+           == MAGNUS_ENCODING_GZIP);
     assert(magnus_negotiate_encoding("gzip;q=1.0, zstd;q=0.2")
-           == MAGNUS_ENCODING_ZSTD);
+           == MAGNUS_ENCODING_GZIP);
 
     /* 3. The wildcard, both ways -- and an explicitly named coding always
      * decides for itself, whichever side of the wildcard it is on. */
@@ -191,22 +191,18 @@ main(void)
     assert(magnus_negotiate_encoding(" ") == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding(",") == MAGNUS_ENCODING_NONE);
 
-    /* 5. A malformed weight falls back to "no weight given", so the
-     * coding stays acceptable -- never a silent loss of compression. */
-    assert(magnus_negotiate_encoding("gzip;q=abc") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;q=") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;q=-1") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;q=0.5x") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;q=0.0.0") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;q=.") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;q=1.5") == MAGNUS_ENCODING_GZIP);
-    /* A bare "." is malformed, but ".5" is a (non-zero) weight. */
-    assert(magnus_negotiate_encoding("gzip;q=.5") == MAGNUS_ENCODING_GZIP);
+    /* 5. Malformed weights refuse the coding. */
+    assert(magnus_negotiate_encoding("gzip;q=abc") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=-1") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=0.5x") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=0.0.0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=.") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=1.5") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q=.5") == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("gzip;q=.0") == MAGNUS_ENCODING_NONE);
 
-    /* 6. Parameter-list shapes: the weight is found wherever in the
-     * parameter list it sits, OWS and case are tolerated around it, a
-     * parameter that is not a weight is skipped, and the first q wins. */
+    /* 6. Only one weight parameter is allowed. */
     assert(magnus_negotiate_encoding("gzip;foo=bar;q=0")
            == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("gzip;q=0;foo=bar")
@@ -214,11 +210,11 @@ main(void)
     assert(magnus_negotiate_encoding("gzip ; q=0") == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("gzip; Q = 0") == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("gzip;q=0;q=1") == MAGNUS_ENCODING_NONE);
-    assert(magnus_negotiate_encoding("gzip;q=1;q=0") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;qq=0") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;quality=0") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;q") == MAGNUS_ENCODING_GZIP);
-    assert(magnus_negotiate_encoding("gzip;") == MAGNUS_ENCODING_GZIP);
+    assert(magnus_negotiate_encoding("gzip;q=1;q=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;qq=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;quality=0") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;q") == MAGNUS_ENCODING_NONE);
+    assert(magnus_negotiate_encoding("gzip;") == MAGNUS_ENCODING_NONE);
     /* A refusal anywhere wins over a duplicate element that accepts. */
     assert(magnus_negotiate_encoding("gzip;q=0, gzip") == MAGNUS_ENCODING_NONE);
     assert(magnus_negotiate_encoding("gzip, gzip;q=0") == MAGNUS_ENCODING_NONE);

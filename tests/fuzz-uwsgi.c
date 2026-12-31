@@ -44,6 +44,9 @@ static const char *const magnus_fuzz_response_seeds[] = {
     "HTTP/1.1 200 OK\nContent-Type: text/plain\n\nbody",  /* bare LF */
     "HTTP/1.1 200 OK\r\nStatus: 500\r\n\r\n", /* Status: header too */
     "HTTP/2 200 OK\r\n\r\n",               /* not "HTTP/<digit>.<digit>" */
+    "HTTP/9.9 200 OK\r\n\r\n",             /* unsupported version */
+    "Location: https://example.test/next\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
 };
 
 static uint32_t magnus_fuzz_state;
@@ -130,6 +133,7 @@ main(void)
             char out[8192];
             size_t out_capacity = 8 + (magnus_fuzz_rand() % sizeof(out));
             size_t body_length = magnus_fuzz_rand() % 4096;
+            bool head_request = (magnus_fuzz_rand() % 4) == 0;
             bool close_connection = (magnus_fuzz_rand() % 2) == 0;
             const char *affinity = (magnus_fuzz_rand() % 2) == 0
                 ? NULL : "05-abc123";
@@ -141,7 +145,8 @@ main(void)
                 magnus_fuzz_mutate(buffer, &length, sizeof(buffer));
 
             (void) magnus_uwsgi_translate_headers(buffer, length, body_length,
-                close_connection, affinity, out, out_capacity, &status);
+                head_request, close_connection, affinity, out, out_capacity,
+                &status);
         } else {
             /* encode_var(): name/value pair encoding, output-direction. */
             unsigned char out[512];

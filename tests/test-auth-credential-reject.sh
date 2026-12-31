@@ -233,11 +233,11 @@ def send_h1(raw, use_tls=False, port=None):
         # TLS verification ON by default: fixture CA via
         # MAGNUS_TEST_CA_FILE; unverified only on explicit
         # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-        if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-        elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-            ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+        elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+            ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
         else:
             ctx.load_default_certs()
         sock = ctx.wrap_socket(sock, server_hostname="localhost")
@@ -335,11 +335,11 @@ def send_h2(headers, use_tls):
         # TLS verification ON by default: fixture CA via
         # MAGNUS_TEST_CA_FILE; unverified only on explicit
         # MAGNUS_TEST_INSECURE=1 (self-signed fixture runs).
-        if __import__("os").environ.get("MAGNUS_TEST_INSECURE") == "1":
+        if __import__('os').environ.get('MAGNUS_TEST_INSECURE') == '1':
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-        elif __import__("os").environ.get("MAGNUS_TEST_CA_FILE"):
-            ctx.load_verify_locations(cafile=__import__("os").environ["MAGNUS_TEST_CA_FILE"])
+        elif __import__('os').environ.get('MAGNUS_TEST_CA_FILE'):
+            ctx.load_verify_locations(cafile=__import__('os').environ['MAGNUS_TEST_CA_FILE'])
         else:
             ctx.load_default_certs()
         ctx.set_alpn_protocols(["h2"])

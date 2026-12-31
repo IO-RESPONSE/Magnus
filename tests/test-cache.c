@@ -138,12 +138,17 @@ main(void)
 
         magnus_cache_compute_freshness("max-age=60", NULL, NULL, false, now,
                                        &fr);
+        fr.can_encode = true;
         magnus_cache_store("example.com", "/a", 200, "HTTP/1.1 200 OK\r\n", 18,
                            "hello", 5, "\"etag1\"", NULL, &fr);
 
         e = magnus_cache_lookup("example.com", "/a");
         assert(e != NULL);
         assert(magnus_cache_entry_is_fresh(e, magnus_cache_now_ms()));
+        uint64_t stored = magnus_cache_entry_stored_at_ms(e);
+        assert(magnus_cache_age(e, 0) == 0);
+        assert(magnus_cache_age(e, stored + 999) == 0);
+        assert(magnus_cache_age(e, stored + 1000) == 1);
         assert(magnus_cache_entry_has_validator(e));
         assert(magnus_cache_entry_status(e) == 200);
         magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
@@ -164,7 +169,14 @@ main(void)
             magnus_cache_freshness_t fr2;
             magnus_cache_compute_freshness("max-age=120", NULL, NULL, false,
                                            magnus_cache_now_ms(), &fr2);
+            fr2.initial_age = UINT64_MAX - 1;
+            assert(magnus_cache_entry_can_encode(e));
+            fr2.no_transform = true;
             magnus_cache_revalidated(e, &fr2);
+            assert(!magnus_cache_entry_can_encode(e));
+            stored = magnus_cache_entry_stored_at_ms(e);
+            assert(magnus_cache_age(e, stored) == UINT64_MAX - 1);
+            assert(magnus_cache_age(e, stored + 2000) == UINT64_MAX);
             magnus_cache_entry_data(e, &h, &hl, &b, &bl, &et, &lm);
             assert(bl == 5 && memcmp(b, "hello", 5) == 0);
             assert(magnus_cache_entry_is_fresh(e, magnus_cache_now_ms()));

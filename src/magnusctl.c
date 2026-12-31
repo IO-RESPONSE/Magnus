@@ -125,6 +125,40 @@ magnusctl_diag(const char *format, ...)
     }
 }
 
+/* Cleanup diagnostics preserve the command result and the primary errno.
+ * Never retry close: the descriptor number may already have been reused. */
+static void
+magnusctl_close_fd(int fd)
+{
+    int saved_errno = errno;
+
+    if (close(fd) != 0)
+        magnusctl_diag("magnusctl: close fd %d failed: %s\n", fd, strerror(errno));
+    errno = saved_errno;
+}
+
+/* Only for abandoned writes. The pre-rename fclose must still gate commit. */
+static void
+magnusctl_close_temp(FILE *file)
+{
+    int saved_errno = errno;
+
+    if (file != NULL && fclose(file) != 0)
+        magnusctl_diag("magnusctl: temporary file close failed: %s\n",
+                       strerror(errno));
+    errno = saved_errno;
+}
+
+static void
+magnusctl_unlink_temp(const char *path)
+{
+    int saved_errno = errno;
+
+    if (path != NULL && unlink(path) != 0 && errno != ENOENT)
+        magnusctl_diag("magnusctl: cannot remove %s: %s\n", path, strerror(errno));
+    errno = saved_errno;
+}
+
 static void
 magnusctl_usage(const char *program)
 {
@@ -149,7 +183,7 @@ magnusctl_connect(const char *socket_path)
     socklen_t cred_len = sizeof(cred);
     if (fd < 0) return -1;
     if (strlen(socket_path) >= sizeof(address.sun_path)) {
-        close(fd);
+        magnusctl_close_fd(fd);
         errno = ENAMETOOLONG;
         return -1;
     }
@@ -159,27 +193,23 @@ magnusctl_connect(const char *socket_path)
      * its (now unreachable) failure arm reports the same ENAMETOOLONG. */
     if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path),
                         socket_path)) {
-        close(fd);
+        magnusctl_close_fd(fd);
         errno = ENAMETOOLONG;
         return -1;
     }
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
-        int saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
+        magnusctl_close_fd(fd);
         return -1;
     }
     /* Mutual authentication (cycle2031 F-14): verify the control-socket
      * server runs as the same effective UID so a socket planted by
      * another local user cannot spoof STATUS/RELOAD/UPGRADE responses. */
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0) {
-        int saved_errno = errno;
-        close(fd);
-        errno = saved_errno;
+        magnusctl_close_fd(fd);
         return -1;
     }
     if (cred_len != sizeof(cred) || cred.pid <= 0 || cred.uid != geteuid()) {
-        close(fd);
+        magnusctl_close_fd(fd);
         errno = EACCES;
         return -1;
     }
@@ -285,7 +315,7 @@ magnusctl_command(const char *socket_path, const char *command,
      * (e.g. an upgrade binary path) can never smuggle a second
      * command into the protocol. */
     if (strchr(command, '\n') != NULL || strchr(command, '\r') != NULL) {
-        close(fd);
+        magnusctl_close_fd(fd);
         return false;
     }
     /* RT-154: the snprintf() return value used to be dropped. This one
@@ -299,13 +329,13 @@ magnusctl_command(const char *socket_path, const char *command,
      * for the newline. */
     formatted = snprintf(line, sizeof(line), "%s\n", command);
     if (formatted < 0 || (size_t) formatted >= sizeof(line)) {
-        close(fd);
+        magnusctl_close_fd(fd);
         errno = ENAMETOOLONG;
         return false;
     }
     written = send(fd, line, strlen(line), MSG_NOSIGNAL);
     if (written < 0 || (size_t) written != strlen(line)) {
-        close(fd);
+        magnusctl_close_fd(fd);
         return false;
     }
     deadline = magnusctl_now_ms();
@@ -338,13 +368,13 @@ magnusctl_command(const char *socket_path, const char *command,
         if (received <= 0 || byte == '\0') goto fail;
         if (byte == '\n') {
             response[length] = '\0';
-            close(fd);
+            magnusctl_close_fd(fd);
             return true;
         }
         response[length++] = byte;
     }
 fail:
-    close(fd);
+    magnusctl_close_fd(fd);
     return false;
 }
 
@@ -385,7 +415,8 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
     bool rejected_now = false;
     bool ca_unusable = false;
     int notice_days = MAGNUS_TLS_PEM_EXPIRY_NOTICE_DAYS;
-    size_t index;
+    int short_notice_percent = MAGNUS_TLS_PEM_SHORT_EXPIRY_NOTICE_PERCENT;
+    size_t index = 0;
 
     if (out_ca_unusable != NULL) *out_ca_unusable = false;
     if (report == NULL) return false;
@@ -427,12 +458,22 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                         cert->not_after);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
-            magnusctl_diag(
-                        "magnusctl: check: warning: tls_cert: %s %s expires in "
-                        "%s (notBefore %s, notAfter %s), inside the %d-day "
-                        "notice window\n",
-                        position, cert->subject, duration, cert->not_before,
-                        cert->not_after, notice_days);
+            if (cert->short_lived_notice)
+                magnusctl_diag(
+                            "magnusctl: check: warning: tls_cert: %s %s "
+                            "expires in %s (notBefore %s, notAfter %s), "
+                            "inside the final %d%% notice window for "
+                            "short-lived certificates\n",
+                            position, cert->subject, duration,
+                            cert->not_before, cert->not_after,
+                            short_notice_percent);
+            else
+                magnusctl_diag(
+                            "magnusctl: check: warning: tls_cert: %s %s "
+                            "expires in %s (notBefore %s, notAfter %s), "
+                            "inside the %d-day notice window\n",
+                            position, cert->subject, duration,
+                            cert->not_before, cert->not_after, notice_days);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
             magnusctl_diag(
@@ -467,7 +508,7 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
      * notice window emit a warning. */
     if (report->anchors.total > 0
         && report->anchors.state != MAGNUS_TLS_PEM_VALIDITY_OK) {
-        char duration[64];
+        char duration[64] = {0};
         magnus_tls_pem_render_duration(report->anchors.seconds, duration,
                                        sizeof(duration));
         switch (report->anchors.state) {
@@ -504,15 +545,27 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                         report->anchors.not_before, report->anchors.not_after);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_EXPIRING:
-            magnusctl_diag(
-                        "magnusctl: check: warning: upstream_tls_ca_file: all %zu "
-                        "usable trust anchor(s) (of %zu) expire soon (latest %s "
-                        "expires in %s, notBefore %s, notAfter %s), inside the "
-                        "%d-day notice window\n",
-                        report->anchors.usable, report->anchors.total,
-                        report->anchors.subject, duration,
-                        report->anchors.not_before, report->anchors.not_after,
-                        notice_days);
+            if (report->anchors.short_lived_notice)
+                magnusctl_diag(
+                            "magnusctl: check: warning: upstream_tls_ca_file: "
+                            "all %zu usable trust anchor(s) (of %zu) expire "
+                            "soon (latest %s expires in %s, notBefore %s, "
+                            "notAfter %s), inside the final %d%% notice "
+                            "window for short-lived certificates\n",
+                            report->anchors.usable, report->anchors.total,
+                            report->anchors.subject, duration,
+                            report->anchors.not_before,
+                            report->anchors.not_after, short_notice_percent);
+            else
+                magnusctl_diag(
+                            "magnusctl: check: warning: upstream_tls_ca_file: "
+                            "all %zu usable trust anchor(s) (of %zu) expire "
+                            "soon (latest %s expires in %s, notBefore %s, "
+                            "notAfter %s), inside the %d-day notice window\n",
+                            report->anchors.usable, report->anchors.total,
+                            report->anchors.subject, duration,
+                            report->anchors.not_before,
+                            report->anchors.not_after, notice_days);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_UNKNOWN:
             magnusctl_diag(
@@ -524,6 +577,8 @@ magnusctl_report_validity(const magnus_tls_pem_validity_report_t *report,
                         report->anchors.not_before, report->anchors.not_after);
             break;
         case MAGNUS_TLS_PEM_VALIDITY_OK:
+            break;
+        default:
             break;
         }
     }
@@ -639,35 +694,35 @@ magnusctl_write_file_atomic(const char *path, const char *content,
     fd = mkostemp(tmp_path, O_CLOEXEC);
     if (fd < 0) return false;
     if (has_mode && fchmod(fd, st.st_mode & 0777) != 0) {
-        close(fd);
-        unlink(tmp_path);
+        magnusctl_close_fd(fd);
+        magnusctl_unlink_temp(tmp_path);
         return false;
     }
     file = fdopen(fd, "wb");
     if (file == NULL) {
-        close(fd);
-        unlink(tmp_path);
+        magnusctl_close_fd(fd);
+        magnusctl_unlink_temp(tmp_path);
         return false;
     }
     if ((length > 0 && fwrite(content, 1, length, file) != length)
         || fflush(file) != 0) {
-        fclose(file);
-        unlink(tmp_path);
+        magnusctl_close_temp(file);
+        magnusctl_unlink_temp(tmp_path);
         return false;
     }
     while (fsync(fileno(file)) != 0) {
         if (errno != EINTR) {
-            fclose(file);
-            unlink(tmp_path);
+            magnusctl_close_temp(file);
+            magnusctl_unlink_temp(tmp_path);
             return false;
         }
     }
     if (fclose(file) != 0) {
-        unlink(tmp_path);
+        magnusctl_unlink_temp(tmp_path);
         return false;
     }
     if (rename(tmp_path, path) != 0) {
-        unlink(tmp_path);
+        magnusctl_unlink_temp(tmp_path);
         return false;
     }
     return true;
@@ -714,7 +769,6 @@ magnusctl_fopen_regular(const char *path, bool for_write, const char **cause)
     struct stat metadata = {0};
     int flags = for_write ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY;
     int fd;
-    int saved_errno;
     FILE *stream;
 
     *cause = NULL;
@@ -724,31 +778,25 @@ magnusctl_fopen_regular(const char *path, bool for_write, const char **cause)
         return NULL;
     }
     if (fstat(fd, &metadata) != 0) {
-        saved_errno = errno;
-        *cause = strerror(saved_errno);
-        close(fd);
-        errno = saved_errno;
+        magnusctl_close_fd(fd);
+        *cause = strerror(errno);
         return NULL;
     }
     if (!S_ISREG(metadata.st_mode)) {
         *cause = "not a regular file";
-        close(fd);
+        magnusctl_close_fd(fd);
         errno = EINVAL;
         return NULL;
     }
     if (fcntl(fd, F_SETFL, flags) != 0) {
-        saved_errno = errno;
-        *cause = strerror(saved_errno);
-        close(fd);
-        errno = saved_errno;
+        magnusctl_close_fd(fd);
+        *cause = strerror(errno);
         return NULL;
     }
     stream = fdopen(fd, for_write ? "wb" : "rb");
     if (stream == NULL) {
-        saved_errno = errno;
-        *cause = strerror(saved_errno);
-        close(fd);
-        errno = saved_errno;
+        magnusctl_close_fd(fd);
+        *cause = strerror(errno);
         return NULL;
     }
     return stream;
