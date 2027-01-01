@@ -485,7 +485,7 @@ main(void)
         "port = 8080\nstream_listen = 9091\n"
         "stream_upstream = 10.0.0.1:6000\n"
         "stream_sni_route = example.com 10.0.0.2:6000\n"
-        "stream_sni_route = example.com 10.0.0.3:6000\n"
+        "stream_sni_route = ExAmPlE.COM. 10.0.0.3:6000\n"
         "stream_sni_route = *.example.com 10.0.0.4:6000\n");
     assert(magnus_config_load(config_path, &config, error, sizeof(error))
            == MAGNUS_CONFIG_OK);

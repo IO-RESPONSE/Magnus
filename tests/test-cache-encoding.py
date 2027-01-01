@@ -1,4 +1,5 @@
 """RT-164. Exercise real wire bodies and count origin requests."""
+from contextlib import closing
 import gzip
 import http.client
 import http.server
@@ -42,6 +43,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "max-age=0")
         else:
             self.send_header("Cache-Control", "max-age=60")
+        if self.path.startswith("/tag") or self.path == "/encoded":
+            self.send_header("eTaG", 'W/"v1"' if self.path == "/tagweak" else '"v1"')
         if self.path == "/ae":
             self.send_header("aGe", "7")
         if self.path == "/encoded":
@@ -115,6 +118,32 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
                 elif validate:
                     assert res.headers.get_all("Age") == ["17"]
             assert hits[path] == (2 if validate else 1)
+        # RT-204. Warm identity, vary coding on HIT, then check the stored tag.
+        for path in ("/tag", "/tagweak", "/tagmiss"):
+            for index, ae in enumerate(("gzip" if path == "/tagmiss" else "identity",
+                                        "gzip", "br", "zstd", "identity")):
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                    client.request("GET", path, headers={"Accept-Encoding": ae})
+                    res = client.getresponse()
+                    data = res.read()
+                    assert res.status == 200 and data
+                    assert res.getheader("Content-Encoding", "identity") == ae
+                    assert res.getheader("X-Cache") == ("HIT" if index else None)
+                    tags = res.headers.get_all("ETag", [])
+                    expected = ['W/"v1"'] if path == "/tagweak" else (
+                        ['"v1"'] if ae == "identity" else [])
+                    print("RT-204", path, index, ae, tags)
+                    assert tags == expected
+            assert hits[path] == 1
+        for ae in ("br", "identity"):
+            wire = subprocess.check_output([
+                "curl", "--http2-prior-knowledge", "--noproxy", "*", "-fsSi",
+                "-H", "Accept-Encoding: " + ae, f"http://127.0.0.1:{port}/tag"
+            ], timeout=10)
+            head = wire.split(b"\r\n\r\n", 1)[0].lower()
+            assert head.startswith(b"http/2 200") and b"x-cache: hit" in head
+            assert (b"content-encoding: br" in head) == (ae == "br")
+            assert (b"etag:" in head) == (ae == "identity")
         for path in ["/plain", *fields]:
             start = time.monotonic()
             for index, ae in enumerate(["gzip", "gzip", "identity", "gzip"]):
@@ -142,6 +171,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
                 cacheable = path in ("/plain", "/ae", "/dup")
                 assert hit == (cacheable and index > 0)
                 assert hits[path] == (1 if cacheable else index + 1)
+                if path == "/encoded":
+                    assert res.headers.get_all("ETag") == ['"v1"']
                 assert coding == ("gzip" if path == "/encoded" else ae)
                 expected = {"/star": "*", "/other": "Accept-Language, Accept-Encoding"}
                 assert vary == [expected.get(path, "Accept-Encoding")]

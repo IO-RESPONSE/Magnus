@@ -260,18 +260,29 @@ main(void)
         assert(magnus_cache_lookup("h", "/big") == NULL);
     }
 
-    /* Expiry sweep reclaims an expired entry with no validator, but
-     * leaves an expired one with a validator alone (still revalidatable). */
+    /* Expiry sweep reclaims an expired entry with no validator and no active
+     * stale-if-error window, but leaves an expired one with a validator alone
+     * (still revalidatable) and leaves an expired validator-less entry inside
+     * its stale-if-error window alone until that window elapses. */
     {
-        magnus_cache_freshness_t expired;
+        magnus_cache_freshness_t expired = {0};
         expired.cacheable = true;
         expired.expires_at_ms = magnus_cache_now_ms(); /* already due */
+        expired.stale_if_error_until_ms = expired.expires_at_ms;
         magnus_cache_store("h", "/novalidator", 200, "HTTP/1.1 200 OK\r\n", 18,
                            "x", 1, NULL, NULL, &expired);
         magnus_cache_store("h", "/withvalidator", 200, "HTTP/1.1 200 OK\r\n",
                            18, "x", 1, "\"e\"", NULL, &expired);
-        magnus_cache_expire_sweep(magnus_cache_now_ms() + 1);
+        expired.stale_if_error_until_ms = expired.expires_at_ms + 15000;
+        magnus_cache_store("h", "/sie-noval", 200, "HTTP/1.1 200 OK\r\n",
+                           18, "x", 1, NULL, NULL, &expired);
+        magnus_cache_expire_sweep(expired.expires_at_ms + 1);
         assert(magnus_cache_lookup("h", "/novalidator") == NULL);
+        assert(magnus_cache_lookup("h", "/withvalidator") != NULL);
+        assert(magnus_cache_lookup("h", "/sie-noval") != NULL);
+        /* Once the stale-if-error deadline passes, sweep reclaims it. */
+        magnus_cache_expire_sweep(expired.expires_at_ms + 15000);
+        assert(magnus_cache_lookup("h", "/sie-noval") == NULL);
         assert(magnus_cache_lookup("h", "/withvalidator") != NULL);
         magnus_cache_purge_all();
     }
@@ -863,6 +874,123 @@ main(void)
                 magnus_cache_configure(MAGNUS_CACHE_MAX_ENTRIES_DEFAULT,
                                        MAGNUS_CACHE_MAX_BYTES_DEFAULT,
                                        MAGNUS_CACHE_MAX_ENTRY_BYTES_DEFAULT);
+            }
+
+            /* RT-185: RFC 5861 stale-if-error parsing, boundaries, fail-closed
+             * rules (must-revalidate/proxy-revalidate/no-cache/malformed),
+             * RFC 5861 status predicate, and serve-time hit/miss accounting. */
+            {
+                magnus_cache_freshness_t sf = {0};
+                magnus_cache_entry_t *se = NULL;
+                uint64_t hits_before = 0;
+                uint64_t misses_before = 0;
+
+                magnus_cache_compute_freshness(
+                    "public, max-age=1, stale-if-error=15", NULL, NULL, false,
+                    t0, &sf);
+                assert(sf.cacheable);
+                assert(sf.expires_at_ms == t0 + 1000ULL);
+                assert(sf.stale_if_error_until_ms == t0 + 16000ULL);
+
+                /* Quoted delta-seconds and repeated minimum. */
+                magnus_cache_compute_freshness(
+                    "max-age=2, stale-if-error=\"60\", stale-if-error=5",
+                    NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable);
+                assert(sf.expires_at_ms == t0 + 2000ULL);
+                assert(sf.stale_if_error_until_ms == t0 + 7000ULL);
+
+                /* s-maxage anchors shared-cache stale-if-error window. */
+                magnus_cache_compute_freshness(
+                    "max-age=60, s-maxage=2, stale-if-error=10",
+                    NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable);
+                assert(sf.expires_at_ms == t0 + 2000ULL);
+                assert(sf.stale_if_error_until_ms == t0 + 12000ULL);
+
+                /* Zero or malformed stale-if-error fails closed (no stale window). */
+                magnus_cache_compute_freshness(
+                    "max-age=5, stale-if-error=0", NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.stale_if_error_until_ms == sf.expires_at_ms);
+                magnus_cache_compute_freshness(
+                    "max-age=5, stale-if-error=bad", NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.stale_if_error_until_ms == sf.expires_at_ms);
+                magnus_cache_compute_freshness(
+                    "max-age=5, stale-if-error=-10", NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.stale_if_error_until_ms == sf.expires_at_ms);
+                magnus_cache_compute_freshness(
+                    "max-age=5, stale-if-error", NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.stale_if_error_until_ms == sf.expires_at_ms);
+
+                /* must-revalidate, proxy-revalidate, no-cache forbid stale reuse. */
+                magnus_cache_compute_freshness(
+                    "max-age=5, must-revalidate, stale-if-error=15",
+                    NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.stale_if_error_until_ms == sf.expires_at_ms);
+                magnus_cache_compute_freshness(
+                    "max-age=5, proxy-revalidate, stale-if-error=15",
+                    NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.stale_if_error_until_ms == sf.expires_at_ms);
+                magnus_cache_compute_freshness(
+                    "max-age=5, no-cache, stale-if-error=15",
+                    NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.expires_at_ms == t0
+                       && sf.stale_if_error_until_ms == t0);
+
+                /* Overflow saturation and past-Expires clamping. */
+                magnus_cache_compute_freshness(
+                    "max-age=5, stale-if-error=999999999999999999999999",
+                    NULL, NULL, false, t0, &sf);
+                assert(sf.cacheable && sf.stale_if_error_until_ms == UINT64_MAX);
+                magnus_cache_compute_freshness(
+                    "stale-if-error=15", "Sun, 06 Nov 1994 08:49:37 GMT",
+                    NULL, false, 5000ULL, &sf);
+                assert(sf.cacheable && sf.expires_at_ms == 0
+                       && sf.stale_if_error_until_ms == 0);
+
+                /* RFC 5861 §4 status code set: 500, 502, 503, 504 only. */
+                assert(magnus_cache_status_allows_stale_on_error(500));
+                assert(magnus_cache_status_allows_stale_on_error(502));
+                assert(magnus_cache_status_allows_stale_on_error(503));
+                assert(magnus_cache_status_allows_stale_on_error(504));
+                assert(!magnus_cache_status_allows_stale_on_error(200));
+                assert(!magnus_cache_status_allows_stale_on_error(304));
+                assert(!magnus_cache_status_allows_stale_on_error(404));
+                assert(!magnus_cache_status_allows_stale_on_error(501));
+                assert(!magnus_cache_status_allows_stale_on_error(505));
+
+                /* Pure lookup must not mutate hit/miss counters; only explicit
+                 * magnus_cache_record_hit() / _miss() increment them. */
+                magnus_cache_purge_all();
+                magnus_cache_compute_freshness(
+                    "public, max-age=1, stale-if-error=15", NULL, NULL, false,
+                    t0, &sf);
+                magnus_cache_store("sie.test", "/item", 200,
+                                   "HTTP/1.1 200 OK\r\n", 17, "v1", 2,
+                                   "\"v1\"", NULL, &sf);
+                hits_before = magnus_cache_hits_total();
+                misses_before = magnus_cache_misses_total();
+                assert(magnus_cache_lookup("sie.test", "/missing") == NULL);
+                se = magnus_cache_lookup("sie.test", "/item");
+                assert(se != NULL);
+                assert(magnus_cache_hits_total() == hits_before);
+                assert(magnus_cache_misses_total() == misses_before);
+                assert(magnus_cache_entry_can_serve_stale_on_error(se, t0 + 1000ULL));
+                assert(magnus_cache_entry_can_serve_stale_on_error(se, t0 + 15999ULL));
+                assert(!magnus_cache_entry_can_serve_stale_on_error(se, t0 + 16000ULL));
+
+                magnus_cache_record_hit(se);
+                assert(magnus_cache_hits_total() == hits_before + 1);
+                assert(magnus_cache_misses_total() == misses_before);
+                magnus_cache_record_miss();
+                assert(magnus_cache_hits_total() == hits_before + 1);
+                assert(magnus_cache_misses_total() == misses_before + 1);
+
+                /* Revalidation updates stale-if-error deadline. */
+                magnus_cache_compute_freshness("max-age=5", NULL, NULL, false,
+                                               t0 + 2000ULL, &sf);
+                magnus_cache_revalidated(se, &sf);
+                assert(!magnus_cache_entry_can_serve_stale_on_error(se, t0 + 7000ULL));
             }
         }
 

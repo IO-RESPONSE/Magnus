@@ -1004,6 +1004,16 @@ submit_request(void)
 static int submit_request_get_sid(int64_t *out_sid);
 
 static int
+http_shutdown_cb(nghttp3_conn *conn, int64_t id, void *user_data)
+{
+    if (conn == NULL || user_data != NULL || id < 0)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    if (fprintf(stderr, "HTTP/3 GOAWAY %lld\n", (long long) id) < 0)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+static int
 setup_httpconn(void)
 {
     nghttp3_callbacks callbacks;
@@ -1013,6 +1023,7 @@ setup_httpconn(void)
     if (g_httpconn || !g_request_path || g_raw_h3_probe != NULL) return 0;
 
     memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.shutdown = http_shutdown_cb;
     callbacks.recv_data = http_recv_data_cb;
     callbacks.deferred_consume = http_deferred_consume_cb;
     callbacks.begin_headers = http_begin_headers_cb;
@@ -3029,14 +3040,23 @@ main(int argc, char **argv)
     }
 
     if (recheck_path != NULL && recheck_path[0] != '\0') {
-        /* Hold the already-established QUIC connection open while
-         * signaling readiness on stdout, wait for a trigger on stdin
-         * (keeping QUIC packets serviced in the meantime), then issue a
-         * second request on the SAME connection -- used to test
-         * persistent-connection behavior across SIGUSR1 drain. */
+        /* Drain sends GOAWAY. Open the second stream before readiness,
+         * withholding FIN until stdin signals that drain has begun. */
         bool triggered = false;
         ngtcp2_tstamp hold_deadline = now_ns() + (ngtcp2_tstamp) 15 * NGTCP2_SECONDS;
         if (printf("ready: %s\n", g_response_status) < 0) abort();
+        g_request_path = recheck_path;
+        g_response_done = false;
+        g_response_body_len = 0;
+        g_response_status[0] = '\0';
+        g_response_content_encoding[0] = '\0';
+        g_response_vary[0] = '\0';
+        g_response_set_cookie[0] = '\0';
+        g_response_x_cache[0] = '\0';
+        g_split_body_hold = true;
+        g_send_request_body = true;
+        if (submit_request() != 0) return 1;
+        flush(fd);
         if (fflush(stdout) < 0) abort();
         while (!triggered && now_ns() < hold_deadline) {
             struct pollfd pfds[2];
@@ -3074,15 +3094,11 @@ main(int argc, char **argv)
                 }
             }
         }
-        g_request_path = recheck_path;
-        g_response_done = false;
-        g_response_body_len = 0;
-        g_response_status[0] = '\0';
-        g_response_content_encoding[0] = '\0';
-        g_response_vary[0] = '\0';
-        g_response_set_cookie[0] = '\0';
-        g_response_x_cache[0] = '\0';
-        if (submit_request() != 0) return 1;
+        if (!triggered || g_httpconn == NULL || g_primary_stream_id < 0)
+            return 1;
+        g_split_body_hold = false;
+        if (nghttp3_conn_resume_stream(g_httpconn, g_primary_stream_id) != 0)
+            return 1;
         flush(fd);
         deadline = now_ns() + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
         if (run_event_loop(fd, &path, deadline, phase2_done) != 0) return 1;
