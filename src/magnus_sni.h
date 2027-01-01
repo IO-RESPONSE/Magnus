@@ -66,14 +66,9 @@ typedef enum {
 magnus_sni_result_t magnus_sni_extract(const unsigned char *data, size_t length,
                                        char *out, size_t out_capacity);
 
-/* True if `hostname` (already lower-cased, as magnus_sni_extract() always
- * returns it) matches `pattern`: an exact case-insensitive match, or, if
- * `pattern` begins with the literal two characters `*.`, a case-
- * insensitive match of everything from that `.` onward against the same
- * suffix of `hostname` -- requiring at least one label before it, so
- * `*.example.com` matches `www.example.com` but not `example.com`
- * itself (that needs its own separate, exact-match route). Not a general
- * glob: `*` is only ever recognized in that one leading `*.` position. */
+/* Config patterns have no trailing dot. Ignore case and one final dot
+ * on the wire. A leading "*." consumes exactly one nonempty DNS label.
+ * Unknown names, IP literals and invalid names get the default cluster. */
 bool magnus_sni_pattern_matches(const char *pattern, const char *hostname);
 
 #endif

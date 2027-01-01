@@ -1,6 +1,7 @@
 #include "magnus_sni.h"
 
 #include <ctype.h>
+#include <arpa/inet.h>
 #include <stdint.h>
 #include <string.h>
 #include <strings.h>
@@ -137,7 +138,8 @@ magnus_sni_extract(const unsigned char *data, size_t length, char *out,
                     return MAGNUS_SNI_MALFORMED;
                 if (name_type == 0) {
                     size_t i;
-                    if (name_length == 0 || name_length >= out_capacity)
+                    if (name_length == 0 || name_length >= out_capacity
+                        || memchr(list_cursor, 0, name_length) != NULL)
                         return MAGNUS_SNI_MALFORMED;
                     for (i = 0; i < name_length; i++) {
                         out[i] = (char) tolower(list_cursor[i]);
@@ -161,13 +163,36 @@ magnus_sni_extract(const unsigned char *data, size_t length, char *out,
 bool
 magnus_sni_pattern_matches(const char *pattern, const char *hostname)
 {
-    if (pattern[0] == '*' && pattern[1] == '.') {
-        const char *suffix = pattern + 1; /* leading "." kept */
-        size_t suffix_length = strlen(suffix);
-        size_t hostname_length = strlen(hostname);
-        if (hostname_length <= suffix_length) return false;
-        return strcasecmp(hostname + (hostname_length - suffix_length), suffix)
-               == 0;
+    if (pattern == NULL || hostname == NULL) return false;
+    size_t length = strnlen(hostname, MAGNUS_SNI_HOSTNAME_MAX);
+    if (length == 0 || length >= MAGNUS_SNI_HOSTNAME_MAX) return false;
+    if (hostname[length - 1] == '.') length--;
+    if (length == 0 || length > 253 || hostname[length - 1] == '.') return false;
+
+    char name[MAGNUS_SNI_HOSTNAME_MAX] = {0};
+    memcpy(name, hostname, length);
+    name[length] = '\0';
+    struct in_addr address = {0};
+    if (inet_pton(AF_INET, name, &address) != 0) return false;
+
+    size_t label = 0;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char) name[i];
+        if (c == '.') {
+            if (label == 0 || name[i - 1] == '-') return false;
+            label = 0;
+        } else {
+            if (label >= 63 || (!isalnum(c) && (c != '-' || label == 0)))
+                return false;
+            label++;
+        }
     }
-    return strcasecmp(pattern, hostname) == 0;
+    if (name[length - 1] == '-') return false;
+    if (strncmp(pattern, "*.", 2) == 0) {
+        /* RT-194: compare from the first dot only. A suffix search would
+         * also route a.b.beta.example to *.beta.example. */
+        const char *dot = strchr(name, '.');
+        return dot != NULL && strcasecmp(dot, pattern + 1) == 0;
+    }
+    return strcasecmp(pattern, name) == 0;
 }

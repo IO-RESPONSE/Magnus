@@ -218,6 +218,7 @@ typedef struct quic_connection {
      * from needing one (a plain L4-only future stream_listen-style
      * connection has no reason to ever get one). */
     nghttp3_conn *http3_conn;
+    bool goaway_queued;
     /* M-3: per-connection Rapid-Reset / stream-rate abuse window and
      * client-initiated bidi stream credit accounting. */
     uint64_t h3_abuse_window_sec;
@@ -507,6 +508,7 @@ typedef struct quic_stream {
     bool cache_enabled;
     bool cache_invalidate;
     bool cache_revalidating;
+    bool cache_miss_pending;
     char cache_host[256];
     char cache_target[256];
     char cache_validator_etag[128];
@@ -2829,6 +2831,38 @@ magnus_quic_close_fd_preserve_errno(int fd, const char *context)
     errno = saved_errno;
 }
 
+static unsigned
+magnus_quic_status_to_uint(const char *status)
+{
+    if (status == NULL) return 0;
+    if (strcmp(status, "500") == 0) return 500;
+    if (strcmp(status, "502") == 0) return 502;
+    if (strcmp(status, "503") == 0) return 503;
+    if (strcmp(status, "504") == 0) return 504;
+    return 0;
+}
+
+static bool
+magnus_quic_try_serve_stale(magnus_quic_connection_t *connection,
+                            magnus_quic_stream_t *stream,
+                            unsigned error_status)
+{
+    magnus_cache_entry_t *stale_entry = NULL;
+    if (connection == NULL || stream == NULL || !stream->cache_enabled
+        || stream->phase_response_blocked
+        || !magnus_cache_status_allows_stale_on_error(error_status))
+        return false;
+    stale_entry = magnus_cache_lookup_normalized(stream->cache_host,
+                                                 stream->cache_target);
+    if (!magnus_cache_entry_can_serve_stale_on_error(
+            stale_entry, magnus_cache_now_ms()))
+        return false;
+    magnus_quic_proxy_teardown_upstream(stream);
+    magnus_quic_submit_cached_response(connection, stream, stale_entry,
+                                       "STALE");
+    return true;
+}
+
 static void
 magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
                        magnus_quic_stream_t *stream, const char *status)
@@ -2888,6 +2922,12 @@ magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
                 return;
             }
             if (retry_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                if (magnus_quic_try_serve_stale(connection, stream, 503))
+                    return;
+                if (stream->cache_miss_pending) {
+                    magnus_cache_record_miss();
+                    stream->cache_miss_pending = false;
+                }
                 magnus_quic_http_submit_status(connection, stream, "503");
                 return;
             }
@@ -2897,6 +2937,13 @@ magnus_quic_proxy_fail(magnus_quic_connection_t *connection,
             magnus_cluster_result(&magnus_cluster, failed_endpoint, false,
                                   magnus_now_ms_local());
         }
+    }
+    if (magnus_quic_try_serve_stale(connection, stream,
+                                    magnus_quic_status_to_uint(status)))
+        return;
+    if (stream->cache_miss_pending) {
+        magnus_cache_record_miss();
+        stream->cache_miss_pending = false;
     }
     magnus_quic_http_submit_status(connection, stream, status);
 }
@@ -3082,7 +3129,7 @@ magnus_quic_proxy_submit_response(magnus_quic_connection_t *connection,
                                   magnus_quic_stream_t *stream,
                                   unsigned status, char *sanitized)
 {
-    nghttp3_nv headers[24];
+    nghttp3_nv headers[25] = {0}; /* 24 translated fields plus the local ID */
     char name_storage[24][64];
     size_t count = 0;
     char status_text[8];
@@ -3122,6 +3169,9 @@ magnus_quic_proxy_submit_response(magnus_quic_connection_t *connection,
         headers[count] = magnus_quic_nv(name_storage[count], value);
         count++;
     }
+
+    if (status >= 200)
+        headers[count++] = magnus_quic_nv("x-magnus-request-id", stream->request_id);
 
     if (status < 200) {
         if (connection->http3_conn == NULL) return -1;
@@ -3415,9 +3465,14 @@ next_head:
         magnus_cluster_result(&magnus_cluster, stream->endpoint_index, true,
                               magnus_now_ms_local());
 
-        if (stream->cache_invalidate)
+        if (stream->cache_invalidate) {
             magnus_cache_invalidate_normalized(stream->cache_host,
                 stream->cache_target, info.status);
+            magnus_cache_invalidate_reference(stream->cache_host,
+                stream->cache_target, info.status, true, info.location);
+            magnus_cache_invalidate_reference(stream->cache_host,
+                stream->cache_target, info.status, true, info.content_location);
+        }
 
         /* Reverse-proxy cache revalidation (roadmap 4i): a 304 from the
          * upstream in response to the conditional GET
@@ -3474,8 +3529,21 @@ next_head:
                                                    "REVALIDATED");
                 return true;
             }
+            if (stream->cache_miss_pending) {
+                magnus_cache_record_miss();
+                stream->cache_miss_pending = false;
+            }
             magnus_quic_http_submit_status(connection, stream, "502");
             return true;
+        }
+
+        /* RFC 5861 §4 stale-if-error: satisfy upstream 500/502/503/504 from a
+         * stored stale entry still inside its stale-if-error window. */
+        if (magnus_quic_try_serve_stale(connection, stream, info.status))
+            return true;
+        if (stream->cache_miss_pending) {
+            magnus_cache_record_miss();
+            stream->cache_miss_pending = false;
         }
 
         /* Decided once, right here, the moment headers (and therefore
@@ -4250,7 +4318,7 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
 {
     const char *entry_headers, *entry_body, *etag, *last_modified;
     size_t entry_headers_length, entry_body_length;
-    nghttp3_nv headers[28] = {0}; /* 24 plus coding, length, cache status and Age */
+    nghttp3_nv headers[29] = {0}; /* 24 plus coding, length, cache status, Age and ID */
     char name_storage[24][64];
     size_t count = 0;
     char status_text[8];
@@ -4271,6 +4339,10 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
     copy = entry_headers_length <= SIZE_MAX - 97
         ? malloc(entry_headers_length + 97) : NULL;
     if (copy == NULL) {
+        if (stream->cache_miss_pending) {
+            magnus_cache_record_miss();
+            stream->cache_miss_pending = false;
+        }
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
     }
@@ -4284,6 +4356,10 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
      * release it before answering 500. */
     rendered = snprintf(status_text, sizeof(status_text), "%u", status);
     if (rendered < 0 || (size_t) rendered >= sizeof(status_text)) {
+        if (stream->cache_miss_pending) {
+            magnus_cache_record_miss();
+            stream->cache_miss_pending = false;
+        }
         free(copy);
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
@@ -4292,6 +4368,15 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
     count++;
     headers[count] = magnus_quic_nv("server", "Magnus");
     count++;
+
+    magnus_encoding_t encoding = magnus_http_encoding(&stream->parsed);
+    unsigned char *encoded = NULL;
+    if (!conditional && !stream->head_only)
+        encoded = magnus_cached_encode(entry, encoding, entry_body, &entry_body_length);
+    if (encoded != NULL) {
+        entry_headers_length = magnus_encoded_headers(copy, entry_headers_length);
+        copy[entry_headers_length] = '\0';
+    }
 
     strtok_r(copy, "\r\n", &saveptr); /* status line, already captured above */
     for (line = strtok_r(NULL, "\r\n", &saveptr);
@@ -4325,10 +4410,6 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
      * were that not true, that pre-existing, already-ASan-verified code
      * would itself be a dangling-pointer bug). */
 
-    magnus_encoding_t encoding = magnus_http_encoding(&stream->parsed);
-    unsigned char *encoded = NULL;
-    if (!conditional && !stream->head_only)
-        encoded = magnus_cached_encode(entry, encoding, entry_body, &entry_body_length);
     if (encoded != NULL)
         headers[count++] = magnus_quic_nv("content-encoding", magnus_encoding_name(encoding));
 
@@ -4338,6 +4419,10 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
                             entry_body_length);
         if (rendered < 0
             || (size_t) rendered >= sizeof(content_length_text)) {
+            if (stream->cache_miss_pending) {
+                magnus_cache_record_miss();
+                stream->cache_miss_pending = false;
+            }
             free(encoded);
             free(copy);
             magnus_quic_http_submit_status(connection, stream, "500");
@@ -4350,6 +4435,10 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
     int age_length = snprintf(age_text, sizeof(age_text), "%llu",
         (unsigned long long)magnus_cache_age(entry, magnus_cache_now_ms()));
     if (age_length < 0 || (size_t)age_length >= sizeof(age_text)) {
+        if (stream->cache_miss_pending) {
+            magnus_cache_record_miss();
+            stream->cache_miss_pending = false;
+        }
         free(encoded);
         free(copy);
         magnus_quic_http_submit_status(connection, stream, "500");
@@ -4360,6 +4449,7 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
         headers[count] = magnus_quic_nv("x-cache", x_cache_value);
         count++;
     }
+    headers[count++] = magnus_quic_nv("x-magnus-request-id", stream->request_id);
 
     /* Cycle0031 item 1: ONE submit call, ONE free(copy), in that order,
      * for both the HEAD and the body-bearing shape. The former HEAD
@@ -4376,9 +4466,19 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
      * the GET's own Content-Length, with no DATA frames at all (RFC
      * 9110 9.3.2) -- that is what a NULL data reader means to
      * magnus_quic_submit_response(). */
+    if (stream->body_is_malloc) {
+        free(stream->mmap_base);
+        stream->mmap_base = NULL;
+        stream->mmap_length = 0;
+        stream->body_is_malloc = false;
+    }
     if (!conditional && !stream->head_only && entry_body_length > 0) {
         stream->mmap_base = encoded != NULL ? (void *)encoded : malloc(entry_body_length);
         if (stream->mmap_base == NULL) {
+            if (stream->cache_miss_pending) {
+                magnus_cache_record_miss();
+                stream->cache_miss_pending = false;
+            }
             free(encoded);
             free(copy);
             magnus_quic_http_submit_status(connection, stream, "500");
@@ -4387,12 +4487,16 @@ magnus_quic_submit_cached_response(magnus_quic_connection_t *connection,
         if (encoded == NULL) memcpy(stream->mmap_base, entry_body, entry_body_length);
         stream->mmap_length = entry_body_length;
         stream->body_is_malloc = true;
+    } else {
+        free(encoded);
     }
     {
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) magnus_quic_submit_response(connection, stream,
+        int submitted = magnus_quic_submit_response(connection, stream,
             status, headers, count,
             conditional || stream->head_only ? NULL : &reader, true);
+        if (submitted == 0) magnus_cache_record_hit(entry);
+        stream->cache_miss_pending = false;
     }
     free(copy);
 }
@@ -4460,6 +4564,7 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
     }
     stream->cache_enabled = false;
     stream->cache_revalidating = false;
+    stream->cache_miss_pending = false;
     stream->cache_this_response_cacheable = false;
     stream->cache_capture_overflowed = false;
     /* RT-134 (cycle0431): the cache is consulted only for a forward target
@@ -4481,35 +4586,42 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
                                       sizeof(stream->cache_target))) {
         /* Key normalized once above; un-normalizable targets bypass cache
          * (cache_enabled stays false). *_normalized() avoids double-decoding. */
-        magnus_cache_entry_t *entry;
+        magnus_cache_entry_t *entry = NULL;
         stream->cache_enabled = true;
 
         entry = magnus_cache_lookup_normalized(stream->cache_host,
                                                stream->cache_target);
-        if (entry != NULL
-            && magnus_cache_entry_is_fresh(entry, magnus_cache_now_ms())) {
+        if (entry == NULL) {
+            magnus_cache_record_miss();
+        } else if (magnus_cache_entry_is_fresh(entry, magnus_cache_now_ms())) {
             magnus_quic_submit_cached_response(connection, stream, entry,
                                                "HIT");
             return;
+        } else {
+            stream->cache_miss_pending = true;
+            if (magnus_cache_entry_has_validator(entry)) {
+                const char *h = NULL, *b = NULL, *etag = NULL, *last_modified = NULL;
+                size_t hl = 0, bl = 0;
+                magnus_cache_entry_data(entry, &h, &hl, &b, &bl, &etag,
+                                        &last_modified);
+                magnus_http_proxy_drop_client_conditional(&stream->parsed);
+                stream->cache_revalidating = true;
+                /* RT-154: strncpy() plus a hand-written terminator, twice.
+                 * The validators come straight out of a cache entry whose
+                 * own fields are the same 128/64 bytes, so this truncates
+                 * at the same byte it always did and terminates without
+                 * the caller having to remember to. */
+                magnus_strcopy_trunc(stream->cache_validator_etag,
+                                     sizeof(stream->cache_validator_etag), etag);
+                magnus_strcopy_trunc(
+                    stream->cache_validator_last_modified,
+                    sizeof(stream->cache_validator_last_modified), last_modified);
+            }
         }
-        if (entry != NULL && magnus_cache_entry_has_validator(entry)) {
-            const char *h, *b, *etag, *last_modified;
-            size_t hl, bl;
-            magnus_cache_entry_data(entry, &h, &hl, &b, &bl, &etag,
-                                    &last_modified);
-            magnus_http_proxy_drop_client_conditional(&stream->parsed);
-            stream->cache_revalidating = true;
-            /* RT-154: strncpy() plus a hand-written terminator, twice.
-             * The validators come straight out of a cache entry whose
-             * own fields are the same 128/64 bytes, so this truncates
-             * at the same byte it always did and terminates without
-             * the caller having to remember to. */
-            magnus_strcopy_trunc(stream->cache_validator_etag,
-                                 sizeof(stream->cache_validator_etag), etag);
-            magnus_strcopy_trunc(
-                stream->cache_validator_last_modified,
-                sizeof(stream->cache_validator_last_modified), last_modified);
-        }
+    }
+    if (stream->parsed.only_if_cached) {
+        magnus_quic_http_submit_status(connection, stream, "504");
+        return;
     }
     if (stream->cache_revalidating) {
         size_t off = 0;
@@ -4542,6 +4654,10 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
     stream->proxy_request = malloc(request_capacity);
     if (stream->header_buffer == NULL
         || stream->proxy_request == NULL) {
+        if (stream->cache_miss_pending) {
+            magnus_cache_record_miss();
+            stream->cache_miss_pending = false;
+        }
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
     }
@@ -4561,6 +4677,10 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
         p->has_cookie ? "\r\n" : "",
         conditional_headers, stream->request_id);
     if (written < 0 || (size_t) written >= request_capacity) {
+        if (stream->cache_miss_pending) {
+            magnus_cache_record_miss();
+            stream->cache_miss_pending = false;
+        }
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
     }
@@ -4602,6 +4722,12 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
             : magnus_cluster_select(&magnus_cluster, magnus_now_ms_local(),
                                     NULL, client_ip);
         if (endpoint < 0) {
+            if (magnus_quic_try_serve_stale(connection, stream, 502))
+                return;
+            if (stream->cache_miss_pending) {
+                magnus_cache_record_miss();
+                stream->cache_miss_pending = false;
+            }
             magnus_quic_http_submit_status(connection, stream, "502");
             return;
         }
@@ -4629,6 +4755,12 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
                 return;
             }
             if (connect_rc == MAGNUS_CONNECT_UNAVAILABLE) {
+                if (magnus_quic_try_serve_stale(connection, stream, 503))
+                    return;
+                if (stream->cache_miss_pending) {
+                    magnus_cache_record_miss();
+                    stream->cache_miss_pending = false;
+                }
                 magnus_quic_http_submit_status(connection, stream, "503");
                 return;
             }
@@ -4636,6 +4768,12 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
         magnus_cluster_result(&magnus_cluster, (size_t) endpoint, false,
                               magnus_now_ms_local());
         if (stream->attempt >= MAGNUS_QUIC_PROXY_MAX_ATTEMPTS) {
+            if (magnus_quic_try_serve_stale(connection, stream, 502))
+                return;
+            if (stream->cache_miss_pending) {
+                magnus_cache_record_miss();
+                stream->cache_miss_pending = false;
+            }
             magnus_quic_http_submit_status(connection, stream, "502");
             return;
         }
@@ -5308,6 +5446,14 @@ magnus_quic_http_dispatch(magnus_quic_connection_t *connection,
         return;
     }
 
+    /* RT-181: reject any unsupported or combined-invalid Expect header with
+     * 417 Expectation Failed (RFC 9110 10.1.1), matching H1 and H2. */
+    if (magnus_http_expect_evaluate(&stream->parsed)
+        == MAGNUS_EXPECT_UNSUPPORTED) {
+        magnus_quic_http_submit_status(connection, stream, "417");
+        return;
+    }
+
     if (decision.route_denied) {
         magnus_quic_http_submit_status(connection, stream, "403");
         return;
@@ -5789,10 +5935,12 @@ magnus_quic_http_end_headers(nghttp3_conn *conn, int64_t stream_id, int fin,
          * consumes a request body -- an un-FINed POST/PUT/DELETE/OPTIONS/TRACE
          * declaring content-length > 0 would otherwise sit open until the idle
          * timeout just like GET/HEAD did. */
-        /* RT-137: no H3 handler accepts an upload. An open stream
-         * with Expect but no length also needs its final answer now. */
+        /* RT-137 / RT-181: no H3 handler accepts an upload. An open stream
+         * carrying any Expect header (100-continue or unsupported) needs its
+         * final answer (417 or 405) now without waiting for DATA. */
         bool declared_body = !fin && (stream->content_length_declared
-            || magnus_http_expect_continue(&stream->parsed));
+            || magnus_http_expect_evaluate(&stream->parsed)
+                   != MAGNUS_EXPECT_NONE);
         if (stream->method_overflow || stream->path_overflow
             || stream->headers_overflow || stream->bad_request
             || stream->parsed.target[0] == '\0' || declared_body) {
@@ -6218,6 +6366,17 @@ magnus_quic_flush(int listener_fd, int slot)
     if (connection->pending_app_close_error != 0) {
         magnus_quic_close_pending_and_free(listener_fd, slot);
         return;
+    }
+
+    /* RT-200: a final HTTP/3 GOAWAY fences new streams while
+     * existing responses continue through the normal QUIC writer. */
+    if (magnus_is_draining() && connection->http3_conn != NULL
+        && !connection->goaway_queued) {
+        if (nghttp3_conn_shutdown(connection->http3_conn) != 0) {
+            magnus_quic_slot_free(slot);
+            return;
+        }
+        connection->goaway_queued = true;
     }
 
     /* WRITE_MORE must finish the current packet before yielding. */
@@ -6903,6 +7062,16 @@ magnus_quic_listener_service(int listener_fd)
             magnus_quic_flush_pending_dispatches(connection);
             magnus_quic_flush(listener_fd, slot);
         }
+    }
+}
+
+void
+magnus_quic_begin_drain(void)
+{
+    for (int slot = 0; slot < (int)magnus_quic_max_connections_effective; slot++) {
+        magnus_quic_connection_t *connection = &magnus_quic_connections[slot];
+        if (connection->in_use && connection->http3_conn != NULL)
+            magnus_quic_flush(magnus_quic_listener_fd, slot);
     }
 }
 

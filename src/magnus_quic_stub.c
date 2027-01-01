@@ -81,6 +81,8 @@ bool magnus_quic_handle_upstream_event(int fd, uint32_t flags)
     return false;
 }
 
+void magnus_quic_begin_drain(void) {}
+
 void magnus_quic_tick(int fd, int64_t now)
 {
     (void) fd;

@@ -10,6 +10,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* RT-205. Set on worker startup and config reload. The Forwarded-first
+ * compatibility rules below apply only without a configured source and
+ * without rate limiting. A pinned source never falls back to its sibling. */
+void magnus_realip_configure(enum magnus_realip_source source, bool rate_enabled);
+
 /* Checks if the IPv4 address `ip` matches any of the `count` trusted
  * CIDRs in `trusted`. Returns false if trusted is NULL or count is 0.
  *
@@ -73,73 +78,17 @@ bool magnus_realip_is_trusted_client(const magnus_cidr_t *trusted, size_t count,
  * chain outgrew MAGNUS_HTTP_FORWARDED_MAX never reaches this function at
  * all -- its protocol rejected it with 431 -- so a chain this walks is
  * always the complete one the client and every proxy ahead of it actually
- * produced. Trust is evaluated hop by hop against `trusted`, so a
- * client-injected left-hand hop can only ever be *returned*, never
- * believed to be a proxy.
+ * produced. Only a trusted direct peer may supply these headers.
+ * The edge must replace the selected chain or append the observed peer.
+ * No field syntax proves which proxy supplied a hop.
  *
- * Precedence when a request carries BOTH headers (cycle1031 H-2, the
- * explicit coexistence policy; tightened to fail-closed in cycle0231):
- * `Forwarded` wins, unconditionally and in full. X-Forwarded-For is
- * consulted only when `Forwarded` is **absent from the request
- * altogether** -- never to corroborate, override or cross-check a
- * `Forwarded` result, and a disagreement between the two is NOT by
- * itself an error. `Forwarded` is the standards-track header (RFC 7239)
- * and the one a correctly-configured trusted proxy emits, so it is the
- * authority whenever present.
- *
- * "Present" means the field was on the request, full stop -- not that it
- * parsed, and not that it produced a hop. A `Forwarded` that yields no
- * `for=` hop (a `proto=`/`by=` element with no `for=` at all, an
- * obfuscated `_hidden`, `unknown`, a zone-indexed IPv6 literal, a bad
- * bracketed port, a duplicate `for=`, an empty or OWS-only field,
- * outright garbage) resolves NOTHING, and the caller keeps the
- * connection's own base identity. It does not reach for X-Forwarded-For.
- * (Until cycle0631 a well-formed `for="[2001:db8::1]"` was in that list
- * too -- not because it was untrustworthy but because the return type
- * could not hold it. It now resolves; see the IPv6-hop note below.)
- * Until cycle0231 it did, and that fallback was the residual spoofing
- * hole the cycle0031 red team named: a trusted L7 proxy that adds
- * `Forwarded` without stripping the client's `X-Forwarded-For` -- an
- * ordinary configuration -- let an IPv6 client (whose `for=` hop this
- * IPv4-only engine can never adopt, see the IPv6-hop note below) hand
- * over any IPv4 address it chose in X-Forwarded-For and have it
- * believed as `client_address`, reaching `source_cidr` conditions,
- * another client's rate-limit bucket and the access log. The fallback
- * reached for the *less* trustworthy of the two headers exactly when
- * the trustworthy one came up empty.
- *
- * Operator-visible consequence (a deliberate behaviour change, 2.45.0):
- * a deployment whose proxy emits `Forwarded` carrying only `proto=`/
- * `host=`/`by=` and relies on a separate `X-Forwarded-For` for the
- * client address stops resolving a client address at all -- every such
- * request is attributed to the proxy. The fix is on the proxy: emit the
- * client as `for=` inside `Forwarded`, or do not emit `Forwarded` and
- * keep X-Forwarded-For alone. Nothing in a header can distinguish a
- * proxy's X-Forwarded-For from a client's, so the fallback and the
- * guarantee cannot both be kept; a `forwarded_invalid` field (unbalanced
- * quote, trailing backslash, or on HTTP/2 an RFC-9113-invalid `forwarded`
- * field caught by magnus_h2_on_invalid_header() in src/magnus.c rather
- * than silently dropped by libnghttp2) already fails closed this way, and
- * this makes every other non-yielding shape agree with it. (On HTTP/3,
- * libnghttp3 1.9.0 has no invalid-header callback and drops fields with
- * leading/trailing OWS or CTLs before recv_header; since cycle1831 a
- * Shadow QPACK decoder recovers them and latches the same way HTTP/2
- * does -- see magnus_quic_shadow_observe() in src/magnus_quic.c -- so
- * the latch below is reached identically on all three protocols.)
- *
- * Rejecting the request (or refusing to resolve at all) on a
- * Forwarded/XFF disagreement was considered and deliberately not done:
- * the disagreement is trivially client-inducible -- a client behind a
- * Forwarded-emitting proxy need only add its own `X-Forwarded-For:` to
- * manufacture one -- so making it fatal would hand any single client a
- * way to collapse every request through that proxy onto the proxy's own
- * rate-limit bucket (or to 400 them outright). Strict precedence simply
- * ignores the client's addition instead, which is both the safe outcome
- * and the one nginx/Envoy reach. That remains the answer under
- * cycle0231's tightening: a request carrying both headers is still
- * answered normally, the client's X-Forwarded-For is still merely
- * ignored rather than fatal, and the only thing that changed is that it
- * is now ignored in *every* case rather than all but one.
+ * RT-205 precedence for both single and coexisting headers:
+ *   - explicit realip_source selects exactly xff or forwarded;
+ *   - rate limiting defaults to xff only;
+ *   - otherwise retain legacy Forwarded if present, else XFF.
+ * Never retry the other chain on missing, empty or invalid input.
+ * Both parsers stop at the first untrusted or unreadable hop from
+ * the right. A verified proxy to its right remains the last candidate.
  *
  * IPv6 hops (cycle2231 audit -> cycle0031 CIDRs -> cycle0631 adoption).
  * A forwarded IPv6 hop is now a first-class client identity.
@@ -219,7 +168,7 @@ bool magnus_realip_resolve_headers(const magnus_http_request_t *request,
  *      magnus_realip_is_trusted_client() first, so an untrusted peer's
  *      forged `Forwarded:` never reaches here and never counts -- it
  *      was never going to be believed in the first place);
- *   2. the request carried a `Forwarded` field (`forwarded_seen`, the
+ *   2. the request selected and carried a `Forwarded` field (`forwarded_seen`, the
  *      same presence latch magnus_realip_resolve_headers() decides on,
  *      so an empty or OWS-only field counts as carried and an
  *      unbalanced-quote one -- `forwarded_invalid`, which latches

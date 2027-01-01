@@ -4,6 +4,7 @@
  * hardcoded copy, same reasoning magnus_fastcgi.c's own identical
  * include already documents. */
 #include "magnus_http.h"
+#include "magnus_proxy.h"
 
 #include "magnus_strcopy.h"
 
@@ -46,8 +47,7 @@ magnus_uwsgi_encode_var(const char *name, const char *value,
 
 /* Cycle 1031 M-5: hop-by-hop headers a uWSGI application must never
  * inject onto the gateway's HTTP/1.1 response (RFC 9110 7.6.1).
- * Transfer-Encoding fails closed (-1 -> 502) below, matching
- * magnus_fastcgi_translate_headers(). */
+ * Transfer-Encoding is validated and consumed separately. */
 static bool
 magnus_uwsgi_is_hop_by_hop(const char *name)
 {
@@ -72,6 +72,23 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
                                char *out, size_t out_capacity,
                                unsigned *out_status)
 {
+    return magnus_uwsgi_translate_response(NULL, NULL, header_text,
+        header_text_length, body_length, head_request, close_connection,
+        affinity_cookie_value, affinity_cookie_secure, out, out_capacity,
+        out_status);
+}
+
+int
+magnus_uwsgi_translate_response(char *body, size_t *decoded,
+                               const char *header_text,
+                               size_t header_text_length,
+                               size_t body_length, bool head_request,
+                               bool close_connection,
+                               const char *affinity_cookie_value,
+                               bool affinity_cookie_secure,
+                               char *out, size_t out_capacity,
+                               unsigned *out_status)
+{
     char scratch[8192];
     magnus_http_header_lines_t lines = {0};
     char *line = NULL;
@@ -81,6 +98,8 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
     int written = 0;
     bool first_line_is_status = false;
     bool skipped_first = false;
+    bool chunked = false;
+    bool length_known = true;
     bool content_length_seen = false;
     size_t declared_content_length = 0;
     size_t response_content_length = body_length;
@@ -220,7 +239,19 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
             unsigned char c = (unsigned char) *scan;
             if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
         }
-        if (strcasecmp(name, "transfer-encoding") == 0) return -1;
+        if (strcasecmp(name, "transfer-encoding") == 0) {
+            const char *value = colon + 1;
+            if (chunked || body == NULL || decoded == NULL
+                || !first_line_is_status || strncmp(scratch, "HTTP/1.1", 8) != 0
+                || status == 204) return -1;
+            while (*value == ' ' || *value == '\t') value++;
+            if (strncasecmp(value, "chunked", 7) != 0) return -1;
+            value += 7;
+            while (*value == ' ' || *value == '\t') value++;
+            if (*value != '\0') return -1;
+            chunked = true;
+            continue;
+        }
         /* Reject a CGI-style Status: header when no HTTP/ status line was
          * sent rather than silently stripping it and promoting 403/500 to
          * 200 OK. */
@@ -247,6 +278,24 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
     }
     if (magnus_http_header_lines_malformed(&lines)) return -1;
 
+    /* RT-201: validate the complete wire body before publishing a head.
+     * Discard trailers and frame the compacted bytes with a fresh length. */
+    if (chunked) {
+        magnus_chunks_t chunks = { .phase = CH_SIZE, .active = true };
+        bool complete = false;
+        if (content_length_seen || body == NULL || decoded == NULL
+            || (status == 304 && body_length != 0)) return -1;
+        if (body_length != 0 || (!head_request && status != 304)) {
+            if (!magnus_chunks_read(&chunks, body, &body_length, &complete)
+                || !complete) return -1;
+        } else {
+            /* HEAD/304 metadata alone cannot establish representation size. */
+            length_known = false;
+        }
+        response_content_length = body_length;
+    }
+    if (decoded != NULL) *decoded = body_length;
+
     /* RT-161: enforce declared Content-Length against the actual body
      * received. HEAD and 304 responses may legally declare a non-zero
      * representation Content-Length while omitting the message body
@@ -260,10 +309,14 @@ magnus_uwsgi_translate_headers_ex(const char *header_text,
         }
     }
 
+    if (length_known) {
+        written = snprintf(out + total, out_capacity - total,
+                           "Content-Length: %zu\r\n", response_content_length);
+        if (written < 0 || (size_t) written >= out_capacity - total) return -1;
+        total += (size_t) written;
+    }
     written = snprintf(out + total, out_capacity - total,
-                       "Content-Length: %zu\r\nConnection: %s\r\n"
-                       "X-Magnus-Via: magnus-uwsgi/0.1\r\n",
-                       response_content_length,
+                       "Connection: %s\r\nX-Magnus-Via: magnus-uwsgi/0.1\r\n",
                        close_connection ? "close" : "keep-alive");
     if (written < 0 || (size_t) written >= out_capacity - total) return -1;
     total += (size_t) written;

@@ -146,7 +146,7 @@ void magnus_turn_compress_charge(size_t bytes);
  * shared string constant and this was the simplest way to give magnus.c
  * and magnus_quic.c one shared definition instead of two that could
  * drift. */
-#define MAGNUS_VERSION "2.88.0"
+#define MAGNUS_VERSION "2.94.0"
 
 /* Whether this build links the real QUIC/HTTP3 transport
  * (src/magnus_quic.c) or the fail-closed stub (src/magnus_quic_stub.c,
@@ -228,6 +228,9 @@ int magnus_quic_create_listener(unsigned port, const magnus_bind_addr_t *addr);
  * server-side ngtcp2 connection for an unmatched Initial packet, and
  * drives the handshake state machine forward. */
 void magnus_quic_listener_service(int listener_fd);
+
+/* Wake established HTTP/3 sessions to send GOAWAY on drain entry. */
+void magnus_quic_begin_drain(void);
 
 /* Periodic pass (call once per magnus.c's existing per-second sweep,
  * same cadence as magnus_expire_idle()/magnus_health_tick()/etc.) over

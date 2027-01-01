@@ -4460,6 +4460,9 @@ main(int argc, char **argv)
     /* RT-174: cover launcher, supervisors and all cells before dispatch.
      * SIG_IGN survives fork and exec, including child startup. */
     if (magnusd_install_signal(SIGXFSZ, SIG_IGN) != 0) return 2;
+    /* RT-195: ignore SIGUSR2 before role dispatch and across fork/exec.
+     * Access logs retain their normal flush schedule. No reopen or drain. */
+    if (magnusd_install_signal(SIGUSR2, SIG_IGN) != 0) return 2;
     magnusd_ensure_standard_fds();
     if (argv == NULL || argc < 1 || argv[0] == NULL) return 2;
     magnusd_close_inherited_fds(argc, argv);

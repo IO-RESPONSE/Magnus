@@ -506,6 +506,23 @@ magnus_realip_resolve_forwarded(const char *header_val,
     return false;
 }
 
+static enum magnus_realip_source active_source = MAGNUS_REALIP_DEFAULT;
+
+void
+magnus_realip_configure(enum magnus_realip_source source, bool rate_enabled)
+{
+    active_source = source == MAGNUS_REALIP_DEFAULT && rate_enabled
+                    ? MAGNUS_REALIP_XFF : source;
+}
+
+static bool
+magnus_realip_uses_forwarded(const magnus_http_request_t *request)
+{
+    return active_source == MAGNUS_REALIP_FORWARDED
+           || (active_source == MAGNUS_REALIP_DEFAULT && request != NULL
+               && (request->forwarded_seen || request->forwarded_invalid));
+}
+
 bool
 magnus_realip_resolve_headers(const magnus_http_request_t *request,
                               const magnus_cidr_t *trusted, size_t count,
@@ -522,54 +539,20 @@ magnus_realip_resolve_headers(const magnus_http_request_t *request,
      * reach. A second `X-Forwarded-For:` field -- which any client may
      * simply send, and which every proxy and framework downstream
      * combines with the first -- was invisible outright. */
-    if (request->forwarded_invalid)
+    if (request == NULL || out_real_ip == NULL || (trusted == NULL && count != 0))
         return false;
 
-    /* Cycle0231: `Forwarded` is not merely *preferred* over
-     * X-Forwarded-For -- its mere presence takes X-Forwarded-For out of
-     * client identification entirely, whether or not it parses and
-     * whether or not it yields a hop. `forwarded_seen` (not the combined
-     * buffer's emptiness) is the test, so a `Forwarded:` field whose
-     * value is empty or OWS-only counts as present too.
-     *
-     * The fallback this replaces was the last way a client could still
-     * get its own bytes adopted as `client_address` on a path that
-     * speaks RFC 7239. A trusted L7 proxy that adds `Forwarded` but
-     * leaves the client's own `X-Forwarded-For` in place is a real and
-     * common configuration, and `Forwarded` fails to yield an IPv4 hop
-     * for entirely ordinary reasons -- the commonest being an IPv6
-     * client, whose `for="[2001:db8::1]"` this IPv4-only engine cannot
-     * adopt (see the IPv6-hop note on magnus_realip_resolve_headers()).
-     * The old contract answered that by reading X-Forwarded-For, which
-     * in that configuration is whatever the client wrote: an IPv6
-     * client could name any IPv4 address it liked as itself and be
-     * believed, reaching `source_cidr` conditions, another tenant's
-     * rate-limit bucket and the access log. Falling back was reaching
-     * for a *less* trustworthy source precisely when the trustworthy
-     * one came up empty, which is backwards.
-     *
-     * Failing closed here costs the case it is named for: a deployment
-     * whose proxy emits `Forwarded` without any `for=` (`proto=`/`host=`
-     * only, a shape nginx's own examples produce) and relies on a
-     * separate X-Forwarded-For for the client now resolves nothing and
-     * attributes the request to the proxy itself. That is a deliberate
-     * behaviour change, not an oversight -- the operator's fix is to put
-     * the client in the `Forwarded` field (`for=`) or to stop emitting
-     * `Forwarded` at all, either of which states one authority rather
-     * than two. An engine cannot tell that proxy's X-Forwarded-For from
-     * a client's, so it cannot keep both the fallback and the
-     * guarantee. */
-    if (request->forwarded_seen)
-        return request->forwarded[0] != '\0'
+    /* Select the proxy-owned chain before inspecting its syntax. Either
+     * walk stops at the first untrusted hop from the right. A missing or
+     * malformed selected field cannot authorize the other chain. */
+    if (magnus_realip_uses_forwarded(request))
+        return !request->forwarded_invalid && request->forwarded_seen
+               && request->forwarded[0] != '\0'
                && magnus_realip_resolve_forwarded(request->forwarded, trusted,
                                                   count, out_real_ip);
-
-    if (request->x_forwarded_for[0] != '\0'
-        && magnus_realip_resolve_xff(request->x_forwarded_for, trusted, count,
-                                     out_real_ip))
-        return true;
-
-    return false;
+    return request->xff_seen && request->x_forwarded_for[0] != '\0'
+           && magnus_realip_resolve_xff(request->x_forwarded_for, trusted,
+                                        count, out_real_ip);
 }
 
 /* cycle0431: see magnus_realip_resolve_headers_observed() in
@@ -595,14 +578,9 @@ magnus_realip_resolve_headers_observed(const magnus_http_request_t *request,
 {
     bool resolved = magnus_realip_resolve_headers(request, trusted, count,
                                                   out_real_ip);
-    /* `request->forwarded_seen` is deliberately the same presence test
-     * the resolver itself decides on, so the counter can never disagree
-     * with the suppression it is reporting on: whatever shape of
-     * `Forwarded` field made the resolver ignore X-Forwarded-For is the
-     * shape this counts. The `!*forwarded_unresolved` guard is the
-     * re-entry latch, not an optimisation -- HTTP/2 resolves the same
-     * stream more than once by design. */
+    /* Count only selected Forwarded fields, once per request on H2. */
     if (forwarded_unresolved != NULL && !resolved && request != NULL
+        && magnus_realip_uses_forwarded(request)
         && request->forwarded_seen && !*forwarded_unresolved) {
         *forwarded_unresolved = true;
         magnus_realip_forwarded_unresolved++;

@@ -93,6 +93,18 @@ size_t magnus_uwsgi_encode_var(const char *name, const char *value,
  * `affinity_cookie_secure` (Secure attribute on the affinity
  * Set-Cookie when the client-facing transport is TLS; magnus.c
  * judges by `connection->tls != NULL`). The plain form passes false. */
+/* RT-201: the buffered form decodes HTTP/1.1 chunked in place and
+ * returns the payload size in *decoded. Header-only callers reject TE. */
+int magnus_uwsgi_translate_response(char *body, size_t *decoded,
+                               const char *header_text,
+                                   size_t header_text_length,
+                                   size_t body_length, bool head_request,
+                                   bool close_connection,
+                                   const char *affinity_cookie_value,
+                                   bool affinity_cookie_secure,
+                                   char *out, size_t out_capacity,
+                                   unsigned *out_status);
+
 int magnus_uwsgi_translate_headers_ex(const char *header_text,
                                    size_t header_text_length,
                                    size_t body_length, bool head_request,
