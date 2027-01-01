@@ -64,6 +64,26 @@ count_prefix(const char *prefix)
     return hits;
 }
 
+typedef struct {
+    size_t count;
+    char last_name[4128];
+    char last_value[4128];
+} long_meta_sink_t;
+
+static bool
+collect_long_meta(void *context, const char *name, const char *value)
+{
+    long_meta_sink_t *sink = context;
+    size_t nlen = strlen(name);
+    size_t vlen = strlen(value);
+    assert(nlen < sizeof(sink->last_name));
+    assert(vlen < sizeof(sink->last_value));
+    memcpy(sink->last_name, name, nlen + 1);
+    memcpy(sink->last_value, value, vlen + 1);
+    sink->count++;
+    return true;
+}
+
 static bool
 has(const char *entry)
 {
@@ -190,7 +210,11 @@ main(void)
         NORMALIZES_TO("/.\\admin", "/admin");
         NORMALIZES_TO("/a\\\\b", "/a/b");           /* merged like "//" */
         NORMALIZES_TO("/admin\\", "/admin/");         /* trailing fold */
-        NORMALIZES_TO("/api?x=a\\b", "/api?x=a\\b");  /* query untouched */
+        REJECTS("/api?x=a\\b");
+        REJECTS("/api?q=%");
+        REJECTS("/api?q=%A");
+        REJECTS("/api?q=%GG");
+        NORMALIZES_TO("/api?q=a+b/?", "/api?q=a+b/?");
         NORMALIZES_TO("/api?x=a%5cb", "/api?x=a%5cb");
         /* ...and a double-encoded backslash still decodes strictly
          * once, so it stays literal data rather than folding. */
@@ -1657,6 +1681,138 @@ main(void)
         refuse_after = -1;
     }
     {
+        /* RT-196: header names >= 67 bytes (HTTP_* >= 72 bytes) must not
+         * be silently dropped by magnus_http_cgi_http_meta(), across both
+         * the old 66/67B buffer cliff and FastCGI 3.4's 122/123B (127/128B
+         * HTTP_*) 1-byte/4-byte nameLength boundary up to proxy_fields
+         * capacity (4 KiB); exceeding proxy_fields fails with 431. */
+        static const size_t lengths[] = { 66, 67, 122, 123, 128, 256, 1024, 4000 };
+        char hname[4128] = {0};
+        char meta[4128] = {0};
+        char expected_meta[4128] = {0};
+        char req_buf[8192] = {0};
+
+        for (size_t idx = 0; idx < sizeof(lengths) / sizeof(lengths[0]); idx++) {
+            size_t len = lengths[idx];
+            long_meta_sink_t lsink = {0};
+            char expected_val[32] = {0};
+            int written = 0;
+
+            hname[0] = 'X';
+            hname[1] = '-';
+            memset(hname + 2, 'a', len - 2);
+            hname[len] = '\0';
+
+            memcpy(expected_meta, "HTTP_X_", 7);
+            memset(expected_meta + 7, 'A', len - 2);
+            expected_meta[len + 5] = '\0';
+
+            /* Exact capacity fit vs 1-byte short on magnus_http_cgi_meta_name(). */
+            assert(magnus_http_cgi_meta_name(hname, len, meta, len + 5) == 0);
+            assert(magnus_http_cgi_meta_name(hname, len, meta, len + 6) == len + 5);
+            assert(strcmp(meta, expected_meta) == 0);
+
+            written = snprintf(expected_val, sizeof(expected_val), "v-%zu", len);
+            assert(written > 0 && (size_t) written < sizeof(expected_val));
+            written = snprintf(req_buf, sizeof(req_buf),
+                               "GET /app HTTP/1.1\r\nHost: example\r\n%s: %s\r\n\r\n",
+                               hname, expected_val);
+            assert(written > 0 && (size_t) written < sizeof(req_buf));
+            assert(parse(req_buf, &request) == MAGNUS_HTTP_OK);
+            assert(magnus_http_cgi_http_meta(&request, collect_long_meta, &lsink));
+            assert(lsink.count == 1);
+            assert(strcmp(lsink.last_name, expected_meta) == 0);
+            assert(strcmp(lsink.last_value, expected_val) == 0);
+        }
+
+        /* Duplicate 130-byte header names combine in wire order with ", ". */
+        {
+            long_meta_sink_t lsink = {0};
+            char lower_name[131] = {0};
+            char upper_name[131] = {0};
+            int written = 0;
+
+            lower_name[0] = 'x';
+            lower_name[1] = '-';
+            memset(lower_name + 2, 'b', 128);
+            lower_name[130] = '\0';
+            upper_name[0] = 'X';
+            upper_name[1] = '-';
+            memset(upper_name + 2, 'B', 128);
+            upper_name[130] = '\0';
+            memcpy(expected_meta, "HTTP_X_", 7);
+            memset(expected_meta + 7, 'B', 128);
+            expected_meta[135] = '\0';
+
+            written = snprintf(req_buf, sizeof(req_buf),
+                               "GET /app HTTP/1.1\r\nHost: example\r\n"
+                               "%s: one\r\n%s: two\r\n\r\n",
+                               lower_name, upper_name);
+            assert(written > 0 && (size_t) written < sizeof(req_buf));
+            assert(parse(req_buf, &request) == MAGNUS_HTTP_OK);
+            assert(magnus_http_cgi_http_meta(&request, collect_long_meta, &lsink));
+            assert(lsink.count == 1);
+            assert(strcmp(lsink.last_name, expected_meta) == 0);
+            assert(strcmp(lsink.last_value, "one, two") == 0);
+        }
+
+        /* Long header name carrying '_' stays policy-skipped while a
+         * valid long sibling is forwarded. */
+        {
+            long_meta_sink_t lsink = {0};
+            char bad_name[71] = {0};
+            char good_name[71] = {0};
+            int written = 0;
+
+            bad_name[0] = 'X';
+            bad_name[1] = '_';
+            memset(bad_name + 2, 'c', 68);
+            bad_name[70] = '\0';
+            good_name[0] = 'X';
+            good_name[1] = '-';
+            memset(good_name + 2, 'd', 68);
+            good_name[70] = '\0';
+            memcpy(expected_meta, "HTTP_X_", 7);
+            memset(expected_meta + 7, 'D', 68);
+            expected_meta[75] = '\0';
+
+            written = snprintf(req_buf, sizeof(req_buf),
+                               "GET /app HTTP/1.1\r\nHost: example\r\n"
+                               "%s: skip\r\n%s: keep\r\n\r\n",
+                               bad_name, good_name);
+            assert(written > 0 && (size_t) written < sizeof(req_buf));
+            assert(parse(req_buf, &request) == MAGNUS_HTTP_OK);
+            assert(magnus_http_cgi_http_meta(&request, collect_long_meta, &lsink));
+            assert(lsink.count == 1);
+            assert(strcmp(lsink.last_name, expected_meta) == 0);
+            assert(strcmp(lsink.last_value, "keep") == 0);
+        }
+
+        /* Header name past proxy_fields ceiling fails closed at parse (431). */
+        {
+            int written = 0;
+            hname[0] = 'X';
+            hname[1] = '-';
+            memset(hname + 2, 'e', 4090);
+            hname[4092] = '\0';
+            written = snprintf(req_buf, sizeof(req_buf),
+                               "GET /app HTTP/1.1\r\nHost: example\r\n%s: v\r\n\r\n",
+                               hname);
+            assert(written > 0 && (size_t) written < sizeof(req_buf));
+            assert(parse(req_buf, &request) == MAGNUS_HTTP_HEADER_FIELDS_TOO_LARGE);
+        }
+
+        /* Defensive backstop: an empty name inside proxy_fields fails
+         * closed (false) instead of silently skipping. */
+        {
+            long_meta_sink_t lsink = {0};
+            memset(&request, 0, sizeof(request));
+            memcpy(request.proxy_fields, ": bad\r\n", 8);
+            assert(!magnus_http_cgi_http_meta(&request, collect_long_meta, &lsink));
+            assert(lsink.count == 0);
+        }
+    }
+    {
         /* RT-135 (F3): the two fields the WebSocket upgrade builder
          * re-emits itself are removed from the relayed block, and nothing
          * else is. */
@@ -1692,6 +1848,71 @@ main(void)
         assert(!magnus_http_parse_content_length("5 5", &len));
         assert(!magnus_http_parse_content_length("12abc", &len));
         assert(!magnus_http_parse_content_length("99999999999999999999999999", &len));
+    }
+    {
+        /* RT-181: combined Expect evaluation across single, duplicate,
+         * comma-separated, empty, case-varied, and truncated headers. */
+        assert(parse("GET /a HTTP/1.1\r\nHost: example\r\n\r\n", &request)
+               == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_NONE);
+        assert(!magnus_http_expect_continue(&request));
+
+        assert(parse("POST /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: 100-Continue\r\nContent-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_CONTINUE);
+        assert(magnus_http_expect_continue(&request));
+
+        assert(parse("POST /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: 100-continue\r\nExpect: 100-CONTINUE\r\n"
+                     "Content-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_CONTINUE);
+
+        assert(parse("POST /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: 100-continue, 100-Continue\r\n"
+                     "Content-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_CONTINUE);
+
+        assert(parse("GET /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: 200-bogus\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_UNSUPPORTED);
+        assert(!magnus_http_expect_continue(&request));
+
+        assert(parse("POST /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: bogus\r\nExpect: 100-continue\r\n"
+                     "Content-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_UNSUPPORTED);
+
+        assert(parse("POST /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: 100-continue\r\nExpect: bogus\r\n"
+                     "Content-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_UNSUPPORTED);
+
+        assert(parse("POST /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: 100-continue, bogus\r\n"
+                     "Content-Length: 5\r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_UNSUPPORTED);
+
+        assert(parse("GET /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: \r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_UNSUPPORTED);
+
+        assert(parse("POST /a HTTP/1.1\r\nHost: example\r\n"
+                     "Expect: 100-continue\r\nExpect: \r\n\r\n",
+                     &request) == MAGNUS_HTTP_OK);
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_UNSUPPORTED);
+
+        memset(&request, 0, sizeof(request));
+        request.expect_invalid = true;
+        assert(magnus_http_expect_evaluate(&request) == MAGNUS_EXPECT_UNSUPPORTED);
+        assert(magnus_http_expect_evaluate(NULL) == MAGNUS_EXPECT_NONE);
     }
     return 0;
 }

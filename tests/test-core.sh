@@ -991,9 +991,35 @@ python3 -c "
 import http.server
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
     def _handle(self):
+        te = self.headers.get('Transfer-Encoding', '').lower()
         length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length) if length else b''
+        if (self.headers.get('Expect', '').lower() == '100-continue'
+                and ('chunked' in te or length > 0)):
+            self.wfile.write(b'HTTP/1.1 100 Continue\r\n\r\n')
+            self.wfile.flush()
+        if 'chunked' in te:
+            chunks = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    return
+                sz = int(line.split(b';', 1)[0].strip(), 16)
+                if sz == 0:
+                    while True:
+                        tr = self.rfile.readline()
+                        if not tr or tr == b'\r\n':
+                            break
+                    break
+                data = self.rfile.read(sz)
+                if len(data) < sz:
+                    return
+                self.rfile.read(2)
+                chunks.append(data)
+            body = b''.join(chunks)
+        else:
+            body = self.rfile.read(length) if length else b''
         payload = ('method=' + self.command + ' path=' + self.path
                    + ' len=' + str(len(body)) + ' body='
                    + body.decode('utf-8', 'replace')).encode()
@@ -3603,6 +3629,7 @@ s.sendall(frame(0x4, 0x0, 0))  # client SETTINGS (empty)
 req_headers = build_headers_block([
     (":method", "POST"), (":scheme", "http"), (":authority", "x"),
     (":path", "/echo.Echo/SayHello"),
+    ("content-type", "application/grpc"),
 ])
 s.sendall(frame(0x1, 0x4 | 0x1, 1, req_headers))  # END_HEADERS|END_STREAM, no body
 
@@ -3653,6 +3680,7 @@ done
 # magnus must never send a raw 502/504 here (see magnus_h2_grpc_fail()'s
 # own comment).
 bad_status=$(curl --http2-prior-knowledge --silent --output /dev/null \
+  -H 'content-type: application/grpc' \
   --write-out '%{http_code}' -X POST \
   "http://127.0.0.1:$port_grpc_bad/echo.Echo/SayHello")
 test "$bad_status" = '200'
@@ -5260,6 +5288,13 @@ assert resp_wild.startswith(b'WELCOME:B\n'), resp_wild[:40]
 # label before the dot -- see magnus_sni_pattern_matches()'s own
 # comment), and an unrelated hostname matches nothing either: both fall
 # back to the default stream_upstream cluster.
+for host, backend in [('SITE-A.Test.', b'A'), ('Foo.WILD.test.', b'B'),
+                      ('a.b.wild.test', b'DEFAULT'), ('unknown.test.', b'DEFAULT')]:
+    hello = capture_clienthello(host)
+    banner = b'WELCOME:' + backend + b'\n'
+    response = send_and_read(hello, len(banner))
+    assert response.startswith(banner), (host, response[:40])
+
 ch_bare = capture_clienthello('wild.test')
 resp_bare = send_and_read(ch_bare, len(b'WELCOME:DEFAULT\n'))
 assert resp_bare.startswith(b'WELCOME:DEFAULT\n'), resp_bare[:40]
@@ -9790,8 +9825,8 @@ echo "authority-parity (H-2+M-4, cycle1031 H-2+H-3): 256B authority/Host 400, :a
 #          when both :authority and host are absent.
 #   - M-4: Multiple Cache-Control / Vary headers are merged (never overwritten)
 #          and overflow fails closed. RT-164 accepts only the encoding axis.
-#   - M-5: SCGI / uWSGI response translators fail closed (502) on
-#          Transfer-Encoding and strip other hop-by-hop headers.
+#   - M-5 / RT-201: reject CGI and unsupported transfer codings,
+#          decode uWSGI HTTP/1.1 chunks and strip hop-by-hop headers.
 # ---------------------------------------------------------------------------
 port_c1031=$((port + 187))
 port_c1031_udp=$((port + 188))
@@ -10002,6 +10037,10 @@ def handle_uwsgi(conn):
                 b"Transfer-Encoding: chunked\r\n"
                 b"Content-Type: text/plain\r\n\r\n"
                 b"5\r\nhello\r\n0\r\n\r\n"
+            )
+        elif uri.endswith("/unsupported"):
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello"
             )
         else:
             conn.sendall(
@@ -10325,9 +10364,12 @@ assert "x-cache: hit" in h2.lower(), h2
 assert b1 == "ok-1" and b2 == "ok-1", (b1, b2)
 assert h1.lower().count("vary: accept-encoding") == 1, h1
 
-# M-5: SCGI and uWSGI Transfer-Encoding responses fail closed with 502;
-# other hop-by-hop headers (Keep-Alive, Upgrade) are stripped.
-for bad_cgi in ("/c1031-scgi/te", "/c1031-uwsgi/te"):
+# RT-201 accepts only a complete uWSGI HTTP/1.1 chunked response.
+st, hdrs, body = send_h1("/c1031-uwsgi/te")
+assert st == 200 and body == "hello", (st, hdrs, body)
+assert "content-length: 5" in hdrs.lower().splitlines(), hdrs
+assert "transfer-encoding" not in hdrs.lower(), hdrs
+for bad_cgi in ("/c1031-scgi/te", "/c1031-uwsgi/unsupported"):
     st, hdrs, body = send_h1(bad_cgi)
     assert st == 502, (bad_cgi, st, hdrs, body)
     assert "transfer-encoding" not in hdrs.lower(), (bad_cgi, hdrs)
@@ -10346,7 +10388,7 @@ wait "$server_pid"
 wait "$backend_pid" 2>/dev/null || true
 server_pid=
 backend_pid=
-echo "cycle1031 (M-1+M-2+M-4+M-5): H3 HTTP/1.1+chunked, absent-authority magnus-upstream, multi Cache-Control/Vary+overflow, SCGI/uWSGI TE-502 ok"
+echo "cycle1031 (M-1+M-2+M-4+M-5): H3 HTTP/1.1+chunked, absent-authority magnus-upstream, multi Cache-Control/Vary+overflow, SCGI/uWSGI transfer coding ok"
 
 # ---------------------------------------------------------------------------
 # cycle1231 M-3 + M-6:

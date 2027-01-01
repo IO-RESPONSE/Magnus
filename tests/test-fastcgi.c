@@ -73,6 +73,62 @@ main(void)
         unsigned char buf[4];
         assert(magnus_fastcgi_encode_nv("REQUEST_METHOD", "GET", buf,
                                         sizeof(buf)) == 0);
+        assert(magnus_fastcgi_encode_nv(NULL, "GET", buf, sizeof(buf)) == 0);
+        assert(magnus_fastcgi_encode_nv("A", NULL, buf, sizeof(buf)) == 0);
+        assert(magnus_fastcgi_encode_nv("A", "B", NULL, 16) == 0);
+    }
+
+    /* RT-196: FastCGI 3.4 1-byte vs 4-byte nameLength encoding boundary
+     * (127B -> 1-byte 0x7f; 128B -> 4-byte 0x80 0x00 0x00 0x80; 261B and
+     * 4005B with long value). */
+    {
+        unsigned char buf[4608];
+        char name127[128];
+        char name128[129];
+        char name261[262];
+        char name4005[4006];
+        char val200[201];
+        size_t n = 0;
+
+        memset(name127, 'N', 127);
+        name127[127] = '\0';
+        n = magnus_fastcgi_encode_nv(name127, "ok", buf, sizeof(buf));
+        assert(n == 1 + 1 + 127 + 2);
+        assert(buf[0] == 127);
+        assert(buf[1] == 2);
+        assert(memcmp(buf + 2, name127, 127) == 0);
+        assert(memcmp(buf + 129, "ok", 2) == 0);
+        assert(magnus_fastcgi_encode_nv(name127, "ok", buf, n - 1) == 0);
+        assert(magnus_fastcgi_encode_nv(name127, "ok", buf, n) == n);
+
+        memset(name128, 'M', 128);
+        name128[128] = '\0';
+        n = magnus_fastcgi_encode_nv(name128, "ok", buf, sizeof(buf));
+        assert(n == 4 + 1 + 128 + 2);
+        assert(memcmp(buf, "\x80\x00\x00\x80", 4) == 0);
+        assert(buf[4] == 2);
+        assert(memcmp(buf + 5, name128, 128) == 0);
+        assert(memcmp(buf + 133, "ok", 2) == 0);
+        assert(magnus_fastcgi_encode_nv(name128, "ok", buf, n - 1) == 0);
+
+        memset(name261, 'P', 261);
+        name261[261] = '\0';
+        n = magnus_fastcgi_encode_nv(name261, "v", buf, sizeof(buf));
+        assert(n == 4 + 1 + 261 + 1);
+        assert(memcmp(buf, "\x80\x00\x01\x05", 4) == 0);
+        assert(buf[4] == 1);
+        assert(memcmp(buf + 5, name261, 261) == 0);
+
+        memset(name4005, 'Q', 4005);
+        name4005[4005] = '\0';
+        memset(val200, 'V', 200);
+        val200[200] = '\0';
+        n = magnus_fastcgi_encode_nv(name4005, val200, buf, sizeof(buf));
+        assert(n == 4 + 4 + 4005 + 200);
+        assert(memcmp(buf, "\x80\x00\x0f\xa5", 4) == 0);
+        assert(memcmp(buf + 4, "\x80\x00\x00\xc8", 4) == 0);
+        assert(memcmp(buf + 8, name4005, 4005) == 0);
+        assert(memcmp(buf + 4013, val200, 200) == 0);
     }
 
     /* Body boundary detection: \r\n\r\n. */

@@ -7,6 +7,9 @@ import assert from 'node:assert/strict';
 const cases = [
   ...[100, 200, 500].map(ms => [ms+'m', '4', ms]),
   ['100000u','4',100], ['50000000n','4',50],
+  ['99999999H','0',null,200,'0'], ['1M','0',null,200,'0'],
+  ['00000100m','4',100], ['100000000S','3',0], ['1 M','3',0],
+  ['','3',0], ['1','3',0], ['1s','3',0],
   ['0m','4',0], ['-5S','3',0], ['bad','3',0], ['+1S','3',0],
   ['123456789m','3',0], ['1x','3',0],
   ...[[400,13],[401,16],[403,7],[404,12],[429,14],[502,14],[503,14],
@@ -20,7 +23,7 @@ backend.on('stream', async (stream, headers) => {
   stream.on('error', () => {}); // deadline cancellation
   calls++;
   const [timeout,,,http=200,status] = cases[Number(headers[':path'].slice(1))];
-  if (timeout && timeout !== '2S') await delay(1600);
+  if (timeout && status !== '0') await delay(1600);
   if (stream.destroyed || stream.closed) return;
   stream.respond({':status':http,'content-type':'application/grpc'}, {waitForTrailers:true});
   stream.on('wantTrailers', () => stream.sendTrailers({
@@ -47,11 +50,15 @@ try {
     try { await once(client,'connect'); break; }
     catch (err) { if (err.code !== 'ECONNREFUSED') throw err; await delay(25); }
   }
+  if (process.argv.includes("--media")) {
+    const {checkMedia} = await import("./test-grpc-media.mjs");
+    await checkMedia(client, "/" + (cases.length - 1), () => calls);
+  }
   for (const [i,[timeout,expected,ms,http,status]] of cases.entries()) {
     const before = calls;
     const start = performance.now();
     const req = client.request({':method':'POST',':path':'/'+i,'te':'trailers',
-      'content-type':'application/grpc', ...(timeout ? {'grpc-timeout':timeout} : {})});
+      'content-type':'application/grpc', ...(timeout !== null ? {'grpc-timeout':timeout} : {})});
     let code, result, body = '';
     function capture(h) {
       code = h['grpc-status'] ?? code;
@@ -67,6 +74,23 @@ try {
         || (ms === 0 && calls !== before)
         || (ms === null && (result !== 'done' || body !== '\0\0\0\0\x01A')))
       failures.push(i);
+  }
+  // RFC 9113 §8.2.1 prohibits SP/HTAB at either field-value boundary.
+  for (const value of [' 100m', '5S ', '\t100m', '100m\t', ' \t1M\t ']) {
+    const before = calls;
+    const req = client.request({':method':'POST', ':path':'/0', te:'trailers',
+      'content-type':'application/grpc', 'grpc-timeout':value});
+    const closed = new Promise(resolve => req.once('close', resolve));
+    req.on('error', err => {
+      if (err.code !== 'ERR_HTTP2_STREAM_ERROR') failures.push(err.message);
+    });
+    req.setTimeout(4000, () => req.destroy(new Error('RPC stalled')));
+    req.resume();
+    req.end();
+    await closed;
+    console.log(JSON.stringify(value), 'RST', req.rstCode, 'upstream', calls-before);
+    if (req.rstCode !== http2.constants.NGHTTP2_PROTOCOL_ERROR || calls !== before)
+      failures.push(value);
   }
   assert.deepEqual(failures,[]);
 } finally {

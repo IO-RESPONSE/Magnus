@@ -450,7 +450,7 @@ test "$((after - before))" = 1 || {
 # keyed on the proxy and would arrive at an already-empty bucket.
 : >"$work/magnus-rate.log"
 "$binary" --port "$rate_port" --root "$web_root" \
-  --trusted-proxies 127.0.0.1/32 --rate-limit 0.2:1 \
+  --trusted-proxies 127.0.0.1/32 --rate-limit 0.2:1 --realip-source forwarded \
   2>>"$work/magnus-rate.log" &
 rate_pid=$!
 rate_ready=
