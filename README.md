@@ -157,19 +157,21 @@ independently by IORESPONSE.
   HTTP/2-only)
 - Real IP resolution behind a trusted reverse proxy: PROXY protocol v1/v2
   (detected before TLS handshake or h2c preface, for either entry point)
-  and RFC 7239 `Forwarded`/`X-Forwarded-For` (right-most-untrusted-hop;
-  a `Forwarded` field present on the request suppresses `X-Forwarded-For`
-  outright, with no fallback when it yields no hop -- the
-  `magnus_forwarded_unresolved_total` `/metrics` counter and the access
-  log's `forwarded_unresolved=1` field report every request that
-  suppression resolved nothing for, so the one deployment shape the rule
-  costs, a proxy emitting `Forwarded` without a usable `for=` beside a
-  separate `X-Forwarded-For`, is visible rather than silent), gated
-  entirely on a `trusted_proxies`
-  CIDR allowlist (`trusted_proxies=`/`--trusted-proxies`, default off);
-  the resolved address feeds `source_cidr` route matching, rate limiting,
-  and access logging alike, always trusted against the connection's real
-  direct TCP peer so a spoofed hop can never forge trust for the next.
+  and forwarding headers from peers in `trusted_proxies` (off by default).
+  **With rate limiting enabled the default is now X-Forwarded-For only.**
+  Set `realip_source = forwarded` or `--realip-source forwarded` for a
+  Forwarded-only proxy. Set `realip_source = xff` or `--realip-source xff`
+  to keep XFF pinned even when disabling rate limits. Pinning selects one
+  chain for routing, rate limits and logs even when both fields arrive.
+  The other field is ignored even if the selected one is missing or invalid.
+  Without rate limits or an explicit source, legacy Forwarded-first behavior
+  remains (XFF only if Forwarded is absent). The unresolved counter and
+  log flag cover only selected, present Forwarded fields.
+  Each trusted proxy must overwrite the selected field at the edge or
+  append its observed peer on every request. Use the same field throughout
+  the chain. Magnus cannot authenticate who wrote a header. It walks from
+  the right through trusted proxies, stops at the first untrusted address
+  or invalid hop, and retains the last verified address if no client resolves.
   The HTTP/HTTPS listener binds an IPv6 address on request
   (`listen_address=`/`--listen-address`, taking an IPv4 literal, an IPv6
   literal or a bracketed `[::1]`; omitted it is the historical

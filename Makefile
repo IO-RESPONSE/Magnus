@@ -461,12 +461,13 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/test-epoll build/test-dispatch build/test-cell build/test-diag \
 		build/test-fdguard \
 		build/test-http \
+		build/test-rt211 \
 		build/test-phase build/test-auth-profile \
 		build/test-policy build/test-proxy build/test-config \
 		build/test-tls-pem \
 		build/test-route build/test-dns build/test-ws build/test-h2 build/test-rt144 \
 		build/test-rt162 \
-		build/test-base64 build/test-rt180 build/test-compression build/test-realip \
+		build/test-base64 build/test-rt180 build/test-compression build/test-realip build/test-rt205 \
 		build/test-strcopy \
 		build/test-ipv6-identity build/test-ipv6-cidr \
 		build/test-ipv6-listener \
@@ -483,12 +484,22 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 # test below would fail for that one reason and say nothing useful. The
 # required profile's own behaviour is covered without this knob, by the
 # build/magnus-profile-* binaries tests/test-auth-profile.sh drives.
+	node tests/test-rt186.mjs
+	python3 -I tests/test-rt191.py
 	python3 -I tests/test-rt165.py
 	python3 -I tests/test-rt168.py
 	python3 -I tests/test-rt174.py
 	python3 -I tests/test-rt172.py
 	python3 -I tests/test-rt175.py
 	python3 -I tests/test-rt179.py
+	python3 -I tests/test-rt181.py
+	python3 -I tests/test-rt183.py
+	sh tests/test-rt188.sh
+	HTTP3=$(HTTP3) python3 -I tests/test-rt185.py
+	python3 -I tests/test-rt194.py
+	python3 -I tests/test-rt195.py
+	python3 -I tests/test-rt196.py
+	python3 -I tests/test-rt196.py --rt202
 	case '$(PROFILE)' in default|off) ;; *) \
 		echo "make test runs against a bootable profile; PROFILE=$(PROFILE) is covered by tests/test-auth-profile.sh instead" >&2; \
 		exit 1;; esac
@@ -1079,11 +1090,17 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	./build/test-diag
 	./build/test-fdguard
 	./build/test-http
+	./build/test-rt211
 	./build/test-phase
 	./build/test-auth-profile
 	./build/test-policy
+	python3 -I tests/test-rt199.py
 	./build/test-proxy
+	python3 tests/test-request-id.py
+	@echo "RT-164 / RT-204 cache encoding and ETag regression"
 	python3 -I tests/test-cache-encoding.py
+	python3 -I tests/test-cache-rt206.py
+	python3 -I tests/test-cache-flight.py
 	./build/test-config
 	./build/test-tls-pem
 ifeq ($(HTTP3),off)
@@ -1111,6 +1128,7 @@ endif
 	./build/test-rt180
 	./build/test-compression
 	./build/test-realip
+	./build/test-rt205
 	./build/test-ipv6-identity
 	./build/test-ipv6-cidr
 	./build/test-ipv6-listener
@@ -1140,6 +1158,7 @@ endif
 	./tests/test-auth-credential-reject.sh
 	./tests/test-auth-route-name.sh
 	./tests/test-gateway-phase.sh
+	python3 -B tests/test-rt201.py
 	./tests/test-gateway-observability.sh
 	./tests/test-head-body.sh
 	python3 -I tests/test-rt130.py
@@ -1174,7 +1193,9 @@ endif
 	python3 -I tools/soak.py --self-test
 	./tests/test-early-reject.sh
 	./tests/test-metrics-exemption.sh
+	python3 tests/test-metrics-alias.py
 	./tests/test-h2c-upgrade-tokens.sh
+	python3 -I tests/test-h2-window.py
 	./tests/test-ws-upgrade-tokens.sh
 ifeq ($(HTTP3),on)
 	./tests/test-h3-connection-close.sh
@@ -1208,7 +1229,14 @@ endif
 # Only the compatibility subset runs without the QUIC fixture.
 	./tests/test-pentest.sh
 	python3 -B tests/rt158.py
-	node tests/test-grpc-deadline.mjs
+	node tests/test-rt182.mjs
+	python3 -B tests/test-rt200.py
+	python3 -B tests/test-rt190.py
+# RT-192 covers HTTP/2 timeout whitespace, units and digit limits.
+	node tests/test-grpc-deadline.mjs --media
+	node tests/test-rt184.mjs
+	node tests/test-rt189.mjs
+	python3 tests/test-rt209.py
 	./tests/test-core.sh
 	./tests/test-control-plane.sh
 	./tests/test-workers-lifecycle.sh
@@ -1280,6 +1308,10 @@ build/test-auth-profile: tests/test-auth-profile.c src/magnus_phase.c \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-auth-profile.c \
 		src/magnus_phase.c $(LDFLAGS) -o $@
 
+build/test-rt211: tests/test-rt211.c src/magnus_http.c src/magnus_http.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-rt211.c src/magnus_http.c $(LDFLAGS) -o $@
+
 build/test-http: tests/test-http.c src/magnus_http.c src/magnus_http.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-http.c src/magnus_http.c $(LDFLAGS) -o $@
@@ -1337,10 +1369,10 @@ build/test-scgi: tests/test-scgi.c src/magnus_scgi.c src/magnus_scgi.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-scgi.c src/magnus_scgi.c $(LDFLAGS) -o $@
 
-build/test-uwsgi: tests/test-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h \
+build/test-uwsgi: tests/test-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h src/magnus_proxy.c src/magnus_proxy.h \
 		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-uwsgi.c src/magnus_uwsgi.c \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-uwsgi.c src/magnus_uwsgi.c src/magnus_proxy.c \
 		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/test-dns: tests/test-dns.c src/magnus_dns.c src/magnus_dns.h
@@ -1408,6 +1440,13 @@ build/test-realip: tests/test-realip.c src/magnus_realip.c src/magnus_realip.h \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-realip.c src/magnus_realip.c \
 		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
 
+build/test-rt205: tests/test-rt205.c src/magnus_realip.c src/magnus_realip.h \
+		src/magnus_route.c src/magnus_http.c src/magnus_config.h \
+		src/magnus_ipaddr.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-rt205.c src/magnus_realip.c \
+		src/magnus_route.c src/magnus_http.c $(LDFLAGS) -o $@
+
 # cycle2231: the IPv6 client-identity contract -- PROXY TCP6/AF_INET6
 # intake, forwarded IPv6 hops, source_cidr, the ip_hash key and the AUTH
 # view's rendering. Links the four modules those four judgements live in
@@ -1470,10 +1509,10 @@ build/fuzz-scgi: tests/fuzz-scgi.c src/magnus_scgi.c src/magnus_scgi.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-scgi.c src/magnus_scgi.c $(LDFLAGS) -o $@
 
-build/fuzz-uwsgi: tests/fuzz-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h \
+build/fuzz-uwsgi: tests/fuzz-uwsgi.c src/magnus_uwsgi.c src/magnus_uwsgi.h src/magnus_proxy.c src/magnus_proxy.h \
 		src/magnus_http.c src/magnus_http.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-uwsgi.c src/magnus_uwsgi.c \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/fuzz-uwsgi.c src/magnus_uwsgi.c src/magnus_proxy.c \
 		src/magnus_http.c $(LDFLAGS) -o $@
 
 build/fuzz-cache: tests/fuzz-cache.c src/magnus_cache.c src/magnus_cache.h \

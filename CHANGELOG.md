@@ -1,5 +1,112 @@
 # Changelog
 
+## 2.94.0
+
+### Fixed
+
+- **Cache revalidation and invalidation (RT-206):** no-cache responses
+  expire immediately and revalidate, Location/Content-Location targets
+  are invalidated, and only-if-cached misses return 504.
+- **Admin routing (RT-209):** unregistered admin paths return 404 for
+  every method; registered paths keep 405 with Allow for other methods.
+- **gRPC trailer fixture (RT-210):** the RT-146 gateway case now sends
+  a valid application/grpc Content-Type (RT-203 correctly refused the
+  headerless request with 415), and that refusal is pinned as a
+  negative control.
+- **Conditional date parsing (RT-211):** duplicate date fields ignore
+  the whole condition, and HTTP date parsing rejects invalid calendar
+  dates and boundary spellings across all three date formats.
+
+## 2.93.0
+
+### Fixed
+
+- **CGI HTTP_HOST and X-Forwarded environment (RT-202):** FastCGI, SCGI
+  and uWSGI now receive the validated authority (port and IPv6 brackets
+  preserved) as HTTP_HOST; X-Forwarded-For/Proto are forwarded only from
+  trusted proxies, and other X-Forwarded-* extensions are excluded.
+  The drain regression test now pins the RT-200 contract (existing
+  connections finish, new streams are refused) instead of racing it.
+- **gRPC media type validation (RT-203):** non-standard media types such
+  as application/grpc-web are refused with 415 instead of being treated
+  as gRPC.
+- **Cache compression weakens strong ETag (RT-204):** a dynamically
+  compressed cached response no longer carries the identity strong ETag.
+- **H1 response trailer filtering (RT-207):** Age and other forbidden
+  trailer fields are filtered, and Trailer declarations beyond the
+  documented limits fail explicitly instead of being silently dropped.
+
+## 2.92.0
+
+### Fixed
+
+- **H2 Expect + request trailers (RT-190R):** trailer rejection now takes
+  priority over the RT-181 Expect dispatch, so a trailer-bearing request
+  is reset with PROTOCOL_ERROR instead of forwarding the body upstream.
+- **Drain notifies existing connections (RT-200):** keep-alive HTTP/1.1
+  connections get close, HTTP/2 and HTTP/3 connections get GOAWAY when
+  draining starts instead of staying open indefinitely.
+- **SCGI/uWSGI response size and chunked decoding (RT-201):** the
+  request body limit no longer caps CGI-family responses (16 MiB
+  per-connection cap applies), and uWSGI chunked responses are decoded
+  instead of returning 502.
+- **Cache stampede flight merge (RT-197):** concurrent misses for the
+  same key share one upstream fetch.
+- **Prometheus duplicate series (RT-198):** upstream metrics carry an
+  endpoint_index label so same-IP hostnames no longer collide.
+- **Healthcheck cooldown on all probe paths (RT-199).**
+- **FastCGI long header names (RT-196)** are forwarded instead of being
+  silently dropped at 67 bytes.
+
+## 2.91.0
+
+### Fixed
+
+- **grpc-timeout with surrounding whitespace is rejected before routing
+  (RT-192)** instead of being silently dropped and bypassing the
+  deadline; invalid timeout syntax keeps grpc-status 3.
+- **H2 stream WINDOW_UPDATE errors are stream errors (RT-193):** a zero
+  increment or a window overflow now resets only that stream instead of
+  GOAWAY-ing the whole connection.
+- **SIGUSR2 is ignored (RT-195)** in magnus and magnusd instead of
+  terminating the process and losing buffered access logs.
+- **Build repair:** removed two stale `chunk_trailers` assignments left
+  by the RT-181/RT-182 merge that broke compilation of 2.90.0.
+
+## 2.90.0
+
+### Fixed
+
+- **Expect 100-continue (RT-181, DEF-03), cache revalidation metrics
+  and stale-if-error (RT-185), Connection token accumulation and
+  OPTIONS Max-Forwards (RT-186), proxy request id (RT-187), and
+  ratelimit burst boundary (RT-188).**
+- **Trailer handling (RT-189, RT-190).** H2 response trailers are no
+  longer silently truncated, and the RT-182 request-trailer refusal no
+  longer breaks H2 trailer pentest cases (166/166 restored).
+- **UDP datagrams over 16 KiB are no longer silently truncated
+  (RT-191); stream SNI wildcards match a single label (RT-194);
+  Forwarded can no longer bypass the ratelimit bucket when XFF is the
+  trusted source (RT-205, realip_source selects the header).**
+
+## 2.89.0
+
+### Fixed
+
+- **Chunked request framing is strict (RT-182, DEF-04).** Chunk
+  extensions are syntax-checked and request trailer fields are refused
+  outright instead of being silently dropped, since the
+  Content-Length relay cannot carry them.
+- **Duplicate TLS certificate settings are rejected (RT-183, DEF-05).**
+  A second tls_cert/tls_key in config or CLI is an error instead of
+  silently overwriting the first. Stream SNI matching is
+  case-insensitive, ignores one trailing dot, and wildcards match a
+  single label only.
+- **CONNECT and query validation (RT-184, DEF-06/07).** A well-formed
+  authority-form CONNECT gets 405 with Allow instead of 400, and raw
+  non-ASCII or malformed percent escapes in the query are refused
+  with 400 instead of being forwarded.
+
 ## 2.88.0
 
 ### Fixed
