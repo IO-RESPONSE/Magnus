@@ -621,6 +621,21 @@ magnus_config_looks_like_hostname(const char *text)
     return true;
 }
 
+/* Equivalent spellings must accumulate endpoints in the same cluster. */
+bool
+magnus_config_sni_pattern(char *pattern)
+{
+    if (pattern == NULL) return false;
+    size_t length = strlen(pattern);
+    if (length == 0) return false;
+    if (pattern[length - 1] == '.') pattern[--length] = '\0';
+    const char *suffix = strncmp(pattern, "*.", 2) == 0 ? pattern + 2 : pattern;
+    if (!magnus_config_looks_like_hostname(suffix)) return false;
+    for (size_t i = 0; i < length; i++)
+        pattern[i] = (char) tolower((unsigned char) pattern[i]);
+    return true;
+}
+
 /* `allow_tls` gates an optional "https://" (or, as a no-op courtesy,
  * "http://") scheme prefix (roadmap 1a-2): true only for the plain
  * `upstream` directive -- every other upstream kind (grpc/fastcgi/scgi/
@@ -918,6 +933,12 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         } else if (strcmp(key, "tls_cert") == 0 || strcmp(key, "tls_key") == 0) {
             char *field = strcmp(key, "tls_cert") == 0 ? config->tls_cert
                                                         : config->tls_key;
+            /* One TLS identity per listener. Never replace either half. */
+            if (field[0] != '\0') {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "duplicate '%s': only one TLS pair supported", key);
+                return MAGNUS_CONFIG_ERROR;
+            }
             if (*value == '\0' || strlen(value) >= MAGNUS_CONFIG_PATH_MAX) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'%s' path too long or empty", key);
@@ -1305,7 +1326,6 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             char *saveptr = NULL;
             char *pattern = NULL;
             char *upstream_text = NULL;
-            const char *pattern_shape = NULL;
             magnus_config_upstream_t upstream = {0};
             magnus_config_sni_route_t *route = NULL;
             size_t i = 0;
@@ -1330,10 +1350,8 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                                         "got '%s'", value);
                 return MAGNUS_CONFIG_ERROR;
             }
-            pattern_shape = (pattern[0] == '*' && pattern[1] == '.')
-                ? pattern + 2 : pattern;
             if (strlen(pattern) >= sizeof(config->sni_routes[0].pattern)
-                || !magnus_config_looks_like_hostname(pattern_shape)) {
+                || !magnus_config_sni_pattern(pattern)) {
                 magnus_config_set_error(error, error_capacity, line_number,
                                         "'stream_sni_route': invalid "
                                         "pattern '%s'", pattern);
@@ -1585,10 +1603,11 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
             }
             config->has_rate_limit = true;
         } else if (strcmp(key, "rate_limit_burst") == 0) {
-            if (!magnus_config_parse_double(value, &config->rate_limit_burst)) {
+            if (!magnus_config_parse_double(value, &config->rate_limit_burst)
+                || config->rate_limit_burst < 1.0) {
                 magnus_config_set_error(error, error_capacity, line_number,
-                                        "'rate_limit_burst' must be a "
-                                        "positive number, got '%s'", value);
+                                        "'rate_limit_burst' must be "
+                                        "at least 1, got '%s'", value);
                 return MAGNUS_CONFIG_ERROR;
             }
         } else if (strcmp(key, "access_log") == 0) {
@@ -1770,6 +1789,16 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 }
             }
             config->route_count++;
+        } else if (strcmp(key, "realip_source") == 0) {
+            if (strcmp(value, "xff") == 0)
+                config->realip_source = MAGNUS_REALIP_XFF;
+            else if (strcmp(value, "forwarded") == 0)
+                config->realip_source = MAGNUS_REALIP_FORWARDED;
+            else {
+                magnus_config_set_error(error, error_capacity, line_number,
+                                        "'realip_source' expects xff or forwarded");
+                return MAGNUS_CONFIG_ERROR;
+            }
         } else if (strcmp(key, "trusted_proxies") == 0) {
             /* 1024B matches CLI `--trusted-proxies` (src/magnus.c) so all
              * MAGNUS_CONFIG_MAX_TRUSTED_PROXIES (16) full-length IPv6 or
@@ -1841,7 +1870,8 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
         return MAGNUS_CONFIG_ERROR;
     }
     if (config->has_rate_limit && config->rate_limit_burst == 0.0) {
-        config->rate_limit_burst = config->rate_limit_rps;
+        config->rate_limit_burst =
+            magnus_config_default_burst(config->rate_limit_rps);
     }
     if (config->upstream_count == 0) {
         for (size_t index = 0; index < config->route_count

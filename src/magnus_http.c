@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -198,6 +199,7 @@ magnus_http_proxy_finalize(magnus_http_request_t *r)
          * request with an unreadable `Connection` value.
          * (RT-128 x RT-36/39 x RT-135.) */
         if (field->value_truncated) {
+            r->cgi_forwarding_suppressed = true;
             r->proxy_fields[0] = '\0';
             r->proxy_cookie[0] = '\0';
             r->has_cookie = false;
@@ -207,6 +209,7 @@ magnus_http_proxy_finalize(magnus_http_request_t *r)
             const char *value_end = field->value + sizeof(field->value);
             const char *nul = memchr(field->value, '\0', sizeof(field->value));
             if (nul == NULL) {
+                r->cgi_forwarding_suppressed = true;
                 r->proxy_fields[0] = '\0';
                 r->proxy_cookie[0] = '\0';
                 r->has_cookie = false;
@@ -225,6 +228,9 @@ magnus_http_proxy_finalize(magnus_http_request_t *r)
                 end = p;
                 while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
                     end--;
+                if (magnus_equal_ci(start, (size_t) (end - start), "x-forwarded-for")
+                    || magnus_equal_ci(start, (size_t) (end - start), "x-forwarded-proto"))
+                    r->cgi_forwarding_suppressed = true;
                 if (end > start)
                     magnus_proxy_drop_field(r, start, (size_t) (end - start));
             }
@@ -235,8 +241,9 @@ magnus_http_proxy_finalize(magnus_http_request_t *r)
 /* RFC 9111 5.2.1. Without a reliable current_age comparison, fetch
  * from origin for every client age bound. Ignore commas in extensions. */
 static bool
-magnus_request_cache_bypass(const char *v, size_t len)
+magnus_request_cache_bypass(const char *v, size_t len, bool *only)
 {
+    bool bypass = false;
     size_t i = 0;
     while (i < len) {
         while (i < len && (v[i] == ' ' || v[i] == '\t')) i++;
@@ -246,7 +253,10 @@ magnus_request_cache_bypass(const char *v, size_t len)
         if (magnus_equal_ci(v + start, i - start, "no-cache")
             || magnus_equal_ci(v + start, i - start, "no-store")
             || magnus_equal_ci(v + start, i - start, "max-age"))
-            return true;
+            bypass = true;
+        /* Scan the entire list even after a bypass directive. */
+        if (only != NULL && magnus_equal_ci(v + start, i - start, "only-if-cached"))
+            *only = true;
         bool quoted = false;
         while (i < len) {
             char c = v[i++];
@@ -256,7 +266,7 @@ magnus_request_cache_bypass(const char *v, size_t len)
         }
         if (quoted) return true;
     }
-    return false;
+    return bypass;
 }
 
 bool
@@ -405,6 +415,10 @@ magnus_http_cgi_meta_name(const char *field_name, size_t field_name_length,
     /* RT-173: never turn a client Proxy field into the outbound proxy
      * setting HTTP_PROXY (httpoxy), regardless of field name casing. */
     if (magnus_equal_ci(field_name, field_name_length, "proxy")) return 0;
+    /* RT-202: reserve the entire CGI forwarding namespace, including
+     * extensions that the HTTP reverse proxy does not recognize. */
+    if (field_name_length >= 12
+        && magnus_equal_ci(field_name, 12, "x-forwarded-")) return 0;
     /* CONTENT_LENGTH/CONTENT_TYPE are RFC 3875 4.1.2/4.1.3's prefix-free
      * names; each caller emits them from the value it already has (the
      * recomputed body length, the single validated Content-Type), so a
@@ -475,7 +489,22 @@ magnus_http_cgi_http_meta(const magnus_http_request_t *request,
     size_t name_length = 0;
     const char *value = NULL;
     size_t value_length = 0;
+    /* RT-196: request->proxy_fields carries verbatim field names up to
+     * MAGNUS_HTTP_PROXY_FIELDS_MAX bytes (far beyond the 64-byte
+     * headers[].name matching slot). Sizing meta_name to hold "HTTP_" (5)
+     * + any field name proxy_fields can carry + NUL (1) ensures long
+     * [A-Za-z0-9-]+ header names (including >= 67B and FastCGI 3.4's
+     * >= 128B 4-byte nameLength form) are forwarded intact across FastCGI,
+     * SCGI, and uWSGI instead of being silently dropped. */
+    char meta_name[MAGNUS_HTTP_PROXY_FIELDS_MAX + 6] = {0};
+    char combined[MAGNUS_HTTP_PROXY_FIELDS_MAX] = {0};
+
+    _Static_assert(sizeof(meta_name) >= MAGNUS_HTTP_PROXY_FIELDS_MAX + 6,
+                   "meta_name must fit HTTP_ + proxy_fields name + NUL");
+
     if (request == NULL || emit == NULL) return false;
+    _Static_assert(sizeof(meta_name) >= sizeof(request->proxy_fields) + 6,
+                   "meta_name must match request->proxy_fields capacity");
     /* Fail closed rather than translate half a block: proxy_invalid means
      * magnus_proxy_field() stopped assembling partway through, so what is
      * in proxy_fields is a prefix of the request's fields, not the
@@ -484,8 +513,6 @@ magnus_http_cgi_http_meta(const magnus_http_request_t *request,
     if (request->proxy_invalid) return false;
     while (magnus_proxy_field_line(request, &cursor, &name, &name_length,
                                    &value, &value_length)) {
-        char meta_name[72] = {0}; /* "HTTP_" + 64-byte name slot + NUL */
-        char combined[4096] = {0}; /* == sizeof(request->proxy_fields) */
         size_t combined_length = 0;
         size_t scan = 0;
         const char *other_name = NULL;
@@ -493,6 +520,16 @@ magnus_http_cgi_http_meta(const magnus_http_request_t *request,
         const char *other_value = NULL;
         size_t other_value_length = 0;
         bool already_emitted = false;
+
+        /* RT-196: fail closed if a field name is empty or exceeds
+         * meta_name capacity, never conflating buffer overflow with the
+         * intentional policy skips (Proxy, Content-Type/Length, non-
+         * [A-Za-z0-9-] characters) that magnus_http_cgi_meta_name() == 0
+         * signals below. */
+        if (name_length == 0 || name_length > sizeof(meta_name) - 6)
+            return false;
+        meta_name[0] = '\0';
+        combined[0] = '\0';
 
         if (magnus_http_cgi_meta_name(name, name_length, meta_name,
                                       sizeof(meta_name)) == 0)
@@ -626,8 +663,11 @@ magnus_list_has_token(const char *value, size_t value_length, const char *token)
  *     body actually being relayed), `X-Magnus-Request-Id` (this
  *     gateway's own correlation id -- a client-supplied one must never
  *     reach an upstream looking like the gateway's), and `Expect`
- *     (request bodies are already buffered and interim responses are
- *     not relayed).
+ *     (RT-181: the gateway evaluates all `Expect` fields combined,
+ *     rejects unsupported expectations with 417, and re-emits
+ *     `Expect: 100-continue` explicitly on the upstream leg only when a
+ *     proxied upload is actually awaiting origin confirmation before
+ *     receiving the client body).
  *
  *     `Accept-Encoding` is in this class too, and that is the one
  *     deliberate narrowing of "forward by default". Magnus terminates
@@ -830,6 +870,41 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
             return;
         }
         if (magnus_proxy_field_blocked(name, n)) return;
+        /* RFC 9110 7.6.2: change only the outgoing OPTIONS field.
+         * Routing sees the original value. Retries reuse the same count.
+         * Saturate at the supported hop limit while validating every digit. */
+        char remaining[32] = {0};
+        if (magnus_equal_ci(name, n, "max-forwards")
+            && strcmp(r->method, "OPTIONS") == 0) {
+            if (r->has_max_forwards || len == 0) {
+                r->proxy_invalid = true;
+                return;
+            }
+            r->has_max_forwards = true;
+            unsigned long hops = 0;
+            bool overflow = false;
+            for (size_t i = 0; i < len; i++) {
+                if (!magnus_ascii_digit((unsigned char) v[i])) {
+                    r->proxy_invalid = true;
+                    return;
+                }
+                unsigned long digit = (unsigned long) (v[i] - '0');
+                if (hops > (ULONG_MAX - digit) / 10) overflow = true;
+                else if (!overflow) hops = hops * 10 + digit;
+            }
+            if (hops == 0) {
+                r->max_forwards_zero = true;
+                return;
+            }
+            int count = snprintf(remaining, sizeof(remaining), "%lu",
+                                 overflow ? ULONG_MAX : hops - 1);
+            if (count < 0 || (size_t) count >= sizeof(remaining)) {
+                r->proxy_invalid = true;
+                return;
+            }
+            v = remaining;
+            len = (size_t) count;
+        }
         /* Noted here, at the one point every protocol funnels through,
          * rather than re-derived per protocol at dispatch: a request that
          * asks a question of its own about ranges or validators must not
@@ -837,7 +912,7 @@ magnus_proxy_field(magnus_http_request_t *r, const char *name, size_t n,
          * (host, target) primary key alone. See
          * magnus_http_proxy_cache_bypass(). */
         if (magnus_equal_ci(name, n, "cache-control"))
-            r->request_cache_bypass |= magnus_request_cache_bypass(v, len);
+            r->request_cache_bypass |= magnus_request_cache_bypass(v, len, &r->only_if_cached);
         else if (magnus_equal_ci(name, n, "range")) r->has_range = true;
         else if (magnus_proxy_field_conditional(name, n))
             r->has_conditional = true;
@@ -1090,6 +1165,19 @@ normalize_target(const char *target, char *out, size_t out_capacity,
     if (strchr(target, '#') != NULL) return false;
 
     path_length = strcspn(target, "?");
+
+    /* RT-184: RFC 3986 query = pchar / "/" / "?". Validate before
+     * routing on every protocol, preserving escapes byte for byte. */
+    for (const char *q = target + path_length; *q != 0; q++) {
+        if (*q == '%') {
+            if (!magnus_ascii_xdigit((unsigned char) q[1])
+                || !magnus_ascii_xdigit((unsigned char) q[2])) return false;
+            q += 2;
+        } else if (!magnus_ascii_alnum((unsigned char) *q)
+                   && strchr("-._~!$&'()*+,;=:@/?", *q) == NULL) {
+            return false;
+        }
+    }
 
     /* Pass 1 -- single-pass percent-decoding. A malformed or truncated
      * escape, and any escape that decodes to a control character, DEL
@@ -1383,6 +1471,16 @@ magnus_http_authority_syntax_valid(const uint8_t *value, size_t length)
         }
     }
     return true;
+}
+
+/* CONNECT requires an explicit port, including after bracketed IPv6. */
+bool
+magnus_http_connect_authority(const uint8_t *value, size_t length)
+{
+    return value != NULL && length > 0
+        && magnus_http_authority_syntax_valid(value, length)
+        && magnus_ascii_digit(value[length - 1])
+        && memchr(value, ':', length) != NULL;
 }
 
 bool
@@ -1743,6 +1841,7 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
      * Content-Length rule they share. */
     bool te_seen = false;
     bool te_chunked = false;
+    bool connect_authority = false;
 
     if (request == NULL) return MAGNUS_HTTP_BAD_REQUEST;
     memset(request, 0, sizeof(*request));
@@ -1782,17 +1881,25 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
              && strcmp(request->target, "*") == 0)) {
         request->absolute_http = strncasecmp(request->target, "http://", 7) == 0;
         request->absolute_https = strncasecmp(request->target, "https://", 8) == 0;
-        if (!request->absolute_http && !request->absolute_https)
+        connect_authority = strcmp(request->method, "CONNECT") == 0
+            && magnus_http_connect_authority((const uint8_t *) request->target,
+                                              field_length);
+        if (!connect_authority && !request->absolute_http && !request->absolute_https)
             return MAGNUS_HTTP_BAD_REQUEST;
     }
 
     cursor = space + 1;
     if (cursor > line_end) return MAGNUS_HTTP_BAD_REQUEST;
     field_length = (size_t) (line_end - cursor);
+    /* Extra spaces split the target, not an unsupported HTTP version. */
+    if (memchr(cursor, ' ', field_length) != NULL) return MAGNUS_HTTP_BAD_REQUEST;
     if (field_length == 8 && memcmp(cursor, "HTTP/1.1", 8) == 0)
         request->http_11 = true;
     else if (!(field_length == 8 && memcmp(cursor, "HTTP/1.0", 8) == 0))
         return MAGNUS_HTTP_VERSION_UNSUPPORTED;
+    /* RFC 9112 9.6: close wins across the entire Connection list,
+     * including tokens split across separate field lines. */
+    bool explicit_close = false;
     request->close_connection = !request->http_11;
 
     cursor = line_end + 2;
@@ -1909,9 +2016,10 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
         }
         if (magnus_equal_ci(cursor, name_length, "connection")) {
             size_t value_length = (size_t) (line_end - value);
-            if (magnus_list_has_token(value, value_length, "close"))
+            if (magnus_list_has_token(value, value_length, "close")) {
+                explicit_close = true;
                 request->close_connection = true;
-            else if (!request->http_11
+            } else if (!explicit_close && !request->http_11
                      && magnus_list_has_token(value, value_length,
                                               "keep-alive"))
                 request->close_connection = false;
@@ -2078,6 +2186,8 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
             sizeof(request->affinity_key));
         if (!affinity_found) request->affinity_key[0] = '\0';
     }
+    /* A valid authority has no route. Reject before upgrades or relay. */
+    if (connect_authority) return MAGNUS_HTTP_UNSUPPORTED_METHOD;
     request->head_only = magnus_method_is(request, "HEAD", 4);
     /* RT-128: the field section has ended, so the upstream-bound block
      * magnus_proxy_field() assembled can now have its `Connection`-named
@@ -2088,17 +2198,62 @@ magnus_http_parse(const char *data, size_t length, magnus_http_request_t *reques
     return MAGNUS_HTTP_OK;
 }
 
-/* RT-137: ordinary request field on all three transports. */
+/* RT-137 / RT-181: combined `Expect` evaluation across all occurrences
+ * and comma-separated members on H1/H2/H3 (RFC 9110 10.1.1 / 5.3). */
+magnus_http_expect_t
+magnus_http_expect_evaluate(const magnus_http_request_t *request)
+{
+    size_t cursor = 0;
+    const magnus_http_header_t *field = NULL;
+    bool seen = false;
+    bool saw_continue = false;
+
+    if (request == NULL) return MAGNUS_EXPECT_NONE;
+    if (request->expect_invalid) return MAGNUS_EXPECT_UNSUPPORTED;
+
+    while ((field = magnus_http_header_next(request, "expect", &cursor))
+           != NULL) {
+        const char *p = field->value;
+        bool field_has_token = false;
+
+        seen = true;
+        if (field->value_truncated) return MAGNUS_EXPECT_UNSUPPORTED;
+
+        for (;;) {
+            const char *start = NULL;
+            const char *end = NULL;
+            size_t token_length = 0;
+
+            while (*p == ' ' || *p == '\t') p++;
+            start = p;
+            while (*p != '\0' && *p != ',') p++;
+            end = p;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            token_length = (size_t) (end - start);
+
+            if (token_length == 0) return MAGNUS_EXPECT_UNSUPPORTED;
+            if (!magnus_equal_ci(start, token_length, "100-continue"))
+                return MAGNUS_EXPECT_UNSUPPORTED;
+
+            field_has_token = true;
+            saw_continue = true;
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            break;
+        }
+        if (!field_has_token) return MAGNUS_EXPECT_UNSUPPORTED;
+    }
+
+    if (!seen) return MAGNUS_EXPECT_NONE;
+    return saw_continue ? MAGNUS_EXPECT_CONTINUE : MAGNUS_EXPECT_UNSUPPORTED;
+}
+
 bool
 magnus_http_expect_continue(const magnus_http_request_t *request)
 {
-    const char *value = magnus_http_header_find(request, "expect");
-    if (value == NULL) return false;
-    {
-        size_t value_length = strnlen(value, 192);
-        return value_length < 192
-            && magnus_equal_ci(value, value_length, "100-continue");
-    }
+    return magnus_http_expect_evaluate(request) == MAGNUS_EXPECT_CONTINUE;
 }
 
 const char *
@@ -2307,6 +2462,29 @@ magnus_file_validators(const struct stat *st, magnus_file_validators_t *v)
     v->modified_strong = now > st->st_mtime;
 }
 
+/* RFC 9110 5.6.7: RFC 850 uses a moving 50-year cutoff, whereas
+ * strptime uses a fixed century pivot. Compare the entire UTC timestamp. */
+static bool
+condition_year(struct tm *date)
+{
+    time_t now = time(NULL);
+    struct tm utc = {0};
+    if (!date || now == (time_t)-1 || !gmtime_r(&now, &utc)
+        || utc.tm_year < 0 || utc.tm_year > 8099) return false;
+    int limit = utc.tm_year + 50;
+    int year = limit / 100 * 100 + date->tm_year % 100;
+    int clock_value = date->tm_hour * 3600 + date->tm_min * 60 + date->tm_sec;
+    int current = utc.tm_hour * 3600 + utc.tm_min * 60 + utc.tm_sec;
+    bool later = date->tm_mon > utc.tm_mon ||
+        (date->tm_mon == utc.tm_mon && (date->tm_mday > utc.tm_mday ||
+         (date->tm_mday == utc.tm_mday && clock_value > current)));
+    date->tm_year = year > limit || (year == limit && later) ? year - 100 : year;
+    return true;
+}
+
+/* Round-trip each HTTP-date to reject libc extensions (loose spacing,
+ * short digits, case folding) and normalized calendar errors. A valid
+ * future condition is compared with Last-Modified, without clamping. */
 static bool
 condition_date(const char *s, time_t *t)
 {
@@ -2314,14 +2492,33 @@ condition_date(const char *s, time_t *t)
         "%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT",
         "%a %b %e %H:%M:%S %Y"
     };
-    if (s == NULL || t == NULL) return false;
+    if (!s || !t) return false;
+    s += strspn(s, " \t");
     for (size_t i = 0; i < 3; i++) {
         struct tm tm = {0};
+        char canonical[40] = {0};
         char *end = strptime(s, formats[i], &tm);
         if (!end || end[strspn(end, " \t")]) continue;
-        int day = tm.tm_mday;
-        *t = timegm(&tm);
-        return tm.tm_mday == day;
+        if (i == 1 && !condition_year(&tm)) return false;
+        bool leap = tm.tm_sec == 60;
+        if (leap) {
+            if (tm.tm_hour != 23 || tm.tm_min != 59) return false;
+            tm.tm_sec = 59;
+        }
+        errno = 0;
+        time_t value = timegm(&tm);
+        if (value == (time_t)-1 && errno != 0) return false;
+        if (leap) tm.tm_sec = 60;
+        size_t n = strftime(canonical, sizeof(canonical), formats[i], &tm);
+        if (!n || n != (size_t)(end - s) || memcmp(s, canonical, n) != 0)
+            continue;
+        if (leap) {
+            errno = 0;
+            value = timegm(&tm);
+            if (value == (time_t)-1 && errno != 0) return false;
+        }
+        *t = value;
+        return true;
     }
     return false;
 }
@@ -2388,7 +2585,9 @@ etag_list_match(const magnus_http_request_t *request, const char *field,
     return seen && match;
 }
 
-/* RFC 9110 13.1.2/13.1.3. INM presence suppresses IMS even on a miss. */
+/* RFC 9110 13.1.2/13.1.3. INM presence suppresses IMS even on a miss.
+ * Repeated date lines form an invalid combined value, just like a
+ * comma-separated list. Ignore the entire date condition in both cases. */
 bool
 magnus_not_modified(const magnus_http_request_t *request,
                     const char *etag, const char *modified)
@@ -2401,6 +2600,7 @@ magnus_not_modified(const magnus_http_request_t *request,
     h = magnus_http_header_next(request, "if-modified-since", &cursor);
     time_t since = 0, last = 0;
     return h && !h->value_truncated && *modified &&
+        memchr(h->value, 0, sizeof(h->value)) != NULL &&
         !magnus_http_header_next(request, "if-modified-since", &cursor) &&
         condition_date(h->value, &since) && condition_date(modified, &last) &&
         last <= since;
@@ -2422,6 +2622,7 @@ unmodified_since(const magnus_http_request_t *request, const char *modified)
     h = magnus_http_header_next(request, "if-unmodified-since", &cursor);
     if (h == NULL) return true;
     if (h->value_truncated
+        || !memchr(h->value, 0, sizeof(h->value))
         || magnus_http_header_next(request, "if-unmodified-since", &cursor)
         || !*modified
         || !condition_date(h->value, &until)

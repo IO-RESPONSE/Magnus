@@ -128,6 +128,8 @@ int magnus_cluster_select(magnus_cluster_t *cluster, uint64_t now_ms,
 int magnus_cluster_select_sticky(magnus_cluster_t *cluster, uint64_t now_ms,
                                  size_t preferred_index,
                                  magnus_client_ip_t client_ip);
+bool magnus_cluster_endpoint_available(const magnus_endpoint_t *endpoint,
+                                       uint64_t now_ms);
 void magnus_cluster_result(magnus_cluster_t *cluster, size_t endpoint,
                            bool success, uint64_t now_ms);
 /* Bumps/drops `endpoint`'s own live active_requests count -- see that

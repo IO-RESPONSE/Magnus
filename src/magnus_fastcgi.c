@@ -48,17 +48,17 @@ static size_t
 magnus_fastcgi_encode_length(size_t length, unsigned char *out,
                              size_t out_capacity)
 {
+    if (out == NULL) return 0;
     if (length < 128) {
         if (out_capacity < 1) return 0;
         out[0] = (unsigned char) length;
         return 1;
     }
-    /* 4-byte form: high bit of the first byte set, the remaining 31
-     * bits (spread big-endian across all 4 bytes) carry the real
-     * length -- length values this codebase ever actually sends never
-     * come close to needing more than 31 bits, so no overflow check
-     * beyond what the caller's own size_t already bounds. */
-    if (out_capacity < 4) return 0;
+    /* FastCGI spec 3.4 4-byte form: high bit of the first byte set, the
+     * remaining 31 bits (spread big-endian across all 4 bytes) carry the
+     * real length. Reject anything above the 31-bit ceiling rather than
+     * truncating the wire length. */
+    if (length > 0x7fffffffUL || out_capacity < 4) return 0;
     out[0] = (unsigned char) (((length >> 24) & 0x7f) | 0x80);
     out[1] = (unsigned char) ((length >> 16) & 0xff);
     out[2] = (unsigned char) ((length >> 8) & 0xff);
@@ -73,25 +73,30 @@ magnus_fastcgi_encode_nv(const char *name, const char *value,
     size_t name_length = 0;
     size_t value_length = 0;
     size_t offset = 0;
-    size_t written;
+    size_t written = 0;
+
+    if (name == NULL || value == NULL || out == NULL) return 0;
 
     while (name[name_length] != '\0') name_length++;
     while (value[value_length] != '\0') value_length++;
 
     written = magnus_fastcgi_encode_length(name_length, out + offset,
                                            out_capacity - offset);
-    if (written == 0) return 0;
+    if (written == 0 || written > out_capacity - offset) return 0;
     offset += written;
 
     written = magnus_fastcgi_encode_length(value_length, out + offset,
                                            out_capacity - offset);
-    if (written == 0) return 0;
+    if (written == 0 || written > out_capacity - offset) return 0;
     offset += written;
 
-    if (out_capacity - offset < name_length + value_length) return 0;
-    for (size_t i = 0; i < name_length; i++) out[offset + i] = (unsigned char) name[i];
+    if (offset > out_capacity
+        || out_capacity - offset < name_length
+        || out_capacity - offset - name_length < value_length)
+        return 0;
+    if (name_length > 0) memcpy(out + offset, name, name_length);
     offset += name_length;
-    for (size_t i = 0; i < value_length; i++) out[offset + i] = (unsigned char) value[i];
+    if (value_length > 0) memcpy(out + offset, value, value_length);
     offset += value_length;
 
     return offset;

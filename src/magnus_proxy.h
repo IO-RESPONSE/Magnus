@@ -13,7 +13,7 @@
  * trailer section is trailing metadata, not a second header block, and
  * a response whose trailers outnumber this is not a gateway that has to
  * grow -- it is a sender this gateway declines to mirror unboundedly
- * into per-connection memory. Fields past the bound are dropped, which
+ * into per-connection memory. Excess relayable fields abort decoding, which
  * trailer_overflow records; the chunk de-framer's own 8KiB
  * trailer_bytes ceiling still bounds the section's total size
  * independently. */
@@ -108,6 +108,8 @@ typedef struct {
     bool has_set_cookie;
     uint64_t age;
     char cache_control[256];
+    char location[512];
+    char content_location[512];
     char expires[64];
     char etag[128];
     char last_modified[64];

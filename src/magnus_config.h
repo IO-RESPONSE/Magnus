@@ -336,6 +336,11 @@ typedef struct {
      * as it did before routes existed. */
     size_t route_count;
     magnus_route_t routes[MAGNUS_CONFIG_MAX_ROUTES];
+    enum magnus_realip_source {
+        MAGNUS_REALIP_DEFAULT = 0,
+        MAGNUS_REALIP_XFF,
+        MAGNUS_REALIP_FORWARDED
+    } realip_source;
     size_t trusted_proxy_count;
     magnus_cidr_t trusted_proxies[MAGNUS_CONFIG_MAX_TRUSTED_PROXIES];
     /* QUIC transport (roadmap Phase 4a, see src/magnus_quic.h for the
@@ -538,6 +543,8 @@ uint64_t magnus_config_hash(const magnus_config_t *config);
  * magnus_config_load()'s `upstream` key does, rather than duplicating or
  * drifting from it. */
 bool magnus_config_looks_like_hostname(const char *text);
+/* Canonicalize a writable stream route token before cluster lookup. */
+bool magnus_config_sni_pattern(char *pattern);
 
 /* cycle2031 F-3/F-7: true if `path` can serve as a fastcgi/scgi/uwsgi
  * document root -- absolute *and* naming at least one segment, so the
@@ -575,5 +582,14 @@ bool magnus_config_parse_double(const char *text, double *out);
 bool magnus_config_parse_upstream(const char *value,
                                   magnus_config_upstream_t *out,
                                   bool allow_tls);
+
+/* Each request costs one token. Keep fractional refill rates, but give
+ * an omitted burst room for at least one request. Reject smaller explicit
+ * capacities at parse time so an operator's limit is never silently raised. */
+static inline double
+magnus_config_default_burst(double rps)
+{
+    return rps < 1.0 ? 1.0 : rps;
+}
 
 #endif

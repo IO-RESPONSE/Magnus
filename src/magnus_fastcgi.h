@@ -75,12 +75,12 @@ void magnus_fastcgi_write_begin_request_body(unsigned char *out,
 /* Encodes one FastCGI name-value pair (the PARAMS record's own
  * content shape -- each of name/value length is a 1-byte value when
  * < 128, or a 4-byte big-endian value with the high bit set
- * otherwise, per the spec) into `out` (capacity `out_capacity`).
- * Returns the number of bytes written, or 0 if it would not fit or
- * either length exceeds what this codebase ever needs to send (both
- * name and value are bounded well under the 4-byte-length threshold
- * in every real caller, but the 4-byte form is still implemented
- * faithfully rather than assumed away). */
+ * otherwise, per FastCGI spec 3.4) into `out` (capacity `out_capacity`).
+ * Returns the number of bytes written, or 0 if any pointer is NULL, it
+ * would not fit, or either length exceeds the 31-bit FastCGI length
+ * ceiling (0x7fffffff). Long HTTP_* request header names (>= 123-byte
+ * HTTP field name -> >= 128-byte FastCGI parameter name, RT-196) and
+ * long values both use the 4-byte length form. */
 size_t magnus_fastcgi_encode_nv(const char *name, const char *value,
                                 unsigned char *out, size_t out_capacity);
 

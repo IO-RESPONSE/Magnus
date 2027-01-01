@@ -19,8 +19,13 @@
  * narrowed for a bounded increment -- see magnus_cache_compute_freshness()'s
  * own comment in magnus_cache.c for the exact rule set and what is
  * deliberately out of scope (heuristic freshness with no explicit
- * Cache-Control/Expires, and serving stale via stale-while-revalidate /
- * stale-if-error stay out and fail closed). What *is* in scope: an explicit
+ * Cache-Control/Expires and stale-while-revalidate stay out and fail
+ * closed). RFC 5861 §4 `stale-if-error=<delta-seconds>` is supported:
+ * once a stored entry becomes stale, while `now_ms < stale_if_error_until_ms`
+ * and neither `no-cache`, `must-revalidate`, nor `proxy-revalidate`
+ * forbids stale reuse (RFC 9111 §5.2.2.2/§5.2.2.4), an upstream 500/502/
+ * 503/504 response or transport/connect/timeout error may be satisfied
+ * from the stale entry (`X-Cache: STALE`). What else *is* in scope: an explicit
  * freshness signal (`s-maxage` taking precedence over `max-age` and
  * `Expires` for this shared cache per RFC 9111 5.2.2.10, `max-age`, or
  * `Expires`), `no-store`/`private`/a
@@ -70,6 +75,12 @@ typedef struct {
      * stale-with-validator entry revalidates instead of being an outright
      * miss. */
     uint64_t expires_at_ms;
+    /* Absolute monotonic deadline (on magnus_cache_now_ms()) through which
+     * a stale entry may still be served on an RFC 5861 §4 error (500/502/
+     * 503/504 or upstream transport/connect/timeout failure). Equal to (or
+     * <=) `expires_at_ms` when `stale-if-error` is absent, zero, malformed,
+     * or disallowed by `no-cache`/`must-revalidate`/`proxy-revalidate`. */
+    uint64_t stale_if_error_until_ms;
     bool can_encode;
     bool no_transform; /* A 304 may revoke encoding of the stored body. */
     uint64_t initial_age;
@@ -184,28 +195,47 @@ bool magnus_cache_normalize_key(const char *host, const char *target,
  * are optional candidates and never authorize eviction here. */
 bool magnus_cache_prepare_invalidation(const char *method, const char *host,
     const char *target, char out_host[256], char out_target[256]);
+void magnus_cache_invalidate_reference(const char *host, const char *base,
+    unsigned status, bool tls, const char *ref);
 void magnus_cache_invalidate_normalized(const char *host, const char *target,
     unsigned status);
 
 /* Looks up a stored entry for an ALREADY-normalized (host, target) key
  * produced by magnus_cache_normalize_key() -- exact byte match, never
  * re-normalizes or re-decodes (preserving the single-pass double-encoding
- * policy). Returns NULL if nothing is stored (incrementing misses). Bumps
- * the entry to the front of the LRU list on any hit, fresh or stale
- * alike. */
+ * policy). Pure lookup: does NOT modify hit/miss counters or LRU order
+ * (RT-185). Callers must record a hit via magnus_cache_record_hit() only
+ * when a cached response is actually served (HIT, REVALIDATED, or STALE),
+ * and a miss via magnus_cache_record_miss() when a cache-eligible request
+ * is not served from cache. */
 magnus_cache_entry_t *magnus_cache_lookup_normalized(const char *host,
                                                      const char *target);
 
 /* Looks up a stored entry for a raw (host, target) pair after normalizing
- * once via magnus_cache_normalize_key(). Returns NULL without touching
- * miss counters (cache bypass) if normalization fails; otherwise
- * delegates to magnus_cache_lookup_normalized(). */
+ * once via magnus_cache_normalize_key(). Returns NULL if normalization
+ * fails; otherwise delegates to magnus_cache_lookup_normalized(). */
 magnus_cache_entry_t *magnus_cache_lookup(const char *host,
                                           const char *target);
+
+/* Records an actual cache serve (HIT, REVALIDATED, or STALE): increments
+ * magnus_cache_hits_total once and promotes `entry` to the front of the
+ * LRU list (if non-NULL and still in use). */
+void magnus_cache_record_hit(magnus_cache_entry_t *entry);
+
+/* Records a cache miss (a cache-eligible GET that could not be served
+ * from cache, including failed/superseded revalidation without stale
+ * fallback): increments magnus_cache_misses_total once. */
+void magnus_cache_record_miss(void);
 
 bool magnus_cache_entry_can_encode(const magnus_cache_entry_t *entry);
 bool magnus_cache_entry_is_fresh(const magnus_cache_entry_t *entry,
                                  uint64_t now_ms);
+/* Returns true if `entry` carries a valid RFC 5861 `stale-if-error`
+ * window that has not yet elapsed at `now_ms`. */
+bool magnus_cache_entry_can_serve_stale_on_error(
+    const magnus_cache_entry_t *entry, uint64_t now_ms);
+/* RFC 5861 §4 error status set: 500, 502, 503, 504. */
+bool magnus_cache_status_allows_stale_on_error(unsigned status);
 bool magnus_cache_entry_has_validator(const magnus_cache_entry_t *entry);
 unsigned magnus_cache_entry_status(const magnus_cache_entry_t *entry);
 uint64_t magnus_cache_age(const magnus_cache_entry_t *entry, uint64_t now_ms);

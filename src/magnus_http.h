@@ -76,11 +76,17 @@ typedef struct {
  * matching and proxying accept exactly the same requests. */
 #define MAGNUS_HTTP_COOKIE_MAX 2048
 
+/* Capacity of the relayed header block magnus_proxy_field() assembles
+ * for reverse-proxy and CGI-family (FastCGI/SCGI/uwsgi) upstreams. */
+#define MAGNUS_HTTP_PROXY_FIELDS_MAX 4096
+
 typedef struct {
     char method[8];
     char target[MAGNUS_HTTP_TARGET_MAX + 1];
     bool http_11;
     bool close_connection;
+    bool has_max_forwards;
+    bool max_forwards_zero;
     bool head_only;
     char affinity_key[64];
     /* Content-Length, if the request carried exactly one well-formed one. */
@@ -154,9 +160,10 @@ typedef struct {
      * dropped ahead of right-to-left hop resolution; `forwarded_invalid`
      * latches when any single Forwarded field has an unbalanced quote or
      * trailing backslash, blocking cross-header quote smuggling. */
+    bool cgi_forwarding_suppressed; /* Connection options, RT-202 */
     bool forwarded_seen, xff_seen, forwarded_invalid;
     char cookie[MAGNUS_HTTP_COOKIE_MAX];
-    char proxy_fields[4096], proxy_cookie[2048];
+    char proxy_fields[MAGNUS_HTTP_PROXY_FIELDS_MAX], proxy_cookie[2048];
     bool fields_overflow; /* Relay capacity exhausted (431), distinct from syntax (400). */
     bool proxy_invalid, has_auth, has_type, has_cookie;
     /* Refined Authorization state for MAGNUS_PHASE_AUTH's has_credential view:
@@ -172,7 +179,12 @@ typedef struct {
      * reverse-proxy cache -- see magnus_http_proxy_cache_bypass(). */
     bool has_range, has_conditional;
     bool request_cache_bypass;
+    bool only_if_cached;
     bool absolute_http, absolute_https;
+    /* RT-181: latched if an HTTP/2 invalid-header callback dropped a
+     * malformed `expect` field (e.g. OWS-only), so combined evaluation
+     * fails closed with 417 rather than treating Expect as absent. */
+    bool expect_invalid;
 } magnus_http_request_t;
 
 static inline magnus_encoding_t
@@ -246,10 +258,14 @@ void magnus_http_proxy_drop_upgrade_fields(magnus_http_request_t *request);
  *
  * magnus_http_cgi_http_meta() calls `emit` once per distinct forwarded
  * field name, with the already-combined value, plus once for
- * HTTP_COOKIE. It returns false -- and stops -- as soon as `emit`
- * returns false, on a combined value that does not fit, or on a request
- * whose `proxy_invalid` is latched; the caller must then fail the
- * request closed rather than send a partial metavariable block. */
+ * HTTP_COOKIE. Its internal metavariable name buffer covers "HTTP_" plus
+ * any field name `request->proxy_fields` can carry (RT-196: no 66-byte
+ * silent-drop cliff; names past the 4 KiB `proxy_fields` ceiling are
+ * rejected at ingress with 431). It returns false -- and stops -- as
+ * soon as `emit` returns false, on an empty/oversized field name or a
+ * combined value that does not fit, or on a request whose
+ * `proxy_invalid` is latched; the caller must then fail the request
+ * closed rather than send a partial metavariable block. */
 size_t magnus_http_cgi_meta_name(const char *field_name,
                                  size_t field_name_length,
                                  char *out, size_t out_capacity);
@@ -289,6 +305,19 @@ bool magnus_http_has_credential(const magnus_http_request_t *request);
  * one. See docs/auth-phase.md section 6. */
 bool magnus_http_auth_malformed(const magnus_http_request_t *request);
 
+/* RT-181: combined evaluation of every `Expect` field in a request
+ * (RFC 9110 10.1.1 / 5.3). Every occurrence and comma-separated member
+ * is inspected in wire order: only `100-continue` (case-insensitive) is
+ * supported; any empty, truncated, or unrecognized expectation yields
+ * MAGNUS_EXPECT_UNSUPPORTED (417 Expectation Failed). */
+typedef enum {
+    MAGNUS_EXPECT_NONE = 0,
+    MAGNUS_EXPECT_CONTINUE,
+    MAGNUS_EXPECT_UNSUPPORTED
+} magnus_http_expect_t;
+
+magnus_http_expect_t magnus_http_expect_evaluate(
+    const magnus_http_request_t *request);
 bool magnus_http_expect_continue(const magnus_http_request_t *request);
 
 /* Case-insensitive lookup of the *first* occurrence of a header field's
@@ -692,6 +721,8 @@ typedef enum {
  * SCGI/uwsgi response header translators so none can accept a non-token
  * byte in a method or field name. */
 bool magnus_http_token_char(unsigned char value);
+
+bool magnus_http_connect_authority(const uint8_t *value, size_t length);
 
 /* True if `method` is an allowed uppercase standard HTTP method
  * (GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS). Rejects dangerous

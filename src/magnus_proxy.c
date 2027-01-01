@@ -58,6 +58,8 @@ static const char *const magnus_proxy_hop_by_hop_headers[] = {
  * separately and covers Trailer/Transfer-Encoding/Connection/TE/Upgrade/
  * the proxy-authentication pair, so none of those is repeated here. */
 static const char *const magnus_proxy_forbidden_trailers[] = {
+    /* Request identity belongs to Magnus, including in trailers. */
+    "x-magnus-request-id",
     /* message framing */
     "content-length",
     /* routing */
@@ -71,7 +73,7 @@ static const char *const magnus_proxy_forbidden_trailers[] = {
     "content-encoding", "content-range", "content-type",
     /* response control data */
     "cache-control", "date", "expires", "location", "retry-after", "vary",
-    "warning",
+    "warning", "age", "proxy-connection", "content-location", "content-language",
     /* cookie state (RFC 6265 3: a recipient ignores these in a trailer
      * anyway, and a gateway that relays one is handing a client session
      * state the response's own header block never offered) */
@@ -220,13 +222,10 @@ magnus_proxy_header_has_token(const char *value, const char *token)
  * announcing a name the trailer relay will then drop is exactly the
  * mismatch RT-146 is about, read from the other end.
  *
- * Writes "" (no announcement at all) when nothing survives, when the
- * `Connection:` option list itself overflowed, or when the surviving
- * list would not fit `out`: `Trailer` is advisory (RFC 9110 6.6.2), so
- * omitting it costs a client nothing, while a truncated list is an
- * assertion that is simply false. The trailer section itself is relayed
- * either way. */
-static void
+ * RT-207: reject declarations exceeding 191 merged or normalized bytes,
+ * eight relayable names or 63 bytes per name. Fail before sending headers.
+ * Undeclared excess fields fail chunk decoding before the final chunk. */
+static bool
 magnus_proxy_filter_trailer_declaration(const char *raw,
                                         const char *connection_options,
                                         bool connection_options_overflow,
@@ -237,7 +236,7 @@ magnus_proxy_filter_trailer_declaration(const char *raw,
     size_t count = 0;
 
     out[0] = '\0';
-    if (connection_options_overflow) return;
+    if (connection_options_overflow) return true;
     while (*p != '\0') {
         char name[64];
         const char *start;
@@ -251,7 +250,7 @@ magnus_proxy_filter_trailer_declaration(const char *raw,
         end = p;
         while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
         length = (size_t) (end - start);
-        if (length == 0 || length >= sizeof(name)) continue;
+        if (length >= sizeof(name)) return false;
         memcpy(name, start, length);
         name[length] = '\0';
         for (size_t i = 0; i < length; i++) {
@@ -270,7 +269,7 @@ magnus_proxy_filter_trailer_declaration(const char *raw,
              * list that does not fit: announcing names this gateway
              * would then drop is the very mismatch RT-146 is about. */
             out[0] = '\0';
-            return;
+            return false;
         }
         if (total) {
             out[total++] = ',';
@@ -280,6 +279,7 @@ magnus_proxy_filter_trailer_declaration(const char *raw,
         total += length;
         out[total] = '\0';
     }
+    return true;
 }
 
 static bool
@@ -423,6 +423,9 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
         return -1;
     }
 
+    if (info == NULL) return -1;
+    info->location[0] = info->content_location[0] = 0;
+    bool location_seen = false, content_location_seen = false;
     bool upstream_http_11 = strncmp(line, "HTTP/1.1 ", 9) == 0;
     bool upstream_http_10 = strncmp(line, "HTTP/1.0 ", 9) == 0;
     bool chunked = upstream_http_11;
@@ -460,6 +463,10 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
             unsigned char c = (unsigned char) *scan;
             if ((c < 0x20 && c != '\t') || c == 0x7f) return -1;
         }
+
+        /* RT-187: keep origin IDs out of both the wire and cache prefix.
+         * Each transport adds its own ID when submitting the response. */
+        if (strcasecmp(name, "x-magnus-request-id") == 0) continue;
 
         /* Inspect Connection/Content-Length/Transfer-Encoding for framing
          * purposes even though (being hop-by-hop) none of them get
@@ -503,6 +510,14 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
                         content_length = parsed;
                 }
             }
+        } else if (strcasecmp(name, "location") == 0) {
+            if (location_seen || !magnus_strcopy(info->location, sizeof(info->location), value))
+                info->location[0] = 0;
+            location_seen = true;
+        } else if (strcasecmp(name, "content-location") == 0) {
+            if (content_location_seen || !magnus_strcopy(info->content_location, sizeof(info->content_location), value))
+                info->content_location[0] = 0;
+            content_location_seen = true;
         } else if (strcasecmp(name, "set-cookie") == 0) {
             /* Presence alone matters for cacheability (see
              * magnus_proxy_response_info_t's own comment) -- the value
@@ -533,6 +548,8 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
             magnus_strcopy_trunc(expires, sizeof(expires), value);
         } else if (strcasecmp(name, "etag") == 0) {
             magnus_strcopy_trunc(etag, sizeof(etag), value);
+            /* RT-204. The origin's strong tag only validates its own bytes. */
+            if (compressing && strncmp(value, "W/", 2) != 0) continue;
         } else if (strcasecmp(name, "last-modified") == 0) {
             magnus_strcopy_trunc(last_modified, sizeof(last_modified), value);
         } else if (strcasecmp(name, "vary") == 0) {
@@ -673,16 +690,11 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
     memcpy(info->connection_options, connection_options,
            sizeof(info->connection_options));
     info->connection_options_overflow = connection_options_overflow;
-    if (trailer_declaration_overflow) {
-        /* More declared names than this gateway records: announce
-         * nothing rather than a list that is missing some of them. */
-        info->trailer_declared[0] = '\0';
-    } else {
-        magnus_proxy_filter_trailer_declaration(
+    if (trailer_declaration_overflow
+        || !magnus_proxy_filter_trailer_declaration(
             trailer_declaration, connection_options,
             connection_options_overflow, info->trailer_declared,
-            sizeof(info->trailer_declared));
-    }
+            sizeof(info->trailer_declared))) return -1;
     info->chunked = transfer_encoding_seen && chunked && !content_length_seen;
     info->has_transfer_encoding = transfer_encoding_seen;
     info->cache_header_overflow = cache_control_overflow || vary_overflow;
@@ -837,14 +849,14 @@ chunk_line(magnus_chunks_t *c)
         } else if (!magnus_proxy_trailer_relayable(c->line)) {
             return true;
         }
-        if (c->trailer_count >= MAGNUS_PROXY_TRAILERS_MAX) {
+        size_t name_length = strlen(c->line);
+        if (c->trailer_count >= MAGNUS_PROXY_TRAILERS_MAX
+            || name_length >= sizeof(c->trailers[0].name)) {
             c->trailer_overflow = true;
-            return true;
+            return false;
         }
         magnus_http_header_t *stored = &c->trailers[c->trailer_count];
-        size_t name_length = strlen(c->line);
-        if (name_length >= sizeof(stored->name)
-            || value_length >= sizeof(stored->value)) {
+        if (value_length >= sizeof(stored->value)) {
             /* Longer than a field this gateway mirrors. Dropped rather
              * than truncated: half a trailing-metadata value is not a
              * smaller version of it, and `trailer_overflow` records

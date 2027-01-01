@@ -25,6 +25,7 @@ struct magnus_cache_entry {
 
     uint64_t stored_at_ms;
     uint64_t expires_at_ms;
+    uint64_t stale_if_error_until_ms;
     bool can_encode;
     uint64_t initial_age;
 
@@ -391,6 +392,42 @@ magnus_cache_prepare_invalidation(const char *method, const char *host,
                                       out_target, 256);
 }
 
+/* RFC 9111 §4.4: never evict another origin. Compare the entire
+ * authority (including port) before normalizing a referenced path.
+ * The base is a canonical cache key with a 0x1f query separator. */
+void magnus_cache_invalidate_reference(const char *host, const char *base,
+    unsigned status, bool tls, const char *ref)
+{
+    char path[256] = "", key[256] = "", authority[256] = "";
+    size_t prefix = 0;
+    if (!host || !base || !ref || !*ref || status < 200 || status >= 400) return;
+    if (strncasecmp(ref, tls ? "https://" : "http://", tls ? 8 : 7) == 0)
+        ref += tls ? 6 : 5;
+    if (strncmp(ref, "//", 2) == 0) {
+        ref += 2;
+        size_t n = strcspn(ref, "/?#");
+        if (!n || n != strlen(host) || strncasecmp(host, ref, n) != 0
+            || memchr(ref, '@', n) || memchr(ref, '\\', n)) return;
+        ref += n;
+        if (*ref != '/') path[prefix++] = '/';
+    } else if (*ref != '/') {
+        if (ref[strcspn(ref, ":/?#")] == ':' || *ref == '#') return;
+        prefix = strcspn(base, "\x1f");
+        if (*ref != '?')
+            while (prefix && base[prefix - 1] != '/') prefix--;
+        if (prefix >= sizeof(path)) return;
+        memcpy(path, base, prefix);
+    }
+    size_t len = strcspn(ref, "#");
+    if (len >= sizeof(path) - prefix) return;
+    memcpy(path + prefix, ref, len);
+    path[prefix + len] = 0;
+    if (magnus_http_target_is_canonical(path)
+        && magnus_cache_normalize_key(host, path, authority, sizeof(authority),
+                                      key, sizeof(key)))
+        magnus_cache_invalidate_normalized(authority, key, status);
+}
+
 void
 magnus_cache_invalidate_normalized(const char *host, const char *target,
     unsigned status)
@@ -406,18 +443,9 @@ magnus_cache_entry_t *
 magnus_cache_lookup_normalized(const char *host, const char *target)
 {
     uint64_t hash = 0;
-    magnus_cache_entry_t *entry = NULL;
     if (host == NULL || target == NULL) return NULL;
     hash = magnus_cache_hash(host, target);
-    entry = magnus_cache_find(host, target, hash);
-    if (entry == NULL) {
-        magnus_cache_counter_inc(&magnus_cache_misses);
-        return NULL;
-    }
-    magnus_cache_counter_inc(&magnus_cache_hits);
-    magnus_cache_lru_unlink(entry);
-    magnus_cache_lru_push_front(entry);
-    return entry;
+    return magnus_cache_find(host, target, hash);
 }
 
 magnus_cache_entry_t *
@@ -431,6 +459,22 @@ magnus_cache_lookup(const char *host, const char *target)
     return magnus_cache_lookup_normalized(norm_host, norm_target);
 }
 
+void
+magnus_cache_record_hit(magnus_cache_entry_t *entry)
+{
+    magnus_cache_counter_inc(&magnus_cache_hits);
+    if (entry != NULL && entry->in_use) {
+        magnus_cache_lru_unlink(entry);
+        magnus_cache_lru_push_front(entry);
+    }
+}
+
+void
+magnus_cache_record_miss(void)
+{
+    magnus_cache_counter_inc(&magnus_cache_misses);
+}
+
 bool
 magnus_cache_entry_can_encode(const magnus_cache_entry_t *entry)
 {
@@ -441,6 +485,21 @@ bool
 magnus_cache_entry_is_fresh(const magnus_cache_entry_t *entry, uint64_t now_ms)
 {
     return entry != NULL && now_ms < entry->expires_at_ms;
+}
+
+bool
+magnus_cache_entry_can_serve_stale_on_error(const magnus_cache_entry_t *entry,
+                                            uint64_t now_ms)
+{
+    return entry != NULL
+        && entry->stale_if_error_until_ms > entry->expires_at_ms
+        && now_ms < entry->stale_if_error_until_ms;
+}
+
+bool
+magnus_cache_status_allows_stale_on_error(unsigned status)
+{
+    return status == 500 || status == 502 || status == 503 || status == 504;
 }
 
 bool
@@ -686,6 +745,7 @@ magnus_cache_store_normalized(const char *host, const char *target,
     entry->stored_at_ms = magnus_cache_now_ms();
     entry->can_encode = freshness->can_encode;
     entry->expires_at_ms = freshness->expires_at_ms;
+    entry->stale_if_error_until_ms = freshness->stale_if_error_until_ms;
     if (__builtin_add_overflow(magnus_cache_used_bytes, total_bytes,
                                &magnus_cache_used_bytes))
         magnus_cache_used_bytes = SIZE_MAX;
@@ -721,6 +781,8 @@ magnus_cache_revalidated(magnus_cache_entry_t *entry,
     entry->stored_at_ms = magnus_cache_now_ms();
     entry->expires_at_ms = freshness->cacheable ? freshness->expires_at_ms
                                                 : entry->stored_at_ms;
+    entry->stale_if_error_until_ms = freshness->cacheable
+        ? freshness->stale_if_error_until_ms : entry->stored_at_ms;
     magnus_cache_counter_inc(&magnus_cache_revalidations);
 }
 
@@ -730,15 +792,15 @@ magnus_cache_expire_sweep(uint64_t now_ms)
     for (size_t i = 0; i < MAGNUS_CACHE_MAX_ENTRIES_CEILING; i++) {
         magnus_cache_entry_t *entry = &magnus_cache_slots[i];
         if (entry->in_use && now_ms >= entry->expires_at_ms
-            && !magnus_cache_entry_has_validator(entry)) {
-            /* An expired entry with no validator can never be usefully
-             * revalidated (nothing to send as If-None-Match/If-Modified-
-             * Since) -- it is a pure miss on every future lookup anyway,
-             * so freeing it now is strictly better than waiting for LRU
-             * pressure to get around to it. An expired entry that *does*
-             * carry a validator is left alone: it is still useful (a
-             * revalidation can turn it back into a cheap hit), so only
-             * LRU eviction under real memory pressure should reclaim it. */
+            && !magnus_cache_entry_has_validator(entry)
+            && !magnus_cache_entry_can_serve_stale_on_error(entry, now_ms)) {
+            /* An expired entry with neither a validator nor an active
+             * RFC 5861 stale-if-error window can never be usefully reused
+             * (nothing to revalidate against and ineligible for stale-on-
+             * error fallback), so freeing it now is strictly better than
+             * waiting for LRU pressure. Entries that carry a validator or
+             * remain inside their stale-if-error window stay until that
+             * utility ends or LRU eviction reclaims them under pressure. */
             magnus_cache_release(entry);
         }
     }
@@ -811,33 +873,46 @@ magnus_cache_parse_delta_seconds(const char *value, size_t length,
 /* Parses a Cache-Control header value's comma-separated directives
  * (respecting quoted-string values so a comma inside `ext="a, max-age=60"`
  * never fabricates a directive). Tracks `no-store`, `no-cache`, `private`,
- * `s-maxage` (shared-cache override per RFC 9111 5.2.2.10), and `max-age`.
- * Unrecognized directives (public, must-revalidate, stale-while-revalidate,
- * immutable, ...) are silently skipped; malformed `max-age=`/`s-maxage=`
- * values latch an invalid flag so the caller fails closed rather than
- * falling back to a longer lifetime. */
+ * `must-revalidate`, `proxy-revalidate`, `s-maxage` (shared-cache override
+ * per RFC 9111 5.2.2.10), `max-age`, and `stale-if-error` (RFC 5861 §4).
+ * Unrecognized directives (public, stale-while-revalidate, immutable, ...)
+ * are silently skipped; malformed `max-age=`/`s-maxage=` values latch an
+ * invalid flag so the caller fails closed rather than falling back to a
+ * longer lifetime, and a malformed `stale-if-error` latches its own
+ * invalid flag so stale-on-error serving fails closed (disabled). */
 static void
 magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
-                           bool *private_flag, bool *has_s_maxage,
+                           bool *private_flag, bool *must_revalidate,
+                           bool *proxy_revalidate, bool *has_s_maxage,
                            uint64_t *s_maxage_seconds, bool *invalid_s_maxage,
                            bool *has_max_age, uint64_t *max_age_seconds,
-                           bool *invalid_max_age)
+                           bool *invalid_max_age, bool *has_stale_if_error,
+                           uint64_t *stale_if_error_seconds,
+                           bool *invalid_stale_if_error)
 {
     const char *cursor = value;
     if (no_store == NULL || no_cache == NULL || private_flag == NULL
+        || must_revalidate == NULL || proxy_revalidate == NULL
         || has_s_maxage == NULL || s_maxage_seconds == NULL
         || invalid_s_maxage == NULL || has_max_age == NULL
-        || max_age_seconds == NULL || invalid_max_age == NULL)
+        || max_age_seconds == NULL || invalid_max_age == NULL
+        || has_stale_if_error == NULL || stale_if_error_seconds == NULL
+        || invalid_stale_if_error == NULL)
         return;
     *no_store = false;
     *no_cache = false;
     *private_flag = false;
+    *must_revalidate = false;
+    *proxy_revalidate = false;
     *has_s_maxage = false;
     *s_maxage_seconds = 0;
     *invalid_s_maxage = false;
     *has_max_age = false;
     *max_age_seconds = 0;
     *invalid_max_age = false;
+    *has_stale_if_error = false;
+    *stale_if_error_seconds = 0;
+    *invalid_stale_if_error = false;
     if (value == NULL) return;
 
     while (*cursor != '\0') {
@@ -912,6 +987,12 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
         } else if (magnus_cache_control_token_is(cursor, remaining, "private")) {
             *private_flag = true;
         } else if (magnus_cache_control_token_is(cursor, remaining,
+                                                 "must-revalidate")) {
+            *must_revalidate = true;
+        } else if (magnus_cache_control_token_is(cursor, remaining,
+                                                 "proxy-revalidate")) {
+            *proxy_revalidate = true;
+        } else if (magnus_cache_control_token_is(cursor, remaining,
                                                  "s-maxage")) {
             uint64_t parsed = 0;
             if (remaining >= 9 && cursor[8] == '='
@@ -934,6 +1015,18 @@ magnus_cache_parse_control(const char *value, bool *no_store, bool *no_cache,
                 *has_max_age = true;
             } else {
                 *invalid_max_age = true;
+            }
+        } else if (magnus_cache_control_token_is(cursor, remaining,
+                                                 "stale-if-error")) {
+            uint64_t parsed = 0;
+            if (remaining >= 15 && cursor[14] == '='
+                && magnus_cache_parse_delta_seconds(cursor + 15, remaining - 15,
+                                                    &parsed)) {
+                if (!*has_stale_if_error || parsed < *stale_if_error_seconds)
+                    *stale_if_error_seconds = parsed;
+                *has_stale_if_error = true;
+            } else {
+                *invalid_stale_if_error = true;
             }
         }
         cursor += remaining;
@@ -992,12 +1085,19 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
     bool no_store = false;
     bool no_cache = false;
     bool private_flag = false;
+    bool must_revalidate = false;
+    bool proxy_revalidate = false;
     bool has_s_maxage = false;
     bool invalid_s_maxage = false;
     bool has_max_age = false;
     bool invalid_max_age = false;
+    bool has_stale_if_error = false;
+    bool invalid_stale_if_error = false;
+    bool expires_clamped_past = false;
+    uint64_t expires_past_ms = 0;
     uint64_t s_maxage_seconds = 0;
     uint64_t max_age_seconds = 0;
+    uint64_t stale_if_error_seconds = 0;
 
     if (out == NULL) return;
     out->cacheable = false;
@@ -1005,19 +1105,28 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
     out->can_encode = false;
     out->no_transform = false;
     out->expires_at_ms = 0;
+    out->stale_if_error_until_ms = 0;
 
     if (has_set_cookie) return;
     if (!magnus_cache_vary_ok(vary)) return;
 
     magnus_cache_parse_control(cache_control, &no_store, &no_cache,
-                               &private_flag, &has_s_maxage,
+                               &private_flag, &must_revalidate,
+                               &proxy_revalidate, &has_s_maxage,
                                &s_maxage_seconds, &invalid_s_maxage,
                                &has_max_age, &max_age_seconds,
-                               &invalid_max_age);
+                               &invalid_max_age, &has_stale_if_error,
+                               &stale_if_error_seconds,
+                               &invalid_stale_if_error);
     if (no_store || private_flag) return;
     if (invalid_s_maxage || (!has_s_maxage && invalid_max_age)) return;
 
-    if (has_s_maxage || has_max_age) {
+    if (no_cache) {
+        /* RFC 9111 §5.2.2.4: retain validators even without a lifetime.
+         * The entry is stale immediately and cannot satisfy stale-if-error. */
+        out->cacheable = true;
+        out->expires_at_ms = now_ms;
+    } else if (has_s_maxage || has_max_age) {
         /* RFC 9111 5.2.2.10: for a shared cache, s-maxage overrides both
          * max-age and Expires. */
         uint64_t clamped = has_s_maxage ? s_maxage_seconds : max_age_seconds;
@@ -1044,6 +1153,8 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
             out->cacheable = true;
             if (when <= 0) {
                 out->expires_at_ms = 0;
+                expires_clamped_past = true;
+                expires_past_ms = UINT64_MAX;
             } else if (when > (time_t) (INT64_MAX / 1000)) {
                 /* Range-checked before the unsigned downcast/multiply:
                  * `when` is a positive time_t here, so the cast below
@@ -1054,8 +1165,13 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
                 uint64_t now_wall_ms = magnus_cache_wall_now_ms();
                 if (expires_wall_ms <= now_wall_ms) {
                     uint64_t past_ms = now_wall_ms - expires_wall_ms;
-                    out->expires_at_ms = past_ms >= now_ms
-                        ? 0 : now_ms - past_ms;
+                    if (past_ms >= now_ms) {
+                        out->expires_at_ms = 0;
+                        expires_clamped_past = true;
+                        expires_past_ms = past_ms;
+                    } else {
+                        out->expires_at_ms = now_ms - past_ms;
+                    }
                 } else {
                     uint64_t future_ms = expires_wall_ms - now_wall_ms;
                     out->expires_at_ms = future_ms >= UINT64_MAX - now_ms
@@ -1069,13 +1185,33 @@ magnus_cache_compute_freshness(const char *cache_control, const char *expires,
      * fraction of Last-Modified's own age, the way some caches do), so
      * this stays uncacheable. */
 
-    /* no-cache does not forbid *storing* the response -- it means "never
-     * serve this from cache without revalidating first," which this
-     * module implements simply by never treating it as fresh: pretending
-     * it is already expired, right from the moment it is stored, forces
-     * every future hit through the revalidation path instead of a
-     * straight serve-from-cache. Still real savings over an outright
-     * miss whenever a validator is present (no full body re-fetch), and
-     * correct either way. */
-    if (out->cacheable && no_cache) out->expires_at_ms = now_ms;
+    /* RFC 5861 §4 stale-if-error: anchored to the entry's freshness
+     * expiry, disabled (fail-closed) when absent/zero/malformed or when
+     * no-cache / must-revalidate / proxy-revalidate forbids stale reuse
+     * without origin validation (RFC 9111 §5.2.2.2/§5.2.2.4). */
+    if (out->cacheable) {
+        out->stale_if_error_until_ms = out->expires_at_ms;
+        if (has_stale_if_error && !invalid_stale_if_error
+            && stale_if_error_seconds > 0 && !no_cache
+            && !must_revalidate && !proxy_revalidate) {
+            if (expires_clamped_past) {
+                uint64_t sie_ms = stale_if_error_seconds >= UINT64_MAX / 1000
+                    ? UINT64_MAX : stale_if_error_seconds * 1000;
+                if (sie_ms > expires_past_ms) {
+                    uint64_t rem_ms = sie_ms - expires_past_ms;
+                    out->stale_if_error_until_ms = rem_ms >= UINT64_MAX - now_ms
+                        ? UINT64_MAX : now_ms + rem_ms;
+                } else {
+                    out->stale_if_error_until_ms = 0;
+                }
+            } else {
+                uint64_t max_sie_seconds
+                    = (UINT64_MAX - out->expires_at_ms) / 1000;
+                out->stale_if_error_until_ms
+                    = stale_if_error_seconds >= max_sie_seconds
+                    ? UINT64_MAX
+                    : out->expires_at_ms + stale_if_error_seconds * 1000;
+            }
+        }
+    }
 }

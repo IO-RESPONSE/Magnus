@@ -78,7 +78,7 @@ magnus_cluster_add(magnus_cluster_t *cluster, const char *address,
     return 0;
 }
 
-static bool
+bool
 magnus_cluster_endpoint_available(const magnus_endpoint_t *endpoint,
                                   uint64_t now_ms)
 {
@@ -250,6 +250,8 @@ magnus_cluster_result(magnus_cluster_t *cluster, size_t endpoint_index,
         || endpoint_index >= MAGNUS_MAX_UPSTREAMS) return;
     endpoint = &cluster->endpoints[endpoint_index];
     if (success) {
+        /* Late active or passive success must not cancel a live cooldown. */
+        if (!magnus_cluster_endpoint_available(endpoint, now_ms)) return;
         endpoint->failures = 0;
         endpoint->healthy = true;
         endpoint->retry_after_ms = 0;
@@ -295,11 +297,12 @@ magnus_rate_init(magnus_rate_limit_t *limit, double rate, double burst,
 
 /* RFC 9110 delay-seconds, from the same post-refill snapshot that
  * denied admission. Round up and saturate before converting to integer.
- * A legacy burst below one can never admit a whole token. */
+ * Capacity is validated at startup. Only subtract a token balance in
+ * [0, 1) so the deficit is strictly positive before division. */
 uint32_t
 magnus_rate_retry_seconds(const magnus_rate_limit_t *limit)
 {
-    if (limit == NULL || !(limit->burst >= 1.0) || !(limit->rate > 0.0)
+    if (limit == NULL || !(limit->rate > 0.0)
         || !(limit->tokens >= 0.0))
         return UINT32_MAX;
     if (limit->tokens >= 1.0) return 0;

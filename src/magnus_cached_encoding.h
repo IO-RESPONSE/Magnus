@@ -30,6 +30,34 @@ magnus_proxy_cache_identity(const magnus_proxy_response_info_t *info)
     return true;
 }
 
+/* RT-204 (RFC 9110 8.8.3.3). Filter only the private response
+ * after successful compression. Keep weak tags and the cached identity.
+ * The input is a sanitized sequence of CRLF-terminated lines. */
+static inline size_t
+magnus_encoded_headers(char *block, size_t length)
+{
+    size_t used = 0;
+    if (block == NULL) return 0;
+    for (size_t pos = 0; pos < length;) {
+        char *end = memchr(block + pos, '\n', length - pos);
+        if (end == NULL) break;
+        size_t len = (size_t)(end - (block + pos)) + 1;
+        if (len > length - pos || used > pos) break;
+        if (len >= 5 && strncasecmp(block + pos, "etag:", 5) == 0) {
+            size_t i = pos + 5;
+            while (i < pos + len && (block[i] == ' ' || block[i] == '\t')) i++;
+            if (pos + len - i < 2 || memcmp(block + i, "W/", 2) != 0) {
+                pos += len;
+                continue;
+            }
+        }
+        if (used != pos) memmove(block + used, block + pos, len);
+        used += len;
+        pos += len;
+    }
+    return used;
+}
+
 /* The returned allocation replaces the normal per-client body copy.
  * On failure leave the original length intact for identity fallback. */
 static inline unsigned char *
