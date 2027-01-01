@@ -53,7 +53,7 @@ Name:           magnus
 # Must equal MAGNUS_VERSION in src/magnus_quic.h. RPM cannot read the tree at
 # parse time, so packaging/check-assets.sh compares the two (and the built
 # `magnus --version`) and fails on drift instead of shipping a mislabelled RPM.
-Version:        2.88.0
+Version:        2.94.0
 Release:        1%{?http3_rel}%{?dist}
 Summary:        Native C17/epoll web gateway and reverse proxy
 
@@ -424,6 +424,24 @@ fi
 %endif
 
 %changelog
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.94.0-1
++- Release 2.94.0 (RT-206 cache revalidation, RT-209 admin routing, RT-210 gRPC fixture, RT-211 conditional dates).
+
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.93.0-1
++- Release 2.93.0 (RT-202 CGI env, RT-203 gRPC media type, RT-204 cache ETag, RT-207 trailer filtering).
+
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.92.0-1
++- Release 2.92.0 (RT-190R Expect+trailer, RT-196 FastCGI long headers, RT-197 cache stampede, RT-198 prometheus series, RT-199 healthcheck cooldown, RT-200 drain keep-alive, RT-201 SCGI/uWSGI).
+
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.91.0-1
++- Release 2.91.0 (RT-192 grpc-timeout OWS, RT-193 H2 WINDOW_UPDATE stream error, RT-195 SIGUSR2 ignore, chunk_trailers build repair).
+
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.90.0-1
++- Release 2.90.0 (RT-181 Expect, RT-185 cache revalidation, RT-186 Connection/OPTIONS, RT-187 request id, RT-188 ratelimit burst, RT-189/190 trailers, RT-191 UDP, RT-194 SNI wildcard, RT-205 Forwarded ratelimit).
+
+* Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.89.0-1
++- Release 2.89.0 (RT-182 chunked framing, RT-183 TLS cert duplicates and SNI, RT-184 CONNECT and query validation).
+
 * Thu Dec 31 2026 Magnus Packaging <ai@magnus.local> - 2.88.0-1
 +- Release 2.88.0 (RT-178 magnus_config checked close, RT-179 TLS Range over-send, RT-180 compression negotiation).
 
