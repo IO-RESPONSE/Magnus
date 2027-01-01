@@ -280,7 +280,24 @@ main(void)
     assert(magnus_sni_pattern_matches("Example.COM", "example.com"));
     assert(!magnus_sni_pattern_matches("example.com", "other.com"));
     assert(magnus_sni_pattern_matches("*.example.com", "www.example.com"));
-    assert(magnus_sni_pattern_matches("*.example.com", "a.b.example.com"));
+    assert(!magnus_sni_pattern_matches("*.example.com", "a.b.example.com"));
+    assert(magnus_sni_pattern_matches("alpha.local", "ALPHA.Local."));
+    assert(magnus_sni_pattern_matches("*.beta.local", "Foo.BETA.local."));
+    assert(!magnus_sni_pattern_matches("alpha.local", "unknown.local."));
+    assert(!magnus_sni_pattern_matches("alpha.local", "alpha.local.."));
+    assert(!magnus_sni_pattern_matches("*.beta.local", ".beta.local"));
+    assert(!magnus_sni_pattern_matches("*.beta.local", "x..beta.local"));
+    assert(!magnus_sni_pattern_matches("*.beta.local", "-x.beta.local"));
+    assert(!magnus_sni_pattern_matches("*.0.0.1", "127.0.0.1."));
+    assert(!magnus_sni_pattern_matches("*.beta.local", ""));
+    assert(!magnus_sni_pattern_matches("*.beta.local", NULL));
+    {
+        unsigned char bad[MAGNUS_TEST_CH_WITH_SNI_LENGTH] = {0};
+        memcpy(bad, magnus_test_ch_with_sni, MAGNUS_TEST_CH_WITH_SNI_LENGTH);
+        bad[68] = 0;
+        assert(magnus_sni_extract(bad, MAGNUS_TEST_CH_WITH_SNI_LENGTH,
+                                  hostname, sizeof(hostname)) == MAGNUS_SNI_MALFORMED);
+    }
     assert(!magnus_sni_pattern_matches("*.example.com", "example.com"));
     assert(!magnus_sni_pattern_matches("*.example.com", "notexample.com"));
     assert(!magnus_sni_pattern_matches("*.example.com", "www.other.com"));

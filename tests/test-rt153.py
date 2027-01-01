@@ -1,4 +1,4 @@
-"""RT-153. Compare the target, sibling keys and optional related URIs."""
+"""RT-153. Compare the target, sibling keys and related URIs."""
 
 import http.client
 import http.server
@@ -86,7 +86,9 @@ route = path_prefix=/cached; action=proxy; cache=on
                 # A cold origin response has no X-Cache header.
                 expected = [('HIT', body) for body in before]
                 if status < 400:
-                    expected[0] = (None, str(Origin.revision).encode())
+                    # RT-206 requires all three exact keys to return the new revision.
+                    for index in (0, 3, 4):
+                        expected[index] = (None, str(Origin.revision).encode())
                 if after != expected:
                     failures.append((method, status, expected))
         assert not failures, failures

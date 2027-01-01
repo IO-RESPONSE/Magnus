@@ -12,6 +12,20 @@ main(void)
     magnus_proxy_response_info_t info;
     int written;
 
+    {
+        char response[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+            "Connection: X-Hop\r\nTrailer: aGe, Proxy-Connection, X-Hop, X-End\r\n\r\n";
+        char body[] = "0\r\nAGE: 12\r\nProxy-Connection: close\r\nX-Hop: v\r\nX-End: yes\r\n\r\n";
+        magnus_chunks_t chunks = { .active = true, .connection_options = "X-Hop" };
+        size_t len = sizeof(body) - 1;
+        bool done = false;
+        assert(magnus_proxy_sanitize_response_headers(false, response,
+            sizeof(response)-1, out, sizeof(out), NULL, false, (size_t)-1,
+            NULL, &info, NULL) > 0);
+        assert(magnus_chunks_read(&chunks, body, &len, &done) && done);
+        assert(!strcmp(info.trailer_declared, "X-End"));
+        assert(chunks.trailer_count == 1 && !strcmp(chunks.trailers[0].name, "x-end"));
+    }
     assert(magnus_proxy_is_hop_by_hop("Connection"));
     assert(magnus_proxy_is_hop_by_hop("keep-alive"));
     assert(magnus_proxy_is_hop_by_hop("Transfer-Encoding"));
@@ -700,13 +714,15 @@ main(void)
             "cookie", "set-cookie", "set-cookie2",
             /* case-insensitive, per RFC 9110 5.1 */
             "Content-Length", "SET-COOKIE", "TrAnSfEr-EnCoDiNg",
+            "age", "AgE", "Proxy-Connection", "Content-Location", "Content-Language",
+            "X-MaGnUs-ReQuEsT-Id",
             /* pseudo-headers and the empty name */
             ":status", ":path", ""
         };
         static const char *const allowed[] = {
             "grpc-status", "grpc-message", "grpc-status-details-bin",
             "x-custom-trailer", "server-timing", "etag", "last-modified",
-            "age", "server", "x-magnus-anything"
+            "server", "x-magnus-anything"
         };
         for (size_t i = 0; i < sizeof(refused) / sizeof(*refused); i++)
             assert(!magnus_proxy_trailer_relayable(refused[i]));
@@ -792,8 +808,8 @@ main(void)
             { int k = snprintf(w, 64, "x-t%d: v%d\r\n", i, i); assert(k > 0); w += k; }
         assert(snprintf(w, 64, "\r\n") > 0);
         n = strlen(raw);
-        assert(magnus_chunks_read(&c, raw, &n, &eof));
-        assert(eof && c.trailer_count == MAGNUS_PROXY_TRAILERS_MAX);
+        assert(!magnus_chunks_read(&c, raw, &n, &eof));
+        assert(!eof && c.trailer_count == MAGNUS_PROXY_TRAILERS_MAX);
         assert(c.trailer_overflow);
         assert(!strcmp(c.trailers[MAGNUS_PROXY_TRAILERS_MAX - 1].name,
                        "x-t8"));
@@ -859,8 +875,7 @@ main(void)
             sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
         assert(w > 0 && info.trailer_declared[0] == '\0');
 
-        /* More names than the relay can carry: announce none of them
-         * rather than a list whose tail will be dropped. */
+        /* More names than the relay can carry: reject the response. */
         {
             char declared[512] = "HTTP/1.1 200 OK\r\n"
                                  "Transfer-Encoding: chunked\r\nTrailer: x-t1";
@@ -870,7 +885,26 @@ main(void)
             memcpy(raw, declared, strlen(declared) + 1);
             w = magnus_proxy_sanitize_response_headers(false, raw, strlen(raw), out,
                 sizeof(out), NULL, false, (size_t) -1, NULL, &info, NULL);
-            assert(w > 0 && info.trailer_declared[0] == '\0');
+            assert(w == -1 && info.trailer_declared[0] == '\0');
+        }
+
+        for (int width = 63; width <= 64; width++) {
+            magnus_chunks_t c = { .active = true };
+            bool eof = false;
+            int n = snprintf(raw, sizeof(raw),
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                "Trailer: a,b,c,d,e,f,g,%0*d\r\n\r\n", width, 1);
+            assert(n > 0 && (size_t)n < sizeof(raw));
+            w = magnus_proxy_sanitize_response_headers(false, raw, (size_t)n, out,
+                sizeof(out), NULL, false, (size_t)-1, NULL, &info, NULL);
+            if (width == 63) assert(w > 0 && strlen(info.trailer_declared) == 84);
+            else assert(w == -1);
+            n = snprintf(raw, sizeof(raw), "0\r\n%0*d: v\r\n\r\n", width, 1);
+            assert(n > 0 && (size_t)n < sizeof(raw));
+            size_t bytes = (size_t)n;
+            assert(magnus_chunks_read(&c, raw, &bytes, &eof) == (width == 63));
+            assert(eof == (width == 63) && c.trailer_overflow == (width == 64));
+
         }
 
         /* Two Trailer fields are one comma-joined list (RFC 9110 5.3). */

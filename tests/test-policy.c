@@ -19,6 +19,18 @@ ip(const char *text)
 int main(void)
 {
     magnus_client_ip_t no_ip = {0};
+    {
+        magnus_cluster_t hc = {0};
+        magnus_cluster_init(&hc, 1, 1000, MAGNUS_LB_ROUND_ROBIN);
+        assert(magnus_cluster_add(&hc, "127.0.0.1", 8080, 1) == 0);
+        magnus_cluster_result(&hc, 0, false, 100);
+        magnus_cluster_result(&hc, 0, true, 1099);
+        assert(!hc.endpoints[0].healthy && hc.endpoints[0].failures == 1);
+        assert(magnus_cluster_select(&hc, 1099, NULL, no_ip) == -1);
+        assert(magnus_cluster_select(&hc, 1100, NULL, no_ip) == 0);
+        magnus_cluster_result(&hc, 0, true, 1100);
+        assert(hc.endpoints[0].healthy && hc.endpoints[0].failures == 0);
+    }
     magnus_cluster_t cluster;
     magnus_rate_limit_t rate;
     int first;
@@ -53,6 +65,15 @@ int main(void)
     assert(magnus_rate_retry_seconds(&rate) == 4);
     assert(!magnus_rate_allow(&rate, 1000));
     assert(magnus_rate_retry_seconds(&rate) == 3);
+    /* RT-188: the smallest usable bucket refills in two seconds. */
+    magnus_rate_init(&rate, 0.5, 1.0, 0);
+    assert(magnus_rate_retry_seconds(&rate) == 0);
+    assert(magnus_rate_allow(&rate, 0));
+    assert(!magnus_rate_allow(&rate, 0));
+    assert(magnus_rate_retry_seconds(&rate) == 2);
+    assert(!magnus_rate_allow(&rate, 1000));
+    assert(magnus_rate_retry_seconds(&rate) == 1);
+    assert(magnus_rate_allow(&rate, 2000));
     magnus_rate_init(&rate, 1e-100, 1.0, 0);
     assert(magnus_rate_allow(&rate, 0));
     assert(magnus_rate_retry_seconds(&rate) == UINT32_MAX);

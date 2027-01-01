@@ -157,6 +157,9 @@ def uwsgi_payload(case):
         "te_chunked": (
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         ),
+        "te_truncated": (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+        ),
         "status_101": b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
         "cgi_status_only": b"Status: 403 Forbidden\r\n\r\n",
     }
@@ -403,7 +406,11 @@ def main():
                 for case in ("te_chunked", "status_100", "dup_status"):
                     st, _, _, _ = raw_request(port, "GET", f"{prefix}/{case}")
                     assert st == 502, (prefix, case, st)
-            for case in ("te_chunked", "status_101", "cgi_status_only"):
+            # RT-201 accepts complete HTTP/1.1 chunks only on uWSGI.
+            st, _, hdrs, body = raw_request(port, "GET", "/uwsgi/te_chunked")
+            assert st == 200 and body == b"" and hdrs.get("content-length") == "0"
+            assert "transfer-encoding" not in hdrs
+            for case in ("te_truncated", "status_101", "cgi_status_only"):
                 st, _, _, _ = raw_request(port, "GET", f"/uwsgi/{case}")
                 assert st == 502, (case, st)
 
