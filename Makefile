@@ -37,6 +37,7 @@ ifeq ($(HTTP3),on)
 HTTP3_LIBS := -lngtcp2 -lngtcp2_crypto_ossl -lnghttp3
 HTTP3_SOURCE := src/magnus_quic.c
 HTTP3_CLIENT := build/quic-handshake-check
+HTTP3_UNIT := build/test-rt215
 else ifeq ($(HTTP3),off)
 override CPPFLAGS += -DMAGNUS_NO_HTTP3
 HTTP3_SOURCE := src/magnus_quic_stub.c
@@ -466,18 +467,19 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 		build/test-policy build/test-proxy build/test-config \
 		build/test-tls-pem \
 		build/test-route build/test-dns build/test-ws build/test-h2 build/test-rt144 \
-		build/test-rt162 \
+		build/test-rt162 build/test-rt217 \
 		build/test-base64 build/test-rt180 build/test-compression build/test-realip build/test-rt205 \
 		build/test-strcopy \
 		build/test-ipv6-identity build/test-ipv6-cidr \
 		build/test-ipv6-listener \
 		build/test-cache build/test-sni build/test-fastcgi build/test-scgi \
 		build/test-uwsgi \
-		$(HTTP3_CLIENT) \
+		$(HTTP3_CLIENT) $(HTTP3_UNIT) \
 		build/fuzz-http build/fuzz-route build/fuzz-ws build/fuzz-h2 \
 		build/fuzz-base64 build/fuzz-compression build/fuzz-realip \
 		build/fuzz-sni build/fuzz-fastcgi build/fuzz-scgi build/fuzz-uwsgi \
 		build/fuzz-cache build/fuzz-config build/fuzz-cell-proto
+	python3 tests/test-rt214.py
 # The suite runs against a build/magnus whose profile admits by default
 # (roadmap R4/R5): `PROFILE=required` deliberately produces a binary
 # that refuses to boot with the shipped hook set, so every server-backed
@@ -493,6 +495,7 @@ test: all build/magnus-phase-block build/magnus-phase-block-required \
 	python3 -I tests/test-rt175.py
 	python3 -I tests/test-rt179.py
 	python3 -I tests/test-rt181.py
+	python3 -I tests/test-rt181.py --rt212
 	python3 -I tests/test-rt183.py
 	sh tests/test-rt188.sh
 	HTTP3=$(HTTP3) python3 -I tests/test-rt185.py
@@ -1125,6 +1128,7 @@ endif
 # report failures without silencing them via (void).
 	test "$$(sh tools/secure-coding-count.sh src/magnusd.c | awk '/^TOTAL/ { print $$2, $$3, $$4, $$5, $$6 }')" = "0 0 0 0 0"
 	./build/test-rt162
+	./build/test-rt217
 	./build/test-rt180
 	./build/test-compression
 	./build/test-realip
@@ -1190,10 +1194,12 @@ endif
 	python3 -I tests/test-rt150.py
 	python3 -I tests/test-rt155.py
 	./tests/test-rt145.sh
+	python3 -I tests/test-rt208.py
 	python3 -I tools/soak.py --self-test
 	./tests/test-early-reject.sh
 	./tests/test-metrics-exemption.sh
 	python3 tests/test-metrics-alias.py
+	python3 tests/test-active-requests.py
 	./tests/test-h2c-upgrade-tokens.sh
 	python3 -I tests/test-h2-window.py
 	./tests/test-ws-upgrade-tokens.sh
@@ -1207,6 +1213,7 @@ endif
 	./tests/test-forwarded-unresolved.sh
 	./tests/test-forwarded-ipv6-hop.sh
 ifeq ($(HTTP3),on)
+	./build/test-rt215
 	./tests/test-h3-shadow-qpack.sh
 else
 	@echo "SKIP test-h3-shadow-qpack.sh (requires HTTP/3)"
@@ -1266,9 +1273,9 @@ build/test-epoll build/test-dispatch: build/test-%: tests/test-%.c src/magnus_ep
 # and widening them to extern just for a test buys nothing), so there is no
 # src/magnus_fdguard.c on the command line here.
 build/test-fdguard: tests/test-fdguard.c src/magnus_fdguard.c \
-		src/magnus_fdguard.h
+		src/magnus_diag.c src/magnus_diag.h src/magnus_fdguard.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-fdguard.c $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-fdguard.c src/magnus_diag.c $(LDFLAGS) -o $@
 
 build/test-diag: tests/test-diag.c src/magnus_diag.c src/magnus_diag.h \
 		src/magnus_format.h
@@ -1292,9 +1299,9 @@ build/fuzz-cell-proto: tests/fuzz-cell-proto.c src/magnus_cell_proto.c \
 		src/magnus_cell_proto.c $(LDFLAGS) -o $@
 
 build/test-phase: tests/test-phase.c src/magnus_phase.c src/magnus_phase.h \
-		src/magnus_ipaddr.h
+		src/magnus_diag.c src/magnus_diag.h src/magnus_ipaddr.h
 	mkdir -p build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-phase.c src/magnus_phase.c \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-phase.c src/magnus_phase.c src/magnus_diag.c \
 		$(LDFLAGS) -o $@
 
 # Build-profile policy, server-free (roadmap R4/R5). Deliberately
@@ -1303,10 +1310,15 @@ build/test-phase: tests/test-phase.c src/magnus_phase.c src/magnus_phase.h \
 # can be exercised in one process, and this binary also pins that the
 # *default* (undefined macro) resolves to OFF.
 build/test-auth-profile: tests/test-auth-profile.c src/magnus_phase.c \
-		src/magnus_phase.h src/magnus_ipaddr.h
+		src/magnus_diag.c src/magnus_diag.h src/magnus_phase.h src/magnus_ipaddr.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-auth-profile.c \
-		src/magnus_phase.c $(LDFLAGS) -o $@
+		src/magnus_phase.c src/magnus_diag.c $(LDFLAGS) -o $@
+
+build/test-rt215: tests/test-rt215.c src/magnus_quic.c $(wildcard src/*.h)
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections $< \
+		$(LDFLAGS) -Wl,--gc-sections -o $@
 
 build/test-rt211: tests/test-rt211.c src/magnus_http.c src/magnus_http.h
 	@mkdir -p build
@@ -1453,12 +1465,12 @@ build/test-rt205: tests/test-rt205.c src/magnus_realip.c src/magnus_realip.h \
 # (realip/route/policy/phase) plus the request parser they all read.
 build/test-ipv6-identity: tests/test-ipv6-identity.c src/magnus_realip.c \
 		src/magnus_realip.h src/magnus_ipaddr.h src/magnus_route.c \
-		src/magnus_policy.c src/magnus_phase.c src/magnus_http.c \
+		src/magnus_diag.c src/magnus_diag.h src/magnus_policy.c src/magnus_phase.c src/magnus_http.c \
 		src/magnus_config.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc tests/test-ipv6-identity.c \
 		src/magnus_realip.c src/magnus_route.c src/magnus_policy.c \
-		src/magnus_phase.c src/magnus_http.c $(LDFLAGS) -o $@
+		src/magnus_phase.c src/magnus_http.c src/magnus_diag.c $(LDFLAGS) -o $@
 
 # cycle0031: IPv6 `source_cidr` / `trusted_proxies` -- the family-tagged
 # magnus_cidr_t, its parser, and the one containment test both
@@ -1541,6 +1553,9 @@ clean:
 	rm -rf build
 
 build/test-rt144: tests/test-rt144.c src/magnus.c $(filter-out build/magnus.o,$(OBJECTS))
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
+
+build/test-rt217: tests/test-rt217.c src/magnus.c $(filter-out build/magnus.o,$(OBJECTS))
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Isrc $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
 
 build/test-rt162: tests/test-rt162.c src/magnusd.c src/magnus_cell.c \

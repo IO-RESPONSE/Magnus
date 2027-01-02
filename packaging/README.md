@@ -4,7 +4,7 @@ Internal candidate. Magnus is licensed under Apache-2.0 (see `../LICENSE`);
 Fedora/EPEL submission still requires the release and review steps below.
 No published tag carries the HTTP3 switch, so `Source0` is a snapshot of this
 working tree - see "Building". The spec's `Version:` must equal `MAGNUS_VERSION`
-in `src/magnus_quic.h` (currently **2.94.0**); `check-assets.sh` compares the
+in `src/magnus_quic.h` (currently **2.102.0**); `check-assets.sh` compares the
 spec, the tree header and `magnus --version` and fails on any drift, so no
 version is hardcoded anywhere except the one `Version:` line.
 
@@ -112,7 +112,7 @@ dependency-resolving root (mock/koji) until nghttp3 is packaged. A source-built
 nghttp3 in `/usr/lib64` (which is what the development host has) links fine but
 is owned by no package and therefore establishes nothing for RPM.
 
-## First start and upgrades (2.94.0)
+## First start and upgrades (2.102.0)
 
 The spec substitutes RPM's `%{_sbindir}` in the base unit. Use `/usr/bin` on
 merged builds or `/usr/libexec/magnus-http3` with the drop-in in place of
@@ -253,6 +253,54 @@ CLI. `%build` clears ambient shell `CFLAGS`, `CXXFLAGS`, `FFLAGS`, `FCFLAGS`,
 `LDFLAGS` and `LDLIBS` before calling `%set_build_flags` (and pins
 `PROFILE=default`), so an exported developer `LDFLAGS` carrying a private rpath
 cannot bypass the distribution `%{optflags}`/`%{build_ldflags}` macros.
+
+### Checking inputs without the build CLI
+
+On EL9 with the RPM Python bindings, run this from the repository root.
+Prepare the sources first because the sysusers and tmpfiles macros read
+Source2 and Source3 during parsing. Use a fresh interpreter for each flavour
+to isolate the RPM macros.
+
+```bash
+set -e
+top=$(mktemp -d "$HOME/magnus-rpm.XXXXXXXX")
+packaging/prepare-sources.sh "$top/SOURCES"
+for mode in off on; do
+    /usr/bin/python3 - "$top" "$mode" <<'PY'
+import pathlib
+import rpm
+import sys
+
+top, mode = sys.argv[1:]
+rpm.addMacro("_topdir", top)
+if mode == "on":
+    rpm.addMacro("_with_http3", "1")
+spec = rpm.spec("packaging/magnus.spec")
+for name, _, _ in spec.sources:
+    path = pathlib.Path(top, "SOURCES", name)
+    if not path.is_file() or not path.stat().st_size:
+        raise SystemExit(f"Missing or empty source: {path}")
+names = sorted(pkg.header["name"] for pkg in spec.packages)
+expected = ["magnus", "magnus-http3"] if mode == "on" else ["magnus"]
+if names != expected:
+    raise SystemExit(f"HTTP3={mode}: unexpected packages {names}")
+print(mode, len(spec.sources), names)
+PY
+done
+```
+
+This checks source availability and package selection only. On a build
+host with the base dependencies, use the same directory for the full build
+and inventory both binary and source RPMs.
+
+```bash
+set -e
+rpmbuild -ba --define "_topdir $top" packaging/magnus.spec
+for file in "$top"/RPMS/*/*.rpm "$top"/SRPMS/*.rpm; do
+    stat -c '%n %s bytes' "$file"
+    rpm -qlp "$file"
+done
+```
 
 ### Measured (round 50 and round 60 RT-149 real rpmbuild)
 

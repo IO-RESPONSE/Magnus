@@ -1,5 +1,117 @@
 # Changelog
 
+## 2.102.0
+
+### Fixed
+
+- **QUIC stream teardown lifetime (RT-231):** slot cleanup now
+  saves the next stream before freeing the current one instead
+  of re-reading the list head after removal. This removes the
+  gcc -fanalyzer use-after-free report (CWE-416) at its root
+  by making the successor explicit while it is still valid.
+- **Path canonicalization allocator pairing (RT-232):** all 11
+  canonicalize_file_name() call sites now use realpath(path,
+  NULL), whose result is plainly free()-owned, removing the
+  gcc -fanalyzer mismatched-deallocation report (CWE-762).
+  NULL handling and path policy at every call site are
+  unchanged, and magnusd now frees through a single exit.
+
+## 2.101.0
+
+### Changed
+
+- **RPM packaging check procedure (RT-225):** packaging/README.md
+  now documents how to validate the spec inputs on EL9 with the
+  RPM Python bindings when rpmbuild is not installed: prepare
+  sources first (the sysusers and tmpfiles macros read Source2
+  and Source3 during parsing), then parse both flavours in
+  fresh interpreters and check every source is a non-empty file
+  and the package selection matches. A full rpmbuild -ba plus
+  rpm -qlp inventory procedure on a build host is documented
+  alongside. The 2.100.0 spec parsed cleanly in both flavours
+  (7 sources, magnus / magnus+magnus-http3); a real rpmbuild
+  run remains unverified on this host. Product code unchanged.
+
+## 2.100.0
+
+### Fixed
+
+- **Pentest harness robustness (RT-223):** the RT-138 backend in
+  tests/test-pentest.sh now consumes a split GET request up to the
+  header terminator before responding (unread bytes could reset
+  the connection after the status line), and the three magnus
+  listener ports are allocated while all sockets stay bound so
+  the kernel cannot hand back the same port twice. Product code
+  unchanged; the original RT-138 flake did not reproduce on
+  2.99.0 and its causality remains unconfirmed.
+
+## 2.99.0
+
+### Fixed
+
+- **Empty config diagnostic (RT-221):** an empty configuration file
+  now reports "'port' is required" directly instead of depending on
+  fmemopen accepting a zero-length stream, which some runtimes
+  reject with EINVAL (found by the ASan/UBSan unit-test run over
+  all 35 unit binaries, otherwise clean).
+- **Redundant declarations (RT-222):** duplicate extern declarations
+  of magnus_global_epoll_fd and environ removed after a
+  -Wredundant-decls cross-check over all of src/.
+
+## 2.98.0
+
+### Fixed
+
+- **Tests secure-coding sweep (RT-219/RT-220):** the remaining
+  tests/ findings (C5, D66, E100 across config/dispatch/epoll/
+  ipv6-listener/tls-pem, fuzz harnesses, quic-handshake-check and
+  cell/diag/phase/realip unit tests) now check call results and
+  propagate cleanup failures instead of dropping them. A shared
+  static path buffer in test-config that let later paths overwrite
+  earlier ones was split into independent buffers.
+  tools/secure-coding-count.sh over src/ and tests/ now reports
+  A/B/C/D/E all zero.
+
+## 2.97.0
+
+### Fixed
+
+- **Unchecked return values (RT-217/RT-218):** the last magnus.c
+  D-class (116 dropped close/fclose/unlink results) and E-class
+  (42 (void)-cast call results) sites now check results, preserve
+  errno and log meaningful failures without retrying a possibly
+  reused fd. tools/secure-coding-count.sh over src/ now reports
+  A/B/C/D/E all zero.
+
+## 2.96.0
+
+### Fixed
+
+- **Active-request gauge leak (RT-213):** `upstream_active_requests`
+  no longer leaks when an HTTP/1 client aborts mid-request; the gauge
+  returns to zero across normal, 502, 504 and H2/H3 cancellation paths.
+- **Unchecked return values (RT-215/RT-216):** magnus_quic.c,
+  magnus_cell.c, magnus_fdguard.c, magnus_phase.c and the remaining
+  magnus.c C-class site now check close/fclose/unlink and previously
+  (void)-cast call results, preserving errno and logging meaningful
+  failures. secure-coding-count D/E for those files is zero.
+
+## 2.95.0
+
+### Fixed
+
+- **HTTP/1.0 upstream hop-by-hop and Keep-Alive max (RT-208):**
+  Connection-named response fields and Proxy-Connection are stripped
+  before relay, and an HTTP/1.0 Keep-Alive max bounds total requests
+  per pooled upstream connection across H1/H2/H3 front legs.
+- **Proxy 100-continue filtering (RT-212):** duplicate interim 100
+  responses are filtered when the request body arrived early, and the
+  fallback synthesis delay is measured from header send completion.
+- **Config and TLS key permission warnings (RT-214):** group/world
+  writable config files and group/world readable or writable private
+  keys warn on stderr and in the audit log at startup, SIGHUP reload
+  and magnusctl check, without refusing existing deployments.
+
 ## 2.94.0
 
 ### Fixed

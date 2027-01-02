@@ -53,7 +53,7 @@ Name:           magnus
 # Must equal MAGNUS_VERSION in src/magnus_quic.h. RPM cannot read the tree at
 # parse time, so packaging/check-assets.sh compares the two (and the built
 # `magnus --version`) and fails on drift instead of shipping a mislabelled RPM.
-Version:        2.94.0
+Version:        2.102.0
 Release:        1%{?http3_rel}%{?dist}
 Summary:        Native C17/epoll web gateway and reverse proxy
 
@@ -424,6 +424,30 @@ fi
 %endif
 
 %changelog
+* Sat Jan 02 2027 Magnus Packaging <ai@magnus.local> - 2.102.0-1
+- Release 2.102.0 (RT-231 QUIC stream successor saved before free; RT-232 realpath replaces canonicalize_file_name).
+
+* Sat Jan 02 2027 Magnus Packaging <ai@magnus.local> - 2.101.0-1
++- Release 2.101.0 (RT-225 RPM spec input check procedure without rpmbuild).
++
+* Sat Jan 02 2027 Magnus Packaging <ai@magnus.local> - 2.100.0-1
++- Release 2.100.0 (RT-223 pentest harness split-request consumption and distinct port allocation).
++
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.99.0-1
++- Release 2.99.0 (RT-221 empty-config diagnostic, RT-222 redundant extern removal; sanitizer unit run clean).
++
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.98.0-1
++- Release 2.98.0 (RT-219/220 tests secure-coding findings to zero, src+tests count zero).
++
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.97.0-1
++- Release 2.97.0 (RT-217/218 magnus.c unchecked return values to zero, src secure-coding count zero).
++
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.96.0-1
++- Release 2.96.0 (RT-213 active-request gauge leak, RT-215/216 unchecked return values to zero).
++
+* Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.95.0-1
++- Release 2.95.0 (RT-208 HTTP/1.0 hop-by-hop and Keep-Alive max, RT-212 100-continue filtering, RT-214 permission warnings).
++
 * Fri Jan 01 2027 Magnus Packaging <ai@magnus.local> - 2.94.0-1
 +- Release 2.94.0 (RT-206 cache revalidation, RT-209 admin routing, RT-210 gRPC fixture, RT-211 conditional dates).
 
