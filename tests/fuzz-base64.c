@@ -116,7 +116,8 @@ main(void)
         for (unsigned m = 0; m < mutations; m++)
             magnus_fuzz_mutate(buffer, &length, sizeof(buffer));
 
-        (void) magnus_base64url_decode(buffer, length, out, out_capacity);
+        int written = magnus_base64url_decode(buffer, length, out, out_capacity);
+        if (written < -1 || (written >= 0 && (size_t) written > out_capacity)) abort();
     }
 
     if (printf("fuzz-base64: %lu iterations, no crash\n", iterations) < 0) abort();

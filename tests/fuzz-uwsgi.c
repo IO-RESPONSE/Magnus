@@ -144,9 +144,10 @@ main(void)
             for (unsigned m = 0; m < mutations; m++)
                 magnus_fuzz_mutate(buffer, &length, sizeof(buffer));
 
-            (void) magnus_uwsgi_translate_headers(buffer, length, body_length,
+            int written = magnus_uwsgi_translate_headers(buffer, length, body_length,
                 head_request, close_connection, affinity, out, out_capacity,
                 &status);
+            if (written < -1 || (written >= 0 && (size_t) written > out_capacity)) abort();
         } else {
             /* encode_var(): name/value pair encoding, output-direction. */
             unsigned char out[512];
@@ -163,7 +164,8 @@ main(void)
                 value[i] = (char) (1 + (magnus_fuzz_rand() % 255));
             value[value_len] = '\0';
 
-            (void) magnus_uwsgi_encode_var(name, value, out, out_capacity);
+            size_t written = magnus_uwsgi_encode_var(name, value, out, out_capacity);
+            if (written > out_capacity) abort();
         }
     }
 

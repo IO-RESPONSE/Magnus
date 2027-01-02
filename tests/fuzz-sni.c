@@ -146,12 +146,14 @@ main(void)
         for (unsigned m = 0; m < mutations; m++)
             magnus_fuzz_mutate(buffer, &length, sizeof(buffer));
 
-        (void) magnus_sni_extract(buffer, length, hostname, sizeof(hostname));
+        magnus_sni_result_t full = magnus_sni_extract(buffer, length, hostname, sizeof(hostname));
         /* Every out_capacity, including ones too small for any real
          * hostname, must still never overflow -- see
          * magnus_sni_extract()'s own bound check on name_length. */
-        (void) magnus_sni_extract(buffer, length, hostname,
-                                  1 + (magnus_fuzz_rand() % sizeof(hostname)));
+        size_t cap = 1 + (magnus_fuzz_rand() % sizeof(hostname));
+        magnus_sni_result_t limited = magnus_sni_extract(buffer, length, hostname, cap);
+        if (limited == MAGNUS_SNI_OK && (full != MAGNUS_SNI_OK
+            || memchr(hostname, 0, cap) == NULL)) abort();
     }
 
     if (printf("fuzz-sni: %lu iterations, no crash\n", iterations) < 0) abort();

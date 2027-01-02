@@ -93,6 +93,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 int
 main(void)
 {
+    unsigned long accepted = 0;
     char buffer[MAGNUS_FUZZ_MAX_LENGTH];
     const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
@@ -119,9 +120,11 @@ main(void)
         /* The real target: must never crash, hang, or (under ASan/UBSan)
          * read/write out of bounds, regardless of what magnus_http_parse()
          * decides about validity. */
-        (void) magnus_http_parse(buffer, length, &request);
+        if (magnus_http_parse(buffer, length, &request) == MAGNUS_HTTP_OK) accepted++;
     }
 
+    if (printf("accepted=%lu\n",
+               accepted) < 0) abort();
     if (printf("fuzz-http: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

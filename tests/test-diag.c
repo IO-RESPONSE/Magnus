@@ -97,9 +97,13 @@ static size_t
 slurp(int fd, char *out, size_t capacity)
 {
     size_t total = 0;
+    if (fd < 0 || out == NULL || capacity == 0) abort();
     for (;;) {
         ssize_t n = read(fd, out + total, capacity - total - 1);
-        if (n <= 0) break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n < 0) abort();
+        if (n == 0) break;
         total += (size_t) n;
         if (total + 1 >= capacity) break;
     }
@@ -120,14 +124,18 @@ stall_pipe(int write_end)
         ssize_t n = 0;
         memset(block, 'X', sizeof(block));
         n = write(write_end, block, sizeof(block));
-        if (n <= 0) break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n <= 0) abort();
         total += (size_t) n;
     }
     /* Top it off a byte at a time: a 4096-byte write can fail with room
      * to spare, and a diagnostic line is only tens of bytes. */
     for (;;) {
         ssize_t n = write(write_end, "X", 1);
-        if (n <= 0) break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n <= 0) abort();
         total += (size_t) n;
     }
     return total;
@@ -232,7 +240,7 @@ test_dead(void)
 
     if (pipe(fds) != 0) abort();
     install(fds[1]);
-    (void) magnus_stderr_mode();
+    if (magnus_stderr_mode() != MAGNUS_STDERR_POLL) abort();
     if (close(STDERR_FILENO) != 0) abort();
     /* Not "a stalled consumer" -- the permanent absence of one. Before
      * cycle1431 this landed on the poll path, poll() answered POLLNVAL
@@ -293,12 +301,12 @@ test_remode(void)
     install(a[1]);
     magnus_diag_set_bounded(true);
     magnus_diag("magnus: first pipe\n");
-    (void) slurp(a[0], first, sizeof(first));
+    if (slurp(a[0], first, sizeof(first)) == 0) abort();
 
     install(b[1]);
     magnus_diag("magnus: second pipe\n");
-    (void) slurp(a[0], stale, sizeof(stale));
-    (void) slurp(b[0], second, sizeof(second));
+    if (slurp(a[0], stale, sizeof(stale)) != 0) abort();
+    if (slurp(b[0], second, sizeof(second)) == 0) abort();
 
     /* ...and a swap that changes the KIND must change the mechanism,
      * not just the fd: a socket needs send(MSG_DONTWAIT), which the
@@ -308,7 +316,7 @@ test_remode(void)
     install(seqpacket[1]);
     socket_mode = magnus_stderr_mode();
     magnus_diag("magnus: now a socket\n");
-    (void) slurp(seqpacket[0], third, sizeof(third));
+    if (slurp(seqpacket[0], third, sizeof(third)) == 0) abort();
 
     /* The sharpest case: PRIVATE is the one mode that writes to an fd
      * of its OWN (the reopened /proc/self/fd/2). Leaving fd 2 a tty,
@@ -321,13 +329,13 @@ test_remode(void)
     install(slave);
     tty_mode = magnus_stderr_mode();
     magnus_diag("magnus: on the terminal\n");
-    (void) slurp(master, fourth, sizeof(fourth));
+    if (slurp(master, fourth, sizeof(fourth)) == 0) abort();
     if (pipe(c) != 0) abort();
     nonblock(c[0]);
     install(c[1]);
     magnus_diag("magnus: off the terminal\n");
-    (void) slurp(master, leaked, sizeof(leaked));
-    (void) slurp(c[0], fifth, sizeof(fifth));
+    if (slurp(master, leaked, sizeof(leaked)) != 0) abort();
+    if (slurp(c[0], fifth, sizeof(fifth)) == 0) abort();
 
     magnus_diag_set_bounded(false);
     restore();
@@ -411,9 +419,9 @@ test_no_stall(void)
      * diagnostic: a process that has nothing more to say must still
      * report what it lost. */
     magnus_diag_pump();
-    (void) slurp(fds[0], pumped, sizeof(pumped));
+    if (slurp(fds[0], pumped, sizeof(pumped)) == 0) abort();
     magnus_diag("magnus: back in business\n");
-    (void) slurp(fds[0], recovered, sizeof(recovered));
+    if (slurp(fds[0], recovered, sizeof(recovered)) == 0) abort();
     magnus_diag_set_bounded(false);
     restore();
     if (close(fds[0]) != 0) abort();
@@ -456,7 +464,7 @@ test_unbounded_is_complete(void)
     magnus_diag("usage: %s --port <1-65535>\n", "magnus");
     errno = EACCES;
     magnus_diag_errno("magnus: context");
-    (void) slurp(fds[0], buffer, sizeof(buffer));
+    if (slurp(fds[0], buffer, sizeof(buffer)) == 0) abort();
     restore();
     if (close(fds[0]) != 0) abort();
     if (close(fds[1]) != 0) abort();
@@ -487,10 +495,10 @@ test_errno_preserved(void)
     after_write = errno;
     magnus_diag_errno("magnus: something else");
     after_errno_line = errno;
-    (void) slurp(fds[0], buffer, sizeof(buffer));
+    if (slurp(fds[0], buffer, sizeof(buffer)) == 0) abort();
     /* ...including on the paths that give up: the caller's errno is
      * usually what the NEXT diagnostic is about. */
-    (void) stall_pipe(fds[1]);
+    if (stall_pipe(fds[1]) == 0) abort();
     errno = ENOSPC;
     magnus_diag("magnus: dropped one\n");
     after_drop = errno;
@@ -549,13 +557,13 @@ test_parked(void)
     magnus_diag_set_bounded(true);
     fresh = magnus_diag_parked();
     magnus_diag("magnus: delivered whole\n");
-    (void) slurp(fds[0], buffer, sizeof(buffer));
+    if (slurp(fds[0], buffer, sizeof(buffer)) == 0) abort();
     after_delivered = magnus_diag_parked();
 
     queued = stall_pipe(fds[1]);
     magnus_diag("magnus: dropped whole\n");
     after_dropped = magnus_diag_parked();
-    (void) slurp(fds[0], buffer, sizeof(buffer));
+    if (slurp(fds[0], buffer, sizeof(buffer)) == 0) abort();
     magnus_diag_pump();
     after_pump = magnus_diag_parked();
 

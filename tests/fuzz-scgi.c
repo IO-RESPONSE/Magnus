@@ -62,15 +62,17 @@ main(void)
                 value[i] = (char) (1 + (magnus_fuzz_rand() % 255));
             value[value_len] = '\0';
 
-            (void) magnus_scgi_encode_nv(name, value, out, out_capacity);
+            size_t written = magnus_scgi_encode_nv(name, value, out, out_capacity);
+            if (written > out_capacity) abort();
         } else {
             char out[32];
             size_t payload_length = (size_t) magnus_fuzz_rand()
                 | ((size_t) magnus_fuzz_rand() << 32);
             size_t out_capacity = magnus_fuzz_rand() % sizeof(out);
 
-            (void) magnus_scgi_write_netstring_prefix(payload_length, out,
+            size_t written = magnus_scgi_write_netstring_prefix(payload_length, out,
                 out_capacity);
+            if (written > out_capacity) abort();
         }
     }
 

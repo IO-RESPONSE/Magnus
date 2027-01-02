@@ -181,11 +181,13 @@ write_all_fd(int fd, const char *data, size_t length)
 int
 main(void)
 {
+    unsigned long cgi_root_acceptable = 0;
+    unsigned long looks_like_hostname = 0;
     const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     unsigned long iterations;
-    int fd;
-    char path[256];
+    int fd = -1;
+    char path[256] = {0};
     bool unlink_path = false;
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)
@@ -196,11 +198,17 @@ main(void)
 
     fd = memfd_create("magnus-fuzz-config", MFD_CLOEXEC);
     if (fd >= 0) {
-        if (snprintf(path, sizeof(path), "/proc/self/fd/%d", fd) < 0) abort();
+        int n = snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        if (n < 0 || (size_t) n >= sizeof(path)) {
+            if (close(fd) != 0) perror("close");
+            return 1;
+        }
     } else {
         const char *tmpdir = secure_getenv("TMPDIR");
         if (tmpdir == NULL || tmpdir[0] == '\0') tmpdir = "/tmp";
-        if (snprintf(path, sizeof(path), "%s/magnus-fuzz-config-XXXXXX", tmpdir) < 0) abort();
+        int n = snprintf(path, sizeof(path), "%s/magnus-fuzz-config-XXXXXX",
+                         tmpdir);
+        if (n < 0 || (size_t) n >= sizeof(path)) return 1;
         fd = mkostemp(path, O_CLOEXEC);
         if (fd < 0) {
             perror("fuzz-config: mkostemp");
@@ -226,13 +234,14 @@ main(void)
 
         if (!write_all_fd(fd, buffer, length)) {
             perror("fuzz-config: write");
-            if (unlink_path) unlink(path);
-            close(fd);
+            if (unlink_path && unlink(path) != 0) perror("unlink");
+            if (close(fd) != 0) perror("close");
             return 1;
         }
         if (magnus_config_load(path, &config, error, sizeof(error))
             == MAGNUS_CONFIG_OK) {
-            (void) magnus_config_hash(&config);
+            uint64_t hash = magnus_config_hash(&config);
+            if (hash != magnus_config_hash(&config)) abort();
         }
 
         /* Also directly fuzz the public helper predicates. */
@@ -245,14 +254,17 @@ main(void)
             for (unsigned m = 0; m < smuts; m++)
                 magnus_fuzz_mutate(text, &slen, sizeof(text) - 1);
             text[slen] = '\0';
-            (void) magnus_config_looks_like_hostname(text);
-            (void) magnus_config_cgi_root_acceptable(text);
+            if (magnus_config_looks_like_hostname(text)) looks_like_hostname++;
+            if (magnus_config_cgi_root_acceptable(text)) cgi_root_acceptable++;
         }
     }
 
-    if (unlink_path) unlink(path);
-    close(fd);
+    int cleanup_failed = unlink_path && unlink(path) != 0;
+    if (cleanup_failed) perror("unlink");
+    if (close(fd) != 0 || cleanup_failed) return 1;
 
+    if (printf("cgi_root_acceptable=%lu looks_like_hostname=%lu\n",
+               cgi_root_acceptable, looks_like_hostname) < 0) abort();
     if (printf("fuzz-config: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

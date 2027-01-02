@@ -9,6 +9,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int cleanup_failed = 0;
+
+static void
+check_cleanup(int result, const char *operation)
+{
+    if (result != 0) {
+        perror(operation);
+        cleanup_failed = 1;
+    }
+}
+
 static char scratch_dir[] = "/tmp/magnus-config-test-XXXXXX";
 
 /* open(2)+fdopen(3), not fopen(3): the fd is O_CLOEXEC from birth
@@ -20,7 +31,7 @@ open_write_file(const char *path)
     FILE *file = NULL;
     if (fd < 0) return NULL;
     file = fdopen(fd, "wb");
-    if (file == NULL) close(fd);
+    if (file == NULL) check_cleanup(close(fd), "close(fd)");
     return file;
 }
 
@@ -37,17 +48,13 @@ write_file(const char *path, const char *content)
     assert(fclose(file) == 0);
 }
 
-static char *
-path_in_scratch(const char *name)
+static void
+path_in_scratch(char *buffer, size_t capacity, const char *name)
 {
-    static char buffer[256];
     int length = 0;
-    assert(name != NULL);
-    if (name == NULL) name = "";
-    length = snprintf(buffer, sizeof(buffer), "%s/%s", scratch_dir, name);
-    assert(length >= 0 && length < (int) sizeof(buffer));
-    if (length < 0 || length >= (int) sizeof(buffer)) buffer[0] = '\0';
-    return buffer;
+    if (buffer == NULL || capacity == 0 || name == NULL) abort();
+    length = snprintf(buffer, capacity, "%s/%s", scratch_dir, name);
+    if (length < 0 || (size_t) length >= capacity) abort();
 }
 
 int
@@ -55,15 +62,19 @@ main(void)
 {
     magnus_config_t config = {0};
     char error[192] = {0};
-    char *config_path = NULL;
-    char *cert_path = NULL;
-    char *key_path = NULL;
+    char config_path[256] = {0};
+    char cert_path[256] = {0};
+    char key_path[256] = {0};
+    char missing_path[256] = {0};
+    char missing_root[256] = {0};
     char placeholder[64] = {0};
 
     assert(mkdtemp(scratch_dir) != NULL);
-    config_path = path_in_scratch("magnus.conf");
-    cert_path = path_in_scratch("server.crt");
-    key_path = path_in_scratch("server.key");
+    path_in_scratch(config_path, sizeof(config_path), "magnus.conf");
+    path_in_scratch(cert_path, sizeof(cert_path), "server.crt");
+    path_in_scratch(key_path, sizeof(key_path), "server.key");
+    path_in_scratch(missing_path, sizeof(missing_path), "missing.conf");
+    path_in_scratch(missing_root, sizeof(missing_root), "no-such-route-root");
     /* Placeholder file content is generated at runtime, never a
      * literal: these files only have to EXIST for the loader's
      * existence checks (their bytes are graded by the TLS/affinity
@@ -777,7 +788,7 @@ main(void)
            == MAGNUS_CONFIG_ERROR);
 
     /* file that does not exist at all */
-    assert(magnus_config_load(path_in_scratch("missing.conf"), &config,
+    assert(magnus_config_load(missing_path, &config,
                               error, sizeof(error)) == MAGNUS_CONFIG_ERROR);
 
     /* hashing: identical content hashes identically, different content
@@ -819,7 +830,7 @@ main(void)
 
         assert(snprintf(content, sizeof(content),
                 "port = 8080\nroute = action=static; root=%s\n",
-                path_in_scratch("no-such-route-root")) >= 0);
+                missing_root) >= 0);
         write_file(config_path, content);
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
@@ -847,7 +858,6 @@ main(void)
                      scratch_dir) >= 0);
             assert(snprintf(sub_dir, sizeof(sub_dir), "%s/sub-dir", scratch_dir) >= 0);
             assert(mkdir(sub_dir, 0755) == 0 || errno == EEXIST);
-            unlink(link_path);
             assert(symlink(scratch_dir, link_path) == 0);
             assert(snprintf(content, sizeof(content),
                      "port = 8080\nroute = action=static; root=%s\n",
@@ -890,8 +900,8 @@ main(void)
             write_file(config_path, "port = 8080\nroot = .\n");
             assert(magnus_config_load(config_path, &config, error,
                                       sizeof(error)) == MAGNUS_CONFIG_ERROR);
-            unlink(link_path);
-            rmdir(sub_dir);
+            check_cleanup(unlink(link_path), "unlink(link_path)");
+            check_cleanup(rmdir(sub_dir), "rmdir(sub_dir)");
         }
 
         /* A route with no root= at all is unaffected -- no directory to
@@ -1374,7 +1384,7 @@ main(void)
             assert(fwrite(nul_tp, 1, sizeof(nul_tp) - 1, raw_file)
                    == sizeof(nul_tp) - 1);
         }
-        fclose(raw_file);
+        check_cleanup(fclose(raw_file), "fclose(raw_file)");
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "NUL") != NULL);
@@ -1388,7 +1398,7 @@ main(void)
             assert(fwrite(nul_rt, 1, sizeof(nul_rt) - 1, raw_file)
                    == sizeof(nul_rt) - 1);
         }
-        fclose(raw_file);
+        check_cleanup(fclose(raw_file), "fclose(raw_file)");
         assert(magnus_config_load(config_path, &config, error, sizeof(error))
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "NUL") != NULL);
@@ -1425,11 +1435,7 @@ main(void)
      *     name rather than malloc()ed whole;
      *   - a regular file is read byte-exactly, NULs included, which is
      *     what lets magnus_config_load() keep rejecting a NUL line and
-     *     magnusd keep rejecting a NUL snapshot.
-     *
-     * Paths are built into local buffers rather than through
-     * path_in_scratch(), whose single static buffer every earlier
-     * caller in this file shares. */
+     *     magnusd keep rejecting a NUL snapshot. */
     {
         char fifo_path[256] = {0};
         char absent_path[256] = {0};
@@ -1442,7 +1448,6 @@ main(void)
         assert(snprintf(absent_path, sizeof(absent_path), "%s/absent", scratch_dir) >= 0);
         assert(snprintf(probe_path, sizeof(probe_path), "%s/probe.conf", scratch_dir) >= 0);
 
-        unlink(fifo_path);
         assert(mkfifo(fifo_path, 0600) == 0);
         reason[0] = '\0';
         assert(magnus_config_read_file(fifo_path, &length, reason,
@@ -1456,7 +1461,7 @@ main(void)
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "cannot open") != NULL);
         assert(strstr(error, "not a regular file") != NULL);
-        unlink(fifo_path);
+        check_cleanup(unlink(fifo_path), "unlink(fifo_path)");
 
         reason[0] = '\0';
         assert(magnus_config_read_file("/dev/zero", &length, reason,
@@ -1486,7 +1491,7 @@ main(void)
             assert(raw != NULL);
         if (raw == NULL) return 1;
             assert(fwrite("ab\0cd", 1, 5, raw) == 5);
-            fclose(raw);
+            check_cleanup(fclose(raw), "fclose(raw)");
         }
         buffer = magnus_config_read_file(probe_path, &length, reason,
                                          sizeof(reason));
@@ -1511,6 +1516,14 @@ main(void)
                == MAGNUS_CONFIG_ERROR);
         assert(strstr(error, "'port' is required") != NULL);
 
+        /* RT-221: empty input must match a comment-only configuration,
+         * even when the runtime rejects zero-length memory streams. */
+        assert(strcmp(error, "'port' is required") == 0);
+        write_file(probe_path, "# no directives\n");
+        assert(magnus_config_load(probe_path, &config, error, sizeof(error))
+               == MAGNUS_CONFIG_ERROR);
+        assert(strcmp(error, "'port' is required") == 0);
+
         /* The ceiling, from both sides of the boundary. */
         {
             FILE *raw = open_write_file(probe_path);
@@ -1524,7 +1537,7 @@ main(void)
                        == sizeof(filler));
                 written += sizeof(filler);
             }
-            fclose(raw);
+            check_cleanup(fclose(raw), "fclose(raw)");
         }
         reason[0] = '\0';
         assert(magnus_config_read_file(probe_path, &length, reason,
@@ -1546,7 +1559,7 @@ main(void)
                        == sizeof(filler));
                 written += sizeof(filler);
             }
-            fclose(raw);
+            check_cleanup(fclose(raw), "fclose(raw)");
             assert(written == (size_t) MAGNUS_CONFIG_FILE_MAX);
         }
         buffer = magnus_config_read_file(probe_path, &length, reason,
@@ -1562,12 +1575,12 @@ main(void)
          * FIFO/character-device/directory refusals above) because the
          * TLS material goes through it too. tests/test-tls-pem.c covers
          * the loaders built on top. */
-        unlink(probe_path);
+        check_cleanup(unlink(probe_path), "unlink(probe_path)");
     }
 
-    unlink(config_path);
-    unlink(cert_path);
-    unlink(key_path);
-    rmdir(scratch_dir);
-    return 0;
+    check_cleanup(unlink(config_path), "unlink(config_path)");
+    check_cleanup(unlink(cert_path), "unlink(cert_path)");
+    check_cleanup(unlink(key_path), "unlink(key_path)");
+    check_cleanup(rmdir(scratch_dir), "rmdir(scratch_dir)");
+    return cleanup_failed;
 }

@@ -1,9 +1,21 @@
 #include "magnus_epoll.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <netinet/in.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+
+static int cleanup_failed = 0;
+
+static void
+check_cleanup(int result, const char *operation)
+{
+    if (result != 0) {
+        perror(operation);
+        cleanup_failed = 1;
+    }
+}
 
 static int ep, a, b, n;
 static bool first_pass, cell;
@@ -56,7 +68,10 @@ static void run(unsigned cursor, bool reuse, bool early, uint32_t mask)
     assert(magnus_ep_next(&batch, events, 3, singleton, NULL, &flags) == a);
     assert(batch.connections != first_pass);
     assert(magnus_ep_detach(ep, n) == 0);
-    if (reuse) close(n);
+    if (reuse && close(n) != 0) {
+        check_cleanup(-1, "close(n)");
+        goto cleanup;
+    }
     assert(magnus_ep_next(&batch, events, 3, singleton, NULL, &flags) == b);
     if (first_pass)
         assert(accept4(listener, NULL, NULL, SOCK_NONBLOCK) == n);
@@ -74,12 +89,13 @@ static void run(unsigned cursor, bool reuse, bool early, uint32_t mask)
     assert(magnus_ep_detach(ep, b) == 0);
     batch = (magnus_ep_batch_t){0};
     assert(magnus_ep_next(&batch, events, 3, singleton, NULL, &flags) == -1);
-    close(n);
-    close(a);
-    close(b);
+    check_cleanup(close(n), "close(n)");
+cleanup:
+    check_cleanup(close(a), "close(a)");
+    check_cleanup(close(b), "close(b)");
     if (first_pass) {
-        close(listener);
-        close(peer);
+        check_cleanup(close(listener), "close(listener)");
+        check_cleanup(close(peer), "close(peer)");
     }
 }
 
@@ -98,6 +114,6 @@ int main(void)
             run(cursor, false, false, masks[i]);
         }
     }
-    close(ep);
-    return 0;
+    check_cleanup(close(ep), "close(ep)");
+    return cleanup_failed;
 }

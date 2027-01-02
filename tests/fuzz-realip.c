@@ -126,6 +126,8 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 int
 main(void)
 {
+    unsigned long xff_resolved = 0;
+    unsigned long combined_resolved = 0;
     const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
     const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
@@ -133,9 +135,9 @@ main(void)
      * can be judged *trusted* as well as untrusted -- without it the
      * walk's new "step past an IPv6 proxy" arm is unreachable. */
     magnus_cidr_t trusted[3];
-    (void) magnus_route_parse_cidr("10.0.0.0/8", &trusted[0]);
-    (void) magnus_route_parse_cidr("172.16.0.0/12", &trusted[1]);
-    (void) magnus_route_parse_cidr("2001:db8:ffff::/48", &trusted[2]);
+    if (!magnus_route_parse_cidr("10.0.0.0/8", &trusted[0])) abort();
+    if (!magnus_route_parse_cidr("172.16.0.0/12", &trusted[1])) abort();
+    if (!magnus_route_parse_cidr("2001:db8:ffff::/48", &trusted[2])) abort();
 
     magnus_fuzz_state = seed_env != NULL ? (uint32_t) strtoul(seed_env, NULL, 10)
                                          : 0x2545f491u;
@@ -175,10 +177,13 @@ main(void)
              * fuzzed bytes have to reach it -- a NUL inside them makes
              * collection fail (the server answers 431 there), which is a
              * legitimate outcome here, not a reason to stop fuzzing. */
-            (void) magnus_http_collect_field(&req, "x-forwarded-for", 15,
-                                             req.headers[0].value, xff_len);
+            bool xff_ok = magnus_http_collect_field(&req, "x-forwarded-for", 15,
+                req.headers[0].value, xff_len);
+            if (xff_ok != (xff_len < sizeof(req.x_forwarded_for)
+                && memchr(xff_buf, 0, xff_len) == NULL)) abort();
 
-            (void) magnus_realip_resolve_headers(&req, trusted, 3, &out_ip);
+            if (magnus_realip_resolve_headers(&req, trusted, 3, &out_ip))
+                xff_resolved++;
 
             /* Also test Forwarded */
             char fwd_buf[MAGNUS_FUZZ_MAX_FIELD];
@@ -193,8 +198,10 @@ main(void)
             memcpy(req.headers[1].value, fwd_buf, fwd_len);
             req.headers[1].value[fwd_len] = '\0';
             req.header_count = 2;
-            (void) magnus_http_collect_field(&req, "forwarded", 9,
-                                             req.headers[1].value, fwd_len);
+            bool fwd_ok = magnus_http_collect_field(&req, "forwarded", 9,
+                req.headers[1].value, fwd_len);
+            if (fwd_ok != (fwd_len < sizeof(req.forwarded)
+                && memchr(fwd_buf, 0, fwd_len) == NULL)) abort();
 
             /* cycle0431: the observing wrapper on the Forwarded-bearing
              * pass, so the counter path (and its latch) sees the same
@@ -203,14 +210,15 @@ main(void)
              * make this crash or trip UBSan/ASan. */
             {
                 bool unresolved = false;
-                (void) magnus_realip_resolve_headers_observed(&req, trusted, 3,
-                                                              &out_ip,
-                                                              &unresolved);
-                (void) magnus_realip_resolve_headers_observed(&req, trusted, 3,
-                                                              &out_ip,
-                                                              &unresolved);
+                bool first = magnus_realip_resolve_headers_observed(
+                    &req, trusted, 3, &out_ip, &unresolved);
+                bool second = magnus_realip_resolve_headers_observed(
+                    &req, trusted, 3, &out_ip, &unresolved);
+                bool plain = magnus_realip_resolve_headers(&req, trusted, 3,
+                                                           &out_ip);
+                if (first != second || second != plain) abort();
+                if (plain) combined_resolved++;
             }
-            (void) magnus_realip_resolve_headers(&req, trusted, 3, &out_ip);
         }
 
         /* Fuzz PROXY v1 */
@@ -225,7 +233,8 @@ main(void)
 
             size_t consumed = 0;
             struct in_addr src_ip = {0};
-            (void) magnus_proxy_proto_parse(v1_buf, v1_len, &consumed, &src_ip);
+            magnus_proxy_proto_result_t result = magnus_proxy_proto_parse(v1_buf, v1_len, &consumed, &src_ip);
+            if (result == MAGNUS_PROXY_PROTO_OK && (consumed == 0 || consumed > v1_len)) abort();
         }
 
         /* Fuzz PROXY v2 */
@@ -239,10 +248,13 @@ main(void)
 
             size_t consumed = 0;
             struct in_addr src_ip = {0};
-            (void) magnus_proxy_proto_parse(v2_buf, v2_len, &consumed, &src_ip);
+            magnus_proxy_proto_result_t result = magnus_proxy_proto_parse(v2_buf, v2_len, &consumed, &src_ip);
+            if (result == MAGNUS_PROXY_PROTO_OK && (consumed == 0 || consumed > v2_len)) abort();
         }
     }
 
+    if (printf("xff_resolved=%lu combined_resolved=%lu\n",
+               xff_resolved, combined_resolved) < 0) abort();
     if (printf("fuzz-realip: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

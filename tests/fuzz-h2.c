@@ -98,16 +98,18 @@ main(void)
         size_t seed_index = magnus_fuzz_rand() % seed_count;
         size_t length = magnus_fuzz_seed_lengths[seed_index];
         unsigned mutations = 1 + (magnus_fuzz_rand() % 6);
-        const unsigned char *out;
-        unsigned char outlen;
+        const unsigned char *out = NULL;
+        unsigned char outlen = 0;
 
         if (length >= sizeof(buffer)) length = sizeof(buffer) - 1;
         memcpy(buffer, magnus_fuzz_seeds[seed_index], length);
         for (unsigned m = 0; m < mutations; m++)
             magnus_fuzz_mutate(buffer, &length, sizeof(buffer));
 
-        (void) magnus_h2_alpn_select_callback(NULL, &out, &outlen, buffer,
+        int result = magnus_h2_alpn_select_callback(NULL, &out, &outlen, buffer,
                                               (unsigned int) length, NULL);
+        if (result != SSL_TLSEXT_ERR_OK && result != SSL_TLSEXT_ERR_ALERT_FATAL) abort();
+        if (result == SSL_TLSEXT_ERR_OK && (!out || (outlen != 2 && outlen != 8))) abort();
     }
 
     if (printf("fuzz-h2: %lu iterations, no crash\n", iterations) < 0) abort();

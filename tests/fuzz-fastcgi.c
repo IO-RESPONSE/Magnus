@@ -112,6 +112,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 int
 main(void)
 {
+    unsigned long fastcgi_read_header = 0;
     char buffer[MAGNUS_FUZZ_MAX_LENGTH];
     const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
@@ -156,10 +157,11 @@ main(void)
                 bool close_connection = (magnus_fuzz_rand() % 2) == 0;
                 const char *affinity = (magnus_fuzz_rand() % 2) == 0
                     ? NULL : "05-abc123";
-                (void) magnus_fastcgi_translate_headers(false, buffer,
+                int written = magnus_fastcgi_translate_headers(false, buffer,
                     header_text_length, body_length, head_request,
                     close_connection, affinity, "magnus-fuzz/0.1", out,
                     out_capacity, &status);
+                if (written < -1 || (written >= 0 && (size_t) written > out_capacity)) abort();
             }
         } else {
             unsigned char header[MAGNUS_FASTCGI_HEADER_LEN];
@@ -183,11 +185,13 @@ main(void)
                     header[index] ^= (unsigned char) (1u << (magnus_fuzz_rand() % 8));
                 }
             }
-            (void) magnus_fastcgi_read_header(header, &type, &request_id,
-                &content_length, &padding_length);
+            if (magnus_fastcgi_read_header(header, &type, &request_id,
+                &content_length, &padding_length)) fastcgi_read_header++;
         }
     }
 
+    if (printf("fastcgi_read_header=%lu\n",
+               fastcgi_read_header) < 0) abort();
     if (printf("fuzz-fastcgi: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

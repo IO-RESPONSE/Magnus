@@ -122,6 +122,7 @@ magnus_fuzz_mutate(char *buffer, size_t *length, size_t capacity)
 int
 main(void)
 {
+    unsigned long content_type_compressible = 0;
     char buffer[MAGNUS_FUZZ_MAX_LENGTH];
     const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
@@ -144,10 +145,13 @@ main(void)
             magnus_fuzz_mutate(buffer, &length, sizeof(buffer) - 1);
         buffer[length] = '\0';
 
-        (void) magnus_negotiate_encoding(buffer);
-        (void) magnus_content_type_compressible(buffer);
+        magnus_encoding_t encoding = magnus_negotiate_encoding(buffer);
+        if ((unsigned) encoding > MAGNUS_ENCODING_BROTLI) abort();
+        if (magnus_content_type_compressible(buffer)) content_type_compressible++;
     }
 
+    if (printf("content_type_compressible=%lu\n",
+               content_type_compressible) < 0) abort();
     if (printf("fuzz-compression: %lu iterations, no crash\n",
            iterations) < 0) abort();
     return 0;

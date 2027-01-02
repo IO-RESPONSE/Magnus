@@ -184,6 +184,9 @@ magnus_fuzz_pick(char *out, size_t capacity, const char *const *seeds,
 int
 main(void)
 {
+    unsigned long has_validator = 0;
+    unsigned long is_fresh = 0;
+    uint64_t last_stamp = 0;
     const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
     unsigned long iterations;
@@ -212,16 +215,16 @@ main(void)
         size_t hdr_len;
         size_t body_len;
 
-        (void) magnus_fuzz_pick(host, sizeof(host), magnus_fuzz_hosts,
-                                7);
-        (void) magnus_fuzz_pick(target, sizeof(target), magnus_fuzz_targets,
-                                12);
-        (void) magnus_fuzz_pick(cc, sizeof(cc), magnus_fuzz_cc,
-                                19);
-        (void) magnus_fuzz_pick(expires, sizeof(expires), magnus_fuzz_expires,
-                                9);
-        (void) magnus_fuzz_pick(vary, sizeof(vary), magnus_fuzz_vary,
-                                7);
+        if (magnus_fuzz_pick(host, sizeof(host), magnus_fuzz_hosts,
+                                7) >= sizeof(host)) abort();
+        if (magnus_fuzz_pick(target, sizeof(target), magnus_fuzz_targets,
+                                12) >= sizeof(target)) abort();
+        if (magnus_fuzz_pick(cc, sizeof(cc), magnus_fuzz_cc,
+                                19) >= sizeof(cc)) abort();
+        if (magnus_fuzz_pick(expires, sizeof(expires), magnus_fuzz_expires,
+                                9) >= sizeof(expires)) abort();
+        if (magnus_fuzz_pick(vary, sizeof(vary), magnus_fuzz_vary,
+                                7) >= sizeof(vary)) abort();
 
         /* Exercise both small monotonic uptimes and large/near-UINT64_MAX
          * timestamps so wraparound bugs surface immediately. */
@@ -244,8 +247,10 @@ main(void)
                 ? (magnus_fuzz_rand() % 16) : sizeof(norm_host);
             size_t tcap = (magnus_fuzz_rand() % 8 == 0)
                 ? (magnus_fuzz_rand() % 16) : sizeof(norm_target);
-            (void) magnus_cache_normalize_key(host, target, norm_host, hcap,
+            bool normalized = magnus_cache_normalize_key(host, target, norm_host, hcap,
                                               norm_target, tcap);
+            if (normalized && (memchr(norm_host, 0, hcap) == NULL
+                || memchr(norm_target, 0, tcap) == NULL)) abort();
         }
 
         /* Drive store / lookup / revalidation / eviction / sweep. */
@@ -267,10 +272,10 @@ main(void)
                 const char *eh, *eb, *et, *lm;
                 size_t ehl, ebl;
                 magnus_cache_entry_data(entry, &eh, &ehl, &eb, &ebl, &et, &lm);
-                (void) magnus_cache_entry_is_fresh(entry, now_ms);
-                (void) magnus_cache_entry_has_validator(entry);
-                (void) magnus_cache_entry_status(entry);
-                (void) magnus_cache_entry_stored_at_ms(entry);
+                if (magnus_cache_entry_is_fresh(entry, now_ms)) is_fresh++;
+                if (magnus_cache_entry_has_validator(entry)) has_validator++;
+                if (magnus_cache_entry_status(entry) != 200) abort();
+                last_stamp = magnus_cache_entry_stored_at_ms(entry);
                 if (magnus_fuzz_rand() % 4 == 0)
                     magnus_cache_revalidated(entry, &freshness);
             }
@@ -289,6 +294,8 @@ main(void)
     assert(magnus_cache_entries_count() == 0);
     assert(magnus_cache_bytes_used() == 0);
 
+    if (printf("has_validator=%lu is_fresh=%lu last_stamp=%llu\n",
+               has_validator, is_fresh, (unsigned long long) last_stamp) < 0) abort();
     assert(printf("fuzz-cache: %lu iterations, no crash\n", iterations) >= 0);
     return 0;
 }

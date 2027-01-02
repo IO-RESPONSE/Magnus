@@ -45,6 +45,17 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+static int cleanup_failed = 0;
+
+static void
+check_cleanup(int result, const char *operation)
+{
+    if (result != 0) {
+        perror(operation);
+        cleanup_failed = 1;
+    }
+}
+
 /* inet_pton(), not the deprecated legacy parser: the latter cannot
  * distinguish 255.255.255.255 from an error and accepts spellings
  * (octal, bare integers) this file exists to refuse. */
@@ -386,7 +397,7 @@ main(void)
             if (bind(listener, (struct sockaddr *) &address, length) < 0) {
                 assert(printf("test-ipv6-listener: 6. skipped '%s' (bind: %s)\n",
                        cases[index].listen_text, strerror(errno)) >= 0);
-                close(listener);
+                check_cleanup(close(listener), "close(listener)");
                 continue;
             }
             assert(listen(listener, 4) == 0);
@@ -411,8 +422,8 @@ main(void)
                     assert(printf("test-ipv6-listener: 6. skipped '%s' from '%s' "
                            "(connect: %s)\n", cases[index].listen_text,
                            cases[index].connect_text, strerror(errno)) >= 0);
-                    close(client);
-                    close(listener);
+                    check_cleanup(close(client), "close(client)");
+                    check_cleanup(close(listener), "close(listener)");
                     continue;
                 }
             }
@@ -425,15 +436,16 @@ main(void)
                                   sizeof(rendered_identity));
             assert(strcmp(rendered_identity, cases[index].expect_identity)
                    == 0);
-            close(accepted);
-            close(client);
-            close(listener);
+            check_cleanup(close(accepted), "close(accepted)");
+            check_cleanup(close(client), "close(client)");
+            check_cleanup(close(listener), "close(listener)");
             assert(printf("test-ipv6-listener: 6. %s listener <- %s peer -> %s\n",
                    cases[index].listen_text, cases[index].connect_text,
                    rendered_identity) >= 0);
         }
     }
 
+    if (cleanup_failed) return 1;
     assert(printf("test-ipv6-listener: ok\n") >= 0);
     return 0;
 }

@@ -116,8 +116,8 @@ main(void)
         magnus_ws_header_result_t result
             = magnus_ws_parse_header(buffer, length, &header);
         if (result == MAGNUS_WS_HEADER_OK) {
-            (void) magnus_ws_mask_direction_ok(&header, true);
-            (void) magnus_ws_mask_direction_ok(&header, false);
+            if (magnus_ws_mask_direction_ok(&header, true) != header.masked) abort();
+            if (magnus_ws_mask_direction_ok(&header, false) == header.masked) abort();
         }
     }
 

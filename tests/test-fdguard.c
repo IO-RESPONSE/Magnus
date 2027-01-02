@@ -217,6 +217,9 @@ test_limit_fallback_reaches_above_the_soft_limit(void)
 int
 main(void)
 {
+    errno = EIO;
+    magnus_fdguard_close_one(-1);
+    assert(errno == EIO);
     test_keep_set_normalization();
     test_keep_set_overflow_keeps_the_last();
     test_proc_fallback_refills_its_batch();

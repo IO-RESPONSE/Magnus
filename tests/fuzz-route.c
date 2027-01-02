@@ -128,6 +128,7 @@ magnus_fuzz_field(char *field, size_t field_capacity, const char *const *seeds,
 int
 main(void)
 {
+    unsigned long route_matches = 0;
     const char *seed_env = secure_getenv("MAGNUS_FUZZ_SEED");
     unsigned long iterations;
     const char *iterations_env = secure_getenv("MAGNUS_FUZZ_ITERATIONS");
@@ -142,19 +143,19 @@ main(void)
 
     /* One route per condition kind, fixed and valid -- only the *request*
      * fields being matched against are mutated. */
-    (void) magnus_route_parse("host=api.example.com; action=proxy", &routes[0],
-                              NULL, 0);
-    (void) magnus_route_parse("path_prefix=/v1; action=proxy", &routes[1],
-                              NULL, 0);
-    (void) magnus_route_parse("method=POST; action=proxy", &routes[2], NULL, 0);
-    (void) magnus_route_parse("header:X-Debug=1; action=deny", &routes[3],
-                              NULL, 0);
-    (void) magnus_route_parse("cookie:session=abc; action=static", &routes[4],
-                              NULL, 0);
-    (void) magnus_route_parse("query:debug=1; action=proxy", &routes[5],
-                              NULL, 0);
-    (void) magnus_route_parse("source_cidr=10.0.0.0/8; action=deny",
-                              &routes[6], NULL, 0);
+    if (!magnus_route_parse("host=api.example.com; action=proxy", &routes[0],
+                              NULL, 0)) abort();
+    if (!magnus_route_parse("path_prefix=/v1; action=proxy", &routes[1],
+                              NULL, 0)) abort();
+    if (!magnus_route_parse("method=POST; action=proxy", &routes[2], NULL, 0)) abort();
+    if (!magnus_route_parse("header:X-Debug=1; action=deny", &routes[3],
+                              NULL, 0)) abort();
+    if (!magnus_route_parse("cookie:session=abc; action=static", &routes[4],
+                              NULL, 0)) abort();
+    if (!magnus_route_parse("query:debug=1; action=proxy", &routes[5],
+                              NULL, 0)) abort();
+    if (!magnus_route_parse("source_cidr=10.0.0.0/8; action=deny",
+                              &routes[6], NULL, 0)) abort();
 
     for (unsigned long iteration = 0; iteration < iterations; iteration++) {
         magnus_http_request_t request;
@@ -178,19 +179,25 @@ main(void)
             request.headers[0].value[copy_length] = '\0';
             /* Cycle1031 H-2: `cookie:` matching reads the combined
              * buffer, so the fuzzed cookie has to reach it. */
-            (void) magnus_http_collect_field(&request, "cookie", 6,
+            if (!magnus_http_collect_field(&request, "cookie", 6,
                                              request.headers[0].value,
-                                             copy_length);
+                                             copy_length)) abort();
             memcpy(request.headers[1].name, "X-Debug", sizeof("X-Debug"));
             memcpy(request.headers[1].value,
                   (magnus_fuzz_rand() % 2) == 0 ? "1" : "0", sizeof("1"));
             request.header_count = 2;
         }
 
-        for (size_t r = 0; r < 7; r++)
-            (void) magnus_route_matches(&routes[r], &request, client_ip);
+        bool matched = false;
+        for (size_t r = 0; r < 7; r++) {
+            if (magnus_route_matches(&routes[r], &request, client_ip))
+                matched = true;
+        }
+        if (matched) route_matches++;
     }
 
+    if (printf("route_matches=%lu\n",
+               route_matches) < 0) abort();
     if (printf("fuzz-route: %lu iterations, no crash\n", iterations) < 0) abort();
     return 0;
 }

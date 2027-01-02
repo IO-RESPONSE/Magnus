@@ -1255,8 +1255,9 @@ main(void)
          * leak into the assertions that follow. */
         {
             int drained[2] = { -1, -1 };
-            (void) magnus_cell_accept_round("test-cell", listener, drained,
+            int accepted = magnus_cell_accept_round("test-cell", listener, drained,
                                             2, true);
+            assert(accepted >= 0 && accepted <= 2);
             for (size_t i = 0; i < 2; i++)
                 if (drained[i] >= 0) assert(close(drained[i]) == 0);
         }

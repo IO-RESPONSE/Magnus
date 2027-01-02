@@ -50,8 +50,6 @@
 #include <time.h>
 #include <unistd.h>
 
-extern char **environ;
-
 /* Every Unix-domain endpoint magnusd binds or names must fit
  * sockaddr_un.sun_path, which is far tighter (108 bytes on Linux) than
  * the MAGNUS_CONFIG_PATH_MAX (256) buffers the operator-supplied paths
@@ -183,18 +181,16 @@ magnusd_canonical_exec_path(const char *input, char *out, size_t capacity)
 {
     char *resolved = NULL;
     size_t length = 0;
+    bool accepted = false;
     if (input == NULL || input[0] == '\0' || out == NULL || capacity == 0)
         return false;
-    resolved = canonicalize_file_name(input);
+    resolved = realpath(input, NULL);
     if (resolved == NULL) return false;
     length = strlen(resolved);
-    if (length >= capacity || !magnusd_exec_path_allowed(resolved)) {
-        free(resolved);
-        return false;
-    }
-    memcpy(out, resolved, length + 1);
+    accepted = length < capacity && magnusd_exec_path_allowed(resolved);
+    if (accepted) memcpy(out, resolved, length + 1);
     free(resolved);
-    return true;
+    return accepted;
 }
 
 /* A value handed to a child as one argv element (config/socket/audit
@@ -745,6 +741,12 @@ magnusd_audit(const char *action, uint64_t config_hash, const char *result,
             magnusd_audit_dropped_reported = magnusd_audit_dropped;
     }
     magnusd_close_fd(fd, "audit log");
+}
+
+static void
+magnusd_permission_audit(const char *message)
+{
+    magnusd_audit("permissions", 0, "warn", message);
 }
 
 /* The config/rollback snapshot reader, finite since cycle2031 RT-116.
@@ -3183,6 +3185,8 @@ replace_worker(const char *binary, bool reload, char *response, size_t cap)
         if (snprintf(response, cap, "REJECTED %s", error) < 0) (response)[0] = 0;
         return;
     }
+    magnus_warn_permissions(magnusd_config_path, false, magnusd_permission_audit);
+    magnus_warn_permissions(cfg.tls_key, true, magnusd_permission_audit);
     uint64_t hash = magnus_config_hash(&cfg);
     /* cycle0831: a changed `listen_address`/`listen_v6only` is refused
      * for exactly the reason a changed `port` is. The successor
@@ -4734,6 +4738,8 @@ main(int argc, char **argv)
         magnus_diag("magnusd: initial config invalid: %s\n", error);
         return 2;
     }
+    magnus_warn_permissions(magnusd_config_path, false, magnusd_permission_audit);
+    magnus_warn_permissions(config.tls_key, true, magnusd_permission_audit);
     magnusd_port = config.port;
     active = config;
     if (magnusd_install_signal(SIGPIPE, SIG_IGN) != 0)

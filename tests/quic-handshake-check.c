@@ -312,7 +312,9 @@ ngtcp2_stream_reset_cb(ngtcp2_conn *conn, int64_t stream_id,
         g_primary_reset_code = app_error_code;
     }
     if (g_httpconn) {
-        (void) nghttp3_conn_shutdown_stream_read(g_httpconn, stream_id);
+        int rv = nghttp3_conn_shutdown_stream_read(g_httpconn, stream_id);
+        if (rv != 0)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     return 0;
 }
@@ -334,7 +336,9 @@ ngtcp2_stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
     if (g_httpconn) {
         if ((flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) == 0)
             app_error_code = NGHTTP3_H3_NO_ERROR;
-        (void) nghttp3_conn_close_stream(g_httpconn, stream_id, app_error_code);
+        int rv = nghttp3_conn_close_stream(g_httpconn, stream_id, app_error_code);
+        if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND)
+            return NGTCP2_ERR_CALLBACK_FAILURE;
     }
     return 0;
 }
@@ -606,7 +610,8 @@ http_req_body_read_cb(nghttp3_conn *conn, int64_t stream_id,
             vec[0].base = (uint8_t *) g_request_body;
             vec[0].len = g_request_body_len;
             *pflags |= NGHTTP3_DATA_FLAG_EOF | NGHTTP3_DATA_FLAG_NO_END_STREAM;
-            (void) nghttp3_conn_submit_trailers(conn, stream_id, tr, 1);
+            if (nghttp3_conn_submit_trailers(conn, stream_id, tr, 1) != 0)
+                return NGHTTP3_ERR_CALLBACK_FAILURE;
             return 1;
         }
         vec[0].base = (uint8_t *) g_request_body;
@@ -639,7 +644,8 @@ http_req_body_read_cb(nghttp3_conn *conn, int64_t stream_id,
             tr[0].valuelen = n;
         }
         *pflags |= NGHTTP3_DATA_FLAG_EOF | NGHTTP3_DATA_FLAG_NO_END_STREAM;
-        (void) nghttp3_conn_submit_trailers(conn, stream_id, tr, 1);
+        if (nghttp3_conn_submit_trailers(conn, stream_id, tr, 1) != 0)
+            return NGHTTP3_ERR_CALLBACK_FAILURE;
         return 0;
     }
     *pflags |= NGHTTP3_DATA_FLAG_EOF;
@@ -1133,26 +1139,28 @@ flush(int fd)
         if (written < 0) {
             int rv = (int) written;
             if (rv == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
-                (void) nghttp3_conn_block_stream(g_httpconn, stream_id);
+                nghttp3_conn_block_stream(g_httpconn, stream_id);
                 continue;
             }
             if (rv == NGTCP2_ERR_STREAM_SHUT_WR) {
-                (void) nghttp3_conn_shutdown_stream_write(g_httpconn,
+                nghttp3_conn_shutdown_stream_write(g_httpconn,
                                                           stream_id);
                 continue;
             }
             if (rv == NGTCP2_ERR_WRITE_MORE) {
-                (void) nghttp3_conn_add_write_offset(g_httpconn, stream_id,
-                                                     (size_t) ndatalen);
+                if (ndatalen < 0 || g_httpconn == NULL
+                    || nghttp3_conn_add_write_offset(g_httpconn, stream_id,
+                                                      (size_t) ndatalen) != 0)
+                    abort();
                 continue;
             }
             if (fprintf(stderr, "quic-handshake-check: writev_stream: %s\n",
                    ngtcp2_strerror(rv)) < 0) abort();
             return;
         }
-        if (ndatalen >= 0 && g_httpconn)
-            (void) nghttp3_conn_add_write_offset(g_httpconn, stream_id,
-                                                 (size_t) ndatalen);
+        if (ndatalen >= 0 && g_httpconn
+            && nghttp3_conn_add_write_offset(g_httpconn, stream_id,
+                                             (size_t) ndatalen) != 0) abort();
         if (written == 0) return;
         if (send(fd, buffer, (size_t) written, 0) < 0
             && errno != EAGAIN && errno != EWOULDBLOCK)
@@ -1496,7 +1504,8 @@ http_fatal_sibling_read_cb(nghttp3_conn *conn, int64_t stream_id,
     vec[0].base = (uint8_t *) "";
     vec[0].len = 0;
     *pflags |= NGHTTP3_DATA_FLAG_EOF | NGHTTP3_DATA_FLAG_NO_END_STREAM;
-    (void) nghttp3_conn_submit_trailers(conn, stream_id, tr, 1);
+    if (nghttp3_conn_submit_trailers(conn, stream_id, tr, 1) != 0)
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
     return 1;
 }
 
@@ -1617,8 +1626,9 @@ run_event_loop(int fd, ngtcp2_path *path, ngtcp2_tstamp deadline,
                     && g_primary_stream_id >= 0) {
                     g_reset_pending = false;
                     g_reset_issued = true;
-                    (void) ngtcp2_conn_shutdown_stream(g_conn, 0,
-                        g_primary_stream_id, NGHTTP3_H3_REQUEST_CANCELLED);
+                    if (ngtcp2_conn_shutdown_stream(g_conn, 0,
+                        g_primary_stream_id, NGHTTP3_H3_REQUEST_CANCELLED) != 0)
+                        return -1;
                     flush(fd);
                 }
                 if (g_split_body_hold && g_request_submitted
@@ -1631,11 +1641,13 @@ run_event_loop(int fd, ngtcp2_path *path, ngtcp2_tstamp deadline,
                         nanosleep(&req, NULL);
                     }
                     g_split_body_hold = false;
-                    (void) nghttp3_conn_resume_stream(g_httpconn,
-                                                      g_primary_stream_id);
+                    if (nghttp3_conn_resume_stream(g_httpconn,
+                                                      g_primary_stream_id) != 0)
+                        return -1;
                     if (g_split_sibling_fatal) {
                         g_split_sibling_fatal = false;
-                        (void) submit_fatal_sibling_stream();
+                        if (submit_fatal_sibling_stream() != 0)
+                            return -1;
                     }
                     flush(fd);
                 }
@@ -1660,7 +1672,9 @@ send_connection_close(int fd, ngtcp2_path *path)
     written = ngtcp2_conn_write_connection_close(
         g_conn, path, &pi, buffer, sizeof(buffer), &ccerr, now_ns());
     if (written > 0) {
-        (void) send(fd, buffer, (size_t) written, 0);
+        ssize_t sent = send(fd, buffer, (size_t) written, 0);
+        if (sent < 0) perror("quic-handshake-check: close send");
+        else if (sent != written) abort();
     }
 }
 
@@ -2004,7 +2018,8 @@ main(int argc, char **argv)
             || strcmp(g_raw_h3_probe, "low_max_streams_uni_1") == 0
             || strcmp(g_raw_h3_probe, "low_max_streams_uni_0") == 0)) {
         if (!g_draining) {
-            (void) run_event_loop(fd, &path, deadline, draining_done);
+            if (run_event_loop(fd, &path, deadline, draining_done) != 0)
+                return 1;
         }
         if (!g_draining) {
             if (fprintf(stderr, "quic-handshake-check: raw probe '%s' got NO "
@@ -2167,20 +2182,23 @@ main(int argc, char **argv)
                                          sizeof(ctrl_ok), false) != 0)
                 return 1;
             wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
-            (void) run_event_loop(fd, &path, wait_until, draining_done);
+            if (run_event_loop(fd, &path, wait_until, draining_done) != 0)
+                return 1;
             if (strcmp(g_raw_h3_probe, "reset_control_with_sibling") == 0) {
                 /* Coalesce clean GET /hello.txt + RESET_STREAM(control) into
                  * the SAME UDP packet to assert zero phantom access logs. */
                 if (ngtcp2_conn_open_bidi_stream(g_conn, &bidi_sid, NULL) != 0)
                     return 1;
-                (void) ngtcp2_conn_shutdown_stream_write(
-                    g_conn, 0, ctrl_sid, NGHTTP3_H3_NO_ERROR);
+                if (ngtcp2_conn_shutdown_stream_write(
+                    g_conn, 0, ctrl_sid, NGHTTP3_H3_NO_ERROR) != 0)
+                    return 1;
                 if (send_raw_stream_frame(fd, bidi_sid, req_get_hello,
                                           sizeof(req_get_hello), true) != 0)
                     return 1;
             } else {
-                (void) ngtcp2_conn_shutdown_stream_write(
-                    g_conn, 0, ctrl_sid, NGHTTP3_H3_NO_ERROR);
+                if (ngtcp2_conn_shutdown_stream_write(
+                    g_conn, 0, ctrl_sid, NGHTTP3_H3_NO_ERROR) != 0)
+                    return 1;
                 flush(fd);
             }
         } else if (strcmp(g_raw_h3_probe, "reset_qpack_encoder") == 0) {
@@ -2195,9 +2213,11 @@ main(int argc, char **argv)
                                          sizeof(enc_hdr), false) != 0)
                 return 1;
             wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
-            (void) run_event_loop(fd, &path, wait_until, draining_done);
-            (void) ngtcp2_conn_shutdown_stream_write(
-                g_conn, 0, uni2_sid, NGHTTP3_H3_NO_ERROR);
+            if (run_event_loop(fd, &path, wait_until, draining_done) != 0)
+                return 1;
+            if (ngtcp2_conn_shutdown_stream_write(
+                g_conn, 0, uni2_sid, NGHTTP3_H3_NO_ERROR) != 0)
+                return 1;
             flush(fd);
         } else if (strcmp(g_raw_h3_probe, "reset_qpack_decoder") == 0) {
             static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
@@ -2211,9 +2231,11 @@ main(int argc, char **argv)
                                          sizeof(dec_hdr), false) != 0)
                 return 1;
             wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
-            (void) run_event_loop(fd, &path, wait_until, draining_done);
-            (void) ngtcp2_conn_shutdown_stream_write(
-                g_conn, 0, uni2_sid, NGHTTP3_H3_NO_ERROR);
+            if (run_event_loop(fd, &path, wait_until, draining_done) != 0)
+                return 1;
+            if (ngtcp2_conn_shutdown_stream_write(
+                g_conn, 0, uni2_sid, NGHTTP3_H3_NO_ERROR) != 0)
+                return 1;
             flush(fd);
         } else if (strcmp(g_raw_h3_probe, "fin_qpack_encoder") == 0
                    || strcmp(g_raw_h3_probe, "fin_qpack_decoder") == 0) {
@@ -2242,9 +2264,11 @@ main(int argc, char **argv)
                                          sizeof(ctrl_ok), false) != 0)
                 return 1;
             wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
-            (void) run_event_loop(fd, &path, wait_until, draining_done);
-            (void) ngtcp2_conn_shutdown_stream_read(
-                g_conn, 0, target_srv_sid, NGHTTP3_H3_NO_ERROR);
+            if (run_event_loop(fd, &path, wait_until, draining_done) != 0)
+                return 1;
+            if (ngtcp2_conn_shutdown_stream_read(
+                g_conn, 0, target_srv_sid, NGHTTP3_H3_NO_ERROR) != 0)
+                return 1;
             flush(fd);
         } else if (strcmp(g_raw_h3_probe, "dup_qpack_encoder_with_sibling") == 0) {
             static const uint8_t ctrl_ok[] = { 0x00, 0x04, 0x00 };
@@ -2259,7 +2283,8 @@ main(int argc, char **argv)
                                          sizeof(enc_hdr), false) != 0)
                 return 1;
             wait_until = now_ns() + 60 * NGTCP2_MILLISECONDS;
-            (void) run_event_loop(fd, &path, wait_until, draining_done);
+            if (run_event_loop(fd, &path, wait_until, draining_done) != 0)
+                return 1;
             /* Coalesce clean GET /hello.txt + duplicate QPACK encoder stream
              * into a single UDP datagram (WRITE_MORE -> final flush) to verify
              * 0x103 close with zero phantom access logs. */
@@ -2703,7 +2728,8 @@ main(int argc, char **argv)
 
         deadline = now_ns() + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
         if (expect_alive) {
-            (void) run_event_loop(fd, &path, deadline, raw_stream0_or_draining);
+            if (run_event_loop(fd, &path, deadline, raw_stream0_or_draining) != 0)
+                return 1;
             if (g_draining || !g_raw_stream0_fin) {
                 if (fprintf(stderr, "quic-handshake-check: raw alive probe failed "
                                 "(draining=%d fin=%d)\n",
@@ -2714,7 +2740,8 @@ main(int argc, char **argv)
             if (printf("raw-alive: ok bytes=%zu\n", g_response_body_len) < 0) abort();
             return 0;
         }
-        (void) run_event_loop(fd, &path, deadline, draining_done);
+        if (run_event_loop(fd, &path, deadline, draining_done) != 0)
+            return 1;
         if (!g_draining) {
             if (fprintf(stderr, "quic-handshake-check: raw probe '%s' got NO "
                             "CONNECTION_CLOSE within %ds\n",
@@ -2741,14 +2768,16 @@ main(int argc, char **argv)
             if (rapid_reset_count > 0) {
                 if (ngtcp2_conn_open_bidi_stream(g_conn, &sid, NULL) != 0)
                     break;
-                (void) ngtcp2_conn_shutdown_stream_write(
-                    g_conn, 0, sid, NGHTTP3_H3_REQUEST_CANCELLED);
+                if (ngtcp2_conn_shutdown_stream_write(
+                    g_conn, 0, sid, NGHTTP3_H3_REQUEST_CANCELLED) != 0)
+                    return 1;
                 flush(fd);
             } else {
                 if (submit_request_get_sid(&sid) != 0) break;
                 flush(fd);
-                (void) ngtcp2_conn_shutdown_stream_read(
-                    g_conn, 0, sid, NGHTTP3_H3_REQUEST_CANCELLED);
+                if (ngtcp2_conn_shutdown_stream_read(
+                    g_conn, 0, sid, NGHTTP3_H3_REQUEST_CANCELLED) != 0)
+                    return 1;
                 flush(fd);
             }
             drain_socket_nonblock(fd, &path);
@@ -2756,7 +2785,8 @@ main(int argc, char **argv)
         if (!g_draining) {
             deadline = now_ns()
                 + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
-            (void) run_event_loop(fd, &path, deadline, draining_done);
+            if (run_event_loop(fd, &path, deadline, draining_done) != 0)
+                return 1;
         }
         if (!g_draining) {
             if (fprintf(stderr, "quic-handshake-check: expected CONNECTION_CLOSE "
@@ -2790,7 +2820,8 @@ main(int argc, char **argv)
         if (!g_draining) {
             deadline = now_ns()
                 + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
-            (void) run_event_loop(fd, &path, deadline, draining_done);
+            if (run_event_loop(fd, &path, deadline, draining_done) != 0)
+                return 1;
         }
         if (g_response_done) {
             if (fprintf(stderr, "quic-handshake-check: expected CONNECTION_CLOSE "
@@ -2916,7 +2947,8 @@ main(int argc, char **argv)
             if (pause_at > 0 && done == pause_at && pause_ms > 0) {
                 ngtcp2_tstamp until = now_ns()
                     + (ngtcp2_tstamp) pause_ms * NGTCP2_MILLISECONDS;
-                (void) run_event_loop(fd, &path, until, draining_done);
+                if (run_event_loop(fd, &path, until, draining_done) != 0)
+                    return 1;
                 if (g_draining) break;
             }
             if (ngtcp2_conn_get_streams_bidi_left(g_conn) == 0) {
@@ -2960,7 +2992,8 @@ main(int argc, char **argv)
             if (!g_draining) {
                 deadline = now_ns()
                     + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
-                (void) run_event_loop(fd, &path, deadline, draining_done);
+                if (run_event_loop(fd, &path, deadline, draining_done) != 0)
+                    return 1;
             }
             if (!g_draining) {
                 if (fprintf(stderr,
@@ -3003,7 +3036,7 @@ main(int argc, char **argv)
      * instead of leaking either. */
     if (g_reset_issued) {
         flush(fd);
-        printf("reset-after-body: %llu\n", g_body_bytes_total);
+        if (printf("reset-after-body: %llu\n", g_body_bytes_total) < 0) return 1;
         fflush(stdout);
         if (g_reset_followup_path != NULL) {
             g_reset_issued = false;
@@ -3017,13 +3050,13 @@ main(int argc, char **argv)
                 + (ngtcp2_tstamp) deadline_seconds * NGTCP2_SECONDS;
             if (run_event_loop(fd, &path, deadline, phase2_done) != 0) return 1;
             if (!g_response_done) {
-                fprintf(stderr, "quic-handshake-check: RT-147 follow-up "
+                if (fprintf(stderr, "quic-handshake-check: RT-147 follow-up "
                                 "request to '%s' did not complete within "
                                 "%d seconds\n",
-                        g_request_path, deadline_seconds);
+                        g_request_path, deadline_seconds) < 0) return 1;
                 return 1;
             }
-            printf("followup-status: %s\n", g_response_status);
+            if (printf("followup-status: %s\n", g_response_status) < 0) return 1;
         }
         send_connection_close(fd, &path);
         return 0;
@@ -3141,7 +3174,10 @@ main(int argc, char **argv)
         path.local.addrlen = local_addrlen; /* path.local.addr already
                                               * points at &local_addr,
                                               * just refreshed in place */
-        close(fd);
+        if (close(fd) != 0) {
+            if (close(new_fd) != 0) perror("close migrated socket");
+            return 1;
+        }
         fd = new_fd;
 
         /* ngtcp2_conn_initiate_migration()'s own doc comment is explicit:

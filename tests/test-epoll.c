@@ -1,10 +1,22 @@
 #include "magnus_epoll.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+static int cleanup_failed = 0;
+
+static void
+check_cleanup(int result, const char *operation)
+{
+    if (result != 0) {
+        perror(operation);
+        cleanup_failed = 1;
+    }
+}
 
 static uint64_t
 receive_tag(int ep, int fd)
@@ -50,7 +62,7 @@ int main(void)
     assert(fresh != old && magnus_ep_live_fd(old) == -1);
     assert(magnus_ep_detach(-1, fd) == -1);
     assert(magnus_ep_live_fd(fresh) == -1);
-    close(fd);
+    if (close(fd) != 0) return 1;
     assert(dup3(b[0], fd, O_CLOEXEC) == fd);
     assert(magnus_ep_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0);
     assert(write(b[1], "b", 1) == 1);
@@ -97,15 +109,15 @@ int main(void)
         assert(magnus_ep_live_fd(fresh2) == -1 && magnus_ep_live_fd(stale) == -1);
         assert(magnus_ep_detach(ep, reused) == 0);
         magnus_ep_close_detached(&reused);
-        close(c[1]);
-        close(d[0]);
-        close(d[1]);
+        check_cleanup(close(c[1]), "close(c[1])");
+        check_cleanup(close(d[0]), "close(d[0])");
+        check_cleanup(close(d[1]), "close(d[1])");
     }
-    close(fd);
-    close(a[1]);
-    close(b[0]);
-    close(b[1]);
-    close(ep);
+    check_cleanup(close(fd), "close(fd)");
+    check_cleanup(close(a[1]), "close(a[1])");
+    check_cleanup(close(b[0]), "close(b[0])");
+    check_cleanup(close(b[1]), "close(b[1])");
+    check_cleanup(close(ep), "close(ep)");
     assert(magnus_ep_live_fd(magnus_ep_test_activate(0)) == 0);
     int last = MAGNUS_MAX_FDS - 1;
     assert(magnus_ep_live_fd(magnus_ep_test_activate(last)) == last);
@@ -139,5 +151,5 @@ int main(void)
         assert(magnus_ep_next(&neg_batch, events, -1, clamp_singleton,
                               &tail_singleton, &flags) == -1);
     }
-    return 0;
+    return cleanup_failed;
 }
