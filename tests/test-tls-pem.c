@@ -95,6 +95,17 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+static int cleanup_failed = 0;
+
+static void
+check_cleanup(int result, const char *operation)
+{
+    if (result != 0) {
+        perror(operation);
+        cleanup_failed = 1;
+    }
+}
+
 static char scratch_dir[] = "/tmp/magnus-tls-pem-XXXXXX";
 
 static char *
@@ -124,7 +135,7 @@ open_write_file(const char *path)
     FILE *file = NULL;
     if (fd < 0) return NULL;
     file = fdopen(fd, "wb");
-    if (file == NULL) close(fd);
+    if (file == NULL) check_cleanup(close(fd), "close(fd)");
     return file;
 }
 
@@ -634,7 +645,6 @@ main(void)
         write_text(trailing_path, trailing);
         free(trailing);
     }
-    unlink(fifo_path);
     assert(mkfifo(fifo_path, 0600) == 0);
     {
         /* One byte past each of the two TLS ceilings (cycle0031 RT-118):
@@ -1136,7 +1146,7 @@ main(void)
             assert(same_cert(SSL_CTX_get0_certificate(context), leaf_cert));
             ERR_clear_error();
             free(combined);
-            unlink(combined_path);
+            check_cleanup(unlink(combined_path), "unlink(combined_path)");
             free(combined_path);
             SSL_CTX_free(context);
         }
@@ -1237,7 +1247,7 @@ main(void)
                    == MAGNUS_TLS_PEM_OK);
             assert(same_cert(SSL_CTX_get0_certificate(context), leaf_cert));
             free(blob);
-            unlink(padded_path);
+            check_cleanup(unlink(padded_path), "unlink(padded_path)");
             free(padded_path);
             SSL_CTX_free(context);
         }
@@ -1308,7 +1318,7 @@ main(void)
                 SSL_CTX_free(context);
             }
             free(blob);
-            unlink(big_bundle_path);
+            check_cleanup(unlink(big_bundle_path), "unlink(big_bundle_path)");
             free(big_bundle_path);
             SSL_CTX_free(client);
         }
@@ -1827,8 +1837,8 @@ main(void)
 
 #undef RT120_RESET
 #undef RT120_CHAIN
-        unlink(j_cert_path);
-        unlink(j_key_path);
+        check_cleanup(unlink(j_cert_path), "unlink(j_cert_path)");
+        check_cleanup(unlink(j_key_path), "unlink(j_key_path)");
         free(j_cert_path);
         free(j_key_path);
         free(j_key_pem);
@@ -2099,7 +2109,10 @@ main(void)
             context = SSL_CTX_new(TLS_client_method());
             assert(context != NULL);
             if (context == NULL) abort();
-            (void) SSL_CTX_set_default_verify_paths(context);
+            if (SSL_CTX_set_default_verify_paths(context) != 1) {
+                SSL_CTX_free(context);
+                abort();
+            }
             magnus_tls_pem_count_anchors(context, &anchors, &expired_anchors);
             assert(anchors != 99 && expired_anchors != 99);
             assert(expired_anchors <= anchors);
@@ -2180,9 +2193,9 @@ main(void)
         }
 
 #undef RT123_JUDGE
-        unlink(k_bundle_path);
-        unlink(k_cert_path);
-        unlink(k_key_path);
+        check_cleanup(unlink(k_bundle_path), "unlink(k_bundle_path)");
+        check_cleanup(unlink(k_cert_path), "unlink(k_cert_path)");
+        check_cleanup(unlink(k_key_path), "unlink(k_key_path)");
         free(k_bundle_path);
         free(k_cert_path);
         free(k_key_path);
@@ -2221,11 +2234,18 @@ main(void)
         do {                                                                  \
             char *p1 = pem_of_cert(cert1);                                    \
             char *p2 = (cert2) != NULL ? pem_of_cert(cert2) : NULL;           \
-            size_t len = strlen(p1) + (p2 != NULL ? strlen(p2) : 0);          \
+            if (p1 == NULL || ((cert2) != NULL && p2 == NULL)) abort();       \
+            size_t first_len = strlen(p1);                                    \
+            size_t second_len = p2 != NULL ? strlen(p2) : 0;                  \
+            if (first_len >= SIZE_MAX - second_len) abort();                  \
+            size_t len = first_len + second_len;                              \
             char *blob = malloc(len + 1);                                     \
+            if (blob == NULL) abort();                                        \
+            int rendered = snprintf(blob, len + 1, "%s%s", p1,                \
+                                    p2 != NULL ? p2 : "");                    \
+            if (rendered < 0 || (size_t) rendered != len) abort();            \
             SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());                  \
             assert(blob != NULL && ctx != NULL);                              \
-            snprintf(blob, len + 1, "%s%s", p1, p2 != NULL ? p2 : "");        \
             write_text(l_bundle_path, blob);                                  \
             assert(magnus_tls_pem_load_verify_file(ctx, l_bundle_path,        \
                                                    NULL, 0)                   \
@@ -2309,8 +2329,11 @@ main(void)
             cfg.upstreams[0].tls = true;
             cfg.upstream_tls_verify = true;
             cfg.has_upstream_tls_ca_file = true;
-            snprintf(cfg.upstream_tls_ca_file, sizeof(cfg.upstream_tls_ca_file),
-                     "%s", l_bundle_path);
+            int written = snprintf(cfg.upstream_tls_ca_file,
+                                   sizeof(cfg.upstream_tls_ca_file),
+                                   "%s", l_bundle_path);
+            if (written < 0 || (size_t) written >= sizeof(cfg.upstream_tls_ca_file))
+                abort();
             assert(magnus_tls_pem_check_config(&cfg, NULL, 0, &vrep)
                    == MAGNUS_TLS_PEM_OK);
             assert(vrep.examined == 0);
@@ -2335,7 +2358,7 @@ main(void)
         magnus_tls_pem_report_anchors(NULL, NULL);
 
 #undef RT151_LOAD_ANCHORS
-        unlink(l_bundle_path);
+        check_cleanup(unlink(l_bundle_path), "unlink(l_bundle_path)");
         free(l_bundle_path);
         X509_free(ca_healthy);
         X509_free(ca_exp_old);
@@ -2608,9 +2631,9 @@ main(void)
 
 #undef RT172_JUDGE_CERT
 #undef RT172_JUDGE_ANCHORS
-        unlink(m_bundle_path);
-        unlink(m_cert_path);
-        unlink(m_key_path);
+        check_cleanup(unlink(m_bundle_path), "unlink(m_bundle_path)");
+        check_cleanup(unlink(m_cert_path), "unlink(m_cert_path)");
+        check_cleanup(unlink(m_key_path), "unlink(m_key_path)");
         free(m_bundle_path);
         free(m_cert_path);
         free(m_key_path);
@@ -2619,23 +2642,23 @@ main(void)
         EVP_PKEY_free(m_ca_key);
     }
 
-    unlink(chain_path);
-    unlink(leaf_only_path);
-    unlink(key_path);
-    unlink(other_key_path);
-    unlink(root_path);
-    unlink(bundle_path);
-    unlink(empty_path);
-    unlink(garbage_path);
-    unlink(trailing_path);
-    unlink(fifo_path);
-    unlink(huge_path);
-    unlink(bundle_huge_path);
-    unlink(enc_pkcs8_path);
-    unlink(enc_traditional_path);
-    unlink(crl_only_path);
-    unlink(cert_and_crl_path);
-    rmdir(scratch_dir);
+    check_cleanup(unlink(chain_path), "unlink(chain_path)");
+    check_cleanup(unlink(leaf_only_path), "unlink(leaf_only_path)");
+    check_cleanup(unlink(key_path), "unlink(key_path)");
+    check_cleanup(unlink(other_key_path), "unlink(other_key_path)");
+    check_cleanup(unlink(root_path), "unlink(root_path)");
+    check_cleanup(unlink(bundle_path), "unlink(bundle_path)");
+    check_cleanup(unlink(empty_path), "unlink(empty_path)");
+    check_cleanup(unlink(garbage_path), "unlink(garbage_path)");
+    check_cleanup(unlink(trailing_path), "unlink(trailing_path)");
+    check_cleanup(unlink(fifo_path), "unlink(fifo_path)");
+    check_cleanup(unlink(huge_path), "unlink(huge_path)");
+    check_cleanup(unlink(bundle_huge_path), "unlink(bundle_huge_path)");
+    check_cleanup(unlink(enc_pkcs8_path), "unlink(enc_pkcs8_path)");
+    check_cleanup(unlink(enc_traditional_path), "unlink(enc_traditional_path)");
+    check_cleanup(unlink(crl_only_path), "unlink(crl_only_path)");
+    check_cleanup(unlink(cert_and_crl_path), "unlink(cert_and_crl_path)");
+    check_cleanup(rmdir(scratch_dir), "rmdir(scratch_dir)");
 
     free(chain_path);
     free(leaf_only_path);
@@ -2671,6 +2694,7 @@ main(void)
     EVP_PKEY_free(leaf_key);
     EVP_PKEY_free(other_key);
 
+    if (cleanup_failed) return 1;
     assert(printf("test-tls-pem: ok\n") >= 0);
     return 0;
 }

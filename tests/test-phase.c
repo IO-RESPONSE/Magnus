@@ -19,6 +19,7 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Every handler appends its own tag to this, so one strcmp() asserts
@@ -50,7 +51,7 @@ tag_handler(magnus_request_t *request, void *data)
 static int
 block_handler(magnus_request_t *request, void *data)
 {
-    (void) tag_handler(request, data);
+    if (tag_handler(request, data) != 0) abort();
     return -1;
 }
 
@@ -60,7 +61,7 @@ block_handler(magnus_request_t *request, void *data)
 static int
 block_positive_handler(magnus_request_t *request, void *data)
 {
-    (void) tag_handler(request, data);
+    if (tag_handler(request, data) != 0) abort();
     return 7;
 }
 

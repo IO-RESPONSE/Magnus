@@ -453,6 +453,21 @@ def main():
             else:
                 raise RuntimeError("magnus failed to start")
             time.sleep(0.05)
+            if sys.argv[1:] == ["--rt212"]:
+                # No negotiation remains after the complete upload arrives.
+                for suffix in ("double100", "double100-split"):
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                        s.sendall(
+                            f"POST /proxy/expect/{suffix} HTTP/1.1\r\n".encode()
+                            + b"Host: example.com\r\nExpect: 100-continue\r\n"
+                            b"Content-Length: 5\r\nConnection: close\r\n\r\nhello"
+                        )
+                        wire = read_all(s)
+                    assert wire.startswith(b"HTTP/1.1 200 "), wire
+                    assert b"expect=|body=hello" in wire, wire
+                print("test-rt212: PASS")
+                return
+
 
             # ---- Group 1: H1 Proxy Expect: 100-continue origin consistency ----
             # 1a. Proxy reject417 (CL & chunked): NO 100 Continue, immediate 417
@@ -543,7 +558,7 @@ def main():
                 got_interim = read_exact_interim(s, timeout=3.5)
                 elapsed = time.monotonic() - t0
                 assert got_interim == interim, (elapsed, got_interim)
-                assert elapsed >= 0.4, f"fallback fired too early: {elapsed:.2f}s"
+                assert elapsed >= 0.99, f"fallback fired too early: {elapsed:.2f}s"
                 s.sendall(b"silent")
                 rest = read_all(s, timeout=2.0)
             assert rest.startswith(b"HTTP/1.1 200 ") and b"body=silent" in rest, rest

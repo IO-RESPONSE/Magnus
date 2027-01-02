@@ -1070,8 +1070,9 @@ main(void)
                 unresolved = false;
                 if (xff_only[index][0] != '\0')
                     set_header(&req, "X-Forwarded-For", xff_only[index]);
-                (void) magnus_realip_resolve_headers_observed(
+                bool found = magnus_realip_resolve_headers_observed(
                     &req, trusted, 1, &resolved, &unresolved);
+                assert(found == (index == 0 || index == 3));
                 assert(!unresolved);
                 assert(magnus_realip_forwarded_unresolved_total() == before);
             }

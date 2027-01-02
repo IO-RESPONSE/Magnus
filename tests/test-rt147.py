@@ -52,7 +52,9 @@ each against the shape that would break it:
 Needs the HTTP/3 build; the Makefile skips it under HTTP3=off.
 """
 import hashlib
+import http.client
 import http.server
+import ssl
 import os
 import pathlib
 import signal
@@ -434,6 +436,20 @@ health_check_interval_seconds = 3600
                            f"mappings {maps}->{maps_after}, RssAnon "
                            f"+{anon_after - before} KiB, same connection "
                            f"kept answering 200")
+            if path.startswith("/proxy/"):
+                context = ssl.create_default_context(cafile=str(root / "s.crt"))
+                probe = http.client.HTTPSConnection("127.0.0.1", tcp, timeout=3,
+                                                    context=context)
+                try:
+                    probe.request("GET", "/metrics")
+                    lines = probe.getresponse().read().decode().splitlines()
+                    values = [int(line.split()[-1]) for line in lines
+                              if line.startswith("magnus_upstream_active_requests{")]
+                    if values != [0]:
+                        raise AssertionError(("RT-213 H3 cancellation", values))
+                    results.append("RT-213 H3 cancellation active=0")
+                finally:
+                    probe.close()
         assert server.poll() is None, "magnus died during RT-147"
     finally:
         server.terminate()

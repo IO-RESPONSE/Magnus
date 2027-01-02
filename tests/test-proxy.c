@@ -2,6 +2,7 @@
 #include "magnus_static.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 
 int
@@ -33,6 +34,25 @@ main(void)
     assert(!magnus_proxy_is_hop_by_hop("Content-Type"));
     assert(!magnus_proxy_is_hop_by_hop("Content-Length"));
     assert(!magnus_proxy_is_hop_by_hop("X-Debug"));
+
+    /* RT-208: a malformed limit must never silently become unlimited. */
+    {
+        const char limits[5][160] = {
+            "max=0", "MAX=1", "max=9999999999999999999999999999",
+            "max=2x", "max=10\r\nKeep-Alive: max=1"
+        };
+        for (size_t i = 0; i < 5; i++) {
+            int n = snprintf(raw, sizeof(raw),
+                "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n"
+                "Connection: keep-alive\r\nKeep-Alive: %s\r\n\r\n", limits[i]);
+            assert(n > 0 && (size_t)n < sizeof(raw));
+            written = magnus_proxy_sanitize_response_headers(false, raw,
+                (size_t)n, out, sizeof(out), NULL, false, (size_t)-1,
+                NULL, &info, NULL);
+            assert(written > 0 && !info.upstream_poolable);
+            assert(strstr(out, "Keep-Alive:") == NULL);
+        }
+    }
 
     /* Ambiguous CL + TE must never enable the decoder. */
     memcpy(raw,
