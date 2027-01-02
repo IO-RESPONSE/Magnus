@@ -1,5 +1,6 @@
 /* See src/magnus_fdguard.h for why this exists and what it promises. */
 #include "magnus_fdguard.h"
+#include "magnus_diag.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +23,17 @@
  * a host where close() does not release the fd -- at which point giving
  * up is the right answer, not spinning. */
 #define MAGNUS_FDGUARD_MAX_PASSES 1024
+
+/* Holes in the limit sweep are expected. Report other errors without
+ * retrying close or interrupting the rest of the sweep. */
+static void
+magnus_fdguard_close_one(int fd)
+{
+    int saved = errno;
+    if (close(fd) != 0 && errno != EBADF)
+        magnus_diag("magnus: inherited close fd=%d errno=%d\n", fd, errno);
+    errno = saved;
+}
 
 static bool
 magnus_fdguard_kept(const int *kept, size_t count, int fd)
@@ -79,7 +91,7 @@ magnus_fdguard_close_via_proc(const int *kept, size_t count)
         }
         if (found == 0) break;
         for (size_t index = 0; index < found; index++)
-            (void) close(batch[index]);
+            magnus_fdguard_close_one(batch[index]);
     }
     closedir(dir);
     return true;
@@ -116,7 +128,7 @@ magnus_fdguard_close_by_limit(const int *kept, size_t count)
     }
     for (long fd = STDERR_FILENO + 1; fd < ceiling; fd++) {
         if (magnus_fdguard_kept(kept, count, (int) fd)) continue;
-        (void) close((int) fd);
+        magnus_fdguard_close_one((int) fd);
     }
 }
 

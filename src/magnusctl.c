@@ -604,6 +604,8 @@ magnusctl_check(int argc, char **argv)
         magnusctl_diag("magnusctl: check: %s\n", error);
         return 1;
     }
+    magnus_warn_permissions(argv[2], false, NULL);
+    magnus_warn_permissions(config.tls_key, true, NULL);
     /* cycle0231 RT-119: the second pass, strictly after the parser has
      * accepted the file. Same loaders, same order and same gating as
      * magnus_apply_config(), so the answer below is the worker's
@@ -835,7 +837,7 @@ magnusctl_fopen_regular(const char *path, bool for_write, const char **cause)
  *
  * Resolving the path makes the rollback follow the symlink exactly as the
  * staging write did, so the pair is symmetric by construction.
- * canonicalize_file_name() resolves every component (final one
+ * realpath() resolves every component (final one
  * included) and ../ spellings with
  * it, which is the same "compare the file, not its name" rule the
  * staged-equals-live inode check already applies.
@@ -847,8 +849,8 @@ static const char *
 magnusctl_resolve_staged_target(const char *config_path, char *buffer,
                                 size_t capacity)
 {
-    /* Allocating canonicalize_file_name(): no fixed PATH_MAX buffer. */
-    char *resolved = canonicalize_file_name(config_path);
+    /* Allocating realpath(): no fixed PATH_MAX buffer. */
+    char *resolved = realpath(config_path, NULL);
     size_t resolved_length = 0;
     if (resolved == NULL) return config_path;
     resolved_length = strlen(resolved);
@@ -1158,7 +1160,7 @@ magnusctl_upgrade(int argc, char **argv)
          * magnusd itself answers REJECTED (its verdict, audited
          * there); an unresolvable relative one cannot be named
          * unambiguously and is refused here. */
-        char *resolved = canonicalize_file_name(binary_path);
+        char *resolved = realpath(binary_path, NULL);
         const char *effective = resolved != NULL ? resolved : binary_path;
         int command_length = 0;
         if (resolved == NULL && binary_path[0] != '/') {

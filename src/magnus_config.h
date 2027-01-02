@@ -395,6 +395,10 @@ typedef struct {
     unsigned write_timeout_seconds;
 } magnus_config_t;
 
+/* Advisory only. A NULL audit callback selects the system security log. */
+void magnus_warn_permissions(const char *path, bool private_key,
+                             void (*audit)(const char *));
+
 typedef enum {
     MAGNUS_CONFIG_OK = 0,
     MAGNUS_CONFIG_ERROR

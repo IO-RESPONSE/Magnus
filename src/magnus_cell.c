@@ -16,6 +16,26 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Cleanup must preserve the primary operation's errno and result.
+ * Never retry close on a descriptor that may already be reused. */
+static void
+magnus_cell_close_checked(int fd)
+{
+    int saved = errno;
+    if (close(fd) != 0)
+        magnus_diag("magnus: cell close fd=%d errno=%d\n", fd, errno);
+    errno = saved;
+}
+
+static void
+magnus_cell_unlink_checked(const char *path)
+{
+    int saved = errno;
+    if (unlink(path) != 0 && errno != ENOENT)
+        magnus_diag_errno("magnus: cell unlink");
+    errno = saved;
+}
+
 /* See magnus_cell.h for why every cell-IPC interval in this tree --
  * and nothing that prints a date -- reads these two and only these
  * two. clock_gettime(CLOCK_MONOTONIC) cannot fail for a clock the
@@ -149,19 +169,19 @@ magnus_cell_client_connect_uid(magnus_cell_client_t *client, int epoll_fd,
     if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path),
                         client->path)) {
         int saved_errno = ENAMETOOLONG;
-        close(fd);
+        magnus_cell_close_checked(fd);
         errno = saved_errno;
         return false;
     }
     if (connect(fd, (struct sockaddr *) &address, sizeof(address)) < 0) {
         int saved_errno = errno;
-        close(fd);
+        magnus_cell_close_checked(fd);
         errno = saved_errno;
         return false;
     }
     if (!magnus_cell_peer_matches_uid(fd, expected_uid)) {
         int saved_errno = errno;
-        close(fd);
+        magnus_cell_close_checked(fd);
         errno = saved_errno;
         return false;
     }
@@ -249,7 +269,7 @@ magnus_cell_listen(const char *path)
         struct stat existing = {0};
         if (lstat(path, &existing) == 0 && S_ISSOCK(existing.st_mode)
             && existing.st_uid == geteuid())
-            unlink(path);
+            magnus_cell_unlink_checked(path);
     }
     listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listener < 0) return -1;
@@ -258,7 +278,7 @@ magnus_cell_listen(const char *path)
      * guard at the top of this function already rejects a path this
      * copy could not hold; the copy now states that bound itself. */
     if (!magnus_strcopy(address.sun_path, sizeof(address.sun_path), path)) {
-        close(listener);
+        magnus_cell_close_checked(listener);
         errno = ENAMETOOLONG;
         return -1;
     }
@@ -307,7 +327,7 @@ magnus_cell_listen(const char *path)
         int saved_errno = errno;
         umask(previous_umask);
         if (bound < 0) {
-            close(listener);
+            magnus_cell_close_checked(listener);
             errno = saved_errno;
             return -1;
         }
@@ -315,8 +335,8 @@ magnus_cell_listen(const char *path)
     if (!magnus_unix_socket_is_private(path)
         || listen(listener, 16) < 0) {
         int saved_errno = errno;
-        close(listener);
-        unlink(path);
+        magnus_cell_close_checked(listener);
+        magnus_cell_unlink_checked(path);
         errno = saved_errno;
         return -1;
     }
@@ -342,13 +362,11 @@ magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
                              | (nonblocking ? SOCK_NONBLOCK : 0));
     /* cycle0831 L-7: each of the three "nothing placed" exits now
      * names itself -- see magnus_cell_accept_t. errno is left exactly
-     * as accept4() set it on the NONE path and deliberately not
-     * touched on the other two (close() cannot fail meaningfully on a
-     * freshly accepted socket, and a caller that logs strerror(errno)
-     * for a *rejected* peer would be printing noise). */
+     * as accept4() set it on the NONE path and preserved across cleanup
+     * on rejection or exhaustion. */
     if (client < 0) return MAGNUS_CELL_ACCEPT_NONE;
     if (!magnus_cell_peer_matches_uid(client, expected_uid)) {
-        close(client);
+        magnus_cell_close_checked(client);
         return MAGNUS_CELL_ACCEPT_REJECTED;
     }
     for (size_t i = 0; i < max_clients; i++) {
@@ -357,7 +375,7 @@ magnus_cell_accept_uid(int listener, int *clients, size_t max_clients,
             return client;
         }
     }
-    close(client);
+    magnus_cell_close_checked(client);
     return MAGNUS_CELL_ACCEPT_FULL;
 }
 

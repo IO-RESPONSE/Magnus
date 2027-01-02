@@ -366,10 +366,14 @@ void magnus_encode_affinity_cookie(char *out, size_t out_capacity,
  * for an endpoint that is not itself TLS should never happen and is not
  * specially guarded against -- callers only ever pass back what
  * magnus_pool_checkout() itself handed them. */
+/* RT-208: carry the lowest advertised max with the socket across
+ * clients and protocols, including responses that omit Keep-Alive. */
+#define MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION 100
 int magnus_pool_checkout(size_t endpoint_index, unsigned *out_requests_served,
+                         unsigned *out_limit,
                          SSL **out_tls);
 void magnus_pool_checkin(size_t endpoint_index, int fd,
-                         unsigned requests_served, SSL *tls);
+                         unsigned requests_served, unsigned limit, SSL *tls);
 
 /* Shared operational state & helpers exposed for HTTP/3 parity
  * (magnus_quic.c): drain flag, shared per-client-IP rate-limit bucket,

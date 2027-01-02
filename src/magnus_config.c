@@ -16,6 +16,40 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <syslog.h>
+
+/* Follow the same path as the loader. Recheck on every reload, even
+ * when only chmod changed. This snapshot never gates admission. */
+void
+magnus_warn_permissions(const char *path, bool private_key,
+                        void (*audit)(const char *))
+{
+    struct stat metadata = {0};
+    mode_t mask = private_key ? 0066 : 0022;
+    char safe_path[PATH_MAX] = {0};
+    char message[PATH_MAX + 160] = {0};
+
+    if (path == NULL || path[0] == '\0') return;
+    if (magnus_diag_sanitize_log(safe_path, sizeof(safe_path), path) == 0)
+        return;
+    if (stat(path, &metadata) != 0) {
+        magnus_diag("warning: cannot inspect permissions: %s (errno %d)\n",
+                    safe_path, errno);
+        return;
+    }
+    if ((metadata.st_mode & mask) == 0) return;
+    magnus_strfmt_trunc(message, sizeof(message),
+                        "warning: unsafe permissions %04o on %s (%s): %s",
+                        (unsigned)(metadata.st_mode & 07777),
+                        private_key ? "TLS private key" : "config file",
+                        private_key ? "group/world readable or writable"
+                                    : "group/world writable", safe_path);
+    magnus_diag("%s\n", message);
+    if (audit != NULL)
+        audit(message);
+    else
+        syslog(LOG_AUTHPRIV | LOG_WARNING, "%s", message);
+}
 
 /* Read-only cleanup must preserve the read/openat result and errno.
  * Never retry close on Linux: the descriptor may already be reused. */
@@ -1109,7 +1143,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
             {
-                char *resolved = canonicalize_file_name(value);
+                char *resolved = realpath(value, NULL);
                 bool resolved_ok = resolved != NULL
                     && magnus_config_cgi_root_acceptable(resolved);
                 free(resolved);
@@ -1175,7 +1209,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
             {
-                char *resolved = canonicalize_file_name(value);
+                char *resolved = realpath(value, NULL);
                 bool resolved_ok = resolved != NULL
                     && magnus_config_cgi_root_acceptable(resolved);
                 free(resolved);
@@ -1240,7 +1274,7 @@ magnus_config_parse_stream(FILE *file, magnus_config_t *config, char *error,
                 return MAGNUS_CONFIG_ERROR;
             }
             {
-                char *resolved = canonicalize_file_name(value);
+                char *resolved = realpath(value, NULL);
                 bool resolved_ok = resolved != NULL
                     && magnus_config_cgi_root_acceptable(resolved);
                 free(resolved);
@@ -2030,6 +2064,14 @@ magnus_config_load(const char *path, magnus_config_t *config, char *error,
     if (snapshot == NULL) {
         magnus_config_set_error(error, error_capacity, 0,
                                 "cannot open '%s': %s", path, reason);
+        return MAGNUS_CONFIG_ERROR;
+    }
+    /* RT-221: some fmemopen implementations reject a zero-sized
+     * stream with EINVAL. An empty snapshot has no port directive. */
+    if (length == 0) {
+        free(snapshot);
+        magnus_config_set_error(error, error_capacity, 0,
+                                "'port' is required");
         return MAGNUS_CONFIG_ERROR;
     }
     stream = fmemopen(snapshot, length, "r");

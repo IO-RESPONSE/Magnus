@@ -1,4 +1,5 @@
 #include "magnus_phase.h"
+#include "magnus_diag.h"
 
 #include "magnus_strcopy.h"
 
@@ -212,7 +213,11 @@ magnus_phase_admit(magnus_phase_t phase, magnus_request_t *request)
 void
 magnus_phase_notify(magnus_phase_t phase, magnus_request_t *request)
 {
-    (void) magnus_phase_run(&magnus_phase_engine, phase, request);
+    /* Notification failures cannot change a committed response. */
+    int result = magnus_phase_run(&magnus_phase_engine, phase, request);
+    if (result != 0)
+        magnus_diag("magnus: phase %d notification returned %d\n",
+                    (int) phase, result);
 }
 
 bool

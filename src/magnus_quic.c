@@ -650,6 +650,7 @@ typedef struct quic_stream {
      * stream only carries it from checkout to checkin. */
     bool upstream_poolable;
     unsigned upstream_requests_served;
+    unsigned upstream_limit;
     bool upstream_eof;
     bool response_complete;
     /* One chunk in flight at a time -- NOT the same shape as
@@ -1162,6 +1163,31 @@ magnus_quic_shadow_find(magnus_quic_connection_t *connection,
     return NULL;
 }
 
+/* Cleanup is best effort. Never retry close on a possibly reused fd. */
+static void
+magnus_quic_close_fd_preserve_errno(int fd, const char *context)
+{
+    int saved_errno = errno;
+    if (fd >= 0 && close(fd) != 0) {
+        magnus_diag("magnus: %s close failed fd=%d errno=%d\n",
+                    context != NULL ? context : "quic fd", fd, errno);
+    }
+    errno = saved_errno;
+}
+
+/* These callbacks must finish cleanup and keep their original result.
+ * A positive submit result means the phase handler supplied a response. */
+static void
+magnus_quic_check_result(int result, const char *operation)
+{
+    if (result < 0) {
+        int saved_errno = errno;
+        magnus_diag("magnus: quic %s failed rc=%d\n",
+                    operation != NULL ? operation : "operation", result);
+        errno = saved_errno;
+    }
+}
+
 /* Frees `shadow` and everything it owns. `cancel` additionally tells the
  * shadow decoder that a field section it had started will never finish
  * (RFC 9204 4.4.2 Stream Cancellation) -- needed on an abandoned stream
@@ -1181,8 +1207,10 @@ magnus_quic_shadow_stream_destroy(magnus_quic_connection_t *connection,
         nghttp3_qpack_stream_context_del(shadow->sctx);
         shadow->sctx = NULL;
         if (cancel && connection->shadow_qdec != NULL) {
-            (void) nghttp3_qpack_decoder_cancel_stream(connection->shadow_qdec,
-                                                       shadow->stream_id);
+            magnus_quic_check_result(
+                nghttp3_qpack_decoder_cancel_stream(connection->shadow_qdec,
+                                                    shadow->stream_id),
+                "nghttp3_qpack_decoder_cancel_stream");
             magnus_quic_shadow_drain_decoder(connection);
         }
     }
@@ -1590,7 +1618,7 @@ magnus_quic_http_stream_free(magnus_quic_stream_t *stream)
      * disconnect, connection teardown, ...) -- magnus_stream_compress_
      * end() itself tolerates that, same as freeing the not-necessarily-
      * fully-drained buffers this whole function already handles. */
-    if (stream->file_fd >= 0) close(stream->file_fd);
+    magnus_quic_close_fd_preserve_errno(stream->file_fd, "quic stream file");
     magnus_stream_compress_end(stream->stream_compress);
     free(stream->stream_compress_inbuf);
     /* Roadmap 2a-12: same tolerance as stream_compress_end() just
@@ -1616,8 +1644,13 @@ magnus_quic_slot_free(int slot)
 {
     magnus_quic_connection_t *connection = &magnus_quic_connections[slot];
     magnus_quic_cid_remove_slot(slot);
-    while (!TAILQ_EMPTY(&connection->streams))
-        magnus_quic_http_stream_free(TAILQ_FIRST(&connection->streams));
+    /* Save the successor before removal invalidates the active link. */
+    magnus_quic_stream_t *stream = TAILQ_FIRST(&connection->streams);
+    while (stream != NULL) {
+        magnus_quic_stream_t *next = TAILQ_NEXT(stream, active);
+        magnus_quic_http_stream_free(stream);
+        stream = next;
+    }
     /* Cycle1831: after the per-stream sweep above (each stream release
      * drops its own shadow node), so this only has to catch nodes for
      * streams that never reached magnus_quic_http_begin_headers() -- a
@@ -2191,11 +2224,15 @@ magnus_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
             if (!stream->reset_counted && !stream->server_reset
                 && !stream->request_read_aborted) {
                 stream->reset_counted = true;
-                (void) magnus_quic_note_bidi_reset(connection);
+                magnus_quic_check_result(
+                    magnus_quic_note_bidi_reset(connection),
+                    "magnus_quic_note_bidi_reset");
             }
         } else if (stream_id != connection->last_counted_reset_stream_id) {
             connection->last_counted_reset_stream_id = stream_id;
-            (void) magnus_quic_note_bidi_reset(connection);
+            magnus_quic_check_result(
+                magnus_quic_note_bidi_reset(connection),
+                "magnus_quic_note_bidi_reset");
         }
     }
 
@@ -2250,7 +2287,9 @@ magnus_quic_stream_close(ngtcp2_conn *conn, uint32_t flags, int64_t stream_id,
      * callback receives). Clear it before freeing so a duplicate
      * close path could never observe a stale pointer. */
     if (stream != NULL) {
-        (void) ngtcp2_conn_set_stream_user_data(conn, stream_id, NULL);
+        magnus_quic_check_result(
+            ngtcp2_conn_set_stream_user_data(conn, stream_id, NULL),
+            "ngtcp2_conn_set_stream_user_data");
         magnus_quic_http_stream_free(stream);
     }
     return connection->pending_app_close_error != 0
@@ -2450,9 +2489,11 @@ magnus_quic_submit_response(magnus_quic_connection_t *connection,
         blocked[2] = magnus_quic_nv("content-type", "text/plain");
         blocked[3] = magnus_quic_nv("content-length", "12");
         blocked[4] = magnus_quic_nv("x-magnus-request-id", stream->request_id);
-        (void) nghttp3_conn_submit_response(connection->http3_conn,
-                                            stream->stream_id, blocked, 5,
-                                            head_only ? NULL : &blocked_reader);
+        magnus_quic_check_result(
+            nghttp3_conn_submit_response(connection->http3_conn,
+                                         stream->stream_id, blocked, 5,
+                                         head_only ? NULL : &blocked_reader),
+            "nghttp3_conn_submit_response");
         magnus_quic_record_response(stream, 500);
         return 1;
     }
@@ -2492,9 +2533,11 @@ magnus_quic_http_submit_status(magnus_quic_connection_t *connection,
     else if (stream != NULL && status != NULL && strcmp(status, "429") == 0
              && stream->retry_after.seconds[0] != '\0')
         headers[count++] = magnus_quic_nv("retry-after", stream->retry_after.seconds);
-    (void) magnus_quic_submit_response(connection, stream,
-                                       (unsigned) strtoul(status, NULL, 10),
-                                       headers, count, NULL, true);
+    magnus_quic_check_result(
+        magnus_quic_submit_response(connection, stream,
+                                    (unsigned) strtoul(status, NULL, 10),
+                                    headers, count, NULL, true),
+        "magnus_quic_submit_response");
 }
 
 static nghttp3_ssize
@@ -2624,9 +2667,11 @@ magnus_quic_http_submit_text(magnus_quic_connection_t *connection,
                                           stream->request_id);
     }
     if (stream->head_only) {
-        (void) magnus_quic_submit_response(connection, stream,
-                                           (unsigned) strtoul(status, NULL, 10),
-                                           headers, count, NULL, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream,
+                                        (unsigned) strtoul(status, NULL, 10),
+                                        headers, count, NULL, true),
+            "magnus_quic_submit_response");
         return;
     }
     if (length > 0) {
@@ -2641,9 +2686,11 @@ magnus_quic_http_submit_text(magnus_quic_connection_t *connection,
     }
     {
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) magnus_quic_submit_response(connection, stream,
-                                           (unsigned) strtoul(status, NULL, 10),
-                                           headers, count, &reader, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream,
+                                        (unsigned) strtoul(status, NULL, 10),
+                                        headers, count, &reader, true),
+            "magnus_quic_submit_response");
     }
 }
 
@@ -2820,17 +2867,6 @@ magnus_quic_proxy_teardown_upstream(magnus_quic_stream_t *stream)
  * reset list in the same change: a replay that *succeeds* must not
  * inherit the failed attempt's EOF and declare the fresh response
  * complete (magnus_quic_proxy_maybe_complete()) before it is. */
-static void
-magnus_quic_close_fd_preserve_errno(int fd, const char *context)
-{
-    int saved_errno = errno;
-    if (fd >= 0 && close(fd) != 0) {
-        magnus_diag("magnus: %s close failed fd=%d errno=%d\n",
-                    context != NULL ? context : "quic fd", fd, errno);
-    }
-    errno = saved_errno;
-}
-
 static unsigned
 magnus_quic_status_to_uint(const char *status)
 {
@@ -2961,29 +2997,31 @@ magnus_quic_proxy_abort(magnus_quic_connection_t *connection,
     stream->stopped = true;
     stream->server_reset = true;
     magnus_quic_proxy_teardown_upstream(stream);
-    (void) ngtcp2_conn_shutdown_stream_write(connection->conn, 0,
-                                             stream->stream_id,
-                                             NGHTTP3_H3_INTERNAL_ERROR);
+    magnus_quic_check_result(
+        ngtcp2_conn_shutdown_stream_write(connection->conn, 0,
+                                          stream->stream_id,
+                                          NGHTTP3_H3_INTERNAL_ERROR),
+        "ngtcp2_conn_shutdown_stream_write");
 }
 
 static int
 magnus_quic_proxy_attach_upstream(magnus_quic_connection_t *connection,
                                   magnus_quic_stream_t *stream,
                                   size_t endpoint_index, int fd,
-                                  bool connected, unsigned requests_served,
+                                  bool connected, unsigned requests_served, unsigned limit,
                                   SSL *tls, bool tls_handshaking)
 {
     struct epoll_event event;
     if (fd < 0 || fd >= MAGNUS_MAX_FDS) {
         if (tls != NULL) SSL_free(tls);
-        if (fd >= 0) close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic proxy socket");
         return -1;
     }
     /* Defense-in-depth: never attach a plaintext socket to a TLS-marked
      * upstream endpoint. */
     if (endpoint_index < MAGNUS_MAX_UPSTREAMS
         && magnus_cluster.endpoints[endpoint_index].tls && tls == NULL) {
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic proxy socket");
         return -1;
     }
     stream->upstream_fd = fd;
@@ -2991,6 +3029,7 @@ magnus_quic_proxy_attach_upstream(magnus_quic_connection_t *connection,
     stream->upstream_tls_handshaking = tls_handshaking;
     stream->upstream_connected = connected;
     stream->upstream_requests_served = requests_served;
+    stream->upstream_limit = limit;
     stream->endpoint_index = endpoint_index;
     magnus_cluster_endpoint_begin(&magnus_cluster, endpoint_index);
     stream->cluster_endpoint_counted = true;
@@ -3007,7 +3046,7 @@ magnus_quic_proxy_attach_upstream(magnus_quic_connection_t *connection,
             stream->upstream_tls = NULL;
         }
         stream->upstream_tls_handshaking = false;
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic proxy socket");
         stream->upstream_fd = -1;
         if (stream->cluster_endpoint_counted) {
             magnus_cluster_endpoint_end(&magnus_cluster, endpoint_index);
@@ -3027,16 +3066,17 @@ magnus_quic_proxy_connect_endpoint(magnus_quic_connection_t *connection,
     int fd;
     int result;
     if (allow_pool) {
-        unsigned pooled_requests_served;
+        unsigned pooled_requests_served = 0;
+        unsigned pooled_limit = 0;
         SSL *pooled_tls = NULL;
         int pooled_fd = magnus_pool_checkout(endpoint_index,
-                                             &pooled_requests_served,
+                                             &pooled_requests_served, &pooled_limit,
                                              &pooled_tls);
 
         if (pooled_fd >= 0) {
             if (magnus_quic_proxy_attach_upstream(connection, stream,
                                                   endpoint_index, pooled_fd,
-                                                  true, pooled_requests_served,
+                                                  true, pooled_requests_served, pooled_limit,
                                                   pooled_tls, false) == 0)
                 return 0;
         }
@@ -3069,13 +3109,14 @@ magnus_quic_proxy_connect_endpoint(magnus_quic_connection_t *connection,
                 endpoint_index,
                 magnus_cluster.endpoints[endpoint_index].address, fd);
             if (tls == NULL) {
-                close(fd);
+                magnus_quic_close_fd_preserve_errno(fd, "quic proxy socket");
                 return -1;
             }
         }
         return magnus_quic_proxy_attach_upstream(connection, stream,
                                                  endpoint_index, fd,
-                                                 result == 0, 0, tls,
+                                                 result == 0, 0,
+                                                 MAGNUS_POOL_MAX_REQUESTS_PER_CONNECTION, tls,
                                                  tls != NULL);
     }
 }
@@ -3274,11 +3315,11 @@ static void detach_input(magnus_quic_stream_t *stream, bool complete_by_length)
         stream->upstream_fd = -1;
         if (detached == 0) {
             magnus_pool_checkin(stream->endpoint_index, fd,
-                                stream->upstream_requests_served + 1,
+                                stream->upstream_requests_served + 1, stream->upstream_limit,
                                 stream->upstream_tls);
         } else {
             SSL_free(stream->upstream_tls);
-            close(fd);
+            magnus_quic_close_fd_preserve_errno(fd, "quic proxy socket");
         }
         stream->upstream_tls = NULL;
         stream->upstream_tls_handshaking = false;
@@ -3465,6 +3506,9 @@ next_head:
         magnus_cluster_result(&magnus_cluster, stream->endpoint_index, true,
                               magnus_now_ms_local());
 
+        if (info.request_limit < stream->upstream_limit)
+            stream->upstream_limit = info.request_limit;
+
         if (stream->cache_invalidate) {
             magnus_cache_invalidate_normalized(stream->cache_host,
                 stream->cache_target, info.status);
@@ -3496,11 +3540,11 @@ next_head:
                 stream->upstream_fd = -1;
                 if (detached == 0) {
                     magnus_pool_checkin(stream->endpoint_index, fd,
-                                        stream->upstream_requests_served + 1,
+                                        stream->upstream_requests_served + 1, stream->upstream_limit,
                                         stream->upstream_tls);
                 } else {
                     SSL_free(stream->upstream_tls);
-                    close(fd);
+                    magnus_quic_close_fd_preserve_errno(fd, "quic proxy socket");
                 }
                 stream->upstream_tls = NULL;
                 stream->upstream_tls_handshaking = false;
@@ -4695,11 +4739,12 @@ magnus_quic_proxy_start(magnus_quic_connection_t *connection,
     cookie_header = stream->parsed.cookie[0] != '\0'
         ? stream->parsed.cookie
         : (p->has_cookie ? p->proxy_cookie : NULL);
-    if (cookie_header != NULL)
-        (void) magnus_http_extract_cookie(cookie_header, strlen(cookie_header),
+    if (cookie_header != NULL
+        && !magnus_http_extract_cookie(cookie_header, strlen(cookie_header),
                                           MAGNUS_AFFINITY_COOKIE_NAME,
                                           client_affinity,
-                                          sizeof(client_affinity));
+                                          sizeof(client_affinity)))
+        client_affinity[0] = '\0';
     sticky = magnus_decode_affinity_cookie(
         client_affinity[0] != '\0' ? client_affinity : NULL, &preferred_index);
     stream->issue_affinity_cookie = !sticky;
@@ -4885,8 +4930,10 @@ magnus_quic_http_dispatch_static_streaming(magnus_quic_connection_t *connection,
          * fall through to its own one-shot/uncompressed handling for a
          * response already answered (with the 500) and whose fd this
          * stream now owns -- see magnus_quic_http_stream_free(). */
-        (void) magnus_quic_submit_response(connection, stream, 200, headers, header_count,
-                                           &reader, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream, 200, headers, header_count,
+                                        &reader, true),
+            "magnus_quic_submit_response");
     }
     return true;
 }
@@ -4950,19 +4997,21 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
     magnus_precondition_t precondition
         = magnus_evaluate_preconditions(&stream->parsed, v.etag, v.modified);
     if (precondition == MAGNUS_PRECONDITION_FAILED) {
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic static file");
         magnus_quic_http_submit_status(connection, stream, "412");
         return;
     }
     if (precondition == MAGNUS_PRECONDITION_NOT_MODIFIED) {
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic static file");
         headers[0] = magnus_quic_nv(":status", "304");
         headers[1] = magnus_quic_nv("vary", "Accept-Encoding");
         headers[2] = magnus_quic_nv("date", v.date);
         headers[3] = magnus_quic_nv("etag", v.etag);
         headers[4] = magnus_quic_nv("last-modified", v.modified);
-        (void) magnus_quic_submit_response(connection, stream, 304, headers,
-                                          5, NULL, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream, 304, headers,
+                                       5, NULL, true),
+            "magnus_quic_submit_response");
         return;
     }
     content_type = magnus_content_type(stream->parsed.target);
@@ -4970,7 +5019,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
                                 (long long) metadata.st_size, &v, &range_first,
                                 &range_last);
     if (range == MAGNUS_RANGE_UNSATISFIABLE) {
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic static file");
         /* RT-154: see magnus_quic_http_submit_text(). The unsatisfied-
          * range form is at most 8 + 20 characters against a 96-byte
          * buffer; a render that somehow did not fit would make the 416
@@ -4986,8 +5035,10 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
         headers[1] = magnus_quic_nv("server", "Magnus");
         headers[2] = magnus_quic_nv("content-range", content_range);
         headers[3] = magnus_quic_nv("accept-ranges", "bytes");
-        (void) magnus_quic_submit_response(connection, stream, 416, headers, 4,
-                                           NULL, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream, 416, headers, 4,
+                                        NULL, true),
+            "magnus_quic_submit_response");
         return;
     }
     partial = range == MAGNUS_RANGE_SINGLE;
@@ -5028,7 +5079,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
                                             : (long long) metadata.st_size));
     if (rendered < 0 || (size_t) rendered >= sizeof(content_length)) {
         free(compressed);
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic static file");
         magnus_quic_http_submit_status(connection, stream, "500");
         return;
     }
@@ -5047,7 +5098,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
                             (long long) metadata.st_size);
         if (rendered < 0 || (size_t) rendered >= sizeof(content_range)) {
             free(compressed);
-            close(fd);
+            magnus_quic_close_fd_preserve_errno(fd, "quic static file");
             magnus_quic_http_submit_status(connection, stream, "500");
             return;
         }
@@ -5062,10 +5113,12 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
     headers[header_count++] = magnus_quic_nv("etag", v.etag);
     headers[header_count++] = magnus_quic_nv("last-modified", v.modified);
     if (stream->head_only) {
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic static file");
         free(compressed);
-        (void) magnus_quic_submit_response(connection, stream, status, headers,
-                                           header_count, NULL, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream, status, headers,
+                                        header_count, NULL, true),
+            "magnus_quic_submit_response");
         return;
     }
     if (use_gzip) {
@@ -5074,13 +5127,15 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
          * reuse mmap_base/mmap_length/body_is_malloc for (see that
          * flag's own comment); reused here rather than given a
          * near-identical sibling field pair. */
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic static file");
         stream->mmap_base = compressed;
         stream->mmap_length = compressed_length;
         stream->body_is_malloc = true;
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) magnus_quic_submit_response(connection, stream, status, headers,
-                                           header_count, &reader, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream, status, headers,
+                                        header_count, &reader, true),
+            "magnus_quic_submit_response");
         return;
     }
     if (metadata.st_size > 0) {
@@ -5093,7 +5148,7 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
                                  MAP_PRIVATE, fd, 0);
         if (stream->mmap_base == MAP_FAILED) {
             stream->mmap_base = NULL;
-            close(fd);
+            magnus_quic_close_fd_preserve_errno(fd, "quic static file");
             magnus_quic_http_submit_status(connection, stream, "500");
             return;
         }
@@ -5110,11 +5165,13 @@ magnus_quic_http_dispatch_static(magnus_quic_connection_t *connection,
      * which magnus_quic_http_stream_free() unmaps once this stream is
      * done (normal completion or the connection tearing down mid-
      * flight both go through it -- see that function's own comment). */
-    close(fd);
+    magnus_quic_close_fd_preserve_errno(fd, "quic static file");
     {
         nghttp3_data_reader reader = { .read_data = magnus_quic_http_read_file };
-        (void) magnus_quic_submit_response(connection, stream, status, headers,
-                                           header_count, &reader, true);
+        magnus_quic_check_result(
+            magnus_quic_submit_response(connection, stream, status, headers,
+                                        header_count, &reader, true),
+            "magnus_quic_submit_response");
     }
 }
 
@@ -5621,9 +5678,11 @@ magnus_quic_abort_request_read(magnus_quic_connection_t *connection,
             magnus_quic_arm_h3_error(connection, rv);
         }
     }
-    (void) ngtcp2_conn_shutdown_stream_read(connection->conn, 0,
-                                            stream->stream_id,
-                                            NGHTTP3_H3_NO_ERROR);
+    magnus_quic_check_result(
+        ngtcp2_conn_shutdown_stream_read(connection->conn, 0,
+                                         stream->stream_id,
+                                         NGHTTP3_H3_NO_ERROR),
+        "ngtcp2_conn_shutdown_stream_read");
 }
 
 static int
@@ -5725,7 +5784,9 @@ magnus_quic_http_begin_headers(nghttp3_conn *conn, int64_t stream_id,
      * here). */
     stream->upstream_fd = -1;
     stream->file_fd = -1; /* roadmap 2a-9 -- same "0 is a valid fd" reasoning */
-    (void) nghttp3_conn_set_stream_user_data(conn, stream_id, stream);
+    magnus_quic_check_result(
+        nghttp3_conn_set_stream_user_data(conn, stream_id, stream),
+        "nghttp3_conn_set_stream_user_data");
     /* Also registered at the *ngtcp2* level (magnus_quic_stream_close()'s
      * own `stream_user_data` parameter, not a separate lookup) --
      * portable across nghttp3 versions this project supports building
@@ -5737,8 +5798,10 @@ magnus_quic_http_begin_headers(nghttp3_conn *conn, int64_t stream_id,
      * project's EPEL and Dockerfile-pinned ngtcp2 versions). Found via
      * the Dockerfile image build actually failing to compile against
      * its own older-pinned nghttp3, not by reading changelogs first. */
-    (void) ngtcp2_conn_set_stream_user_data(connection->conn, stream_id,
-                                            stream);
+    magnus_quic_check_result(
+        ngtcp2_conn_set_stream_user_data(connection->conn, stream_id,
+                                         stream),
+        "ngtcp2_conn_set_stream_user_data");
     return 0;
 }
 
@@ -5986,8 +6049,10 @@ magnus_quic_http_stop_sending(nghttp3_conn *conn, int64_t stream_id,
     magnus_quic_stream_t *stream = stream_user_data;
     (void) conn;
     if (stream != NULL) stream->server_reset = true;
-    (void) ngtcp2_conn_shutdown_stream_read(connection->conn, 0, stream_id,
-                                            app_error_code);
+    magnus_quic_check_result(
+        ngtcp2_conn_shutdown_stream_read(connection->conn, 0, stream_id,
+                                         app_error_code),
+        "ngtcp2_conn_shutdown_stream_read");
     return 0;
 }
 
@@ -6000,8 +6065,10 @@ magnus_quic_http_reset_stream(nghttp3_conn *conn, int64_t stream_id,
     magnus_quic_stream_t *stream = stream_user_data;
     (void) conn;
     if (stream != NULL) stream->server_reset = true;
-    (void) ngtcp2_conn_shutdown_stream_write(connection->conn, 0, stream_id,
-                                             app_error_code);
+    magnus_quic_check_result(
+        ngtcp2_conn_shutdown_stream_write(connection->conn, 0, stream_id,
+                                          app_error_code),
+        "ngtcp2_conn_shutdown_stream_write");
     return 0;
 }
 
@@ -6323,7 +6390,7 @@ magnus_quic_create_listener(unsigned port, const magnus_bind_addr_t *addr)
     flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         magnus_diag_errno("magnus: quic fcntl O_NONBLOCK");
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic listener");
         return -1;
     }
 
@@ -6332,13 +6399,13 @@ magnus_quic_create_listener(unsigned port, const magnus_bind_addr_t *addr)
         if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
                        sizeof(v6only)) < 0) {
             magnus_diag_errno("magnus: quic IPV6_V6ONLY");
-            close(fd);
+            magnus_quic_close_fd_preserve_errno(fd, "quic listener");
             return -1;
         }
     }
     if (bind(fd, (struct sockaddr *) &address, length) < 0) {
         magnus_diag_errno("magnus: quic bind");
-        close(fd);
+        magnus_quic_close_fd_preserve_errno(fd, "quic listener");
         return -1;
     }
 
@@ -6434,12 +6501,12 @@ magnus_quic_flush(int listener_fd, int slot)
         if (written < 0) {
             int rv = (int) written;
             if (rv == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
-                (void) nghttp3_conn_block_stream(connection->http3_conn,
+                nghttp3_conn_block_stream(connection->http3_conn,
                                                  stream_id);
                 continue;
             }
             if (rv == NGTCP2_ERR_STREAM_SHUT_WR) {
-                (void) nghttp3_conn_shutdown_stream_write(
+                nghttp3_conn_shutdown_stream_write(
                     connection->http3_conn, stream_id);
                 continue;
             }
@@ -6664,9 +6731,13 @@ magnus_quic_send_connection_close(int listener_fd,
                                                  &ccerr,
                                                  magnus_quic_timestamp());
     if (written > 0) {
-        (void) sendto(listener_fd, buffer, (size_t) written, 0,
+        ssize_t sent = sendto(listener_fd, buffer, (size_t) written, 0,
                       (struct sockaddr *) &connection->remote_addr,
                       connection->remote_addrlen);
+        if (sent < 0)
+            magnus_diag_errno("magnus: quic CONNECTION_CLOSE sendto");
+        else if (sent != written)
+            magnus_diag("magnus: quic short CONNECTION_CLOSE datagram\n");
     }
 }
 

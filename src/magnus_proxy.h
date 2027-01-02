@@ -54,6 +54,7 @@ typedef struct {
      * keep_client_alive -- the upstream leg and the client leg are
      * pooled/kept-alive on their own separate merits. */
     bool upstream_poolable;
+    unsigned request_limit;
     /* True if exactly one well-formed Content-Length was present and no
      * Transfer-Encoding was (chunked is length-unknown).
      * content_length is only meaningful when this is true;

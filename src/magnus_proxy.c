@@ -5,6 +5,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,7 @@ magnus_proxy_vary(char *vary, bool add_encoding, char *out, size_t cap)
 }
 
 static const char *const magnus_proxy_hop_by_hop_headers[] = {
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade", NULL
 };
 
@@ -336,6 +337,38 @@ magnus_proxy_parse_status_line(char *line, unsigned *status, char *reason,
     return true;
 }
 
+/* RT-208: max counts the current request too. Invalid or overflowing
+ * limits disable reuse, and repeated limits can only tighten the cap. */
+static unsigned
+magnus_proxy_keep_alive_limit(const char *value, unsigned limit)
+{
+    if (value == NULL) return 0;
+    while (*value != '\0') {
+        value += strspn(value, " \t,");
+        if (strncasecmp(value, "max", 3) == 0
+            && (value[3] == '\0' || strchr(" \t=,", value[3]) != NULL)) {
+            value += 3;
+            value += strspn(value, " \t");
+            if (*value != '=') return 0;
+            value++;
+            value += strspn(value, " \t");
+            if (!isdigit((unsigned char)*value)) return 0;
+            unsigned n = 0;
+            do {
+                unsigned digit = (unsigned)(*value - '0');
+                if (n > (UINT_MAX - digit) / 10U) return 0;
+                n = n * 10U + digit;
+                value++;
+            } while (isdigit((unsigned char)*value));
+            value += strspn(value, " \t");
+            if (*value != '\0' && *value != ',') return 0;
+            if (n < limit) limit = n;
+        }
+        value += strcspn(value, ",");
+    }
+    return limit;
+}
+
 int
 magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
                                        char *out, size_t out_capacity,
@@ -428,6 +461,25 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
     bool location_seen = false, content_location_seen = false;
     bool upstream_http_11 = strncmp(line, "HTTP/1.1 ", 9) == 0;
     bool upstream_http_10 = strncmp(line, "HTTP/1.0 ", 9) == 0;
+    unsigned request_limit = UINT_MAX;
+    /* RFC 9110 7.6.1: collect nominations before emitting or caching
+     * earlier fields. Restore each split CR for the validation pass.
+     * Refuse an incomplete list or a nominated framing length. */
+    if (upstream_http_10) {
+        magnus_http_header_lines_t scan = lines;
+        while ((line = magnus_http_header_lines_next(&scan)) != NULL) {
+            if (strncasecmp(line, "Connection:", 11) == 0)
+                magnus_proxy_merge_header(connection_options,
+                    sizeof(connection_options), line + 11,
+                    &connection_options_overflow);
+            char *end = line + strlen(line);
+            if (end < scan.end) *end = '\r';
+        }
+        if (magnus_http_header_lines_malformed(&scan)
+            || connection_options_overflow
+            || magnus_proxy_header_has_token(connection_options, "content-length"))
+            return -1;
+    }
     bool chunked = upstream_http_11;
     written = snprintf(out, out_capacity, "HTTP/1.1 %u %s\r\n", status, reason);
     if (written < 0 || (size_t) written >= out_capacity) return -1;
@@ -479,13 +531,15 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
              * here is connection-specific (RFC 9110 7.6.1) and must be
              * dropped from the trailer section too, not only from the
              * header block. */
-            magnus_proxy_merge_header(connection_options,
-                                      sizeof(connection_options), value,
-                                      &connection_options_overflow);
+            if (!upstream_http_10)
+                magnus_proxy_merge_header(connection_options,
+                    sizeof(connection_options), value, &connection_options_overflow);
             if (magnus_proxy_header_has_token(value, "close"))
                 upstream_wants_close = true;
             if (magnus_proxy_header_has_token(value, "keep-alive"))
                 upstream_wants_keep_alive = true;
+        } else if (upstream_http_10 && strcasecmp(name, "keep-alive") == 0) {
+            request_limit = magnus_proxy_keep_alive_limit(value, request_limit);
         } else if (strcasecmp(name, "transfer-encoding") == 0) {
             if (transfer_encoding_seen || strncasecmp(value, "chunked", 7)
                 || value[7 + strspn(value + 7, " \t")] != 0)
@@ -514,10 +568,19 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
             if (location_seen || !magnus_strcopy(info->location, sizeof(info->location), value))
                 info->location[0] = 0;
             location_seen = true;
+            if (upstream_http_10
+                && magnus_proxy_header_has_token(connection_options, name))
+                continue;
         } else if (strcasecmp(name, "content-location") == 0) {
             if (content_location_seen || !magnus_strcopy(info->content_location, sizeof(info->content_location), value))
                 info->content_location[0] = 0;
             content_location_seen = true;
+            if (upstream_http_10
+                && magnus_proxy_header_has_token(connection_options, name))
+                continue;
+        } else if (upstream_http_10
+                   && magnus_proxy_header_has_token(connection_options, name)) {
+            continue;
         } else if (strcasecmp(name, "set-cookie") == 0) {
             /* Presence alone matters for cacheability (see
              * magnus_proxy_response_info_t's own comment) -- the value
@@ -706,7 +769,8 @@ magnus_proxy_sanitize_response_headers_ex(char *raw, size_t header_length,
      * is absent). Pooling a non-persistent HTTP/1.0 socket hands the next
      * request an fd the origin is already closing, racing
      * magnus_pool_checkout()'s MSG_PEEK probe. */
-    info->upstream_poolable = info->has_content_length
+    info->request_limit = request_limit;
+    info->upstream_poolable = info->has_content_length && request_limit > 1
         && !upstream_wants_close
         && (upstream_http_11
             || (upstream_http_10 && upstream_wants_keep_alive));
